@@ -508,3 +508,184 @@ fn taking_the_string_stops_leaves_the_request_as_one_built_without_them() {
         assert!(request.take_stop_strings().is_empty(), "none is left");
     }
 }
+
+#[test]
+fn cloned_extra_bytes_accounts_for_repeated_maps_and_structs_across_all_runtimes() {
+    use std::collections::{BTreeMap, HashMap};
+
+    use prost_types::{value::Kind, ListValue, Struct, Value};
+    use vllm::sampling_params::Constraint;
+
+    const N_IDS: usize = 4_096;
+    const N_STOPS: usize = 4_096;
+    const N_BIAS: usize = 512;
+
+    let ids = vec![1_u32; N_IDS];
+    let stops = vec!["x".to_string(); N_STOPS];
+    let str_bias: HashMap<String, f32> = (0..N_BIAS).map(|i| (i.to_string(), 1.0)).collect();
+    let i32_bias: HashMap<i32, f32> = (0..N_BIAS as i32).map(|i| (i, 1.0)).collect();
+    let nested_list = Value {
+        kind: Some(Kind::ListValue(ListValue {
+            values: vec![Value { kind: None }; 128],
+        })),
+    };
+    let custom = Struct {
+        fields: BTreeMap::from([("items".to_string(), nested_list)]),
+    };
+
+    let min_ids = N_IDS * size_of::<u32>();
+    let min_stops = N_STOPS * size_of::<String>();
+    let min_str_bias = N_BIAS * size_of::<(String, f32)>() * 2;
+    let min_i32_bias = N_BIAS * size_of::<(i32, f32)>() * 2;
+    let min_custom = size_of::<(String, Value)>() + 128 * size_of::<Value>();
+
+    let cases: Vec<(&str, ProtoGenerateRequest, ProtoGenerateRequest, usize)> = vec![
+        (
+            "sglang stop_token_ids",
+            ProtoGenerateRequest::Sglang(Box::default()),
+            ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+                sampling_params: Some(sglang::SamplingParams {
+                    stop_token_ids: ids.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            min_ids,
+        ),
+        (
+            "sglang stop strings",
+            ProtoGenerateRequest::Sglang(Box::default()),
+            ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+                sampling_params: Some(sglang::SamplingParams {
+                    stop: stops.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            min_stops,
+        ),
+        (
+            "sglang logit_bias + custom_params + token_ids_logprob",
+            ProtoGenerateRequest::Sglang(Box::default()),
+            ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+                token_ids_logprob: ids.clone(),
+                sampling_params: Some(sglang::SamplingParams {
+                    logit_bias: str_bias.clone(),
+                    custom_params: Some(custom.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            min_ids + min_str_bias + min_custom,
+        ),
+        (
+            "tokenspeed stop_token_ids",
+            ProtoGenerateRequest::TokenSpeed(Box::default()),
+            ProtoGenerateRequest::TokenSpeed(Box::new(tokenspeed::GenerateRequest {
+                sampling_params: Some(tokenspeed::SamplingParams {
+                    stop_token_ids: ids.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            min_ids,
+        ),
+        (
+            "tokenspeed stop + logit_bias + custom_params + token_ids_logprob",
+            ProtoGenerateRequest::TokenSpeed(Box::default()),
+            ProtoGenerateRequest::TokenSpeed(Box::new(tokenspeed::GenerateRequest {
+                token_ids_logprob: ids.clone(),
+                sampling_params: Some(tokenspeed::SamplingParams {
+                    stop: stops.clone(),
+                    logit_bias: str_bias,
+                    custom_params: Some(custom),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            min_ids + min_stops + min_str_bias + min_custom,
+        ),
+        (
+            "vllm stop_token_ids",
+            ProtoGenerateRequest::Vllm(Box::default()),
+            ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+                sampling_params: Some(vllm::SamplingParams {
+                    stop_token_ids: ids.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            min_ids,
+        ),
+        (
+            "vllm stop strings",
+            ProtoGenerateRequest::Vllm(Box::default()),
+            ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+                sampling_params: Some(vllm::SamplingParams {
+                    stop: stops.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            min_stops,
+        ),
+        (
+            "vllm logit_bias + choices",
+            ProtoGenerateRequest::Vllm(Box::default()),
+            ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+                sampling_params: Some(vllm::SamplingParams {
+                    logit_bias: i32_bias.clone(),
+                    constraint: Some(Constraint::Choice(vllm::ChoiceConstraint {
+                        choices: stops.clone(),
+                    })),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            min_i32_bias + min_stops,
+        ),
+        (
+            "trtllm stop + stop_token_ids + bad + bad_token_ids + query + beam",
+            ProtoGenerateRequest::Trtllm(Box::default()),
+            ProtoGenerateRequest::Trtllm(Box::new(trtllm::GenerateRequest {
+                stop: stops.clone(),
+                stop_token_ids: ids.clone(),
+                bad: stops,
+                bad_token_ids: ids.clone(),
+                tokenized: Some(trtllm::TokenizedInput {
+                    query_token_ids: ids.clone(),
+                    ..Default::default()
+                }),
+                sampling_config: Some(trtllm::SamplingConfig {
+                    beam_width_array: vec![2; N_IDS],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            min_stops * 2 + min_ids * 4,
+        ),
+        (
+            "mlx stop_token_ids + logit_bias",
+            ProtoGenerateRequest::Mlx(Box::default()),
+            ProtoGenerateRequest::Mlx(Box::new(mlx::GenerateRequest {
+                sampling_params: Some(mlx::SamplingParams {
+                    stop_token_ids: ids,
+                    logit_bias: i32_bias,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            min_ids + min_i32_bias,
+        ),
+    ];
+
+    for (name, bare, full, min_delta) in cases {
+        let delta = full
+            .cloned_extra_bytes()
+            .saturating_sub(bare.cloned_extra_bytes());
+        assert!(
+            delta >= min_delta,
+            "{name}: cloned_extra_bytes delta {delta} must be >= {min_delta}"
+        );
+    }
+}

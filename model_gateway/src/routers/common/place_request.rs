@@ -244,11 +244,20 @@ impl PromptEntry for PlacementInputs<'_> {
 /// lacking vision.
 #[must_use]
 pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Arc<[FixedFacts]> {
-    let stated = |worker: &Arc<dyn Worker>| {
+    stated_facts_with_windows(workers, &[])
+}
+
+#[must_use]
+pub(crate) fn stated_facts_with_windows(
+    workers: &[Arc<dyn Worker>],
+    windows: &[u32],
+) -> Arc<[FixedFacts]> {
+    let stated = |(i, worker): (usize, &Arc<dyn Worker>)| {
         let worker = worker.as_ref();
         let runtime = worker.metadata().spec.runtime_type;
         let mut facts = FixedFacts::default();
         facts.demands.runtime = wire_number(runtime, *worker.connection_mode());
+        facts.demands.window = windows.get(i).copied().unwrap_or(0);
         let decode = *worker.worker_type() == WorkerType::Decode;
         let held_to_no_word = decode && !runtime.decode_held_to_vision();
         let unstated = decode && !runtime.is_specified();
@@ -258,7 +267,7 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Arc<[FixedFacts]> {
         facts.demands.host_pipeline = multimodal::pipeline_admits(PipelinePin::Only, worker);
         facts
     };
-    workers.iter().map(stated).collect()
+    workers.iter().enumerate().map(stated).collect()
 }
 
 #[must_use]

@@ -564,13 +564,19 @@ fn a_gateway_takes_a_shadow_where_its_http_router_serves_single_workers_and_no_c
         prefill_policy: None,
         decode_policy: None,
     };
-    let (http, grpc) = (ConnectionMode::Http, ConnectionMode::Grpc);
+    let (http, grpc, zmq) = (
+        ConnectionMode::Http,
+        ConnectionMode::Grpc,
+        ConnectionMode::Zmq,
+    );
     for (mode, connection, igw, address, takes) in [
         (None, http, false, false, true),
         (None, http, false, true, false),
-        (None, grpc, false, false, false),
+        (None, grpc, false, false, true),
+        (None, grpc, false, true, false),
         (None, grpc, true, false, true),
         (None, grpc, true, true, false),
+        (None, zmq, false, false, false),
         (Some(pairs()), http, false, false, false),
         (Some(pairs()), http, true, false, true),
     ] {

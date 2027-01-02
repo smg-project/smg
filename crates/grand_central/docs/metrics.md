@@ -638,7 +638,7 @@ It is read from the engine at each scrape.
 ### Copies of a shadow
 
 Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow), by `model`, `binding` and `side` (`live` or `shadow`).
-Both sides are recorded only for requests whose copy was sent and compared.
+Both sides are recorded only for requests whose copy was sent and compared; over gRPC, live-side times are not recorded yet (#15080).
 `binding` is the binding's position in the policy spec from 0, and `15` stands for every binding from the sixteenth on.
 A copy to a named set of shadow workers has the label `set` too, on both sides and in `smg_mirror_dropped_total`.
 A gateway keeps the first 1,024 names apart, and a later one, or one over 256 bytes, counts as `other`.
@@ -653,7 +653,7 @@ When the live client leaves before its first send ends, the copy is cut too, and
 That holds even where the copy finished first.
 A copy cut by a worker change counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
 
-A collected (non-streamed) copy pre-charges 64 KiB from the set's 64 MiB bound for error inspection.
+A collected (non-streamed) HTTP copy pre-charges 64 KiB from the set's 64 MiB bound for error inspection.
 If either side's collected 2xx body exceeds 64 KiB, neither side is recorded above and `answer_too_large` counts once below, unless the copy has another drop reason.
 If the live client left, both sides count `cut` instead.
 
@@ -668,6 +668,7 @@ A copy that was sent counts in `smg_worker_requests_total` of the worker that go
 | `too_many_sets` | The gateway has copied to 64 sets since it started, and this is another one. |
 | `answer_too_large` | A collected 2xx answer on either side exceeded 64 KiB, so the pair was not compared. |
 | `no_worker` | No worker of the `shadow` can take a request. |
+| `other_engine` | Over gRPC, no worker of the `shadow` runs the same engine type and transport. |
 | `refused` | The profile refused the copy, or the request names a live worker. |
 | `stale_tls` | The worker's client was built under an `InferencePool`'s `BackendTLSPolicy` that has since been rotated or removed. |
 | `send_failed` | The worker did not answer, or its answer broke off or passed the time limit. |

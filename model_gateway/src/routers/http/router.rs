@@ -1389,7 +1389,7 @@ impl Router {
             let stated = placement::Stated::of_limit(request.max_output_tokens());
             let live = policies.engine().filter(|_| inputs.tried.is_empty());
             let under = live.and_then(|live| {
-                let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
+                let ask = |request: &mut PlaceRequest<'_>| live.copied_under(request);
                 let list = self.worker_registry.get_routing_snapshot(served);
                 let to = (served, None);
                 let copied =

@@ -60,6 +60,7 @@ impl BodyDuties {
 struct DutyCell {
     duties: Mutex<BodyDuties>,
     failed: AtomicBool,
+    aborted: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -117,12 +118,25 @@ impl BodyFailure {
         }
     }
 
+    pub(crate) fn of(r: &Response) -> Option<Self> {
+        let DutySlot(cell) = r.extensions().get()?;
+        Some(Self(Arc::clone(cell)))
+    }
+
     pub(crate) fn tell(&self) {
         self.0.failed.store(true, Ordering::Release);
     }
 
+    pub(crate) fn tell_aborted(&self) {
+        self.0.aborted.store(true, Ordering::Release);
+    }
+
     pub(crate) fn told(&self) -> bool {
         self.0.failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mirror_failed(&self) -> bool {
+        self.told() || self.0.aborted.load(Ordering::Acquire)
     }
 }
 

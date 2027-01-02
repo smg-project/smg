@@ -381,7 +381,9 @@ impl GrpcRouter {
 
         let model_id_cloned = self.resolve_canonical_model_id(&resolved_model_id);
         let mut canonical_body = body;
-        canonical_body.model = model_id_cloned.clone();
+        if canonical_body.model != UNKNOWN_MODEL_ID && !canonical_body.model.is_empty() {
+            canonical_body.model = model_id_cloned.clone();
+        }
 
         self.execute_reserved(
             model_id_cloned,

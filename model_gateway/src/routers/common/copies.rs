@@ -3,6 +3,8 @@
 //! so for each set of workers that the `shadow` copies to.
 
 use std::{
+    cell::LazyCell,
+    pin::Pin,
     sync::{
         atomic::{
             AtomicU64, AtomicUsize,
@@ -10,6 +12,7 @@ use std::{
         },
         Arc, OnceLock,
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -19,6 +22,8 @@ use axum::http::{
     HeaderMap, HeaderValue,
 };
 use bytes::Bytes;
+use http_body::{Body as _, Frame, SizeHint};
+use openai_protocol::common::{GenerationRequest as _, SecondSend};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use smg_grand_central::{
@@ -43,16 +48,16 @@ use super::{
 use crate::{
     engine_host::lent_trees::CopyTrees,
     kv_events::event_monitor::KvEventMonitor,
-    middleware::sse_keepalive::names_event_stream,
+    middleware::{edge_body::BodyFailure, sse_keepalive::names_event_stream},
     observability::metrics::Metrics,
     policies::PolicyRegistry,
     routers::{
-        grpc::{self, utils::route_to_endpoint},
+        grpc::{self, context, proto_wrapper::ProtoRequest, utils::route_to_endpoint},
         http::{
             router::untraced,
             usage::{usage_of_whole, StreamUsageObserver},
         },
-        inference_pool::Outbound,
+        inference_pool::{scope_of_meta, Outbound},
     },
 };
 
@@ -183,6 +188,50 @@ impl LiveMirror {
             (s.oversized, s.live_oversized) = (true, true);
         }
     }
+
+    fn finish_opt(mirror: &mut Option<Self>, ok: bool) {
+        if let Some(m) = mirror.take() {
+            m.finish((if ok { "ok" } else { "error" }, None));
+        }
+    }
+}
+
+struct MirrorBody(
+    axum::body::Body,
+    Option<LiveMirror>,
+    Option<BodyFailure>,
+    Option<LiveGuard>,
+);
+
+impl http_body::Body for MirrorBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let this = self.get_mut();
+        let p = Pin::new(&mut this.0).poll_frame(cx);
+        let ok = !this.2.as_ref().is_some_and(BodyFailure::mirror_failed);
+        match &p {
+            Poll::Ready(Some(Ok(_))) if !this.0.is_end_stream() => {}
+            Poll::Ready(r) => {
+                LiveMirror::finish_opt(&mut this.1, ok && r.as_ref().is_none_or(Result::is_ok));
+                this.3 = None;
+            }
+            Poll::Pending => {}
+        }
+        p
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.0.size_hint()
+    }
 }
 
 impl Drop for LiveMirror {
@@ -249,6 +298,99 @@ pub(crate) struct RequestCopy {
     pub(crate) samples: u32,
     /// The live request's ID, where the copy writes its log line.
     pub(crate) logged_id: Option<String>,
+}
+
+type PendingGrpc = (
+    &'static Copies,
+    Option<Arc<openai_protocol::generate::GenerateRequest>>,
+    Option<String>,
+);
+
+pub(crate) struct GrpcMirror {
+    pending: Option<PendingGrpc>,
+    live: Option<LiveMirror>,
+    guard: Option<LiveGuard>,
+}
+
+impl GrpcMirror {
+    pub(crate) fn new(
+        policies: &PolicyRegistry,
+        ctx: &context::RequestContext,
+        guard: Option<LiveGuard>,
+    ) -> Self {
+        let pending = policies
+            .copies
+            .get()
+            .filter(|c| {
+                !ctx.input.follow_up_turn
+                    && guard
+                        .as_ref()
+                        .map_or_else(|| c.is_active(), |g| c.is_active_at(g.epoch))
+            })
+            .map(|&c| match &ctx.input.request_type {
+                context::RequestType::Generate(r) => (c, Some(Arc::clone(r)), None),
+                other => (c, None, other.rid().map(str::to_owned)),
+            });
+        Self {
+            pending,
+            live: None,
+            guard,
+        }
+    }
+
+    pub(crate) fn leave_live(&mut self) {
+        self.guard = None;
+    }
+
+    pub(crate) fn reenter_live(&mut self, policies: &PolicyRegistry) {
+        self.guard = policies.copies.get().map(|c| c.enter_live());
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        policies: &Arc<PolicyRegistry>,
+        dctx: &context::DispatchContext,
+        plan: &context::ExecutionPlan,
+        timeout: Option<Duration>,
+    ) {
+        if let Some((c, gen, rid)) = self.pending.take() {
+            let at = self.guard.as_ref().map_or_else(|| c.epoch(), |g| g.epoch);
+            let rid = gen.as_deref().map_or(rid.as_deref(), |r| r.rid());
+            self.live = c
+                .is_active_at(at)
+                .then(|| c.copy_grpc(policies, dctx, (gen.as_deref(), rid), at, plan, timeout))
+                .flatten();
+        }
+    }
+
+    pub(crate) fn attach(&mut self, r: axum::response::Response) -> axum::response::Response {
+        let (mut live, guard) = (self.live.take(), self.guard.take());
+        if live.is_none() && guard.is_none() {
+            return r;
+        }
+        let (ok, f) = (r.status().is_success(), BodyFailure::of(&r));
+        if !ok || r.body().is_end_stream() {
+            let clean = ok && !f.as_ref().is_some_and(BodyFailure::mirror_failed);
+            LiveMirror::finish_opt(&mut live, clean);
+            return r;
+        }
+        r.map(|b| axum::body::Body::new(MirrorBody(b, live, f, guard)))
+    }
+
+    pub(crate) fn end(&mut self, ok: bool) {
+        LiveMirror::finish_opt(&mut self.live, ok);
+        self.guard = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
+}
+
+fn has_sampling_defaults(worker: &dyn basic::Worker) -> bool {
+    use smg_worker::identity::sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL as KEY;
+    worker.metadata().spec.labels.contains_key(KEY)
 }
 
 impl Copies {
@@ -596,6 +738,90 @@ impl Copies {
         Ok(pair)
     }
 
+    #[inline(never)]
+    fn copy_grpc(
+        &'static self,
+        policies: &Arc<PolicyRegistry>,
+        dctx: &context::DispatchContext,
+        (gen, rid): (
+            Option<&openai_protocol::generate::GenerateRequest>,
+            Option<&str>,
+        ),
+        at: u64,
+        plan: &context::ExecutionPlan,
+        timeout: Option<Duration>,
+    ) -> Option<LiveMirror> {
+        let workers = dctx.workers.as_ref()?;
+        let routing = &dctx.routing;
+        let (worker, live, model) = (workers.single()?, policies.engine()?, &*dctx.model_id);
+        let wire = WireConstraint::of(workers, false, placement::PipelinePin::Any, false, false);
+        let headers = dctx.headers.as_ref();
+        let (mut ask, s) = (PlacementInputs::default(), Stated::nothing());
+        (ask.headers, ask.rid) = (headers, rid);
+        let list = self.workers.get_canonical_routing_snapshot(model);
+        let to = (model, Some(wire));
+        let copied = placement::with_copy_request(live, &list, policies, to, &ask, s, |r| {
+            live.copied_under(r)
+        })?;
+        self.is_active_at(at).then_some(())?;
+        let followed = |n| list.routing().is_among_the_first(worker.as_ref(), n);
+        copied.live_workers.is_none_or(followed).then_some(())?;
+        let sets = self.sets((copied.binding, copied.by_labels), model);
+        (!sets.is_empty()).then_some(())?;
+        let named = |m: &str| !m.is_empty() && m != openai_protocol::UNKNOWN_MODEL_ID;
+        let eligible = *worker.connection_mode() == basic::ConnectionMode::Grpc
+            && dctx.response.router_stop_obligations.is_empty()
+            && !routing.cache_partition.any()
+            && !has_sampling_defaults(worker.as_ref())
+            && gen.is_some_and(|r| named(model) && r.get_model().is_some_and(named));
+        let reason = match (scope_of_meta(dctx.caller.as_ref()), plan) {
+            (Some(_), _) => "inference_pool",
+            (None, _) if !eligible => "unjudged",
+            (None, context::ExecutionPlan::Single(ProtoRequest::Generate(req))) => {
+                let h = headers.into_iter().flatten();
+                let head: usize = h.map(|(k, v)| k.as_str().len() + v.len()).sum();
+                let text = routing.routing_text.as_deref();
+                let rk = policies.derive_rid_key(rid);
+                let id_b = req.request_id().len() + 1 + uuid::fmt::Hyphenated::LENGTH;
+                let extra = text.map_or(0, str::len) + rk.map_or(0, str::len) + id_b;
+                let held = head + extra + req.wire_len() + req.cloned_extra_bytes();
+                let ok =
+                    LazyCell::new(|| gen.is_some_and(|r| r.second_send() == SecondSend::Harmless));
+                let derivs = LazyCell::new(|| {
+                    Arc::new(RoutingDerivatives {
+                        text: text.map(str::to_owned),
+                        rid_key: rk.map(str::to_owned),
+                        cache_namespace: routing.cache_namespace,
+                        ..Default::default()
+                    })
+                });
+                let (mut slot, rctx, cap) = (None, routing.context_requirements, (held, None));
+                let make = || {
+                    (*ok).then(|| RequestCopy {
+                        model: model.to_owned(),
+                        edit: 0,
+                        route: "",
+                        headers: headers.cloned().unwrap_or_default(),
+                        body: Bytes::new(),
+                        grpc: Some(Box::new(GrpcCopy(req.clone(), wire, false, rctx, timeout))),
+                        routing: Arc::clone(&derivs),
+                        rid: rid.map(str::to_owned),
+                        stated: Stated::of_limit(rctx.output_tokens()),
+                        is_stream: false,
+                        hides_first_token: false,
+                        samples: 1,
+                        logged_id: None,
+                    })
+                };
+                self.send(sets, (copied.binding, at), cap, policies, &mut slot, make);
+                return slot;
+            }
+            _ => "unjudged",
+        };
+        sets.iter().for_each(|s| s.dropped(copied.binding, reason));
+        None
+    }
+
     async fn send_grpc(
         &self,
         placed: &Placed,
@@ -797,9 +1023,11 @@ impl RequestCopy {
             return Err("worker_changed");
         }
         let headers = Some(&self.headers);
+        let g = self.grpc.as_ref();
+        let g_tok = g.map(|g| g.0.token_ids()).filter(|t| !t.is_empty());
         let mut inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
-            tokens: self.routing.tokens.as_deref(),
+            tokens: self.routing.tokens.as_deref().or(g_tok),
             headers,
             rid_key: self.routing.rid_key.as_deref(),
             rid: self.rid.as_deref(),
@@ -813,6 +1041,10 @@ impl RequestCopy {
             (true, false) => copies.workers.get_canonical_routing_snapshot(&self.model),
             _ => copies.list(pair.set, &self.model).ok_or("no_worker")?,
         };
+        let same = list.routing().grpc_regular_windows();
+        let win = g
+            .filter(|_| same.is_some_and(|(m, _)| m == self.model))
+            .map(|g| g.3);
         // A worker of several models would choose one for a request that names none.
         if self.grpc.is_none() && self.edit > 0 {
             let named = with_model(&self.body, &self.model).ok_or("unjudged")?;
@@ -824,10 +1056,8 @@ impl RequestCopy {
             list.fill_hash_ring(None);
         }
         use grpc::common::stages::{helpers::suffixed_id, worker_selection::copy_filter};
-        let filter = self
-            .grpc
-            .as_ref()
-            .and_then(|g| copy_filter(&g.0, g.1, g.2, g.3, &list, &self.model));
+        let ctx = |g: &GrpcCopy| win.map_or(g.3, |_| Default::default());
+        let filter = g.and_then(|g| copy_filter(&g.0, g.1, g.2, ctx(g), &list, &self.model));
         inputs.candidate_filter = filter.as_ref().map(|f| f as _);
         let placed = placement::with_copy_request(
             engine,
@@ -837,6 +1067,8 @@ impl RequestCopy {
             &inputs,
             self.stated,
             |request| {
+                win.into_iter()
+                    .for_each(|c| c.require_windows(&mut request.demands));
                 if of_a_name && engine.names_a_worker(request) {
                     return Err("refused");
                 }
@@ -863,10 +1095,13 @@ impl RequestCopy {
             return Err("stale_tls");
         }
         let key = policies
-            .sticky_key(headers, inputs.rid_key)
+            .sticky_key(headers, self.routing.rid_key.as_deref())
             .map(str::to_owned);
         drop(filter);
         if let Some(mut g) = self.grpc {
+            if has_sampling_defaults(worker.as_ref()) {
+                return Err("unjudged");
+            }
             g.0.set_request_id(suffixed_id(g.0.request_id(), uuid::Uuid::now_v7()));
             drop((self.model, self.body, self.headers, self.logged_id));
             drop((self.routing, self.rid));

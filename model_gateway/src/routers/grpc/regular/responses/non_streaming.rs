@@ -32,6 +32,7 @@ use crate::{
                 collect_user_function_names, persist_response_if_needed, LoadedHistory, NotStored,
                 ResponsesContext,
             },
+            pipeline::ResponsesInputs,
             utils,
         },
     },
@@ -85,7 +86,7 @@ async fn execute_without_mcp(
         .pipeline
         .execute_chat_for_responses(
             Arc::new(chat_request),
-            Some(Arc::new(input_indices)),
+            ResponsesInputs(Arc::new(input_indices), false),
             params.headers,
             params.model_id,
             params.profile.provider,
@@ -184,7 +185,7 @@ pub(super) async fn execute_tool_loop(
         let input_indices = Arc::new(input_indices);
         let generation = ctx.pipeline.execute_chat_for_responses(
             Arc::clone(&chat_request),
-            Some(Arc::clone(&input_indices)),
+            ResponsesInputs(Arc::clone(&input_indices), state.iteration > 0),
             params.headers.clone(),
             params.model_id.clone(),
             params.profile.provider,

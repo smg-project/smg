@@ -1170,6 +1170,13 @@ impl Worker for UnobservableWorker {
         self.inner.metadata()
     }
 
+    fn context_length(&self, model_id: &str) -> Option<u32> {
+        if let Some(reads) = &self.reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.context_length(model_id)
+    }
+
     fn circuit_breaker_state(&self) -> CircuitState {
         self.inner.circuit_breaker_state()
     }

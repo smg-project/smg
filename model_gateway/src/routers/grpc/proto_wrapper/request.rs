@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use openai_protocol::common::CachePartition;
+use prost_types::{value::Kind, Struct, Value};
 use smg_grand_central::engine::PeerSource;
 use smg_grpc_client::{
     mlx_proto as mlx,
@@ -180,6 +181,52 @@ impl ProtoGenerateRequest {
             Self::Mlx(req) => req.encoded_len(),
             Self::TokenSpeed(req) => req.encoded_len(),
         }
+    }
+
+    /// In-memory storage a cloned request adds past its wire size: boxed struct, packed integer
+    /// vectors, `String` headers in repeated fields, hash-map slots, and `custom_params` nodes.
+    pub fn cloned_extra_bytes(&self) -> usize {
+        let (ss, is) = (size_of::<(String, f32)>() * 2, size_of::<(i32, f32)>() * 2);
+        let (sv, uv) = (size_of_val::<[String]>, size_of_val::<[u32]>);
+        let mut n = uv(self.token_ids());
+        match self {
+            Self::Sglang(r) => {
+                n += size_of::<sglang::GenerateRequest>() + uv(&r.token_ids_logprob);
+                if let Some(p) = &r.sampling_params {
+                    let cp = p.custom_params.as_ref().map_or(0, struct_overhead);
+                    n += sv(&p.stop) + uv(&p.stop_token_ids) + p.logit_bias.len() * ss + cp;
+                }
+            }
+            Self::TokenSpeed(r) => {
+                n += size_of::<tokenspeed::GenerateRequest>() + uv(&r.token_ids_logprob);
+                if let Some(p) = &r.sampling_params {
+                    let cp = p.custom_params.as_ref().map_or(0, struct_overhead);
+                    n += sv(&p.stop) + uv(&p.stop_token_ids) + p.logit_bias.len() * ss + cp;
+                }
+            }
+            Self::Vllm(r) => {
+                use vllm::sampling_params::Constraint::Choice;
+                n += size_of::<vllm::GenerateRequest>();
+                if let Some(p) = &r.sampling_params {
+                    n += sv(&p.stop) + uv(&p.stop_token_ids) + p.logit_bias.len() * is;
+                    if let Some(Choice(c)) = &p.constraint {
+                        n += sv(&c.choices);
+                    }
+                }
+            }
+            Self::Trtllm(r) => {
+                n += size_of::<trtllm::GenerateRequest>() + sv(&r.stop) + uv(&r.stop_token_ids);
+                n += sv(&r.bad) + uv(&r.bad_token_ids);
+                n += r.tokenized.as_ref().map_or(0, |t| uv(&t.query_token_ids));
+                let bw = |c: &trtllm::SamplingConfig| size_of_val(c.beam_width_array.as_slice());
+                n += r.sampling_config.as_ref().map_or(0, bw);
+            }
+            Self::Mlx(r) => {
+                let s = |p: &mlx::SamplingParams| uv(&p.stop_token_ids) + p.logit_bias.len() * is;
+                n += size_of::<mlx::GenerateRequest>() + r.sampling_params.as_ref().map_or(0, s);
+            }
+        }
+        n
     }
 
     /// Must match [`Self::wire_len`] exactly. [`counted_len`] restores the prompt IDs on return.
@@ -1031,6 +1078,20 @@ impl ProtoGenerateRequest {
         );
         true
     }
+}
+
+fn struct_overhead(s: &Struct) -> usize {
+    fn val(v: &Value) -> usize {
+        match &v.kind {
+            Some(Kind::StructValue(s)) => struct_overhead(s),
+            Some(Kind::ListValue(l)) => l
+                .values
+                .iter()
+                .fold(size_of_val(l.values.as_slice()), |a, x| a + val(x)),
+            _ => 0,
+        }
+    }
+    s.fields.len() * size_of::<(String, Value)>() + s.fields.values().map(val).sum::<usize>()
 }
 
 /// Equals prost's `encoded_len`. Without a tokenized prompt it is prost's own; otherwise `prompt`

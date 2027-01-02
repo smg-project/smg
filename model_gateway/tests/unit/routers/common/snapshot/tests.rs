@@ -1,12 +1,21 @@
 use std::{
+    any::Any,
     collections::HashSet,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use async_trait::async_trait;
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_grand_central::engine::FixedFacts;
 use smg_worker::{
-    identity::basic::{BasicWorker, ConnectionMode, RuntimeType, WorkerType},
+    connection::engine::EngineConnection,
+    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    identity::{
+        basic::{BasicWorker, ConnectionMode, RuntimeType, WorkerType},
+        error::WorkerResult,
+        metadata::WorkerMetadata,
+    },
+    runtime::{RoutingState, StallReason, WorkerRuntime},
     test_support::{no_health_check, worker_with_model_aliases},
 };
 
@@ -1308,6 +1317,286 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
         .lent(RoutingPool::GrpcPipelineRegular)
         .summary()
         .is_none());
+}
+
+#[test]
+fn heterogeneous_grpc_windows_attach_no_per_tier_routing_summaries() {
+    let registry = WorkerRegistry::new();
+    let windows = [4_096_u32, 8_192, 16_384, 32_768, 65_536, 131_072];
+    let workers: Vec<Arc<dyn Worker>> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| worker_with_a_window(&format!("grpc://win-{i}:8000"), "llama-3", w))
+        .collect();
+    for w in &workers {
+        registry.register(Arc::clone(w)).expect("register");
+    }
+    let widest = workers.last().expect("widest");
+    let widest_rt = widest.runtime_state().expect("widest runtime");
+    // Only the global and per-model snapshots may attach routing summaries: never one per tier.
+    assert_eq!(
+        widest_rt.live_routing_summary_count(),
+        2,
+        "heterogeneous context windows must not attach per-tier routing summaries"
+    );
+    let snap = registry.get_routing_snapshot("llama-3");
+    let lent = snap.lent(RoutingPool::GrpcPipelineRegular);
+    let facts = lent.facts.expect("facts");
+    let mut stated: Vec<u32> = facts.iter().map(|f| f.demands.window).collect();
+    stated.sort_unstable();
+    assert_eq!(stated, windows, "per-model lent facts must carry windows");
+
+    assert!(registry.refresh_models(
+        &workers[0],
+        vec![ModelCard::new("llama-3").with_context_length(24_576)],
+    ));
+    let refreshed = registry.get_routing_snapshot("llama-3");
+    let mut after: Vec<u32> = refreshed
+        .lent(RoutingPool::GrpcPipelineRegular)
+        .facts
+        .expect("refreshed facts")
+        .iter()
+        .map(|f| f.demands.window)
+        .collect();
+    after.sort_unstable();
+    assert_eq!(after, [8_192, 16_384, 24_576, 32_768, 65_536, 131_072]);
+}
+
+#[derive(Debug)]
+struct CtxCounted {
+    inner: Arc<dyn Worker>,
+    ctx_reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Worker for CtxCounted {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+    fn worker_type(&self) -> &WorkerType {
+        self.inner.worker_type()
+    }
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+    fn is_overloaded(&self) -> bool {
+        self.inner.is_overloaded()
+    }
+    fn set_overloaded(&self, overloaded: bool) -> bool {
+        self.inner.set_overloaded(overloaded)
+    }
+    fn stall_reason(&self) -> Option<StallReason> {
+        self.inner.stall_reason()
+    }
+    fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        self.inner.set_stall(reason)
+    }
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        self.inner.runtime_state()
+    }
+    fn routing_state(&self) -> RoutingState {
+        self.inner.routing_state()
+    }
+    fn published_available(&self) -> bool {
+        self.inner.published_available()
+    }
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+    fn routing_key_inflight(&self, key: &str) -> usize {
+        self.inner.routing_key_inflight(key)
+    }
+    fn increment_routing_key_load(&self, key: &str) {
+        self.inner.increment_routing_key_load(key);
+    }
+    fn decrement_routing_key_load(&self, key: &str) {
+        self.inner.decrement_routing_key_load(key);
+    }
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+    fn metadata(&self) -> &WorkerMetadata {
+        self.inner.metadata()
+    }
+    fn supports_model(&self, model_id: &str) -> bool {
+        self.inner.supports_model(model_id)
+    }
+    fn canonical_model_id(&self, model_id: &str) -> Option<String> {
+        self.inner.canonical_model_id(model_id)
+    }
+    fn models(&self) -> Vec<ModelCard> {
+        self.inner.models()
+    }
+    fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+        self.inner.any_model(pred)
+    }
+    fn context_length(&self, model_id: &str) -> Option<u32> {
+        self.ctx_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.context_length(model_id)
+    }
+    fn set_models(&self, models: Vec<ModelCard>) {
+        self.inner.set_models(models);
+    }
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.inner.check_health_async().await
+    }
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+}
+
+#[test]
+fn first_grpc_lent_after_refresh_reads_no_worker_context_length() {
+    let registry = WorkerRegistry::new();
+    let ctx_reads = Arc::new(AtomicUsize::new(0));
+    let mk = |url: &str, window: u32| -> Arc<dyn Worker> {
+        Arc::new(CtxCounted {
+            inner: worker_with_a_window(url, "llama-3", window),
+            ctx_reads: Arc::clone(&ctx_reads),
+        })
+    };
+    let w8 = mk("grpc://w8:8000", 8_192);
+    let w16 = mk("grpc://w16:8000", 16_384);
+    let w32 = mk("grpc://w32:8000", 32_768);
+    registry.register(Arc::clone(&w8)).expect("register w8");
+    registry.register(w16).expect("register w16");
+    registry.register(w32).expect("register w32");
+
+    ctx_reads.store(0, Ordering::SeqCst);
+    let snap = registry.get_routing_snapshot("llama-3");
+    let mut initial: Vec<u32> = snap
+        .lent(RoutingPool::GrpcPipelineRegular)
+        .facts
+        .expect("facts")
+        .iter()
+        .map(|f| f.demands.window)
+        .collect();
+    assert_eq!(
+        ctx_reads.load(Ordering::SeqCst),
+        0,
+        "first regular gRPC placement must not read worker context_length"
+    );
+    initial.sort_unstable();
+    assert_eq!(initial, [8_192, 16_384, 32_768]);
+
+    assert!(registry.refresh_models(
+        &w8,
+        vec![ModelCard::new("llama-3").with_context_length(10_000)],
+    ));
+    ctx_reads.store(0, Ordering::SeqCst);
+    let refreshed = registry.get_routing_snapshot("llama-3");
+    let mut after: Vec<u32> = refreshed
+        .lent(RoutingPool::GrpcPipelineRegular)
+        .facts
+        .expect("refreshed facts")
+        .iter()
+        .map(|f| f.demands.window)
+        .collect();
+    assert_eq!(
+        ctx_reads.load(Ordering::SeqCst),
+        0,
+        "first regular gRPC placement after refresh must not read worker context_length"
+    );
+    after.sort_unstable();
+    assert_eq!(after, [10_000, 16_384, 32_768]);
+}
+
+#[test]
+fn grpc_windows_survive_publish_again() {
+    let registry = WorkerRegistry::new();
+    let ctx_reads = Arc::new(AtomicUsize::new(0));
+    let mk = |url: &str, window: u32| -> Arc<dyn Worker> {
+        Arc::new(CtxCounted {
+            inner: worker_with_a_window(url, "llama-3", window),
+            ctx_reads: Arc::clone(&ctx_reads),
+        })
+    };
+    registry
+        .register(mk("grpc://pa8:8000", 8_192))
+        .expect("register w8");
+    registry
+        .register(mk("grpc://pa16:8000", 16_384))
+        .expect("register w16");
+    registry
+        .register(mk("grpc://pa32:8000", 32_768))
+        .expect("register w32");
+
+    let before = registry.get_routing_snapshot("llama-3");
+    let prev_cell: *const _ = before.lent(RoutingPool::GrpcPipelineRegular).cell;
+
+    ctx_reads.store(0, Ordering::SeqCst);
+    registry.publish_again();
+    let after = registry.get_routing_snapshot("llama-3");
+    let (model, published) = after
+        .routing()
+        .grpc_regular_windows()
+        .expect("published gRPC windows must survive publish_again");
+    assert_eq!(model, "llama-3");
+    let mut published = published.to_vec();
+    published.sort_unstable();
+    assert_eq!(published, [8_192, 16_384, 32_768]);
+
+    let lent = after.lent(RoutingPool::GrpcPipelineRegular);
+    let next_cell: *const _ = lent.cell;
+    assert_ne!(
+        next_cell, prev_cell,
+        "publish_again must install a fresh ListCell"
+    );
+    let mut windows: Vec<u32> = lent
+        .facts
+        .expect("facts")
+        .iter()
+        .map(|f| f.demands.window)
+        .collect();
+    windows.sort_unstable();
+    assert_eq!(windows, [8_192, 16_384, 32_768]);
+    assert_eq!(
+        ctx_reads.load(Ordering::SeqCst),
+        0,
+        "publish_again and subsequent lent() must not read worker context_length"
+    );
 }
 
 #[test]

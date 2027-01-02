@@ -181,9 +181,18 @@ fn the_places_of_the_one_kind_that_meets_a_demand_are_lent() {
     let key = RoundRobin::set_key(pool.fixed(), &[1, 3]);
     assert_eq!(pool.key_at(first), Some(key));
     assert_eq!(pool.key_at(&[1, 3]), Some(key), "compared, where not lent");
-    let several = held(&pool, stays(7));
-    assert_eq!(several.as_deref(), Some(&[0, 2, 4, 5][..]));
-    assert!(matches!(several, Some(HeldPlaces::Own(_))));
+    let (several, again_several) = (held(&pool, stays(7)), held(&pool, stays(7)));
+    let (Some(HeldPlaces::Lent(several)), Some(HeldPlaces::Lent(again_several))) =
+        (several, again_several)
+    else {
+        panic!("the places of multiple qualifying kinds are lent");
+    };
+    assert_eq!(several, [0, 2, 4, 5]);
+    assert!(ptr::eq(several, again_several), "cached multi-kind places");
+    assert_eq!(
+        pool.key_at(several),
+        Some(RoundRobin::set_key(pool.fixed(), several))
+    );
     assert!(matches!(held(&pool, none), Some(HeldPlaces::Own(_))));
     assert!(held(&pool, stays(9)).is_none());
 
@@ -436,4 +445,169 @@ fn a_lists_kinds_keep_and_answer_what_a_walk_of_its_rows_does() {
     };
     assert_eq!(judged(&pool, demands, None), by_rows(&own, demands, None));
     assert_eq!(judged(&pool, demands, None).1.len(), 31);
+}
+
+#[test]
+fn multiple_qualifying_windows_lend_cached_places_without_rescanning() {
+    let stated = [
+        on(7, 8_192),
+        on(7, 16_384),
+        on(7, 32_768),
+        on(7, 8_192),
+        on(7, 16_384),
+        on(7, 32_768),
+    ];
+    let pool = stating(&stated);
+    assert_eq!(kinds_of(&stated), Some(3));
+    let demands_12k = Demands {
+        runtime: 7,
+        input_window: 12_000,
+        ..Demands::default()
+    };
+    let (unmet_a, first) = pool.held_to(demands_12k);
+    let (unmet_b, second) = pool.held_to(demands_12k);
+    assert_eq!(unmet_a, Some(UnmetDemand::Window));
+    assert_eq!(unmet_b, Some(UnmetDemand::Window));
+    let (Some(HeldPlaces::Lent(first)), Some(HeldPlaces::Lent(second))) = (first, second) else {
+        panic!("two qualifying window kinds must lend a cached slice");
+    };
+    assert_eq!(first, [1, 2, 4, 5]);
+    assert!(
+        ptr::eq(first, second),
+        "repeated multi-window calls must reuse the same lent slice"
+    );
+    let expected_key = RoundRobin::set_key(pool.fixed(), first);
+    assert_eq!(pool.key_at(first), Some(expected_key));
+
+    let demands_20k = Demands {
+        runtime: 7,
+        input_window: 20_000,
+        ..Demands::default()
+    };
+    let (unmet_20k, wide) = pool.held_to(demands_20k);
+    assert_eq!(unmet_20k, Some(UnmetDemand::Window));
+    let Some(HeldPlaces::Lent(wide)) = wide else {
+        panic!("single widest kind must stay lent");
+    };
+    assert_eq!(wide, [2, 5]);
+
+    let demands_40k = Demands {
+        runtime: 7,
+        input_window: 40_000,
+        ..Demands::default()
+    };
+    assert!(matches!(
+        pool.held_to(demands_40k),
+        (Some(UnmetDemand::Window), None)
+    ));
+
+    let mixed = [on(8, 8_192), on(7, 8_192), on(7, 16_384), on(7, 32_768)];
+    let mixed_pool = stating(&mixed);
+    let (unmet_m, places_m) = mixed_pool.held_to(demands_12k);
+    assert_eq!(unmet_m, Some(UnmetDemand::Window));
+    let Some(HeldPlaces::Lent(places_m)) = places_m else {
+        panic!("mixed-runtime multi-window demand must lend cached slice");
+    };
+    assert_eq!(places_m, [2, 3]);
+    assert_eq!(
+        mixed_pool.key_at(places_m),
+        Some(RoundRobin::set_key(mixed_pool.fixed(), places_m))
+    );
+    let other_rt = Demands {
+        runtime: 9,
+        input_window: 12_000,
+        ..Demands::default()
+    };
+    assert!(matches!(
+        mixed_pool.held_to(other_rt),
+        (Some(UnmetDemand::Runtime), None)
+    ));
+}
+
+#[test]
+fn cold_multi_window_lookup_makes_zero_row_visits() {
+    let stated = [
+        on(7, 8_192),
+        on(7, 16_384),
+        on(7, 32_768),
+        on(7, 8_192),
+        on(7, 16_384),
+        on(7, 32_768),
+    ];
+    let demands_12k = Demands {
+        runtime: 7,
+        input_window: 12_000,
+        ..Demands::default()
+    };
+
+    let pool = stating(&stated);
+    let _ = PoolRecords::take_row_visits();
+    let (unmet, places) = pool.held_to(demands_12k);
+    assert_eq!(unmet, Some(UnmetDemand::Window));
+    let Some(HeldPlaces::Lent(places)) = places else {
+        panic!("cold 12K held_to must lend precomputed multi-window places");
+    };
+    assert_eq!(places, [1, 2, 4, 5]);
+    assert_eq!(
+        pool.key_at(places),
+        Some(RoundRobin::set_key(pool.fixed(), places))
+    );
+    assert_eq!(
+        PoolRecords::take_row_visits(),
+        0,
+        "cold 12K held_to must not scan rows on the request path"
+    );
+
+    let pool2 = stating(&stated);
+    let _ = PoolRecords::take_row_visits();
+    let mut kept = Vec::new();
+    let unmet2 = pool2.meeting(demands_12k, None, &mut kept);
+    assert_eq!(unmet2, Some(UnmetDemand::Window));
+    assert_eq!(kept, [1, 2, 4, 5]);
+    assert_eq!(
+        PoolRecords::take_row_visits(),
+        0,
+        "cold 12K meeting must not scan rows on the request path"
+    );
+
+    // Confirm the counter increments when keep_several runs for a non-window multi-kind mask.
+    let non_window = [
+        (
+            false,
+            DemandFacts {
+                runtime: 7,
+                ..Default::default()
+            },
+        ),
+        (
+            true,
+            DemandFacts {
+                runtime: 7,
+                references: true,
+                ..Default::default()
+            },
+        ),
+        (
+            true,
+            DemandFacts {
+                runtime: 7,
+                references: true,
+                host_pipeline: true,
+                ..Default::default()
+            },
+        ),
+    ];
+    let nw_pool = stating(&non_window);
+    let _ = PoolRecords::take_row_visits();
+    let mut nw_kept = Vec::new();
+    let _ = nw_pool.meeting(
+        Demands {
+            vision: true,
+            ..Demands::default()
+        },
+        None,
+        &mut nw_kept,
+    );
+    assert_eq!(nw_kept, [1, 2]);
+    assert_eq!(PoolRecords::take_row_visits(), non_window.len());
 }

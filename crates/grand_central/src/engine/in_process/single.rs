@@ -32,9 +32,17 @@ use crate::{
 thread_local! {
     static MEETING: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
 
+    #[cfg(test)]
+    static MEETING_FILLS: Cell<usize> = const { Cell::new(0) };
+
     pub(super) static TRIED: Cell<Vec<WorkerId>> = const { Cell::new(Vec::new()) };
 
     static IDS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_meeting_fills() -> usize {
+    MEETING_FILLS.with(|n| n.replace(0))
 }
 
 pub(super) const ID_RUN: u64 = 64;
@@ -1144,7 +1152,7 @@ fn retried(
 /// put it back.
 #[inline(never)]
 fn held<'a>(
-    records: &PoolRecords,
+    records: &'a PoolRecords,
     cx: Constraints<'a>,
     phase: Phase,
     meeting: &'a mut Option<Vec<u32>>,
@@ -1159,13 +1167,28 @@ fn held<'a>(
 
 #[inline(never)]
 fn held_taking<'a>(
-    records: &PoolRecords,
+    records: &'a PoolRecords,
     cx: Constraints<'a>,
     meeting: &'a mut Option<Vec<u32>>,
 ) -> Result<Constraints<'a>, UnmetDemand> {
     if records.all_meet(cx.demands) {
         return Ok(cx);
     }
+    if cx.places.is_none() {
+        match records.lent_meeting(cx.demands) {
+            Some((None, _)) => return Ok(cx),
+            Some((Some(unmet), None)) => return Err(unmet),
+            Some((Some(_), Some(p))) => {
+                return Ok(Constraints {
+                    places: Some(p),
+                    ..cx
+                })
+            }
+            None => {}
+        }
+    }
+    #[cfg(test)]
+    MEETING_FILLS.with(|n| n.set(n.get() + 1));
     walked_in(records, cx, meeting.insert(MEETING.take()))
 }
 

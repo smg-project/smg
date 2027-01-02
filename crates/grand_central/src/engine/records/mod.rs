@@ -1176,6 +1176,11 @@ impl PoolRecords {
         &self.fixed
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_row_visits() -> usize {
+        kinds::take_row_visits()
+    }
+
     #[must_use]
     pub(crate) fn demand_facts(&self) -> &[DemandFacts] {
         self.demand_facts.as_deref().unwrap_or_default()
@@ -1217,6 +1222,20 @@ impl PoolRecords {
             "a list's kinds lend the places its rows keep, and answer as they do"
         );
         (unmet, places)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn lent_meeting(
+        &self,
+        demands: Demands,
+    ) -> Option<(Option<UnmetDemand>, Option<&[u32]>)> {
+        let (unmet, places) = self.kinds.as_ref()?.lent(demands)?;
+        debug_assert!(match (unmet, places) {
+            (None, None) => self.judged_by_row(demands, None, &mut Vec::new()).is_none(),
+            (u, p) => self.rows_keep(demands, None, p.unwrap_or_default(), u),
+        });
+        Some((unmet, places))
     }
 
     #[inline]

@@ -26,7 +26,11 @@ async fn texts(body: DrivenBody) -> Vec<String> {
 
 #[tokio::test]
 async fn a_reading_that_ends_failed_tells_the_bodys_failure() {
-    for (end, told) in [(ReadingEnd::Failed, true), (ReadingEnd::Complete, false)] {
+    for (end, told, mirror_failed) in [
+        (ReadingEnd::Failed, true, true),
+        (ReadingEnd::Aborted, false, true),
+        (ReadingEnd::Complete, false, false),
+    ] {
         let (tx, rx) = driven_channel();
         let reading = async move {
             tx.send(Ok(frame("data: {\"error\":{}}\n\n")))
@@ -42,6 +46,7 @@ async fn a_reading_that_ends_failed_tells_the_bodys_failure() {
         assert!(!failure.told(), "nothing told before the reading ran");
         assert_eq!(texts(body).await.len(), 2, "{end:?}");
         assert_eq!(failure.told(), told, "{end:?}");
+        assert_eq!(failure.mirror_failed(), mirror_failed, "{end:?}");
     }
 }
 

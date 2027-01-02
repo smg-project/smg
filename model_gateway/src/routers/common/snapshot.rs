@@ -23,7 +23,7 @@ use crate::{
     routers::{
         common::{
             pair_index::{PdPairIndex, PdWire},
-            place_request::stated_facts,
+            place_request::stated_facts_with_windows,
         },
         grpc::{multimodal::MediaFacts, regular::stages::transcription::family_for_members},
     },
@@ -284,7 +284,13 @@ impl ModelWorkerSnapshot {
         self.0.lent[pool.index()]
             .get_or_init(|| {
                 let workers = Arc::clone(self.pool(pool));
-                let facts = stated_facts(&workers);
+                let ws = self
+                    .0
+                    .routing
+                    .grpc_regular_windows()
+                    .filter(|_| pool == RoutingPool::GrpcPipelineRegular)
+                    .map_or(&[][..], |(_, ws)| ws);
+                let facts = stated_facts_with_windows(&workers, ws);
                 let summary = self.0.routing.pool_summary(pool).cloned();
                 let index = self.0.routing.pool_member_index(pool).cloned();
                 PublishedList::stating_shared(workers, facts, summary).with_member_index(index)
@@ -315,8 +321,9 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
-    fn of_model(_model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
-        Some(Self::new(Arc::clone(members)).with_family(family_for_members(members)))
+    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        let r = Arc::new(RoutingSnapshot::of_model(model_id, Arc::clone(members)));
+        Some(Self::from_routing(r).with_family(family_for_members(members)))
     }
 
     fn of_fleet(
@@ -359,8 +366,10 @@ impl Generation for ModelWorkerSnapshot {
         Some(self.again().with_family(self.0.transcription_family))
     }
 
-    fn refreshed_model(&self, _model_id: &str) -> Option<Self> {
-        Some(Self::new(Arc::clone(self.members())).with_family(self.0.transcription_family))
+    fn refreshed_model(&self, model_id: &str) -> Option<Self> {
+        let m = Arc::clone(self.members());
+        let r = Arc::new(RoutingSnapshot::of_model(model_id, m));
+        Some(Self::from_routing(r).with_family(self.0.transcription_family))
     }
 }
 

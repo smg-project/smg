@@ -490,7 +490,7 @@ async fn byte_fallback_generate_mid_run_stop_reports_gateway_stop() {
         true,
     );
     let processor = ResponseProcessor::new();
-    let responses = processor
+    let (responses, _) = processor
         .process_non_streaming_generate_response(
             context::ExecutionResult::Single {
                 stream,
@@ -527,7 +527,7 @@ async fn byte_fallback_generate_stop_token_keeps_the_engine_matched_stop() {
         true,
     );
     let processor = ResponseProcessor::new();
-    let responses = processor
+    let (responses, _) = processor
         .process_non_streaming_generate_response(
             context::ExecutionResult::Single {
                 stream,
@@ -563,7 +563,7 @@ async fn byte_fallback_generate_eof_reports_gateway_stop() {
         true,
     );
     let processor = ResponseProcessor::new();
-    let responses = processor
+    let (responses, _) = processor
         .process_non_streaming_generate_response(
             context::ExecutionResult::Single {
                 stream,
@@ -614,7 +614,7 @@ async fn generate_choices_each_carry_the_whole_prompt_beside_partial_prompt_logp
     let mut spec = GenerateResponseSpec::from(&request);
     let ids: Arc<[u32]> = Arc::from([10, 11, 12, 13]);
     spec.input_ids = Some(Arc::clone(&ids));
-    let responses = ResponseProcessor::new()
+    let (responses, _) = ResponseProcessor::new()
         .process_non_streaming_generate_response(
             context::ExecutionResult::Single {
                 stream,

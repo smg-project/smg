@@ -75,7 +75,9 @@ use crate::{
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
-            attempt_ledger, json_response, placement,
+            attempt_ledger,
+            copies::GrpcMirror,
+            json_response, placement,
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
             retry::{is_retryable_response, BackoffCalculator},
@@ -89,8 +91,8 @@ use crate::{
     },
 };
 
-/// A streaming Responses turn carries the original input indices, unlike a direct Chat call.
-pub(crate) struct ResponsesInputs(pub(super) Arc<Vec<Option<usize>>>);
+/// A Responses turn carries the original input indices and whether it follows an earlier turn.
+pub(crate) struct ResponsesInputs(pub(super) Arc<Vec<Option<usize>>>, pub(super) bool);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
@@ -564,8 +566,8 @@ impl RequestPipeline {
         plan: &mut Option<ExecutionPlan>,
         spec: &mut Option<ResponseSpec>,
         stamp: &AttemptStamp,
-        attempt: u32,
-        last_attempt: bool,
+        (attempt, last_attempt): (u32, bool),
+        mirror: &mut GrpcMirror,
     ) -> Result<Option<Response>, Response> {
         dctx.attempt = attempt;
         let consumed = || {
@@ -575,6 +577,7 @@ impl RequestPipeline {
         if attempt > 0 || dctx.requeue_hold.is_some() {
             // The reselection's pick is the one the attempt's stream is filed under, never the
             // failed attempt's.
+            mirror.reenter_live(self.stages.worker_selection.policy_registry());
             self.stages
                 .worker_selection
                 .reselect(dctx, plan.as_ref().ok_or_else(consumed)?)
@@ -620,6 +623,13 @@ impl RequestPipeline {
             dctx.workers.as_ref(),
             dctx.created,
         ));
+
+        mirror.start(
+            self.stages.worker_selection.policy_registry(),
+            dctx,
+            &attempt_plan,
+            self.request_timeout,
+        );
 
         execute_plan(
             dctx,
@@ -693,6 +703,13 @@ impl RequestPipeline {
                 self.record_request(endpoint, &ctx.input.model_id, ctx.is_streaming());
             }
 
+            let live_guard = self
+                .stages
+                .worker_selection
+                .policy_registry()
+                .copies
+                .get()
+                .map(|c| c.enter_live());
             let (build, mut wait) = match self.run_ingress(&mut ctx).await {
                 Ok(out) => out,
                 Err(response) => {
@@ -706,6 +723,11 @@ impl RequestPipeline {
                 spec,
                 stamp,
             } = build;
+            let mut mirror = GrpcMirror::new(
+                self.stages.worker_selection.policy_registry(),
+                &ctx,
+                live_guard,
+            );
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {
@@ -756,8 +778,8 @@ impl RequestPipeline {
                         &mut plan,
                         &mut spec,
                         &stamp,
-                        attempt,
-                        last_attempt && !keep,
+                        (attempt, last_attempt && !keep),
+                        &mut mirror,
                     ));
                     placement::watch_attempt(
                         policies,
@@ -771,6 +793,7 @@ impl RequestPipeline {
                 let ran = match ran {
                     Ok(res) => res,
                     Err(turning) => {
+                        mirror.leave_live();
                         dctx.response.execution_result = None;
                         (dctx.load_guards, dctx.clients, dctx.workers) = (None, None, None);
                         if let Some(cell) = &dctx.rate_limit_cell {
@@ -790,9 +813,13 @@ impl RequestPipeline {
                         if let Some(endpoint) = metrics_endpoint {
                             self.record_duration(endpoint, &dctx.model_id, start);
                         }
-                        return Ok(RunOutcome::Early(Self::routed_response(&dctx, response)));
+                        let r = Self::routed_response(&dctx, response);
+                        return Ok(RunOutcome::Early(mirror.attach(r)));
                     }
-                    Ok(None) => return Ok(RunOutcome::Final(dctx, start)),
+                    Ok(None) => {
+                        mirror.end(!dctx.response.mirror_failed);
+                        return Ok(RunOutcome::Final(dctx, start));
+                    }
                     Err(response) => self.stages.worker_selection.report_refusal(
                         "RequestPipeline::run_attempt",
                         dctx.request_id.as_deref(),
@@ -854,6 +881,7 @@ impl RequestPipeline {
                     (!prepared || refused.is_some()) && is_retryable_response(&failure)
                 });
                 let Some(config) = retryable.filter(|_| !last_attempt) else {
+                    mirror.end(false);
                     self.record_error(metrics_endpoint, &dctx.model_id, &failure);
                     if retryable.is_some() {
                         if let Some(endpoint) = metrics_endpoint {
@@ -1178,7 +1206,8 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            ctx.input.message_index_map = responses_inputs.map(|inputs| inputs.0);
+            (ctx.input.message_index_map, ctx.input.follow_up_turn) =
+                responses_inputs.map_or((None, false), |r| (Some(r.0), r.1));
             self.run(ctx, metrics_endpoint, retry_config)
         };
         match run.await {
@@ -1553,7 +1582,7 @@ impl RequestPipeline {
     pub async fn execute_chat_for_responses(
         &self,
         request: Arc<ChatCompletionRequest>,
-        message_index_map: Option<Arc<Vec<Option<usize>>>>,
+        responses_inputs: ResponsesInputs,
         headers: Option<http::HeaderMap>,
         model_id: String,
         provider: ProviderProfile,
@@ -1567,7 +1596,8 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
-            ctx.input.message_index_map = message_index_map;
+            ctx.input.message_index_map = Some(responses_inputs.0);
+            ctx.input.follow_up_turn = responses_inputs.1;
             self.run(ctx, None, None)
         };
         let run = processor::SCORE_LAYOUT.scope(Default::default(), run);

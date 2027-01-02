@@ -1583,6 +1583,10 @@ impl WorkerSelectionStage {
         &self.worker_registry
     }
 
+    pub(crate) fn policy_registry(&self) -> &Arc<PolicyRegistry> {
+        &self.policy_registry
+    }
+
     fn keeps_the_id_for_a_decode_call(&self) -> bool {
         self.mode != WorkerSelectionMode::Regular && self.policy_registry.engine().is_some()
     }

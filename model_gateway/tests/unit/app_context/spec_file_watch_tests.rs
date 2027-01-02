@@ -273,7 +273,7 @@ fn an_edit_that_adds_a_shadow_on_a_gateway_that_sends_no_copies_says_so() {
     runtime.block_on(async {
         let file = spec_file("routing.yaml", LIVE_ALONE);
         let settings = RouterConfig {
-            connection_mode: ConnectionMode::Grpc,
+            connection_mode: ConnectionMode::Zmq,
             ..RouterConfig::default()
         };
         let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
