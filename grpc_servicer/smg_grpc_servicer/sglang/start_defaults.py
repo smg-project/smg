@@ -56,16 +56,18 @@ _RESOLVED_FIELDS = (
 def copy_resolved(target: dict[str, Any], server_args: Any) -> None:
     res = resolved_server_args(server_args)
     for field in _RESOLVED_FIELDS:
-        val = getattr(res, field, None)
-        if val is not None and target.get(field) != val:
+        val = getattr(res, field, _MISSING)
+        if val is _MISSING:
+            continue
+        if val is None:
+            target.pop(field, None)
+        elif target.get(field) != val:
             target[field] = val
-    for field, ok in (
-        ("uses_mamba_radix_cache", lambda v: isinstance(v, bool)),
-        ("mamba_path_state_cap", lambda v: isinstance(v, int) and not isinstance(v, bool)),
-    ):
-        val = getattr(res, field, None)
-        if ok(val) and target.get(field) != val:
-            target[field] = val
+    val = getattr(res, "uses_mamba_radix_cache", _MISSING)
+    if val is None:
+        target.pop("uses_mamba_radix_cache", None)
+    elif isinstance(val, bool) and target.get("uses_mamba_radix_cache") is not val:
+        target["uses_mamba_radix_cache"] = val
 
 
 def _choose(args: Any, field: str, value: Any, kept: Any, why: str, log: logging.Logger) -> bool:
