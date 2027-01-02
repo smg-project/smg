@@ -56,10 +56,8 @@ impl PoolRecords {
         rows: [&mut Vec<Candidate>; 2],
         output: (&mut Scratch, &mut Decision),
     ) -> Result<(), PairFallback> {
-        let [(p, (w, prefill_live, ..)), _] = &lists;
-        let ul = prefill_live.unread_loads(p);
-        let uh = ul.and_then(|l| Live::unread_hold::<true>((engine, p, w), l, facts));
-        let pv = ul.zip(uh.as_ref()).map(|(l, h)| h.kv(p, w, l, facts));
+        let [(p, (_, prefill_live, ..)), _] = &lists;
+        let pv = prefill_live.unread_kv(engine, p, facts);
         let pf = pv.as_ref().map(|kv| kv.on(facts));
         let facts = pf.as_ref().unwrap_or(facts);
         if prefill_live.rest {

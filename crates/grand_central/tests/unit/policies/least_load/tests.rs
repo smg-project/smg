@@ -2788,7 +2788,7 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     let sends = pass.rows();
     let mut raw_waits = [0.0f32; 3];
     let mut walked = Walked::default();
-    ll.walk::<true, true, false>(
+    ll.walk::<true, true, false, false>(
         &facts,
         &candidates,
         &[0, 1, 2],
@@ -2839,7 +2839,7 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     credited[1].in_flight = 4;
     let mut raced_waits = [0.0f32; 3];
     let mut raced_walked = Walked::default();
-    ll.walk::<true, true, false>(
+    ll.walk::<true, true, false, false>(
         &facts,
         &credited,
         &[0, 1, 2],
@@ -2882,7 +2882,7 @@ mod unread_prompt_tests {
     use smg_worker::{
         common_proto::EngineLoad,
         identity::basic::Worker,
-        load::state::{LoadSnapshot, UnreadWork, URL_LOOKUPS},
+        load::state::{LoadKey, LoadSnapshot, URL_LOOKUPS},
         model_card::ModelCard,
         runtime::{PoolRoutingSummary, WorkerRuntime},
         test_support::{BasicWorkerBuilder, LoadReaders, WorkerMonitor, WorkerRegistry},
@@ -2893,7 +2893,7 @@ mod unread_prompt_tests {
     };
 
     use super::*;
-    use crate::engine::view::{DecodeKv, UnreadView};
+    use crate::engine::view::DecodeKv;
 
     struct UnreadFixture {
         registry: Arc<WorkerRegistry>,
@@ -2963,35 +2963,30 @@ mod unread_prompt_tests {
             self.monitor.load_snapshot()
         }
 
-        fn joined(
+        fn joined<'a>(
             &self,
-            snap: &LoadSnapshot,
+            snap: &'a LoadSnapshot,
             reported: &[bool],
-        ) -> (Vec<Option<UnreadWork>>, bool) {
+        ) -> (&'a LoadSnapshot, bool) {
             let table = snap.unread_table();
-            let mut rows = Vec::with_capacity(self.workers.len());
             let mut covered = !self.workers.is_empty();
             for ((state, worker), &has_report) in
                 self.states.iter().zip(&self.workers).zip(reported)
             {
-                let hit = table
-                    .get_micros(state.load_key(), worker.as_ref())
-                    .map(|(t, us)| UnreadWork::new(t, us));
                 if has_report {
-                    covered &= hit.is_some();
+                    covered &= table.get(state.load_key(), worker.as_ref()).is_some();
                 }
-                rows.push(hit);
             }
-            (rows, covered)
+            (snap, covered)
         }
 
-        fn view<'a>(rows: &'a [Option<UnreadWork>], covered: bool) -> DecodeKv<'a> {
+        fn view(snap: &LoadSnapshot, covered: bool) -> DecodeKv<'_> {
             DecodeKv {
                 pages: &[],
                 covered: false,
                 mean_active_tokens: 0,
                 pool_rows: 0,
-                unread: Some((UnreadView::Joined(rows), covered)),
+                unread: Some((snap.unread_table(), covered)),
             }
         }
     }
@@ -3004,6 +2999,7 @@ mod unread_prompt_tests {
                 let mut c = candidate(i as u32, 0);
                 c.load = Some(report(r, 0));
                 c.load_sampled_at_micros = 1_000;
+                c.decode_slot = LoadKey::for_url(&format!("grpc://u{i}:50051")).slot();
                 c
             })
             .collect()
@@ -3025,7 +3021,7 @@ mod unread_prompt_tests {
         {
             let snap = fx.snap();
             let (rows, covered) = fx.joined(&snap, &[true, true]);
-            let view = UnreadFixture::view(&rows, covered);
+            let view = UnreadFixture::view(rows, covered);
             let facts = RequestFacts {
                 decode_kv: Some(&view),
                 ..RequestFacts::default()
@@ -3036,7 +3032,7 @@ mod unread_prompt_tests {
         fx.push_all(&[Some(5_000), Some(4_000)], &[3, 3]);
         let snap = fx.snap();
         let (rows, covered) = fx.joined(&snap, &[true, true]);
-        let view = UnreadFixture::view(&rows, covered);
+        let view = UnreadFixture::view(rows, covered);
         let facts = RequestFacts {
             decode_kv: Some(&view),
             ..RequestFacts::default()
@@ -3051,7 +3047,7 @@ mod unread_prompt_tests {
         let snap = fx.snap();
         let (rows, covered) = fx.joined(&snap, &[true, true, true]);
         assert!(!covered);
-        let view = UnreadFixture::view(&rows, covered);
+        let view = UnreadFixture::view(rows, covered);
         let facts = RequestFacts {
             decode_kv: Some(&view),
             ..RequestFacts::default()
@@ -3084,15 +3080,15 @@ mod unread_prompt_tests {
             &[0, 1],
             &mut plain_front,
         );
-        assert_eq!(said, ScoreFront::Unsaid);
+        // Mixed snapshot cannot certify kept \ asked without scoring the whole pool.
+        assert_eq!(said, ScoreFront::Whole);
         assert_eq!(plain_said, ScoreFront::Unsaid);
-        assert_eq!(front, plain_front);
 
         let homogeneous = UnreadFixture::new(&[Some(20_000), Some(0), Some(5_000)]);
         let hsnap = homogeneous.snap();
         let (hrows, hcovered) = homogeneous.joined(&hsnap, &[true, true, true]);
         assert!(hcovered);
-        let hview = UnreadFixture::view(&hrows, hcovered);
+        let hview = UnreadFixture::view(hrows, hcovered);
         let hfacts = RequestFacts {
             decode_kv: Some(&hview),
             ..RequestFacts::default()
@@ -3109,7 +3105,7 @@ mod unread_prompt_tests {
         let fx = UnreadFixture::new(&[Some(0), Some(70_000)]);
         let snap = fx.snap();
         let (rows, covered) = fx.joined(&snap, &[true, true]);
-        let view = UnreadFixture::view(&rows, covered);
+        let view = UnreadFixture::view(rows, covered);
         let facts = RequestFacts {
             decode_kv: Some(&view),
             ..RequestFacts::default()
@@ -3156,7 +3152,7 @@ mod unread_prompt_tests {
         );
         let (rows, covered) = fx.joined(&multi_snap, &[true, true]);
         assert!(!covered);
-        let view = UnreadFixture::view(&rows, covered);
+        let view = UnreadFixture::view(rows, covered);
         let facts = RequestFacts {
             decode_kv: Some(&view),
             ..RequestFacts::default()
@@ -3174,7 +3170,7 @@ mod unread_prompt_tests {
         let fx = UnreadFixture::new(&[Some(20_000), Some(0)]);
         let snap = fx.snap();
         let (rows, covered) = fx.joined(&snap, &[true, true]);
-        let view = UnreadFixture::view(&rows, covered);
+        let view = UnreadFixture::view(rows, covered);
         let facts = RequestFacts {
             decode_kv: Some(&view),
             ..RequestFacts::default()
@@ -3221,7 +3217,7 @@ mod unread_prompt_tests {
         );
         let (prows, pcovered) = fx.joined(&polled_snap, &[true, true]);
         assert!(!pcovered);
-        let polled_view = UnreadFixture::view(&prows, pcovered);
+        let polled_view = UnreadFixture::view(prows, pcovered);
         let polled_facts = RequestFacts {
             decode_kv: Some(&polled_view),
             ..RequestFacts::default()
@@ -3239,7 +3235,7 @@ mod unread_prompt_tests {
         let snap = fx.snap();
         let (rows, covered) = fx.joined(&snap, &[true, true, false]);
         assert!(covered);
-        let view = UnreadFixture::view(&rows, covered);
+        let view = UnreadFixture::view(rows, covered);
         let facts = RequestFacts {
             decode_kv: Some(&view),
             ..RequestFacts::default()
@@ -3359,16 +3355,15 @@ mod unread_prompt_tests {
             covered: false,
             mean_active_tokens: 0,
             pool_rows: 0,
-            unread: Some((
-                UnreadView::Drawn(snap.unread_table(), &[], &fx.workers),
-                false,
-            )),
+            unread: Some((snap.unread_table(), false)),
         };
         let empty_facts = RequestFacts {
             decode_kv: Some(&empty_drawn),
             ..RequestFacts::default()
         };
-        assert_eq!(empty_facts.unread_at(&single_pool(&[1])[0]), None);
+        let mut unslotted = single_pool(&[1])[0];
+        unslotted.decode_slot = None;
+        assert_eq!(empty_facts.unread_at(&unslotted), None);
         assert_eq!(
             URL_LOOKUPS.with(Cell::get) - before,
             0,
@@ -3498,7 +3493,7 @@ mod unread_prompt_tests {
         {
             let snap = fx.snap();
             let (rows, covered) = fx.joined(&snap, &[true, true]);
-            let view = UnreadFixture::view(&rows, covered);
+            let view = UnreadFixture::view(rows, covered);
             let facts = RequestFacts {
                 decode_kv: Some(&view),
                 ..RequestFacts::default()
@@ -3510,7 +3505,7 @@ mod unread_prompt_tests {
         {
             let snap = fx.snap();
             let (rows, covered) = fx.joined(&snap, &[true, true]);
-            let view = UnreadFixture::view(&rows, covered);
+            let view = UnreadFixture::view(rows, covered);
             let facts = RequestFacts {
                 decode_kv: Some(&view),
                 ..RequestFacts::default()
@@ -3522,7 +3517,7 @@ mod unread_prompt_tests {
         {
             let snap = fx.snap();
             let (rows, covered) = fx.joined(&snap, &[true, true]);
-            let view = UnreadFixture::view(&rows, covered);
+            let view = UnreadFixture::view(rows, covered);
             let facts = RequestFacts {
                 decode_kv: Some(&view),
                 ..RequestFacts::default()
@@ -3536,7 +3531,7 @@ mod unread_prompt_tests {
         }
         let snap = fx.snap();
         let (rows, covered) = fx.joined(&snap, &[true, true]);
-        let view = UnreadFixture::view(&rows, covered);
+        let view = UnreadFixture::view(rows, covered);
         let facts = RequestFacts {
             decode_kv: Some(&view),
             ..RequestFacts::default()
@@ -3580,23 +3575,18 @@ mod unread_prompt_tests {
         }
         monitor.flush_pushed_for_test();
         let snap = monitor.load_snapshot();
-        let zrows: Vec<_> = states
-            .iter()
-            .zip(&workers)
-            .map(|(s, w)| {
-                snap.unread_table()
-                    .get_micros(s.load_key(), w.as_ref())
-                    .map(|(t, us)| UnreadWork::new(t, us))
-            })
-            .collect();
-        let view = UnreadFixture::view(&zrows, true);
+        let view = DecodeKv {
+            unread: Some((snap.unread_table(), true)),
+            ..Default::default()
+        };
         let facts = RequestFacts {
             decode_kv: Some(&view),
             ..RequestFacts::default()
         };
         let mut pool = single_pool(&[3, 3]);
-        for c in &mut pool {
+        for (c, s) in pool.iter_mut().zip(&states) {
             c.load_sampled_at_micros = 100_000;
+            c.decode_slot = s.load_key().slot();
         }
         let ll_zmq = LeastLoad::new(0.15, 1_024, 2_000.0);
         send_to(&ll_zmq, &pool[0], 100_001, 4_000);
@@ -3605,11 +3595,14 @@ mod unread_prompt_tests {
         let fx = UnreadFixture::new(&[Some(20_000), Some(20_000)]);
         let gsnap = fx.snap();
         let (grows, gcov) = fx.joined(&gsnap, &[true, true]);
-        let gview = UnreadFixture::view(&grows, gcov);
+        let gview = UnreadFixture::view(grows, gcov);
         let gfacts = RequestFacts {
             decode_kv: Some(&gview),
             ..RequestFacts::default()
         };
+        for (c, s) in pool.iter_mut().zip(&fx.states) {
+            c.decode_slot = s.load_key().slot();
+        }
         let ll_early = LeastLoad::new(0.15, 1_024, 2_000.0);
         let target0 = target_of(&pool[0]);
         let early_lease = Lease {
@@ -3647,7 +3640,7 @@ mod unread_prompt_tests {
         let mut fx_burst = UnreadFixture::new(&[Some(20_000), Some(0)]);
         let bsnap = fx_burst.snap();
         let (brows, bcov) = fx_burst.joined(&bsnap, &[true, true]);
-        let bview = UnreadFixture::view(&brows, bcov);
+        let bview = UnreadFixture::view(brows, bcov);
         let bfacts = RequestFacts {
             decode_kv: Some(&bview),
             ..RequestFacts::default()
@@ -3664,7 +3657,7 @@ mod unread_prompt_tests {
         let fx_q = UnreadFixture::new(&[Some(0), Some(0)]);
         let qsnap = fx_q.snap();
         let (qrows, qcov) = fx_q.joined(&qsnap, &[true, true]);
-        let qview = UnreadFixture::view(&qrows, qcov);
+        let qview = UnreadFixture::view(qrows, qcov);
         let qfacts = RequestFacts {
             decode_kv: Some(&qview),
             ..RequestFacts::default()
@@ -3686,7 +3679,7 @@ mod unread_prompt_tests {
         fx_burst.push_all(&[Some(u32::MAX), Some(0)], &[3, 3]);
         let max_snap = fx_burst.snap();
         let (mrows, mcov) = fx_burst.joined(&max_snap, &[true, true]);
-        let max_view = UnreadFixture::view(&mrows, mcov);
+        let max_view = UnreadFixture::view(mrows, mcov);
         let max_facts = RequestFacts {
             decode_kv: Some(&max_view),
             ..RequestFacts::default()
@@ -4251,14 +4244,17 @@ mod unread_prompt_tests {
         }
 
         // Decode phase must never index a prefill unread view, even for a Role::Single candidate.
-        let rows = [Some(UnreadWork::new(32_000, 0))];
+        let fx_guard = UnreadFixture::new(&[Some(32_000)]);
+        let guard_snap = fx_guard.snap();
         let kv = DecodeKv {
-            unread: Some((UnreadView::Joined(&rows), true)),
+            unread: Some((guard_snap.unread_table(), true)),
             ..Default::default()
         };
         let single_cand = Candidate {
             role: Role::Single,
             position: 0,
+            load: Some(report(1, 0)),
+            decode_slot: fx_guard.states[0].load_key().slot(),
             ..Default::default()
         };
         let single_facts = RequestFacts {
@@ -4271,7 +4267,10 @@ mod unread_prompt_tests {
             decode_kv: Some(&kv),
             ..Default::default()
         };
-        assert_eq!(single_facts.unread_at(&single_cand), Some((32_000, 0)));
+        assert_eq!(
+            single_facts.unread_at(&single_cand).map(|(t, _)| t),
+            Some(32_000)
+        );
         assert_eq!(decode_facts.unread_at(&single_cand), None);
 
         let make = |url: String, wt: WorkerType, model: &str| -> Arc<dyn Worker> {
@@ -4713,11 +4712,8 @@ mod unread_prompt_tests {
             );
             let snap_now = monitor.load_snapshot();
             assert!(
-                p_list
-                    .summary()
-                    .and_then(|s| s.load_unread(&snap_now))
-                    .is_some_and(|g| !g.parts().0.is_empty() && g.parts().1),
-                "{label}: worker-owned unread projection must be ready without conversion"
+                snap_now.has_unread_for_model(model),
+                "{label}: worker-owned unread pages must be populated without conversion"
             );
             let d_list = PublishedList::with_summary(
                 Arc::clone(&d_workers),
@@ -4817,9 +4813,10 @@ mod unread_prompt_tests {
             }
         }
 
-        let rows = [Some(UnreadWork::new(32_000, 0))];
+        let fx_enc = UnreadFixture::new(&[Some(32_000)]);
+        let enc_snap = fx_enc.snap();
         let kv = DecodeKv {
-            unread: Some((UnreadView::Joined(&rows), true)),
+            unread: Some((enc_snap.unread_table(), true)),
             ..Default::default()
         };
         let encode_facts = RequestFacts {
@@ -4830,6 +4827,8 @@ mod unread_prompt_tests {
         let regular_enc = Candidate {
             role: Role::Single,
             position: 0,
+            load: Some(report(1, 0)),
+            decode_slot: fx_enc.states[0].load_key().slot(),
             ..Default::default()
         };
         assert_eq!(encode_facts.unread_at(&regular_enc), None);
@@ -5271,9 +5270,10 @@ mod unread_prompt_tests {
             "pushed gRPC send inside one-way margin must not double-count on estimate path"
         );
 
-        // A post-cutoff send (after t1 + 10ms) still adds on top of 4k -> 8k > 6k -> picks p1.
+        // A fresh LeastLoad holding only the post-cutoff send at t1 + 10ms adds on top: 4k + 4k = 8k > 6k.
+        let ll3 = LeastLoad::new(0.15, 1024, 2000.0);
         send_to(
-            &ll2,
+            &ll3,
             &pool2[0],
             clock.micros(t1 + Duration::from_millis(10)),
             4_000,
@@ -5283,11 +5283,287 @@ mod unread_prompt_tests {
             (spec.engine(), &records, &workers),
             &mut facts,
             false,
-            |f| best_of(&ll2, f, pool2)
+            |f| best_of(&ll3, f, pool2)
         );
         assert_eq!(
             picked_after, 1,
             "post-cutoff send after newest + margin must still add on top"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_n_and_summaryless_pool_keep_pool_specific_unread_beside_unrelated_workers() {
+        use std::time::Duration;
+
+        use smg_worker::runtime::PoolRoutingSummary;
+
+        use crate::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                records::{DecisionClock, Live, PoolRecords},
+                view::Phase,
+            },
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let make = |url: &str, wt: WorkerType, model: &str| -> Arc<dyn Worker> {
+            let w = BasicWorkerBuilder::new(url)
+                .worker_type(wt)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new(model))
+                .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
+        };
+        let p0 = make("grpc://proj-p0:50051", WorkerType::Prefill, "m-proj");
+        let p1 = make("grpc://proj-p1:50051", WorkerType::Prefill, "m-proj");
+        let p2 = make("grpc://proj-p2:50051", WorkerType::Prefill, "m-proj");
+        let reg_enc = make("grpc://proj-enc:50051", WorkerType::Regular, "m-proj");
+        let other_p = make("grpc://proj-other:50051", WorkerType::Prefill, "m-other");
+        for w in [&p0, &p1, &p2, &reg_enc, &other_p] {
+            registry.register(Arc::clone(w)).expect("register");
+        }
+        let workers = vec![Arc::clone(&p0), Arc::clone(&p1), Arc::clone(&p2)];
+        let clock = DecisionClock::new();
+        let t0 = Instant::now() + Duration::from_millis(50);
+
+        let push = |w: &Arc<dyn Worker>, running: u32, est: Option<f64>, at: Instant| {
+            monitor.apply_pushed_load(
+                w,
+                0,
+                &EngineLoad {
+                    dp_rank_count: Some(1),
+                    dp_rank_mask: Some(1),
+                    running_requests: running,
+                    estimated_running_prefill_tokens: est,
+                    estimated_prefill_token_rate: est.map(|_| 8_000.0),
+                    ..Default::default()
+                },
+                at,
+            );
+        };
+        push(&p0, 1, Some(32_000.0), t0);
+        push(&p1, 2, Some(512.0), t0);
+        push(&p2, 2, Some(1_024.0), t0);
+        push(&reg_enc, 1, None, t0);
+        monitor.flush_pushed_for_test();
+        let snap_n = monitor.load_snapshot();
+
+        let mut doc = PolicySpec::preset("least_load").expect("least_load");
+        doc.generation = 1;
+        let spec = AppliedSpec::validate(&doc).expect("valid");
+        let summary = PoolRoutingSummary::from_workers(&workers).expect("summary");
+        let mut with_summary = PoolRecords::new(&workers, &spec, &clock);
+        with_summary.set_summary(&summary);
+        let summaryless = PoolRecords::new(&workers, &spec, &clock);
+
+        // Advance publisher to N+1 so any summary projection moves past snap_n.
+        push(&p0, 1, Some(100.0), t0 + Duration::from_millis(10));
+        push(&p1, 2, Some(32_000.0), t0 + Duration::from_millis(10));
+        monitor.flush_pushed_for_test();
+
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let live_n = Live::at(
+            spec.engine(),
+            &clock,
+            t0 + Duration::from_millis(20),
+            Some(&snap_n),
+            None,
+        );
+        let mut facts = RequestFacts {
+            model: "m-proj",
+            phase: Phase::Prefill,
+            ..RequestFacts::default()
+        };
+        for (label, records) in [
+            ("stale-snap-n", &with_summary),
+            ("summaryless", &summaryless),
+        ] {
+            let mut rows = Vec::new();
+            let (pool, _) = records.write(&workers, &live_n, &mut rows);
+            let picked = crate::engine::records::with_unread!(
+                live_n,
+                (spec.engine(), records, &workers),
+                &mut facts,
+                false,
+                |f| best_of(&ll, f, pool)
+            );
+            assert_eq!(
+                picked, 1,
+                "{label}: p1 (512 unread, 2 req) must still beat p0 (32k unread, 1 req) on snap_n despite estimate-less Regular worker"
+            );
+        }
+
+        // Unrelated estimate-less Prefill worker in another pool must not disable [p0, p1, p2].
+        push(&p0, 1, Some(32_000.0), t0 + Duration::from_millis(20));
+        push(&p1, 2, Some(512.0), t0 + Duration::from_millis(20));
+        push(&p2, 2, Some(1_024.0), t0 + Duration::from_millis(20));
+        push(&other_p, 1, None, t0 + Duration::from_millis(20));
+        monitor.flush_pushed_for_test();
+        let snap_mixed_fleet = monitor.load_snapshot();
+        let live_mf = Live::at(
+            spec.engine(),
+            &clock,
+            t0 + Duration::from_millis(30),
+            Some(&snap_mixed_fleet),
+            None,
+        );
+        let mut rows = Vec::new();
+        let (pool, _) = summaryless.write(&workers, &live_mf, &mut rows);
+        let picked_mf = crate::engine::records::with_unread!(
+            live_mf,
+            (spec.engine(), &summaryless, &workers),
+            &mut facts,
+            false,
+            |f| best_of(&ll, f, pool)
+        );
+        assert_eq!(
+            picked_mf, 1,
+            "unrelated estimate-less Prefill worker in another pool must not disable unread on fully covered [p0, p1, p2]"
+        );
+
+        // Truly mixed pool [p0 (32k/1req), p1 (512/2req), other_p (None/2req)] falls back to ordinary pricing (picks p0).
+        let mixed_workers = vec![Arc::clone(&p0), Arc::clone(&p1), Arc::clone(&other_p)];
+        let mixed_records = PoolRecords::new(&mixed_workers, &spec, &clock);
+        let mut mixed_rows = Vec::new();
+        let (mixed_pool, _) = mixed_records.write(&mixed_workers, &live_mf, &mut mixed_rows);
+        let picked_mixed = crate::engine::records::with_unread!(
+            live_mf,
+            (spec.engine(), &mixed_records, &mixed_workers),
+            &mut facts,
+            false,
+            |f| best_of(&ll, f, mixed_pool)
+        );
+        assert_eq!(
+            picked_mixed, 0,
+            "truly mixed pool with an estimate-less Prefill member must fall back to ordinary pricing"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_feed_plain_publish_after_publish_with_workers_updates_unread() {
+        use std::{collections::HashMap, time::Duration};
+
+        use smg_worker::{
+            load::state::TestFeed,
+            runtime::PoolRoutingSummary,
+            worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse},
+        };
+
+        use crate::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                records::{DecisionClock, Live, PoolRecords},
+                view::Phase,
+            },
+        };
+
+        let make = |url: &str| -> Arc<dyn Worker> {
+            let w = BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m-feed"))
+                .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
+        };
+        let workers = vec![
+            make("grpc://feed-p0:50051"),
+            make("grpc://feed-p1:50051"),
+            make("grpc://feed-p2:50051"),
+        ];
+        let mut rx = None;
+        let feed = TestFeed::attached_to(|r| rx = r);
+        let rx = rx.expect("receiver");
+
+        let clock = DecisionClock::new();
+        let mut doc = PolicySpec::preset("least_load").expect("least_load");
+        doc.generation = 1;
+        let spec = AppliedSpec::validate(&doc).expect("valid");
+        let summary = PoolRoutingSummary::from_workers(&workers).expect("summary");
+        let mut records = PoolRecords::new(&workers, &spec, &clock);
+        records.set_summary(&summary);
+
+        let report = |est: f64, at: Instant| WorkerLoadResponse {
+            dp_rank_count: 1,
+            source: LoadReportSource::Events,
+            sampled_at: Some(at),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                estimated_running_prefill_tokens: Some(est),
+                estimated_prefill_token_rate: Some(8_000.0),
+                sampled_at: Some(at),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let t0 = Instant::now() + Duration::from_millis(50);
+        let a = HashMap::from([
+            (workers[0].url().to_string(), report(32_000.0, t0)),
+            (workers[1].url().to_string(), report(512.0, t0)),
+            (workers[2].url().to_string(), report(1_024.0, t0)),
+        ]);
+        feed.publish_with_workers(&workers, &a);
+        let snap1 = Arc::clone(&*rx.borrow());
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let mut facts = RequestFacts {
+            model: "m-feed",
+            phase: Phase::Prefill,
+            ..RequestFacts::default()
+        };
+        let mut rows = Vec::new();
+        let live1 = Live::at(
+            spec.engine(),
+            &clock,
+            t0 + Duration::from_millis(5),
+            Some(&snap1),
+            None,
+        );
+        let (pool1, _) = records.write(&workers, &live1, &mut rows);
+        let picked1 = crate::engine::records::with_unread!(
+            live1,
+            (spec.engine(), &records, &workers),
+            &mut facts,
+            false,
+            |f| best_of(&ll, f, pool1)
+        );
+        assert_eq!(picked1, 1);
+
+        // Plain publish swaps p0 and p1 unread values; full pass must read the new snapshot, not stale seq-1 rows.
+        let t1 = t0 + Duration::from_millis(10);
+        let b = HashMap::from([
+            (workers[0].url().to_string(), report(512.0, t1)),
+            (workers[1].url().to_string(), report(32_000.0, t1)),
+            (workers[2].url().to_string(), report(1_024.0, t1)),
+        ]);
+        feed.publish(&b);
+        let snap2 = Arc::clone(&*rx.borrow());
+        let live2 = Live::at(
+            spec.engine(),
+            &clock,
+            t1 + Duration::from_millis(5),
+            Some(&snap2),
+            None,
+        );
+        let (pool2, _) = records.write(&workers, &live2, &mut rows);
+        let picked2 = crate::engine::records::with_unread!(
+            live2,
+            (spec.engine(), &records, &workers),
+            &mut facts,
+            false,
+            |f| best_of(&ll, f, pool2)
+        );
+        assert_eq!(
+            picked2, 0,
+            "plain TestFeed::publish after publish_with_workers must not read stale unread rows"
         );
     }
 }

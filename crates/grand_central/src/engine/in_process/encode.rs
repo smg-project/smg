@@ -421,10 +421,7 @@ impl EncodeLists<'_> {
                 };
             let (prefills, prefill_reported) =
                 prefill_records.finish_kept((workers, &live), prefills, prefill_prep);
-            let p = (spec.engine(), prefill_records, workers.as_ref());
-            let ul = live.unread_loads(p.1);
-            let uh = ul.and_then(|l| Live::unread_hold::<false>(p, l, facts));
-            let pv = ul.zip(uh.as_ref()).map(|(l, h)| h.kv(p.1, p.2, l, facts));
+            let pv = live.unread_kv(spec.engine(), prefill_records, facts);
             let pf = pv.as_ref().map(|kv| kv.on(facts));
             let facts = pf.as_ref().unwrap_or(facts);
             let pool = prefill_records.facts(&live, prefill_reported);

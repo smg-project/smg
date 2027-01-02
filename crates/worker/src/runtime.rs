@@ -151,7 +151,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
-    load::state::{decode_member_tag, LoadKey, LoadSnapshot, SnapshotCell, UnreadWork},
+    load::state::{decode_member_tag, LoadKey},
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -492,34 +492,6 @@ impl DecodeMembers {
     }
 }
 
-struct UnreadMember(LoadKey, usize);
-
-impl fmt::Debug for UnreadMember {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("UnreadMember").field(&self.0.slot()).finish()
-    }
-}
-
-#[derive(Debug)]
-struct UnreadProjection {
-    stream: u64,
-    valid_from: u64,
-    rows: Box<[Option<UnreadWork>]>,
-    covered: bool,
-}
-
-/// Borrowed guard over a pool-aligned unread projection owned by `smg-worker`.
-pub struct UnreadGuard(arc_swap::Guard<Option<Arc<UnreadProjection>>>);
-
-impl UnreadGuard {
-    #[inline(always)]
-    pub fn parts(&self) -> (&[Option<UnreadWork>], bool) {
-        self.0
-            .as_deref()
-            .map_or((&[], false), |p| (&p.rows, p.covered))
-    }
-}
-
 /// Writers run three passes, each over every live summary attached to the runtime: add
 /// `EPOCH_STEP + 1` to `seq` (then one fence(Release) and the store of `published_state`);
 /// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
@@ -532,85 +504,17 @@ pub struct PoolRoutingSummary {
     seq: AtomicU64,
     pending_init: AtomicUsize,
     decode_members: DecodeMembers,
-    unread_members: Box<[UnreadMember]>,
-    unread: ArcSwapOption<UnreadProjection>,
-    unread_write: Mutex<()>,
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(
-        len: usize,
-        decode_members: DecodeMembers,
-        unread_members: Box<[UnreadMember]>,
-    ) -> Arc<Self> {
+    fn new_empty(len: usize, decode_members: DecodeMembers) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
             decode_members,
-            unread_members,
-            unread: ArcSwapOption::empty(),
-            unread_write: Mutex::new(()),
         })
-    }
-
-    /// Borrow the pool-aligned unread projection when valid for `snapshot`.
-    #[inline]
-    pub fn load_unread(&self, snapshot: &LoadSnapshot) -> Option<UnreadGuard> {
-        let g = self.unread.load();
-        let (st, seq) = (snapshot.stream(), snapshot.sequence());
-        g.as_deref()
-            .is_some_and(|p| st != 0 && p.stream == st && seq >= p.valid_from)
-            .then_some(UnreadGuard(g))
-    }
-
-    pub(crate) fn refresh_unread(&self, snap: &LoadSnapshot) {
-        if self.unread_members.is_empty() || snap.stream() == 0 {
-            return;
-        }
-        let (rows, covered) = if snap.has_unread() {
-            let (scored, table) = (snap.scored_rows(), snap.unread_table());
-            let (mut any, mut cov) = (false, true);
-            let rows: Box<[Option<UnreadWork>]> = self
-                .unread_members
-                .iter()
-                .map(|UnreadMember(k, a)| {
-                    k.slot()
-                        .filter(|&s| scored.has_source(s, *a))
-                        .and_then(|s| {
-                            let u = table.get_work_by_slot(s, *a);
-                            any |= u.is_some();
-                            cov &= u.is_some();
-                            u
-                        })
-                })
-                .collect();
-            if any {
-                (rows, cov)
-            } else {
-                (Box::default(), false)
-            }
-        } else if self.unread.load().is_none() {
-            return;
-        } else {
-            (Box::default(), false)
-        };
-        let p = Arc::new(UnreadProjection {
-            stream: snap.stream(),
-            valid_from: snap.sequence(),
-            rows,
-            covered,
-        });
-        let _l = self.unread_write.lock();
-        if self
-            .unread
-            .load()
-            .as_deref()
-            .is_none_or(|c| c.stream != p.stream || c.valid_from <= p.valid_from)
-        {
-            self.unread.store(Some(p));
-        }
     }
 
     /// Precomputed membership signature over the worker handle incarnations in this published pool,
@@ -639,10 +543,10 @@ impl PoolRoutingSummary {
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default(), Box::default());
+        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default());
         let mut initial = [0usize; SUMMARY_BUCKETS];
         for rt in runtimes {
-            if let (Some(state), _) = rt.attach_routing_summary(&summary) {
+            if let Some(state) = rt.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
             }
         }
@@ -662,42 +566,18 @@ impl PoolRoutingSummary {
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        let unread_ok = workers
-            .iter()
-            .all(|w| matches!(*w.worker_type(), WorkerType::Regular | WorkerType::Prefill));
-        let members = if unread_ok {
-            workers
-                .iter()
-                .filter_map(|w| {
-                    let key = basic_of(w)?.runtime.load().load_key().clone();
-                    Some(UnreadMember(key, Arc::as_ptr(w) as *const () as usize))
-                })
-                .collect()
-        } else {
-            Box::default()
-        };
-        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers), members);
+        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers));
         let mut initial = [0usize; SUMMARY_BUCKETS];
-        let mut latest: Option<Arc<LoadSnapshot>> = None;
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
-            let (state, cell) = runtime.attach_routing_summary(&summary);
-            if let Some(state) = state {
+            if let Some(state) = runtime.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
-            }
-            if let Some(s) = cell.filter(|_| unread_ok).and_then(|c| c.load_full()) {
-                if s.stream() != 0 && latest.as_ref().is_none_or(|c| s.sequence() > c.sequence()) {
-                    latest = Some(s);
-                }
             }
         }
         if !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
         summary.finish_initial(initial);
-        if let Some(s) = latest.filter(|s| s.has_unread()) {
-            summary.refresh_unread(&s);
-        }
         Some(summary)
     }
 
@@ -820,7 +700,6 @@ struct RoutingSummaries {
     inline: [Option<(Weak<PoolRoutingSummary>, usize)>; 4],
     overflow: Vec<(Weak<PoolRoutingSummary>, usize)>,
     published_ready: Option<bool>,
-    latest_loads: Weak<SnapshotCell>,
 }
 
 impl RoutingSummaries {
@@ -2140,43 +2019,17 @@ impl WorkerRuntime {
             return;
         };
         let state = classify_summary_bucket(self.published_state.load(Ordering::Relaxed));
-        let latest = summaries.latest_loads.upgrade();
         loop {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
                 summary.complete_init_step();
-                if let Some(s) = latest
-                    .as_ref()
-                    .filter(|_| !summary.unread_members.is_empty())
-                    .and_then(|c| c.load_full())
-                {
-                    if s.has_unread() {
-                        summary.refresh_unread(&s);
-                    }
-                }
             }
             let Some(next) = node.next.as_ref().cloned() else {
                 break;
             };
             node = next;
         }
-    }
-
-    pub(crate) fn sync_unread_summaries(
-        &self,
-        cell: &Arc<SnapshotCell>,
-        out: &mut Vec<Arc<PoolRoutingSummary>>,
-    ) {
-        let mut g = self.routing_summaries.lock();
-        self.drain_pending(&mut g);
-        g.latest_loads = Arc::downgrade(cell);
-        for (w, _) in g.inline.iter().flatten().chain(&g.overflow) {
-            if let Some(s) = w.upgrade().filter(|s| !s.unread_members.is_empty()) {
-                out.push(s);
-            }
-        }
-        self.unlock_and_drain(g);
     }
 
     #[inline]
@@ -2196,20 +2049,16 @@ impl WorkerRuntime {
         }
     }
 
-    fn attach_routing_summary(
-        &self,
-        summary: &Arc<PoolRoutingSummary>,
-    ) -> (Option<u8>, Option<Arc<SnapshotCell>>) {
+    fn attach_routing_summary(&self, summary: &Arc<PoolRoutingSummary>) -> Option<u8> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
             let replaced = guard.push(summary);
-            let latest = guard.latest_loads.upgrade();
             let code = self.published_state.load(Ordering::Relaxed);
             self.unlock_and_drain(guard);
             drop(replaced);
-            return (Some(classify_summary_bucket(code)), latest);
+            return Some(classify_summary_bucket(code));
         }
         self.attach_routing_summary_deferred(summary);
-        (None, None)
+        None
     }
 
     #[cold]

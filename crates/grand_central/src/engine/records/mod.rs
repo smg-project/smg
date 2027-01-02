@@ -27,7 +27,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
-    runtime::{DecodeMembers, PoolRoutingSummary, UnreadGuard, WorkerRuntime},
+    runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
@@ -212,12 +212,8 @@ thread_local! {
 macro_rules! with_unread {
     ($live:expr, ($engine:expr, $pool:expr, $workers:expr), $facts:expr, $draw:literal, |$f:ident| $body:expr) => {
         if let Some(loads) = $live.unread_loads($pool) {
-            $crate::engine::records::Live::with_unread_cold::<$draw, _>(
-                ($engine, $pool, $workers),
-                loads,
-                $facts,
-                |$f| $body,
-            )
+            $live
+                .with_unread_cold::<$draw, _>(($engine, $pool, $workers), loads, $facts, |$f| $body)
         } else {
             let $f = $facts;
             $body
@@ -225,37 +221,6 @@ macro_rules! with_unread {
     };
 }
 pub(crate) use with_unread;
-
-pub(crate) enum UnreadHold {
-    Joined(UnreadGuard),
-    Drawn(bool),
-}
-
-impl UnreadHold {
-    #[inline(always)]
-    pub(crate) fn kv<'p>(
-        &'p self,
-        pool: &'p PoolRecords,
-        workers: &'p [Arc<dyn Worker>],
-        loads: &'p Arc<LoadSnapshot>,
-        facts: &RequestFacts<'p>,
-    ) -> DecodeKv<'p> {
-        use super::view::UnreadView;
-        let unread = match self {
-            Self::Joined(p) => {
-                let (rows, cov) = p.parts();
-                (UnreadView::Joined(rows), cov)
-            }
-            Self::Drawn(c) => (
-                UnreadView::Drawn(loads.unread_table(), &pool.states, workers),
-                *c,
-            ),
-        };
-        let mut kv = facts.decode_kv.copied().unwrap_or_default();
-        kv.unread = Some(unread);
-        kv
-    }
-}
 
 impl<'a> Live<'a> {
     pub(crate) fn decode_kv(
@@ -295,40 +260,32 @@ impl<'a> Live<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn unread_hold<const DRAW: bool>(
-        (engine, pool, workers): (&Engine, &PoolRecords, &[Arc<dyn Worker>]),
-        loads: &Arc<LoadSnapshot>,
-        facts: &RequestFacts<'_>,
-    ) -> Option<UnreadHold> {
-        if workers.is_empty()
-            || !engine.needs_for_phase(facts.phase).loads
-            || !loads.has_unread_for_model(facts.model)
-        {
-            return None;
-        }
-        if !DRAW {
-            if let Some(proj) = pool.summary.as_ref().and_then(|s| s.load_unread(loads)) {
-                return (!proj.parts().0.is_empty()).then_some(UnreadHold::Joined(proj));
-            }
-        }
-        if pool.states.is_empty() {
-            return None;
-        }
-        Some(UnreadHold::Drawn(!DRAW && loads.all_unread_covered()))
+    pub(crate) fn unread_kv(
+        &self,
+        e: &Engine,
+        p: &PoolRecords,
+        f: &RequestFacts<'a>,
+    ) -> Option<DecodeKv<'a>> {
+        let l = self.unread_loads(p)?;
+        (e.needs_for_phase(f.phase).loads && l.has_unread_for_model(f.model)).then(|| DecodeKv {
+            unread: Some((l.unread_table(), l.all_unread_covered())),
+            ..f.decode_kv.copied().unwrap_or_default()
+        })
     }
 
     #[cold]
     #[inline(never)]
     pub(crate) fn with_unread_cold<const DRAW: bool, R>(
+        &self,
         (engine, pool, workers): (&Engine, &PoolRecords, &[Arc<dyn Worker>]),
         loads: &Arc<LoadSnapshot>,
         facts: &mut RequestFacts<'_>,
         run: impl FnOnce(&mut RequestFacts<'_>) -> R,
     ) -> R {
-        let Some(hold) = Self::unread_hold::<DRAW>((engine, pool, workers), loads, facts) else {
+        let _ = (workers, loads);
+        let Some(view) = self.unread_kv(engine, pool, facts) else {
             return run(facts);
         };
-        let view = hold.kv(pool, workers, loads, facts);
         let mut copy = view.on(facts);
         let _loan = engine.lend_on(facts, &copy);
         run(&mut copy)
@@ -723,6 +680,9 @@ fn report_into(
     let Some(scored) = scored else {
         return false;
     };
+    if loads.has_unread() && matches!(row.role, Role::Single | Role::Prefill) {
+        row.decode_slot = loads.scored_row_with_slot_for(&**worker).map(|(_, s)| s);
+    }
     let Some(sampled_at_micros) = clock.micros_from_anchor(scored.oldest_packed) else {
         return report_into_slow(worker, loads, clock, row);
     };
@@ -997,6 +957,8 @@ impl PoolRecords {
                 object.downcast_ref::<BasicWorker>()?.runtime_state()
             })
             .collect();
+        let unread = |r: &Candidate| matches!(r.role, Role::Single | Role::Prefill);
+        let unread_role = !fixed.is_empty() && fixed.iter().all(unread);
         let column = demand_facts.as_deref().unwrap_or_default();
         let stated = |(place, row): (usize, &Candidate)| {
             let facts = column.get(place).copied().unwrap_or_default();
@@ -1010,13 +972,11 @@ impl PoolRecords {
         let kinds = Kinds::of(fixed.len(), stated_at, |places| {
             RoundRobin::set_key(&fixed, places)
         });
-        let regular = fixed.iter().all(|row| row.role == Role::Single);
-        let prefill = |r: &Candidate| matches!(r.role, Role::Single | Role::Prefill);
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
-            regular,
-            unread_role: !fixed.is_empty() && (regular || fixed.iter().all(prefill)),
+            regular: fixed.iter().all(|row| row.role == Role::Single),
+            unread_role,
             fixed,
             ids,
             demand_facts,
@@ -1849,6 +1809,7 @@ impl PoolRecords {
                     } else {
                         all &= report_into_slow(worker, loads, live.clock, &mut row);
                     }
+                    self.stamp_unread(at, &**worker, live, &mut row);
                 } else {
                     all = false;
                 }
@@ -1965,9 +1926,18 @@ impl PoolRecords {
                 } else if report_into_slow(worker, loads, live.clock, &mut row) {
                     live.stamp(&mut row);
                 }
+                self.stamp_unread(at, &**worker, live, &mut row);
             }
         }
         Some(row)
+    }
+
+    #[inline(always)]
+    fn stamp_unread(&self, at: usize, w: &dyn Worker, live: &Live<'_>, r: &mut Candidate) {
+        if let Some(l) = live.unread_loads(self).filter(|_| r.load.is_some()) {
+            let slot = self.states.get(at).and_then(|s| s.load_key().slot());
+            r.decode_slot = slot.or_else(|| l.scored_row_with_slot_for(w).map(|(_, s)| s));
+        }
     }
 
     fn write_cells(
@@ -2219,6 +2189,7 @@ impl<'a> Singly<'a> {
             && !self.live.counts_sessions()
             && self.records.regular
             && !self.live.row.window()
+            && !self.live.loads.is_some_and(|l| l.has_unread())
             && self.handles.len() == self.workers.len()
             && origin != i64::MIN
         {
@@ -2234,6 +2205,7 @@ impl<'a> Singly<'a> {
         if (REST || (self.use_runtime && self.simple))
             && !self.live.stamps()
             && !self.live.row.window()
+            && self.live.unread_loads(self.records).is_none()
             && self.handles.len() == self.workers.len()
             && origin != i64::MIN
         {
@@ -2510,6 +2482,7 @@ impl<'a> Singly<'a> {
             } else {
                 self.apply_slow_report(worker, row);
             }
+            self.records.stamp_unread(at, &**worker, self.live, row);
         }
     }
 }

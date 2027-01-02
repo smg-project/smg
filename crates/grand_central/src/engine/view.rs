@@ -11,11 +11,7 @@ use std::sync::atomic::AtomicU64;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::{
-    identity::basic::Worker,
-    load::state::{DecodeSlot, UnreadTable, UnreadWork},
-    runtime::WorkerRuntime,
-};
+use smg_worker::load::state::{DecodeSlot, UnreadTable};
 
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
@@ -1261,18 +1257,6 @@ impl SessionCountedUnder {
 /// The worker page type fixes the stride at the borrow site.
 pub(crate) const DECODE_PAGE: usize = 256;
 
-/// Unread prefill column inside [`DecodeKv`] for `Single` or `Prefill` pools (paired with coverage `bool`).
-#[cfg(feature = "in-process")]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum UnreadView<'a> {
-    Joined(&'a [Option<UnreadWork>]),
-    Drawn(
-        UnreadTable<'a>,
-        &'a [std::sync::Arc<WorkerRuntime>],
-        &'a [std::sync::Arc<dyn Worker>],
-    ),
-}
-
 /// Worker-owned pages borrowed once for the decision. The slot on each
 /// candidate is already joined to its report, including after narrowing.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1288,17 +1272,17 @@ pub(crate) struct DecodeKv<'a> {
     /// folding slot denominators.
     #[cfg(feature = "in-process")]
     pub pool_rows: u32,
-    /// `Single` or `Prefill` unread column and pool coverage; may coexist with decode `pages`.
+    /// `Single` or `Prefill` worker-owned unread pages and role-wide coverage; may coexist with decode `pages`.
     #[cfg(feature = "in-process")]
-    pub unread: Option<(UnreadView<'a>, bool)>,
+    pub unread: Option<(UnreadTable<'a>, bool)>,
 }
 
 impl DecodeKv<'_> {
     #[cfg(feature = "in-process")]
     pub(crate) fn on<'b>(&'b self, facts: &RequestFacts<'b>) -> RequestFacts<'b> {
-        let mut copy = *facts;
-        copy.decode_kv = Some(self);
-        copy
+        let mut f = *facts;
+        f.decode_kv = Some(self);
+        f
     }
 
     #[cfg(feature = "in-process")]
@@ -1599,20 +1583,14 @@ impl<'a> RequestFacts<'a> {
         self.decode_kv.filter(|v| !v.pages.is_empty())
     }
 
-    /// Eligible `(unread_tokens, observe_lead_us)` for `Single` or `Prefill` worker `c` in O(1).
     #[inline(always)]
     pub(crate) fn unread_at(&self, c: &Candidate) -> Option<(u32, u32)> {
         #[cfg(feature = "in-process")]
         if matches!(self.phase, Phase::Single | Phase::Prefill)
             && matches!(c.role, Role::Single | Role::Prefill)
+            && c.load.is_some()
         {
-            let at = c.position as usize;
-            return match self.decode_kv?.unread?.0 {
-                UnreadView::Joined(rows) => rows.get(at).copied().flatten().map(UnreadWork::parts),
-                UnreadView::Drawn(t, s, w) => {
-                    t.get_micros(s.get(at)?.load_key(), w.get(at)?.as_ref())
-                }
-            };
+            return self.decode_kv?.unread?.0.get_slot(c.decode_slot?);
         }
         #[cfg(not(feature = "in-process"))]
         let _ = (self, c);

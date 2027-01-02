@@ -329,7 +329,7 @@ fn scoped_deferred_decode_waits_stay_finite_and_ordered_at_min_positive_throughp
     let sends = pass.rows();
     let mut raw_waits = [0.0f32; 4];
     let mut walked = Walked::default();
-    ll.walk::<true, true, false>(
+    ll.walk::<true, true, false, false>(
         &facts,
         &candidates,
         &[0, 1, 2, 3],

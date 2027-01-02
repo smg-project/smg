@@ -277,45 +277,32 @@ impl ScoredSummary {
 
     /// Sum valid `estimated_running_prefill_tokens` across all ranks, rebasing to the newest sample.
     pub fn running_prefill_tokens(report: &WorkerLoadResponse, sampled_at: Instant) -> Option<u32> {
-        Self::running_prefill_tokens_lead(report, sampled_at, 0).map(|(t, _)| t)
+        Self::prefill_lead(report, sampled_at, 0).map(|(t, _)| t)
     }
 
-    pub(super) fn running_prefill_tokens_lead(
-        report: &WorkerLoadResponse,
-        sampled_at: Instant,
-        margin_ms: u8,
-    ) -> Option<(u32, u32)> {
-        let n = usize::try_from(report.dp_rank_count).ok()?;
-        if report.dp_rank_count_unverified || n == 0 || report.loads.len() != n {
-            return None;
-        }
+    pub(super) fn prefill_lead(r: &WorkerLoadResponse, at: Instant, l: u32) -> Option<(u32, u32)> {
+        let ok_len = !r.dp_rank_count_unverified && !r.loads.is_empty();
+        (ok_len && usize::try_from(r.dp_rank_count) == Ok(r.loads.len())).then_some(())?;
         let ok = |x: f64| x.is_finite() && x >= 0.0;
         let (mut seen, mut last, mut ord, mut uniq) = (0u64, -1i32, true, true);
-        let first = report.loads[0].sampled_at.unwrap_or(sampled_at);
-        let (mut oldest, mut newest) = (first, first);
-        for r in &report.loads {
-            let (id, w) = (r.dp_rank, r.estimated_running_prefill_tokens?);
-            let bad = r.verdict_excluded || r.is_placeholder || r.worker.is_some() || id < 0;
-            if bad || !ok(w) || !r.estimated_prefill_token_rate.is_none_or(ok) {
-                return None;
-            }
-            (ord, last) = (ord && last < id, id);
-            let b = 1u64.checked_shl(id as u32);
-            uniq &= b.is_some_and(|b| seen & b == 0);
-            seen |= b.unwrap_or(0);
-            let at = r.sampled_at.unwrap_or(sampled_at);
-            (oldest, newest) = (oldest.min(at), newest.max(at));
+        let mut lo = r.loads[0].sampled_at.unwrap_or(at);
+        let mut hi = lo;
+        for row in &r.loads {
+            let (id, w) = (row.dp_rank, row.estimated_running_prefill_tokens?);
+            let s = row.sampled_at.unwrap_or(at);
+            let bad = row.verdict_excluded || row.is_placeholder || row.worker.is_some() || id < 0;
+            (!bad && ok(w) && row.estimated_prefill_token_rate.is_none_or(ok)).then_some(())?;
+            let b = 1u64.checked_shl(id as u32).unwrap_or(0);
+            (ord, last, lo, hi) = (ord && last < id, id, lo.min(s), hi.max(s));
+            (uniq, seen) = (uniq && b != 0 && seen & b == 0, seen | b);
         }
         let cap = f64::from(u32::MAX);
-        let sum = report.loads.iter().fold(0.0f64, |sum, r| {
-            let dt = newest.saturating_duration_since(r.sampled_at.unwrap_or(sampled_at));
-            let rate = r.estimated_prefill_token_rate.unwrap_or(0.0) * dt.as_secs_f64();
-            sum + (r.estimated_running_prefill_tokens.unwrap_or(0.0) - rate).clamp(0.0, cap)
+        let sum = r.loads.iter().fold(0.0f64, |sum, row| {
+            let dt = hi.saturating_duration_since(row.sampled_at.unwrap_or(at));
+            let dec = row.estimated_prefill_token_rate.unwrap_or(0.0) * dt.as_secs_f64();
+            sum + (row.estimated_running_prefill_tokens.unwrap_or(0.0) - dec).clamp(0.0, cap)
         });
-        let lead = newest.saturating_duration_since(oldest)
-            + std::time::Duration::from_millis(u64::from(margin_ms));
-        let us = (lead.as_micros() + u128::from(!lead.subsec_nanos().is_multiple_of(1_000)))
-            .min(u128::from(MAX_UNREAD_LEAD_US)) as u32;
+        let us = unread_lead_us(hi.saturating_duration_since(lo), l);
         (ord || uniq).then_some((sum.round().min(cap) as u32, us))
     }
 }
@@ -433,31 +420,13 @@ fn clear_cell<T: Clone>(column: &mut SparseColumn<T>, page_idx: usize, offset: u
 }
 
 pub(super) const MAX_UNREAD_LEAD_US: u32 = (1 << 31) - 1;
-
-/// Packed `(unread_tokens, observe_lead_us)` keeping `Option<UnreadWork>` at 8 bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnreadWork(NonZeroU64);
-
-const _: () = assert!(size_of::<Option<UnreadWork>>() == 8);
-
-const UNREAD_SENTINEL: NonZeroU64 = NonZeroU64::MIN.saturating_add((1u64 << 63) - 1);
-
-impl UnreadWork {
-    #[inline(always)]
-    pub const fn new(tokens: u32, observe_lead_us: u32) -> Self {
-        let lead = if observe_lead_us > MAX_UNREAD_LEAD_US {
-            MAX_UNREAD_LEAD_US
-        } else {
-            observe_lead_us
-        };
-        Self(UNREAD_SENTINEL.saturating_add(((lead as u64) << 32) | (tokens as u64)))
+pub(super) fn unread_lead_us(d: std::time::Duration, lead: u32) -> u32 {
+    if lead >> 31 != 0 {
+        return lead & MAX_UNREAD_LEAD_US;
     }
-
-    #[inline(always)]
-    pub const fn parts(self) -> (u32, u32) {
-        let v = self.0.get();
-        (v as u32, ((v >> 32) as u32) & MAX_UNREAD_LEAD_US)
-    }
+    let d = d + std::time::Duration::from_micros(u64::from(lead));
+    (d.as_micros() + u128::from(!d.subsec_nanos().is_multiple_of(1_000)))
+        .min(u128::from(MAX_UNREAD_LEAD_US)) as u32
 }
 
 /// Sparse copy-on-write column of precomputed scored rows indexed by [`LoadKey::slot`].
@@ -520,10 +489,8 @@ impl ScoredRows {
             Some(ranks) => set_cell(&mut self.overlaps, page_idx, offset, ranks),
             None => clear_cell(&mut self.overlaps, page_idx, offset),
         }
-        match unread.and_then(|(t, us)| {
-            NonZeroU64::new(
-                (1u64 << 63) | (u64::from(us.min(MAX_UNREAD_LEAD_US)) << 32) | u64::from(t),
-            )
+        match unread.and_then(|(t, l)| {
+            NonZeroU64::new((1 << 63) | (u64::from(l.min(MAX_UNREAD_LEAD_US)) << 32) | u64::from(t))
         }) {
             Some(packed) => set_cell(&mut self.unread, page_idx, offset, (source, packed)),
             None => clear_cell(&mut self.unread, page_idx, offset),
@@ -584,29 +551,20 @@ impl<'a> UnreadTable<'a> {
     /// `(unread_tokens, observe_lead_ms)` for `key`, verified against `worker`.
     #[inline(always)]
     pub fn get(self, key: &LoadKey, worker: &dyn Worker) -> Option<(u32, u8)> {
-        self.get_micros(key, worker)
-            .map(|(t, us)| (t, us.div_ceil(1_000).min(u32::from(u8::MAX)) as u8))
+        let (page_idx, offset) = row_pos(key.slot()?);
+        let (source, packed) = self.pages.get(page_idx)?.as_deref()?[offset]?;
+        let own = worker as *const dyn Worker as *const () as usize;
+        let v = packed.get();
+        let us = ((v >> 32) as u32) & MAX_UNREAD_LEAD_US;
+        (source == own || source == 0).then_some((v as u32, us.div_ceil(1_000).min(255) as u8))
     }
 
-    /// `(unread_tokens, observe_lead_us)` for `key`, verified against `worker`.
+    /// `(unread_tokens, observe_lead_us)` at `slot` for a candidate verified against this snapshot.
     #[inline(always)]
-    pub fn get_micros(self, key: &LoadKey, worker: &dyn Worker) -> Option<(u32, u32)> {
-        self.get_by_slot(
-            key.slot()?,
-            worker as *const dyn Worker as *const () as usize,
-        )
-    }
-
-    #[inline(always)]
-    pub(crate) fn get_by_slot(self, slot: NonZeroU32, own: usize) -> Option<(u32, u32)> {
-        self.get_work_by_slot(slot, own).map(UnreadWork::parts)
-    }
-
-    #[inline(always)]
-    pub(crate) fn get_work_by_slot(self, slot: NonZeroU32, own: usize) -> Option<UnreadWork> {
+    pub fn get_slot(self, slot: NonZeroU32) -> Option<(u32, u32)> {
         let (p, o) = row_pos(slot);
-        let (source, packed) = self.pages.get(p)?.as_deref()?[o]?;
-        (source == own || source == 0).then_some(UnreadWork(packed))
+        let v = self.pages.get(p)?.as_deref()?[o]?.1.get();
+        Some((v as u32, ((v >> 32) as u32) & MAX_UNREAD_LEAD_US))
     }
 }
 
@@ -617,15 +575,6 @@ pub struct ScoredRowTable<'a> {
 }
 
 impl<'a> ScoredRowTable<'a> {
-    #[inline(always)]
-    pub(crate) fn has_source(self, slot: NonZeroU32, own: usize) -> bool {
-        let (p, o) = row_pos(slot);
-        self.pages
-            .get(p)
-            .and_then(|page| page.as_deref())
-            .and_then(|page| page[o].as_ref())
-            .is_some_and(|c| c.source_addr == own || c.source_addr == 0)
-    }
     /// Precomputed scored row for `key`, verified against `worker`'s incarnation.
     #[inline(always)]
     pub fn get(self, key: &LoadKey, worker: &dyn Worker) -> Option<&'a ScoredRow> {

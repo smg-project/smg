@@ -824,10 +824,8 @@ impl<'a> PairLists<'a> {
                 }
             }
             let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
-            let p = (engine, prefill_records, workers.as_ref());
-            let ul = live.unread_loads(p.1).filter(|_| held.is_none());
-            let uh = ul.and_then(|l| Live::unread_hold::<false>(p, l, facts));
-            let pv = ul.zip(uh.as_ref()).map(|(l, h)| h.kv(p.1, p.2, l, facts));
+            let p = prefill_records;
+            let pv = live.unread_kv(engine, p, facts).filter(|_| held.is_none());
             let pf = pv.as_ref().map(|kv| kv.on(facts));
             let facts = pf.as_ref().unwrap_or(facts);
             let cut;
