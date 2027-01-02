@@ -8,6 +8,7 @@ use std::{
 
 use parking_lot::{Mutex, RwLock};
 use smg_mesh::{gossip::NodeState, MemberTable};
+use tracing_test::traced_test;
 
 use super::*;
 
@@ -292,12 +293,14 @@ async fn a_closed_membership_watch_falls_back_to_the_safety_read_without_spinnin
 }
 
 #[test]
+#[traced_test]
 fn a_bootstrap_seed_floors_partial_discovery_and_retires_after_convergence() {
     let seed = NonZeroU32::new(4);
     let state = table(&[("g1", NodeStatus::Alive), ("g2", NodeStatus::Alive)]);
     let (source, told) = told_source();
 
     source.mesh_count(&state, "g1", (true, seed));
+    assert!(logs_contain("--mesh-peer-urls"));
     state
         .write()
         .extend([member("g3", "g3:7000", NodeStatus::Alive)]);
@@ -308,6 +311,7 @@ fn a_bootstrap_seed_floors_partial_discovery_and_retires_after_convergence() {
         .write()
         .extend([member("g4", "g4:7000", NodeStatus::Alive)]);
     source.mesh_count(&state, "g1", (true, seed));
+    assert!(logs_contain("bootstrap gateway count seed retired"));
     if let Some(gone) = state.write().get_mut("g4") {
         gone.status = NodeStatus::Down as i32;
     }
@@ -316,6 +320,7 @@ fn a_bootstrap_seed_floors_partial_discovery_and_retires_after_convergence() {
 }
 
 #[test]
+#[traced_test]
 fn a_bootstrap_seed_drops_to_live_membership_when_all_join_peers_are_sought() {
     let seed = NonZeroU32::new(4);
     let state = table(&[
@@ -326,7 +331,9 @@ fn a_bootstrap_seed_drops_to_live_membership_when_all_join_peers_are_sought() {
     let (source, told) = told_source();
 
     source.mesh_count(&state, "g1", (true, seed));
+    assert!(logs_contain("--mesh-peer-urls"));
     source.mesh_count(&state, "g1", (true, None));
+    assert!(logs_contain("bootstrap gateway count seed retired"));
     assert_eq!(*told.lock(), [4, 3]);
 
     let alone = table(&[("g1", NodeStatus::Alive)]);

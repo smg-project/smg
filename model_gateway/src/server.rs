@@ -2037,6 +2037,20 @@ struct MeshFeed {
     members: MemberTable,
 }
 
+impl MeshFeed {
+    fn from_handler(handler: Arc<MeshServerHandler>) -> Self {
+        Self {
+            self_name: handler.self_name.clone(),
+            changes: handler.watch_membership(),
+            members: handler.member_table(),
+            sought: Box::new(move || {
+                let seed = handler.bootstrap_fleet_size();
+                (handler.peers_sought(), seed)
+            }),
+        }
+    }
+}
+
 async fn start_discovery(
     service_discovery_config: Option<RuntimeDiscoveryConfig>,
     mesh_discovery_config: Option<MeshDiscoveryConfig>,
@@ -2085,6 +2099,7 @@ async fn start_discovery(
     if let Some(((state, feed), tell)) = mesh.zip(tell.clone()) {
         if let Some(bound) = &app_context.auto_bound {
             if let Some(seed) = (feed.sought)().1 {
+                info!("Seeding admission bound to {seed} from --mesh-peer-urls");
                 bound.set_gateways(seed);
             }
         }
@@ -2878,13 +2893,6 @@ async fn startup_with_inner(
     );
 
     let app_context = build_app_context(&config, extensions).await?;
-    if count_source == CountSource::Mesh {
-        if let (Some(b), Some(h)) = (&app_context.auto_bound, &mesh_handler) {
-            if let Some(seed) = h.bootstrap_fleet_size() {
-                b.set_gateways(seed);
-            }
-        }
-    }
     // Said behind the spec's taking: a start that refuses its spec ended
     // above, and says none of it.
     if let Some(line) = start_line_engine(&config.router_config) {
@@ -3060,15 +3068,7 @@ async fn startup_with_inner(
             config.mesh_discovery_config,
             &app_state.context,
             mesh_cluster_state,
-            mesh_handler.clone().map(|handler| MeshFeed {
-                self_name: handler.self_name.clone(),
-                changes: handler.watch_membership(),
-                members: handler.member_table(),
-                sought: Box::new(move || {
-                    let seed = handler.bootstrap_fleet_size();
-                    (handler.peers_sought(), seed)
-                }),
-            }),
+            mesh_handler.clone().map(MeshFeed::from_handler),
             mesh_port,
             count_source,
         )

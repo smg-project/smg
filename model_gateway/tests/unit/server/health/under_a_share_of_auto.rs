@@ -225,12 +225,19 @@ async fn a_mesh_only_start_tells_its_engine_1_once_it_has_sought_its_peers() {
     context.policy_registry.set_engine(engine);
     let sought = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&sought);
+    let seeded = Arc::new(AtomicBool::new(true));
+    let seed_flag = Arc::clone(&seeded);
     let restarted = [("g1", "10.1.0.1:7000"), ("g1-before", "10.1.0.1:7000")];
     let state = mesh_of(&restarted);
     let (membership_tx, changes) = watch::channel(0u64);
     let named = Some(MeshFeed {
         self_name: "g1".to_owned(),
-        sought: Box::new(move || (flag.load(Ordering::Relaxed), None)),
+        sought: Box::new(move || {
+            let seed = seed_flag
+                .load(Ordering::Relaxed)
+                .then(|| NonZeroU32::new(3).expect("non-zero"));
+            (flag.load(Ordering::Relaxed), seed)
+        }),
         changes,
         members: MemberTable::new(Arc::clone(&state), "g1"),
     });
@@ -247,6 +254,10 @@ async fn a_mesh_only_start_tells_its_engine_1_once_it_has_sought_its_peers() {
         "peers not sought"
     );
     sought.store(true, Ordering::Relaxed);
+    membership_tx.send_modify(|v| *v += 1);
+    tokio::task::yield_now().await;
+    assert_eq!(hosts_shown(engine), "smg_policy_hosts 3");
+    seeded.store(false, Ordering::Relaxed);
     membership_tx.send_modify(|v| *v += 1);
     tokio::task::yield_now().await;
     assert_eq!(hosts_shown(engine), "smg_policy_hosts 1");
@@ -417,6 +428,7 @@ fn the_watch_for_the_count_alone_is_handed_no_state_of_a_mesh() {
     assert_eq!(handed(None, None), None);
 }
 
+#[traced_test]
 #[tokio::test(start_paused = true)]
 async fn mesh_startup_seeds_auto_bound_until_gossip_converges() {
     use smg_mesh::MeshServerBuilder;
@@ -465,16 +477,9 @@ async fn mesh_startup_seeds_auto_bound_until_gossip_converges() {
     let handler = Arc::new(handler);
     let state = handler.state.clone();
     let (notify, changes) = watch::channel(0u64);
-    let sought_handler = Arc::clone(&handler);
-    let named = Some(MeshFeed {
-        self_name: handler.self_name.clone(),
-        sought: Box::new(move || {
-            let seed = sought_handler.bootstrap_fleet_size();
-            (sought_handler.peers_sought(), seed)
-        }),
-        changes,
-        members: handler.member_table(),
-    });
+    let mut feed = MeshFeed::from_handler(Arc::clone(&handler));
+    feed.changes = changes;
+    let named = Some(feed);
     let _tasks = start_discovery(
         None,
         None,
@@ -489,6 +494,7 @@ async fn mesh_startup_seeds_auto_bound_until_gossip_converges() {
         tokio::task::yield_now().await;
     }
     assert_eq!(bucket.available_tokens(), 1152.0, "seeded before any peer");
+    assert!(logs_contain("--mesh-peer-urls"));
 
     let alive = |name: &str, addr: &str| {
         (

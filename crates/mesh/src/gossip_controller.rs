@@ -97,7 +97,7 @@ impl DialTarget {
 pub(crate) const ROUND_PERIOD: Duration = Duration::from_secs(1);
 /// A common resolver asks its second server only after 5 s.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
-/// End-to-end bound on each named ping and default status broadcast.
+/// End-to-end bound on each join ping and default status broadcast.
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 /// How many addresses of one name are dialed at a time, so that a dead one delays few others.
 const NAME_DIALS: usize = 8;
@@ -246,7 +246,7 @@ impl GossipController {
         let (probe, state_sync) = {
             let table = self.state.read();
             if self.probe_sockets(&table).any(|(held, address)| {
-                self.is_live_peer(&held.name, held) && address.parse() == Ok(addr)
+                held.name != self.self_name && is_confirmed(held) && address.parse() == Ok(addr)
             }) {
                 return;
             }
@@ -395,14 +395,16 @@ impl GossipController {
         }
     }
 
-    /// No join dial for an entry at a live member's probe socket, the table's or a ready pod's.
+    /// No join dial for an entry at a confirmed member's probe socket, the table's or a ready pod's.
     /// Returns the round's targets, read under the same guard.
     fn round_targets(&self, join: &mut JoinState) -> BTreeMap<String, NodeState> {
         let table = self.state.read();
         let is_held = |index: usize| {
             let peer = self.init_peers.get(index);
             self.probe_sockets(&table).any(|(held, address)| {
-                self.is_live_peer(&held.name, held) && address.parse().ok().as_ref() == peer
+                held.name != self.self_name
+                    && is_confirmed(held)
+                    && address.parse().ok().as_ref() == peer
             })
         };
         join.unjoined.retain(|&index| !is_held(index));
@@ -772,16 +774,20 @@ impl GossipController {
         };
         let peer_addr = &peer.address;
         let peer_name = &peer.name;
-        let result = match self
-            .dialer
-            .ping(
-                peer,
-                Some(gossip_message::Payload::Ping(Ping {
-                    state_sync: Some(state_sync),
-                })),
-            )
-            .await
-        {
+        let payload = Some(gossip_message::Payload::Ping(Ping {
+            state_sync: Some(state_sync),
+        }));
+        let ping = self.dialer.ping(peer, payload);
+        let ping = if matches!(target.key, PeerKey::Join(_)) {
+            tokio::time::timeout(PING_TIMEOUT, ping).await.map_err(|_| {
+                anyhow::anyhow!(
+                    "Failed to dial join peer {peer_name} at {peer_addr}: no answer within {PING_TIMEOUT:?}"
+                )
+            })?
+        } else {
+            ping.await
+        };
+        let result = match ping {
             Ok(node_update) => {
                 let answered = node_update.name.clone();
                 let status = node_update.status();

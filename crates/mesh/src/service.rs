@@ -259,34 +259,27 @@ impl MeshServerBuilder {
 
     fn configured_fleet_size(&self) -> NonZeroU32 {
         let (bind, adv) = (norm_sock(self.bind_addr), norm_sock(self.advertise_addr));
-        let me = self.self_name.trim_end_matches('.').to_ascii_lowercase();
         let all = self.init_peers.iter().map(ToString::to_string);
         let peers: HashSet<String> = all
             .chain(self.init_peer_names.iter().cloned())
-            .filter_map(|entry| peer_key(&entry, &me, bind, adv))
+            .filter_map(|entry| peer_key(&entry, bind, adv))
             .collect();
         NonZeroU32::MIN.saturating_add(u32::try_from(peers.len()).unwrap_or(u32::MAX))
     }
 }
 
-fn peer_key(entry: &str, me: &str, bind: SocketAddr, adv: SocketAddr) -> Option<String> {
-    let unspec = bind.ip().is_unspecified();
+fn peer_key(entry: &str, bind: SocketAddr, adv: SocketAddr) -> Option<String> {
     if let Ok(a) = entry.parse::<SocketAddr>().map(norm_sock) {
-        let own =
-            a == adv || a == bind || (unspec && a.ip().is_loopback() && a.port() == bind.port());
-        return (!own).then(|| a.to_string());
+        let own_loop = bind.ip().is_unspecified()
+            && a.is_ipv4() == bind.is_ipv4()
+            && a.ip().is_loopback()
+            && a.port() == bind.port();
+        return (a != adv && a != bind && !own_loop).then(|| a.to_string());
     }
     let (h, p) = entry.rsplit_once(':')?;
     let host = h.trim_end_matches('.').to_ascii_lowercase();
     let port: u16 = p.parse().ok().filter(|&p| p != 0)?;
-    let same = port == adv.port() || port == bind.port();
-    let loop_ok = adv.ip().is_loopback() || bind.ip().is_loopback() || unspec;
-    let own =
-        !me.is_empty() && (host == me || host.strip_prefix(me).is_some_and(|r| r.starts_with('.')));
-    if host.is_empty() || (same && (own || (host == "localhost" && loop_ok))) {
-        return None;
-    }
-    Some(format!("{host}:{port}"))
+    (!host.is_empty()).then(|| format!("{host}:{port}"))
 }
 
 fn norm_sock(mut addr: SocketAddr) -> SocketAddr {

@@ -48,6 +48,7 @@ pub(crate) struct GatewayCount {
     tell: Box<dyn Fn(NonZeroU32) + Send>,
     told: Cell<Option<NonZeroU32>>,
     converged: Cell<bool>,
+    floored: Cell<bool>,
 }
 
 impl GatewayCount {
@@ -57,19 +58,21 @@ impl GatewayCount {
             tell: Box::new(tell),
             told: Cell::new(None),
             converged: Cell::new(false),
+            floored: Cell::new(false),
         }
     }
 
     pub(crate) fn counted(&self, count: NonZeroU32) {
+        self.counted_by(count, self.by);
+    }
+
+    fn counted_by(&self, count: NonZeroU32, by: &str) {
         let before = self.told.replace(Some(count));
         if before == Some(count) {
             return;
         }
         let before = before.map_or_else(|| "none".to_owned(), |told| told.to_string());
-        info!(
-            "The count of gateways moves from {before} to {count}, by {}",
-            self.by
-        );
+        info!("The count of gateways moves from {before} to {count}, by {by}");
         (self.tell)(count);
     }
 
@@ -100,10 +103,16 @@ impl GatewayCount {
         drop(state);
         let live = NonZeroU32::MIN.saturating_add(others);
         let floor = seed.filter(|&n| !self.converged.get() && live < n);
-        if floor.is_none() {
+        if let Some(floor) = floor {
+            self.floored.set(true);
+            self.counted_by(floor, "the mesh's configured peers (--mesh-peer-urls)");
+        } else {
             self.converged.set(true);
+            if self.floored.replace(false) {
+                info!("The mesh's bootstrap gateway count seed retired (live {live})");
+            }
+            self.counted(live);
         }
-        self.counted(floor.unwrap_or(live));
     }
 }
 

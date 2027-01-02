@@ -1542,6 +1542,7 @@ fn bootstrap_fleet_size_deduplicates_self_duplicates_and_peer_names() {
         adv,
         vec![
             adv,
+            bind,
             "127.0.0.1:39527".parse().unwrap(),
             "[::ffff:10.0.0.1]:39527".parse().unwrap(),
         ],
@@ -1549,10 +1550,52 @@ fn bootstrap_fleet_size_deduplicates_self_duplicates_and_peer_names() {
     .build();
     assert_eq!(self_only.1.bootstrap_fleet_size(), None);
 
-    let v6_a = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 39528, 7, 0));
-    let v6_b = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 39528, 0, 0));
+    let v4_keeps_v6_loopback =
+        MeshServerBuilder::new("gw".into(), bind, adv, vec!["[::1]:39527".parse().unwrap()])
+            .build();
+    assert_eq!(
+        v4_keeps_v6_loopback
+            .1
+            .bootstrap_fleet_size()
+            .map(NonZeroU32::get),
+        Some(2),
+        "IPv4-only 0.0.0.0 bind does not serve [::1]"
+    );
+
+    let v6_bind: SocketAddr = "[::]:39527".parse().unwrap();
+    let v6_ip: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let v6_adv = SocketAddr::V6(SocketAddrV6::new(v6_ip, 39527, 7, 0));
+    let v6_self_only = MeshServerBuilder::new(
+        "gw".into(),
+        v6_bind,
+        v6_adv,
+        vec![v6_adv, "[::1]:39527".parse().unwrap()],
+    )
+    .build();
+    assert_eq!(
+        v6_self_only.1.bootstrap_fleet_size(),
+        None,
+        "IPv6 adv flowinfo is cleared before self comparison and [::1] matches [::]"
+    );
+
+    let v6_keeps_v4_loopback = MeshServerBuilder::new(
+        "gw".into(),
+        v6_bind,
+        v6_adv,
+        vec!["127.0.0.1:39527".parse().unwrap()],
+    )
+    .build();
+    assert_eq!(
+        v6_keeps_v4_loopback
+            .1
+            .bootstrap_fleet_size()
+            .map(NonZeroU32::get),
+        Some(2),
+        "IPv6 [::] bind keeps IPv4 loopback peer"
+    );
+
     let mixed = MeshServerBuilder::new(
-        "gw-1".into(),
+        "gw".into(),
         bind,
         adv,
         vec![
@@ -1560,23 +1603,117 @@ fn bootstrap_fleet_size_deduplicates_self_duplicates_and_peer_names() {
             "10.0.0.2:39527".parse().unwrap(),
             "10.0.0.2:39527".parse().unwrap(),
             "[::ffff:10.0.0.2]:39527".parse().unwrap(),
-            v6_a,
-            v6_b,
         ],
     )
     .with_init_peer_names(vec![
-        "gw-1:39527".into(),
-        "GW-1.mesh.local.:39527".into(),
-        "localhost:39527".into(),
-        "gw-10:39527".into(),
-        "GW-10.:39527".into(),
+        "gw.east:39527".into(),
+        "GW.EAST.:39527".into(),
+        "gw.west:39527".into(),
+        "gw:39527".into(),
         "10.0.0.2:39527".into(),
     ])
     .build();
     assert_eq!(
         mixed.1.bootstrap_fleet_size().map(NonZeroU32::get),
-        Some(4),
-        "self + 10.0.0.2 + [::1]:39528 + gw-10"
+        Some(5),
+        "self + 10.0.0.2 + gw.east + gw.west + gw"
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_literal_join_ping_times_out_and_sets_all_peers_sought() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let stalled_addr = listener.local_addr().expect("bound");
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let (b, _, _) = serving_member("B", vec![a_addr, stalled_addr]).await;
+    let all_sought = Arc::new(AtomicBool::new(false));
+    let (membership_tx, mut membership_rx) = watch::channel(0u64);
+    let b = b
+        .with_all_peers_sought(Arc::clone(&all_sought))
+        .with_membership_watch(Arc::new(membership_tx));
+    let sought = Arc::clone(&b.peers_sought);
+    let (headers_tx, headers_rx) = oneshot::channel();
+    let (cancelled_tx, cancelled_rx) = oneshot::channel();
+    run_beside(b, async {
+        tokio::select! {
+            ended = serve_headers_then_stall(listener, headers_tx, cancelled_tx) => {
+                panic!("stalled peer stopped unexpectedly: {ended:?}");
+            }
+            () = async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !sought.load(Ordering::Acquire) {
+                        membership_rx.changed().await.expect("watch open");
+                    }
+                })
+                .await
+                .expect("B joined A");
+                assert!(!all_sought.load(Ordering::Acquire));
+
+                tokio::time::timeout(Duration::from_secs(5), headers_rx)
+                    .await
+                    .expect("stalled join peer sent headers")
+                    .expect("headers signal");
+                let cancel_deadline = tokio::time::Instant::now()
+                    + super::PING_TIMEOUT
+                    + Duration::from_secs(2);
+                tokio::time::timeout_at(cancel_deadline, cancelled_rx)
+                    .await
+                    .expect("stalled literal join ping cancelled within PING_TIMEOUT")
+                    .expect("cancel signal");
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !all_sought.load(Ordering::Acquire) {
+                        membership_rx.changed().await.expect("watch open");
+                    }
+                })
+                .await
+                .expect("all_peers_sought set after stalled join peer timed out");
+            } => {}
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unconfirmed_discovery_does_not_retire_join_peer_in_round_targets_or_introduce() {
+    use crate::{is_discovered, membership::DISCOVERED};
+
+    let (_, _, d_addr) = serving_member("D", Vec::new()).await;
+    let a_addr: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+    let mut d_discovered = NodeState {
+        name: "D".into(),
+        address: d_addr.to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        metadata: HashMap::new(),
+    };
+    d_discovered.metadata.insert(DISCOVERED.into(), Vec::new());
+
+    let (b, b_table, _) = serving_member("B", vec![a_addr, d_addr]).await;
+    {
+        let mut table = b_table.write();
+        table.insert("A".into(), at("A", a_addr.port()));
+        table.insert("D".into(), d_discovered);
+    }
+
+    let mut join = JoinState::new(2);
+    let _targets = b.round_targets(&mut join);
+    assert_eq!(
+        join.unprobed,
+        HashSet::from([1]),
+        "unconfirmed discovered pod must stay unprobed"
+    );
+    assert_eq!(
+        join.unjoined,
+        HashSet::from([1]),
+        "unconfirmed discovered pod must stay unjoined"
+    );
+
+    b.introduce("d:39527", d_addr).await;
+    assert!(
+        !is_discovered(&b_table.read()["D"]),
+        "introduce must probe and confirm a discovered entry instead of skipping it"
     );
 }
 
