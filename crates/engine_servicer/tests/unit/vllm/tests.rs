@@ -7277,7 +7277,7 @@ async fn step_telemetry_last_seen_values_report_growing_age_ms_on_both_load_path
             .get_loads()
             .loads
             .iter()
-            .any(|load| load.num_running_reqs == 0)
+            .any(|load| load.num_running_reqs == 0 && load.active_token_usage == Some(0.0))
     })
     .await;
     let pushed_idle_first = h
