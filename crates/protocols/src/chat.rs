@@ -25,7 +25,7 @@ use crate::{
     ext::kimi::{DeclaredTools, KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
     profile::ProviderProfile,
     routing_marker::{
-        fnv1a, fold_members, fold_sampled, push_marker, FNV_OFFSET, PART_DIGEST_BYTES,
+        fnv1a, fold_members, fold_sampled, fold_url, push_marker, FNV_OFFSET, PART_DIGEST_BYTES,
         PART_MARKERS_A_REQUEST,
     },
     strict_value::StrictValue,
@@ -4290,23 +4290,24 @@ fn push_part_marker(buffer: &mut String, part: &ContentPart) {
 }
 
 /// The digest of a part that is no text, for its marker in the routing text:
-/// the part's kind and what it names (the URL or the inline data as the
-/// request carries it; the members of a part of an unknown kind), reading
-/// [`PART_DIGEST_BYTES`] at most. It reads the reference, never the media:
-/// one image under two URLs has two digests.
+/// the part's kind and what it names (omitting known presigned query parameters
+/// on HTTP(S) URLs, or the inline data; the members of an unknown part), reading
+/// [`PART_DIGEST_BYTES`] at most. It reads the reference, never the media.
 fn part_digest(part: &ContentPart) -> u64 {
     let mut budget = PART_DIGEST_BYTES;
-    let (kind, reference) = match part {
-        ContentPart::ImageUrl { image_url } => ("image_url", image_url.url.as_str()),
-        ContentPart::AudioUrl { audio_url } => ("audio_url", audio_url.url.as_str()),
-        ContentPart::InputAudio { input_audio } => ("input_audio", input_audio.data.as_str()),
-        ContentPart::VideoUrl { video_url } => ("video_url", video_url.url.as_str()),
+    let (kind, reference, fold): (_, _, fn(u64, &str, &mut usize) -> u64) = match part {
+        ContentPart::ImageUrl { image_url } => ("image_url", image_url.url.as_str(), fold_url),
+        ContentPart::AudioUrl { audio_url } => ("audio_url", audio_url.url.as_str(), fold_url),
+        ContentPart::InputAudio { input_audio } => {
+            ("input_audio", input_audio.data.as_str(), fold_sampled)
+        }
+        ContentPart::VideoUrl { video_url } => ("video_url", video_url.url.as_str(), fold_url),
         ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
-            ("text", text.as_str())
+            ("text", text.as_str(), fold_sampled)
         }
         ContentPart::Unknown(fields) => return fold_members(FNV_OFFSET, fields, &mut budget),
     };
-    fold_sampled(fnv1a(FNV_OFFSET, kind.as_bytes()), reference, &mut budget)
+    fold(fnv1a(FNV_OFFSET, kind.as_bytes()), reference, &mut budget)
 }
 
 /// The complete (non-streamed) answer of the chat completions route, object
@@ -5022,10 +5023,10 @@ mod tests {
     use super::{
         thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage, ChatMessageDelta,
         ChatMessageDeltaRef, ChatStreamChoice, ChatStreamChoiceRef, GenerationRequest,
-        ThinkingParam, ThinkingType,
+        MessageContent, ThinkingParam, ThinkingType,
     };
     use crate::{
-        common::{FunctionCallDelta, FunctionCallResponse, ToolCall, ToolCallDelta},
+        common::{ContentPart, FunctionCallDelta, FunctionCallResponse, ToolCall, ToolCallDelta},
         profile::ProviderProfile,
     };
 
@@ -5955,6 +5956,362 @@ mod tests {
                 marked
             );
         }
+    }
+
+    #[test]
+    fn routing_text_ignores_presigned_url_signatures_and_keeps_distinct_query_params() {
+        let routed_part = |part: Value| -> String {
+            let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "describe"},
+                    part,
+                ]}]
+            }))
+            .unwrap();
+            chat.routing_text()
+        };
+        let image = |url: &str| json!({"type": "image_url", "image_url": {"url": url}});
+        let audio = |url: &str| json!({"type": "audio_url", "audio_url": {"url": url}});
+        let video = |url: &str| json!({"type": "video_url", "video_url": {"url": url}});
+
+        let s3_base = "https://bucket.s3.us-east-1.amazonaws.com/chat/0/photo.jpg";
+        let big_token = "T".repeat(1500);
+        let s3_v4_a = format!(
+            "{s3_base}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F20260101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20260101T000000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=aaa111&X-Amz-Security-Token={big_token}A"
+        );
+        let s3_v4_b = format!(
+            "{s3_base}?x-amz-algorithm=AWS4-HMAC-SHA256&x-amz-date=20260101T000500Z&x-amz-expires=900&x-amz-signature=bbb222&x-amz-security-token={big_token}B"
+        );
+        let s3_v2_a = format!(
+            "{s3_base}?AWSAccessKeyId=AKIA1&Expires=1700000000&Signature=sigA&x-amz-security-token=tok1"
+        );
+        let s3_v2_b = format!(
+            "{s3_base}?AWSAccessKeyId=AKIA2&Expires=1700003600&Signature=sigB&x-amz-security-token=tok2"
+        );
+        let s3_unsigned = routed_part(image(s3_base));
+        assert_eq!(routed_part(image(&s3_v4_a)), s3_unsigned);
+        assert_eq!(routed_part(image(&s3_v4_b)), s3_unsigned);
+        assert_eq!(routed_part(image(&s3_v2_a)), s3_unsigned);
+        assert_eq!(routed_part(image(&s3_v2_b)), s3_unsigned);
+
+        let minio_base = "http://minio.local:9000/b/clip.mp4";
+        assert_eq!(
+            routed_part(video(&format!(
+                "{minio_base}?X-Amz-Expires=60&X-Amz-Signature=aaa"
+            ))),
+            routed_part(video(&format!(
+                "{minio_base}?X-Amz-Expires=120&X-Amz-Signature=bbb"
+            )))
+        );
+        assert_eq!(
+            routed_part(audio(
+                "https://b.s3.amazonaws.com/a.wav?X-Amz-Expires=60&X-Amz-Signature=aaa"
+            )),
+            routed_part(audio(
+                "https://b.s3.amazonaws.com/a.wav?X-Amz-Expires=120&X-Amz-Signature=bbb"
+            ))
+        );
+
+        let gcs_base = "https://storage.googleapis.com/my-bucket/chat/photo.png";
+        let gcs_v4_a = format!(
+            "{gcs_base}?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=svc&X-Goog-Date=20260101T000000Z&X-Goog-Expires=3600&X-Goog-SignedHeaders=host&X-Goog-Signature=1111"
+        );
+        let gcs_v4_b = format!(
+            "{gcs_base}?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Date=20260101T000500Z&X-Goog-Expires=600&X-Goog-Signature=2222"
+        );
+        let gcs_v2_a = format!(
+            "{gcs_base}?GoogleAccessId=svc@proj.iam.gserviceaccount.com&Expires=1700000000&Signature=aaa%3D"
+        );
+        let gcs_v2_b = format!(
+            "{gcs_base}?GoogleAccessId=svc@proj.iam.gserviceaccount.com&Expires=1700003600&Signature=bbb%3D"
+        );
+        let gcs_unsigned = routed_part(image(gcs_base));
+        assert_eq!(routed_part(image(&gcs_v4_a)), gcs_unsigned);
+        assert_eq!(routed_part(image(&gcs_v4_b)), gcs_unsigned);
+        assert_eq!(routed_part(image(&gcs_v2_a)), gcs_unsigned);
+        assert_eq!(routed_part(image(&gcs_v2_b)), gcs_unsigned);
+
+        let az_base = "https://acct.blob.core.windows.net/c/photo.jpg";
+        let az_a = format!(
+            "{az_base}?sv=2022-11-02&sr=b&sp=r&st=2026-01-01T00:00:00Z&se=2026-01-01T01:00:00Z&spr=https&sig=aaa%3D"
+        );
+        let az_b = format!(
+            "{az_base}?sv=2022-11-02&sp=r&st=2026-01-01T00:05:00Z&se=2026-01-01T02:00:00Z&sig=bbb%3D"
+        );
+        let az_delegation = format!(
+            "{az_base}?skoid=1&sktid=2&skt=2026-01-01&ske=2026-01-02&sks=b&skv=2022-11-02&sv=2022-11-02&sr=b&sp=r&se=2026-01-01T03:00:00Z&sig=ccc%3D"
+        );
+        let az_unsigned = routed_part(image(az_base));
+        assert_eq!(routed_part(image(&az_a)), az_unsigned);
+        assert_eq!(routed_part(image(&az_b)), az_unsigned);
+        assert_eq!(routed_part(image(&az_delegation)), az_unsigned);
+
+        let cf_base = "https://d111111abcdef8.cloudfront.net/img.png";
+        let cf_a = format!("{cf_base}?Expires=1700000000&Signature=sigA&Key-Pair-Id=K1");
+        let cf_b = format!("{cf_base}?Policy=polB&Signature=sigB&Key-Pair-Id=K2");
+        assert_eq!(routed_part(image(&cf_a)), routed_part(image(cf_base)));
+        assert_eq!(routed_part(image(&cf_b)), routed_part(image(cf_base)));
+
+        // Non-signature query parameters stay part of the digest regardless of parameter order.
+        assert_eq!(
+            routed_part(image(&format!(
+                "{s3_base}?versionId=v1&X-Amz-Expires=3600&X-Amz-Signature=aaa"
+            ))),
+            routed_part(image(&format!(
+                "{s3_base}?X-Amz-Signature=bbb&versionId=v1&X-Amz-Expires=900"
+            )))
+        );
+        assert_eq!(
+            routed_part(image(&format!(
+                "{s3_base}?versionId=v1&X-Amz-Signature=aaa"
+            ))),
+            routed_part(image(&format!("{s3_base}?versionId=v1")))
+        );
+        for (left, right) in [
+            (
+                "https://cdn.example.com/img?id=1",
+                "https://cdn.example.com/img?id=2",
+            ),
+            (
+                "https://bucket.s3.amazonaws.com/p.jpg?versionId=v1&X-Amz-Signature=aaa",
+                "https://bucket.s3.amazonaws.com/p.jpg?versionId=v2&X-Amz-Signature=aaa",
+            ),
+            (
+                "https://storage.googleapis.com/b/p.jpg?generation=1&X-Goog-Signature=aaa",
+                "https://storage.googleapis.com/b/p.jpg?generation=2&X-Goog-Signature=aaa",
+            ),
+            (
+                "https://acct.blob.core.windows.net/c/p.jpg?snapshot=t1&sv=2022-11-02&sp=r&se=2026&sig=a",
+                "https://acct.blob.core.windows.net/c/p.jpg?snapshot=t2&sv=2022-11-02&sp=r&se=2026&sig=a",
+            ),
+            (
+                "https://cdn.example.com/img.png?sp=thumb",
+                "https://cdn.example.com/img.png?sp=full",
+            ),
+            (
+                "https://cdn.example.com/img.png?sig&sp=thumb",
+                "https://cdn.example.com/img.png?sig&sp=full",
+            ),
+            (
+                "https://cdn.example.com/img.png?sig=&sp=thumb",
+                "https://cdn.example.com/img.png?sig=&sp=full",
+            ),
+            (
+                "https://cdn.example.com/img.png?se=1",
+                "https://cdn.example.com/img.png?se=2",
+            ),
+            (
+                "https://cdn.example.com/img.png?sig=1",
+                "https://cdn.example.com/img.png?sig=2",
+            ),
+            (
+                "https://cdn.example.com/img.png?Expires=1",
+                "https://cdn.example.com/img.png?Expires=2",
+            ),
+            (
+                "https://cdn.example.com/img.png?Signature=1",
+                "https://cdn.example.com/img.png?Signature=2",
+            ),
+            (
+                "https://bucket.s3.amazonaws.com/chat/1/photo.jpg?X-Amz-Signature=aaa",
+                "https://bucket.s3.amazonaws.com/chat/2/photo.jpg?X-Amz-Signature=aaa",
+            ),
+            (
+                "https://cdn.example.com/p.jpg#frag?X-Amz-Signature=aaa",
+                "https://cdn.example.com/p.jpg#frag?X-Amz-Signature=bbb",
+            ),
+            (
+                "https://cdn.example.com/p.jpg?X-Amz-Signature=aaa#p1",
+                "https://cdn.example.com/p.jpg?X-Amz-Signature=aaa#p2",
+            ),
+            (
+                "data:image/png;base64,AAA?X-Amz-Signature=1",
+                "data:image/png;base64,AAA?X-Amz-Signature=2",
+            ),
+        ] {
+            assert_ne!(
+                routed_part(image(left)),
+                routed_part(image(right)),
+                "{left} must not collide with {right}"
+            );
+        }
+
+        // Fragment after query stays intact when signature parameters are stripped.
+        assert_eq!(
+            routed_part(image(
+                "https://cdn.example.com/p.jpg?X-Amz-Signature=aaa#p1"
+            )),
+            routed_part(image(
+                "https://cdn.example.com/p.jpg?X-Amz-Signature=bbb#p1"
+            ))
+        );
+
+        let turn1: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "be concise"},
+                {"role": "user", "content": [image(&s3_v4_a), {"type": "text", "text": "what is this"}]}
+            ]
+        }))
+        .unwrap();
+        let turn2: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "be concise"},
+                {"role": "user", "content": [image(&s3_v4_b), {"type": "text", "text": "what is this"}]},
+                {"role": "assistant", "content": "a street photo"},
+                {"role": "user", "content": "what color is the car"}
+            ]
+        }))
+        .unwrap();
+        assert!(turn2.routing_text().starts_with(&turn1.routing_text()));
+        if let ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } = &turn1.messages[1]
+        {
+            assert!(matches!(
+                &parts[0],
+                ContentPart::ImageUrl { image_url } if image_url.url.as_str() == s3_v4_a
+            ));
+        } else {
+            panic!("expected user parts");
+        }
+    }
+
+    #[test]
+    fn routing_text_does_not_strip_non_azure_sig_companions() {
+        let key_of = |url: &str| -> String {
+            let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": url}},
+                ]}]
+            }))
+            .unwrap();
+            chat.routing_text()
+        };
+
+        for (left, right) in [
+            (
+                "https://cdn.example.com/img.png?sig=a&sp=thumb",
+                "https://cdn.example.com/img.png?sig=a&sp=full",
+            ),
+            (
+                "https://media.example.com/clip.mp4?st=0&se=30&sig=abc",
+                "https://media.example.com/clip.mp4?st=30&se=60&sig=abc",
+            ),
+            (
+                "https://img.example.com/render?id=7&ss=small&sig=k1",
+                "https://img.example.com/render?id=7&ss=large&sig=k1",
+            ),
+            (
+                "https://cdn.example.com/img.png?sv=1&sp=thumb&sig=a",
+                "https://cdn.example.com/img.png?sv=1&sp=full&sig=a",
+            ),
+            (
+                "https://cdn.example.com/img.png?sv=2022-11-02&sig=a",
+                "https://cdn.example.com/img.png?sv=2022-11-02&sig=b",
+            ),
+        ] {
+            assert_ne!(
+                key_of(left),
+                key_of(right),
+                "{left} must not collide with {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_text_strips_azure_user_delegation_scid() {
+        let key_of = |url: &str| -> String {
+            let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": url}},
+                ]}]
+            }))
+            .unwrap();
+            chat.routing_text()
+        };
+        let base = "https://acct.blob.core.windows.net/c/photo.jpg";
+        let sas_a = format!(
+            "{base}?sv=2022-11-02&sr=b&sp=r&se=2026-01-01T03:00:00Z&skoid=1&sktid=2&skt=2026-01-01&ske=2026-01-02&sks=b&skv=2022-11-02&scid=corr-a&sig=aaa%3D"
+        );
+        let sas_b = format!(
+            "{base}?sv=2022-11-02&sr=b&sp=r&se=2026-01-01T04:00:00Z&skoid=1&sktid=2&skt=2026-01-01&ske=2026-01-02&sks=b&skv=2022-11-02&scid=corr-b&sig=bbb%3D"
+        );
+        assert_eq!(key_of(&sas_a), key_of(base));
+        assert_eq!(key_of(&sas_b), key_of(base));
+    }
+
+    #[test]
+    fn routing_text_keeps_non_signing_v4_prefixed_params() {
+        let key_of = |url: &str| -> String {
+            let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": url}},
+                ]}]
+            }))
+            .unwrap();
+            chat.routing_text()
+        };
+
+        for (left, right) in [
+            (
+                "https://bucket.s3.amazonaws.com/p.jpg?x-amz-meta-variant=preview&X-Amz-Signature=aaa",
+                "https://bucket.s3.amazonaws.com/p.jpg?x-amz-meta-variant=full&X-Amz-Signature=aaa",
+            ),
+            (
+                "https://storage.googleapis.com/b/p.jpg?x-goog-meta-variant=preview&X-Goog-Signature=aaa",
+                "https://storage.googleapis.com/b/p.jpg?x-goog-meta-variant=full&X-Goog-Signature=aaa",
+            ),
+        ] {
+            assert_ne!(
+                key_of(left),
+                key_of(right),
+                "{left} must not collide with {right}"
+            );
+        }
+
+        assert_eq!(
+            key_of("https://bucket.s3.amazonaws.com/p.jpg?x-amz-meta-variant=preview&X-Amz-Expires=3600&X-Amz-Signature=aaa"),
+            key_of("https://bucket.s3.amazonaws.com/p.jpg?x-amz-meta-variant=preview")
+        );
+        assert_eq!(
+            key_of("https://storage.googleapis.com/b/p.jpg?x-goog-meta-variant=preview&X-Goog-Expires=3600&X-Goog-Signature=aaa"),
+            key_of("https://storage.googleapis.com/b/p.jpg?x-goog-meta-variant=preview")
+        );
+    }
+
+    #[test]
+    fn routing_text_strips_s3_express_session_token() {
+        let key_of = |url: &str| -> String {
+            let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": url}},
+                ]}]
+            }))
+            .unwrap();
+            chat.routing_text()
+        };
+        let base = "https://bkt--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/a.jpg";
+        let signed_a = format!(
+            "{base}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260101T000000Z&X-Amz-S3session-Token=sessA&X-Amz-Signature=aaa"
+        );
+        let signed_b = format!(
+            "{base}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260101T000500Z&x-amz-s3session-token=sessB&X-Amz-Signature=bbb"
+        );
+        let unsigned = key_of(base);
+        assert_eq!(key_of(&signed_a), unsigned);
+        assert_eq!(key_of(&signed_b), unsigned);
+        assert_ne!(
+            key_of(&format!("{base}?X-Amz-S3session-Token=sessA")),
+            key_of(&format!("{base}?X-Amz-S3session-Token=sessB"))
+        );
     }
 }
 

@@ -7,6 +7,8 @@ use std::{hash::BuildHasher, sync::Arc};
 
 use rustc_hash::FxBuildHasher;
 
+use crate::sync_barrier::SyncArc;
+
 const BITS: u32 = 4;
 const ARITY: usize = 1 << BITS;
 const MASK: usize = ARITY - 1;
@@ -70,7 +72,7 @@ fn clone_branch_with<V>(
 }
 
 pub(super) struct PersistentMap<V> {
-    root: Option<Arc<Node<V>>>,
+    root: Option<SyncArc<Node<V>>>,
     len: usize,
 }
 
@@ -90,7 +92,7 @@ impl<V> Clone for PersistentMap<V> {
 }
 
 #[cfg(any(test, feature = "test-util"))]
-impl<V: Clone> FromIterator<(Arc<str>, V)> for PersistentMap<V> {
+impl<V: Clone + Send + Sync + 'static> FromIterator<(Arc<str>, V)> for PersistentMap<V> {
     fn from_iter<I: IntoIterator<Item = (Arc<str>, V)>>(iter: I) -> Self {
         let mut map = Self::default();
         for (key, value) in iter {
@@ -138,14 +140,57 @@ impl<V> PersistentMap<V> {
     }
 }
 
-impl<V: Clone> PersistentMap<V> {
+impl<V: Clone + Send + Sync + 'static> PersistentMap<V> {
+    fn with_root<R>(&mut self, f: impl FnOnce(&mut Option<Arc<Node<V>>>) -> R) -> R {
+        struct Restore<'a, V: Send + Sync + 'static> {
+            slot: &'a mut Option<SyncArc<Node<V>>>,
+            root: Option<Arc<Node<V>>>,
+        }
+        impl<V: Send + Sync + 'static> Drop for Restore<'_, V> {
+            fn drop(&mut self) {
+                *self.slot = self.root.take().map(SyncArc::from_arc);
+            }
+        }
+        let mut guard = Restore {
+            root: self.root.take().map(SyncArc::into_arc),
+            slot: &mut self.root,
+        };
+        f(&mut guard.root)
+    }
+
     pub(super) fn get_mut(&mut self, key: &str) -> Option<&mut V> {
         self.get_mut_hashed(hash_key(key), key)
     }
 
     fn get_mut_hashed(&mut self, hash: u64, key: &str) -> Option<&mut V> {
-        let mut cur = self.root.as_mut()?;
+        let root = self.root.as_mut()?;
         let mut remaining = hash;
+        if root.strong_count() != 1 {
+            get_in_shifted(root, hash, remaining, key)?;
+            let cloned = (**root).clone();
+            *root = SyncArc::from_arc(Arc::new(cloned));
+        }
+        let mut cur = match root.get_mut()? {
+            Node::Branch(children) => {
+                let next = children[(remaining as usize) & MASK].as_mut()?;
+                remaining >>= BITS;
+                next
+            }
+            Node::Leaf(leaf) => {
+                return (leaf.hash == hash && &*leaf.key == key).then_some(&mut leaf.value);
+            }
+            Node::Collision(bucket) => {
+                return (bucket.hash == hash)
+                    .then(|| {
+                        bucket
+                            .entries
+                            .iter_mut()
+                            .find(|(k, _)| &**k == key)
+                            .map(|(_, value)| value)
+                    })
+                    .flatten();
+            }
+        };
         loop {
             if Arc::strong_count(cur) != 1 {
                 get_in_shifted(cur, hash, remaining, key)?;
@@ -179,7 +224,7 @@ impl<V: Clone> PersistentMap<V> {
     }
 
     fn upsert_hashed(&mut self, hash: u64, key: &str, value: V, on_replace: &mut impl FnMut(&V)) {
-        if upsert_node(&mut self.root, hash, key, value, 0, on_replace) {
+        if self.with_root(|root| upsert_node(root, hash, key, value, 0, on_replace)) {
             self.len += 1;
         }
     }
@@ -189,7 +234,7 @@ impl<V: Clone> PersistentMap<V> {
     }
 
     fn remove_hashed(&mut self, hash: u64, key: &str) -> bool {
-        if !remove_node(&mut self.root, hash, hash, key) {
+        if !self.with_root(|root| remove_node(root, hash, hash, key)) {
             return false;
         }
         self.len -= 1;
@@ -198,7 +243,7 @@ impl<V: Clone> PersistentMap<V> {
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Arc<str>, &mut V) -> bool) {
         let mut removed = 0usize;
-        retain_node(&mut self.root, &mut keep, &mut removed);
+        self.with_root(|root| retain_node(root, &mut keep, &mut removed));
         self.len -= removed;
     }
 }
@@ -720,7 +765,7 @@ mod tests {
         assert!(single.get_mut_hashed(0x9999, "only").is_none());
         assert!(!single.remove_hashed(0x1234, "other"));
         assert!(!single.remove_hashed(0x9999, "only"));
-        assert!(Arc::ptr_eq(
+        assert!(SyncArc::ptr_eq(
             single.root.as_ref().expect("root"),
             single_snap.root.as_ref().expect("snap root"),
         ));
@@ -729,17 +774,23 @@ mod tests {
             .map(|i| (Arc::<str>::from(format!("http://w{i}:8080")), i))
             .collect();
         let snap = map.clone();
-        let snap_root = Arc::clone(snap.root.as_ref().expect("snap root"));
+        let snap_root = snap.root.as_ref().expect("snap root").clone();
 
         assert!(map.get_mut("http://missing:8080").is_none());
-        assert!(Arc::ptr_eq(map.root.as_ref().expect("root"), &snap_root));
+        assert!(SyncArc::ptr_eq(
+            map.root.as_ref().expect("root"),
+            &snap_root
+        ));
         assert!(!map.remove("http://missing:8080"));
         assert_eq!(map.len(), 512);
-        assert!(Arc::ptr_eq(map.root.as_ref().expect("root"), &snap_root));
+        assert!(SyncArc::ptr_eq(
+            map.root.as_ref().expect("root"),
+            &snap_root
+        ));
 
         *map.get_mut("http://w0:8080").expect("present") = 9_000;
-        let unshared_root_ptr = Arc::as_ptr(map.root.as_ref().expect("unshared root")) as usize;
-        assert_ne!(unshared_root_ptr, Arc::as_ptr(&snap_root) as usize);
+        let unshared_root_ptr = SyncArc::as_ptr(map.root.as_ref().expect("unshared root")) as usize;
+        assert_ne!(unshared_root_ptr, SyncArc::as_ptr(&snap_root) as usize);
 
         let w0_slot = branch_index(hash_key("http://w0:8080"), 0);
         let shared_key = (1..512u64)
@@ -762,7 +813,7 @@ mod tests {
         assert!(map.get_mut(&miss_in_shared_slot).is_none());
         assert!(!map.remove(&miss_in_shared_slot));
         assert_eq!(
-            Arc::as_ptr(map.root.as_ref().expect("root")) as usize,
+            SyncArc::as_ptr(map.root.as_ref().expect("root")) as usize,
             unshared_root_ptr
         );
         match map.root.as_deref() {
@@ -776,7 +827,7 @@ mod tests {
         let old_val = *snap.get(&shared_key).expect("in snap");
         *map.get_mut(&shared_key).expect("present") = old_val + 10_000;
         assert_eq!(
-            Arc::as_ptr(map.root.as_ref().expect("root")) as usize,
+            SyncArc::as_ptr(map.root.as_ref().expect("root")) as usize,
             unshared_root_ptr
         );
         assert_eq!(snap.get(&shared_key), Some(&old_val));
@@ -788,10 +839,10 @@ mod tests {
             .expect("second key in shared slot");
         let snap2 = map.clone();
         *map.get_mut("http://w0:8080").expect("present") = 9_001;
-        let root_before_rm = Arc::as_ptr(map.root.as_ref().expect("root")) as usize;
+        let root_before_rm = SyncArc::as_ptr(map.root.as_ref().expect("root")) as usize;
         assert!(map.remove(&second_shared_key));
         assert_eq!(
-            Arc::as_ptr(map.root.as_ref().expect("root")) as usize,
+            SyncArc::as_ptr(map.root.as_ref().expect("root")) as usize,
             root_before_rm
         );
         assert!(map.get(&second_shared_key).is_none());
@@ -819,7 +870,7 @@ mod tests {
         assert!(col.get_mut_hashed(h, "missing").is_none());
         assert!(!col.remove_hashed(h ^ 0x10, "a"));
         assert!(!col.remove_hashed(h, "missing"));
-        assert!(Arc::ptr_eq(
+        assert!(SyncArc::ptr_eq(
             col.root.as_ref().expect("root"),
             col_snap.root.as_ref().expect("snap root"),
         ));
@@ -965,7 +1016,7 @@ mod tests {
         full.upsert_hashed(h2, "k2", 2u64, &mut |_| {});
         let full_snap = full.clone();
         assert!(!full.remove_hashed(h1, "missing"));
-        assert!(Arc::ptr_eq(
+        assert!(SyncArc::ptr_eq(
             full.root.as_ref().expect("root"),
             full_snap.root.as_ref().expect("snap root"),
         ));

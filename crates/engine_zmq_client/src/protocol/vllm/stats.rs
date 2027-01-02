@@ -21,9 +21,9 @@ pub struct PrefillStats {
     pub num_cache_creation_tokens: u32,
 }
 
-/// The load fields of Python `SchedulerStats`, SMG's per-rank DP load signal. Nothing reads the
-/// engine's other stats, so the decoder skips them and the load rides the batch unboxed; the KV
-/// connector's samples and the cache hits ride boxed beside it (`RequestBatchOutputs`).
+/// The load fields of Python `SchedulerStats`, SMG's per-rank DP load signal. Other scheduler
+/// stats are skipped; KV connector samples, cache hits, and the `cudagraph_stats` eager flag ride
+/// beside it (`RequestBatchOutputs`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerStats {
     pub num_running_reqs: u64,

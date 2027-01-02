@@ -33,10 +33,11 @@ use super::{
     snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
 };
 use crate::{
+    engine_host::lent_trees::CopyTrees,
     kv_events::event_monitor::KvEventMonitor,
     middleware::sse_keepalive::names_event_stream,
     observability::metrics::Metrics,
-    policies::{CopyTrees, PolicyRegistry},
+    policies::PolicyRegistry,
     routers::{
         grpc::{self, utils::route_to_endpoint},
         http::{

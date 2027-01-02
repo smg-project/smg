@@ -1048,7 +1048,7 @@ impl EngineShared {
         let g = &self.kv_cache_groups[..];
         let spec = (g, self.block_size, self.prefix_hit_step);
         let mask = |k| mirror.get(&k).copied().unwrap_or(0) | host.get(&k).copied().unwrap_or(0);
-        let r = past_device(!host.is_empty(), local, keys, prompt_len, spec, mask);
+        let r = past_device(!host.is_empty(), (local, keys, prompt_len), spec, mask);
         (local, r, aligned)
     }
 }
@@ -2478,16 +2478,16 @@ async fn run(
         if step.cleared
             || !step.inserted.is_empty()
             || !step.evicted.is_empty()
-            || !step.tiers.1.is_empty()
-            || step.tiers.2 != Default::default()
+            || !step.tiers.trimmed.is_empty()
+            || step.tiers.host != Default::default()
         {
             let mut mirror = shared
                 .cache_mirror
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             apply_mirror(&mut mirror, step.cleared, &step.evicted, &step.inserted);
-            mirror.extend(step.tiers.1);
-            let (ev, cp) = &step.tiers.2;
+            mirror.extend(step.tiers.trimmed);
+            let (ev, cp) = &step.tiers.host;
             apply_mirror(&mut rw_write(&shared.host_mirror), step.cleared, ev, cp);
         }
         let admitted_at = SystemTime::now();
@@ -2508,7 +2508,8 @@ async fn run(
         }
         let (replay_batch, evicted, replay_guard) =
             stage_kv_batch(&shared, step.batch, params.kv_replay_capacity);
-        let (t, _e, replay_guard) = stage2(&shared, step.tiers.0, &params, replay_guard);
+        let c = params.kv_replay_capacity;
+        let (t, _ev2, replay_guard) = stage_locked(&shared, step.tiers.trim_batch, c, replay_guard);
         if let Some(sample) = step.prefill_sample {
             let rate = state.record_prefill_sample(Instant::now(), sample);
             step.snapshot.prefill_throughput = Some(rate);
@@ -2574,11 +2575,21 @@ fn stage_kv_batch(
     batch: Option<common::KvEventBatch>,
     replay_capacity: usize,
 ) -> StagedKvBatch<'_> {
+    stage_locked(shared, batch, replay_capacity, None)
+}
+
+fn stage_locked<'a>(
+    shared: &'a EngineShared,
+    batch: Option<common::KvEventBatch>,
+    replay_capacity: usize,
+    guard: Option<MutexGuard<'a, VecDeque<Arc<common::KvEventBatch>>>>,
+) -> StagedKvBatch<'a> {
     match batch {
         Some(mut batch) => {
             batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
             let batch = Arc::new(batch);
-            let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
+            let mut buf =
+                guard.unwrap_or_else(|| shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner()));
             // Counted under `buf`: whoever has read a replayable drop finds its batch kept.
             let mut c = locked(&shared.faults.controls);
             let unreplayable = take_armed(&mut c.unreplayable);
@@ -2595,21 +2606,8 @@ fn stage_kv_batch(
             }
             (Some((batch, dropped, unreplayable)), evicted, Some(buf))
         }
-        None => (None, None, None),
+        None => (None, None, guard),
     }
-}
-
-fn stage2<'a>(
-    s: &'a EngineShared,
-    b: Option<common::KvEventBatch>,
-    p: &EngineParams,
-    g: Option<MutexGuard<'a, VecDeque<Arc<common::KvEventBatch>>>>,
-) -> StagedKvBatch<'a> {
-    let Some(b) = b else {
-        return (None, None, g);
-    };
-    drop(g);
-    stage_kv_batch(s, Some(b), p.kv_replay_capacity)
 }
 
 fn release_kv_batch(
@@ -2836,7 +2834,7 @@ fn handle_msg(
                 };
                 state.reap_closed(params)
             };
-            if !aborted.inserted.is_empty() || !aborted.tiers.1.is_empty() {
+            if !aborted.inserted.is_empty() || !aborted.tiers.trimmed.is_empty() {
                 #[cfg(test)]
                 shared.abort_mirror_wait.store(true, Ordering::Release);
                 let mut mirror = shared
@@ -2844,15 +2842,16 @@ fn handle_msg(
                     .write()
                     .unwrap_or_else(|p| p.into_inner());
                 apply_mirror(&mut mirror, false, &[], &aborted.inserted);
-                mirror.extend(aborted.tiers.1);
-                let (ev, cp) = &aborted.tiers.2;
+                mirror.extend(aborted.tiers.trimmed);
+                let (ev, cp) = &aborted.tiers.host;
                 apply_mirror(&mut rw_write(&shared.host_mirror), false, ev, cp);
                 #[cfg(test)]
                 shared.abort_mirror_wait.store(false, Ordering::Release);
             }
             let (replay_batch, evicted, replay_guard) =
                 stage_kv_batch(shared, aborted.batch, params.kv_replay_capacity);
-            let (t, _e, replay_guard) = stage2(shared, aborted.tiers.0, params, replay_guard);
+            let (b, c) = (aborted.tiers.trim_batch, params.kv_replay_capacity);
+            let (t, _ev2, replay_guard) = stage_locked(shared, b, c, replay_guard);
             if aborted.freed > 0 {
                 shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
                 shared.publish(state, state.snapshot(params));
@@ -3221,11 +3220,13 @@ struct SchedulerState {
     l3: &'static Mutex<GlobalL3>,
 }
 
-type HostDelta = (Vec<u64>, Vec<(u64, u8)>);
-
-/// `(trim_batch, trimmed, host)`: `trimmed` stays out of `inserted` so L3 skips it as new.
+/// `trimmed` stays out of `inserted` so L3 skips it as new.
 #[derive(Default)]
-struct TierPass(Option<common::KvEventBatch>, Vec<(u64, u8)>, HostDelta);
+struct TierPass {
+    trim_batch: Option<common::KvEventBatch>,
+    trimmed: Vec<(u64, u8)>,
+    host: (Vec<u64>, Vec<(u64, u8)>),
+}
 
 struct Step {
     duration: Duration,
@@ -3561,7 +3562,7 @@ impl SchedulerState {
         let spec = (&p.kv_cache_groups[..], p.block_size, p.prefix_hit_step);
         let mask = |k| self.pool.groups_of(k, 0) | self.host.groups_of(k);
         let on = p.tiers.host_cache_blocks != 0;
-        let host = past_device(on, local, keys, Some(prompt_len), spec, mask);
+        let host = past_device(on, (local, keys, Some(prompt_len)), spec, mask);
         if aligned {
             return [local, host, 0];
         }
@@ -4097,9 +4098,11 @@ impl SchedulerState {
         p: &EngineParams,
     ) -> (Option<common::KvEventBatch>, TierPass) {
         self.mamba_free.clear();
-        coalesce(&mut kv, spans, &mut self.kv_event_id);
+        let g = &p.kv_cache_groups;
+        let main = g.iter().position(KvCacheGroup::is_main).map(|i| i as u32);
+        coalesce(&mut kv, spans, &mut self.kv_event_id, main);
         let (mut trim, mut trimmed) = (Vec::new(), Vec::new());
-        let caps = p.kv_cache_groups.iter().zip(&p.tiers.group_cache_blocks);
+        let caps = g.iter().zip(&p.tiers.group_cache_blocks);
         for (i, (g, cap)) in caps.take(8).enumerate() {
             if let Some(cap) = cap.filter(|_| !g.is_main()) {
                 let dropped = self.pool.trim_group(1u8 << i, cap);
@@ -4107,10 +4110,15 @@ impl SchedulerState {
                 trimmed.extend(dropped.iter().map(|&(k, _)| (k, self.pool.groups_of(k, 0))));
             }
         }
-        coalesce(&mut trim, &mut [], &mut self.kv_event_id);
+        coalesce(&mut trim, &mut [], &mut self.kv_event_id, main);
         let (b1, b2) = (self.build_kv_batch(kv, p), self.build_kv_batch(trim, p));
-        let (batch, trim) = if b1.is_some() { (b1, b2) } else { (b2, None) };
-        (batch, TierPass(trim, trimmed, self.host.take_changes()))
+        let (batch, trim_batch) = if b1.is_some() { (b1, b2) } else { (b2, None) };
+        let tiers = TierPass {
+            trim_batch,
+            trimmed,
+            host: self.host.take_changes(),
+        };
+        (batch, tiers)
     }
 
     fn build_kv_batch(
@@ -4406,11 +4414,8 @@ impl SchedulerState {
         let index = r.held.len();
         let key = r.rolling_hash;
         r.held.push(key);
-        let stored = if let Some(fresh) = p
-            .prefix_cache
-            .then(|| self.pool.register(key))
-            .filter(|&f| f || p.tiers.host_write_through)
-        {
+        let ok = p.prefix_cache.then(|| self.pool.register(key));
+        let stored = if let Some(fresh) = ok.filter(|&f| f || p.tiers.host_write_through) {
             let tokens = std::mem::take(&mut r.pending);
             vec![Completed {
                 index,
@@ -4507,7 +4512,6 @@ impl SchedulerState {
     ) {
         let group_count = p.kv_cache_groups.len().clamp(1, 8);
         let mut per_group: Vec<Vec<i64>> = vec![Vec::new(); group_count];
-        let id = &mut self.kv_event_id;
         for &(key, mask) in dropped {
             for (group, hashes) in per_group.iter_mut().enumerate() {
                 if mask & (1u8 << group) != 0 {
@@ -4515,7 +4519,7 @@ impl SchedulerState {
                         .get(group)
                         .is_some_and(|g| g.kind == "mamba")
                         && self.mamba_free.contains(&key)
-                        && cancel_pass_mamba_store(kv, spans, id, group, key)
+                        && cancel_pass_mamba_store(kv, spans, &mut self.kv_event_id, group, key)
                     {
                         continue;
                     }
@@ -4614,6 +4618,9 @@ impl SchedulerState {
                 )),
             });
         };
+        let host_on = p.tiers.host_cache_blocks != 0;
+        let has_main = p.kv_cache_groups.iter().any(KvCacheGroup::is_main);
+        let mut sp = vec![None; usize::from(host_on && !has_main) * blocks.len()];
         for (group_idx, group) in p.kv_cache_groups.iter().take(8).enumerate() {
             if group.is_main() {
                 let mut s = 0;
@@ -4686,23 +4693,24 @@ impl SchedulerState {
                         .collect()
                 });
                 emit(group_idx, group, kept, parent, span);
+                let mut prev = parent;
+                for (slot, b) in sp.get_mut(s..e).into_iter().flatten().zip(&prompt[s..e]) {
+                    let next = (group_idx == 0 || slot.is_none()).then(|| prev.map(|k| k as i64));
+                    (*slot, prev) = (next.or(*slot), Some(b.key));
+                }
                 span_base = e;
                 s = e;
             }
         }
-        for b in blocks.iter().filter(|_| p.tiers.host_cache_blocks != 0) {
-            let parent = b.index.checked_sub(1).and_then(|i| {
-                let k = held[i];
-                (pool.groups_of(k, unrecorded) | self.host.groups_of(k) != 0).then_some(k as i64)
-            });
-            let stored = common::KvBlocksStored {
-                blocks: vec![b.block.clone()],
-                parent_block_hash: parent,
-                lora_name: adapter.map(|a| a.name.clone()),
-                cache_salt: cache_salt.clone(),
-                ..Default::default()
-            };
-            self.host.remember(b.key, stored);
+        for (i, b) in blocks.iter().enumerate().filter(|_| host_on) {
+            let par = sp.get(i).copied().flatten();
+            if b.fresh || par.is_some() {
+                let mut s = common::KvBlocksStored::default();
+                let par = par.unwrap_or_else(|| b.index.checked_sub(1).map(|p| held[p] as i64));
+                (s.blocks, s.parent_block_hash) = (vec![b.block.clone()], par);
+                (s.lora_name, s.cache_salt) = (adapter.map(|a| a.name.clone()), cache_salt.clone());
+                self.host.remember(b.key, s);
+            }
         }
         if p.tiers.host_write_through {
             let lane = |b: &CompletedBlock| (b.key, pool.groups_of(b.key, 0));
@@ -4960,17 +4968,14 @@ fn match_blocks_in_groups(
 /// How many blocks a match over every tier (`mask`) adds to the device's own.
 fn past_device(
     on: bool,
-    local: usize,
-    keys: &[u64],
-    prompt_len: Option<u32>,
+    (local, keys, len): (usize, &[u64], Option<u32>),
     (g, bs, step): (&[KvCacheGroup], u32, Option<u32>),
     mask: impl Fn(u64) -> u8,
 ) -> usize {
-    if !on {
-        return 0;
-    }
-    let main = keys.iter().take_while(|k| mask(**k) != 0).count();
-    let n = match_blocks_in_groups(main, keys, prompt_len, g, bs, step, mask).0;
+    let main = on.then(|| keys.iter().take_while(|k| mask(**k) != 0).count());
+    let n = main.map_or(0, |m| {
+        match_blocks_in_groups(m, keys, len, g, bs, step, mask).0
+    });
     n.saturating_sub(local)
 }
 
@@ -5204,6 +5209,301 @@ pub(crate) fn step_passes_for_test(
 
 #[cfg(test)]
 mod tier_tests;
+
+#[cfg(test)]
+mod tier_tests_extra {
+    use std::sync::mpsc as sync_mpsc;
+
+    use anyhow::{Context as _, Result};
+    use engine_servicer::kv_wire::Normalizer;
+    use futures::FutureExt as _;
+    use smg_grpc_client::common_proto::KvEventBatch;
+    use tokio::{task::yield_now, time::timeout};
+
+    use super::{
+        tier_tests::{run, *},
+        *,
+    };
+
+    async fn park_at_publish(engine: &Engine, trigger: impl FnOnce()) -> Result<i64> {
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let shared = Arc::clone(&engine.shared);
+        let holder = std::thread::spawn(move || {
+            let snap = rw_read(&shared.snapshot);
+            let _ = locked_tx.send(snap.snapshot.num_kv_batches);
+            let _ = release_rx.recv();
+        });
+        let seen = timeout(BOUND, locked_rx).await??;
+        trigger();
+        let waited = timeout(BOUND, async {
+            while engine.shared.kv_replay.try_lock().is_ok() {
+                yield_now().await;
+            }
+        })
+        .await;
+        let _ = release_tx.send(());
+        holder.join().expect("snapshot holder");
+        waited?;
+        Ok(seen)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn split_batch_staging_holds_replay_lock_across_both_batches_and_publish() -> Result<()> {
+        let p = EngineParams::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (kv_tx, _) = broadcast::channel(16);
+        let (pub_tx, _pub_rx) = mpsc::unbounded_channel();
+        let (del_tx, _del_rx) = mpsc::unbounded_channel();
+        let engine = Engine {
+            tx,
+            shared: Arc::new(EngineShared::new(
+                &p,
+                "stage-lock".into(),
+                kv_tx,
+                pub_tx,
+                del_tx,
+            )),
+        };
+        let (done, reads) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (e_sub, d_sub, r_sub) = (engine.clone(), Arc::clone(&done), Arc::clone(&reads));
+        let reader = std::thread::spawn(move || {
+            while !d_sub.load(Ordering::Acquire) || r_sub.load(Ordering::Relaxed) == 0 {
+                let (mut stream, _, _) = e_sub.subscribe_kv_checked(0);
+                let load = e_sub.load().num_kv_batches as u64;
+                let mut max_seq = 0u64;
+                while let Some(Some(Ok(b))) = stream.next().now_or_never() {
+                    if b.replayed {
+                        max_seq = max_seq.max(b.sequence_number);
+                    }
+                }
+                r_sub.fetch_add(1, Ordering::Relaxed);
+                if max_seq > load || !max_seq.is_multiple_of(2) {
+                    return Some((max_seq, load));
+                }
+            }
+            None
+        });
+        let dummy = SchedulerState::new();
+        for round in 1..=400u64 {
+            let (s1, s2) = (round * 2 - 1, round * 2);
+            let b = |sequence_number| KvEventBatch {
+                sequence_number,
+                ..Default::default()
+            };
+            let (_, e1, g) = stage_kv_batch(&engine.shared, Some(b(s1)), 8);
+            let (_, e2, g) = stage_locked(&engine.shared, Some(b(s2)), 8, g);
+            engine.shared.publish(
+                &dummy,
+                LoadSnapshot {
+                    num_kv_batches: s2 as i64,
+                    ..Default::default()
+                },
+            );
+            drop(g);
+            drop((e1, e2));
+        }
+        done.store(true, Ordering::Release);
+        assert_eq!(reader.join().expect("reader"), None);
+        assert!(reads.load(Ordering::Relaxed) > 0);
+
+        let pass_eng = Engine::spawn(hybrid(64, capped(1)));
+        pass_eng.pause();
+        let rx = submit(&pass_eng, &prompt(1, 2), 1, None, None);
+        timeout(BOUND, async {
+            while pass_eng.in_flight() < 1 {
+                yield_now().await;
+            }
+        })
+        .await?;
+        let seen = park_at_publish(&pass_eng, || pass_eng.resume()).await?;
+        assert_eq!(seen, 0);
+        finish(rx).await?;
+        assert_eq!(
+            (
+                pass_eng.load().num_kv_batches,
+                batches(&pass_eng, 0).await?.len()
+            ),
+            (2, 2)
+        );
+
+        for do_abort in [true, false] {
+            let eng = Engine::spawn(EngineParams {
+                timing: slow_timing(),
+                ..mamba_cfg(64, cap_host(8, &[None, Some(0)]))
+            });
+            let mut rx = submit(&eng, &whole(1, 1), 10, None, None);
+            wait_tokens(&mut rx, 5).await?;
+            eng.pause();
+            assert!(!eng.reset_prefix_cache(false).await, "wait until paused");
+            let before = last_batch(&eng);
+            let seen = park_at_publish(&eng, || {
+                if do_abort {
+                    eng.abort("1-10".to_string());
+                } else {
+                    drop(rx);
+                    eng.reap_closed();
+                }
+            })
+            .await?;
+            assert_eq!(seen, before as i64);
+            wait_idle(&eng).await?;
+            assert_eq!(
+                (
+                    eng.load().num_kv_batches,
+                    batches(&eng, before).await?.len()
+                ),
+                ((before + 2) as i64, 2)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chunked_window_only_host_write_through_keeps_emitted_parent_for_index() -> Result<()> {
+        let p = EngineParams {
+            max_batched_tokens: 8,
+            kv_cache_groups: vec![window(4)],
+            ..params(64, host(2, true))
+        };
+        let (p_chunk, suffix): (Vec<u32>, Vec<u32>) =
+            ((601..=616).collect(), (609..=617).collect());
+        let k = keys(&p_chunk);
+        let mut st = SchedulerState::new();
+        let (r, _rx) = request(&p_chunk, 0);
+        st.enqueue(r, &p);
+        assert!(st.step(&p).batch.is_none());
+        let step2 = st.step(&p);
+        let norm = relay_step(&mut Normalizer::new(), &step2)?;
+        let hp: Vec<_> = cpu_stored(&norm)
+            .into_iter()
+            .map(|s| (s.blocks[0].block_hash as u64, s.parent_block_hash))
+            .collect();
+        assert_eq!(hp, [(k[2], Some(k[1] as i64)), (k[3], Some(k[2] as i64))]);
+        let gw = gw_from_step(&step2)?;
+        assert_eq!((gw.parentless_stores, gw.blocks.len()), (3, 0));
+        assert_eq!(gw.content_hit_tokens(&suffix, BLOCK), 0);
+
+        let eng = Engine::spawn(p.clone());
+        run(&eng, &p_chunk).await?;
+        assert_eq!(hit(&eng, &suffix), (0, 0));
+
+        let (r2, _rx2) = request(&(601..=609u32).collect::<Vec<_>>(), 1);
+        st.enqueue(r2, &p);
+        assert_eq!(
+            host_parent_of(&st.step(&p).batch.context("k1 root")?, k[1]),
+            Some(None)
+        );
+
+        let p_win = EngineParams {
+            kv_cache_groups: vec![window(8)],
+            prefix_hit_step: Some(16),
+            ..params(64, host(2, true))
+        };
+        let (p13, k13) = (prompt(1, 3), keys(&prompt(1, 3)));
+        let (mut st2, _) = run_one(&p_win, &p13);
+        for ids in [&prompt(101, 3), &p13] {
+            let (rq, _rx) = request(ids, 1);
+            st2.enqueue(rq, &p_win);
+            let b = st2.step(&p_win).batch.context("recompute")?;
+            if ids == &p13 {
+                assert_eq!(host_parent_of(&b, k13[1]), Some(None));
+            }
+        }
+
+        let p_mw = EngineParams {
+            kv_cache_groups: vec![window(4), window(8)],
+            ..params(64, host(4, true))
+        };
+        let b_mw = run_one(&p_mw, &p13).1.batch.context("mw")?;
+        let mw: Vec<_> = cpu_stored(&[b_mw])
+            .into_iter()
+            .map(|s| {
+                (
+                    s.group_idx,
+                    s.blocks[0].block_hash as u64,
+                    s.parent_block_hash,
+                )
+            })
+            .collect();
+        assert_eq!(
+            mw,
+            [
+                (Some(1), k13[1], None),
+                (Some(0), k13[2], None),
+                (Some(1), k13[2], None)
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn salted_write_through_preserves_parent_before_child_and_cache_salt() -> Result<()> {
+        let salt = Some("tenant-s".to_string());
+        let (a, b, c): (Vec<u32>, Vec<u32>, Vec<u32>) =
+            ((1..=5).collect(), (1..=13).collect(), (1..=4).collect());
+        let ks = namespaced_blocks(&b, BLOCK as usize, salt.as_deref(), None).0;
+        for groups in [
+            vec![KvCacheGroup::full_attention()],
+            vec![KvCacheGroup::full_attention(), window(12)],
+        ] {
+            let p = EngineParams {
+                kv_cache_groups: groups.clone(),
+                ..params(64, host(2, true))
+            };
+            let (_, step) = step_prompts(&p, &[(&a, 1), (&b, 1), (&c, 1)], Some("tenant-s"));
+            let raw = step.batch.as_ref().context("salted batch")?;
+            let norm = relay_step(&mut Normalizer::new(), &step)?;
+            let cpu: Vec<_> = cpu_stored(&norm)
+                .into_iter()
+                .map(|s| {
+                    (
+                        s.group_idx,
+                        s.blocks[0].block_hash as u64,
+                        s.cache_salt.clone(),
+                    )
+                })
+                .collect();
+            assert!(
+                cpu.iter().any(|&(g, h, _)| g == Some(0) && h == ks[1]),
+                "{cpu:?}"
+            );
+            assert!(
+                cpu.iter()
+                    .filter(|&&(g, _, _)| g == Some(0))
+                    .all(|(_, _, s)| s == &salt),
+                "{cpu:?}"
+            );
+            if groups.len() == 2 {
+                let g1: Vec<_> = describe_one(raw)
+                    .into_iter()
+                    .filter(|(n, _)| n.ends_with("CPU/1"))
+                    .collect();
+                assert_eq!(g1, [event("+CPU/1", &ks[..1]), event("+CPU/1", &ks[1..2])]);
+                let gw = gw_from_step(&step)?;
+                assert_eq!(
+                    [ks[0], ks[1], ks[2]].map(|k| gw.group_copies(1, k)),
+                    [2, 2, 1]
+                );
+            }
+        }
+        let d: Vec<u32> = (1..=9).collect();
+        let (_, step1) = step_prompts(
+            &params(64, host(1, true)),
+            &[(&a, 1), (&d, 1)],
+            Some("tenant-s"),
+        );
+        let norm = relay_step(&mut Normalizer::new(), &step1)?;
+        let b_ev = cpu_stored(&norm)
+            .into_iter()
+            .find(|s| s.blocks[0].block_hash == ks[1] as i64);
+        assert_eq!(b_ev.map(|s| s.cache_salt.clone()), Some(salt));
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {
