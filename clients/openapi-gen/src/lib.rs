@@ -537,7 +537,8 @@ fn refused_with(
 
 const DRAIN_SCOPE: &str = "For this registration, stopped prevents new regular HTTP serving handoffs by this gateway, not later socket writes by admitted attempts. \
     drained additionally means all owners of uploads and upstream and downstream responses have finished or been dropped. An idle registration can go directly to drained. \
-    This excludes realtime sessions, /engine_metrics, cache flush, profiling, health probes, other management traffic and detached backend work.";
+    A PATCH, label refresh or replacement can create a new registration at the same URL. Even when the new registration is drained, work admitted under an earlier registration may still be running on the same backend. \
+    Receipts also exclude realtime sessions, /engine_metrics, cache flush, profiling, health probes, other management traffic and detached backend work.";
 
 fn worker_drain_schema(status: bool) -> Value {
     let mut properties = serde_json::json!({

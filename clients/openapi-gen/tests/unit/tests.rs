@@ -125,6 +125,12 @@ fn worker_drain_contract() {
     ] {
         assert!(summary.contains(claim), "missing {claim}: {summary}");
     }
+    let state = status["properties"]["state"]["description"]
+        .as_str()
+        .expect("drain state scope");
+    for scope in [summary, state] {
+        assert!(scope.contains("earlier registration") && scope.contains("same backend"));
+    }
     let retention = delete["responses"]["202"]["description"]
         .as_str()
         .expect("retention");
