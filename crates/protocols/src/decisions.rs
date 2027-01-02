@@ -18,7 +18,7 @@ use crate::{
     },
     kind_read::KEY as Key,
     routing_marker::{
-        fnv1a, fold_sampled, push_marker, FNV_OFFSET, PART_DIGEST_BYTES, PART_MARKERS_A_REQUEST,
+        fnv1a, fold_url, push_marker, FNV_OFFSET, PART_DIGEST_BYTES, PART_MARKERS_A_REQUEST,
         PART_MARKER_WIDTH,
     },
     validated::Normalizable,
@@ -178,13 +178,13 @@ fn join_messages(messages: &[DecisionInputMessage], mark_images: bool) -> String
     buffer
 }
 
-/// Hashes at most 1,024 sampled bytes of the URL string, not the image content.
-/// Equal-length URLs that differ only in unsampled bytes can share a marker.
+/// Hashes at most 1,024 sampled bytes of the URL string (omitting known presigned query
+/// parameters on HTTP(S) URLs), not the image content.
 // Out of line so pure-text requests stay on the `extract_text_for_routing` path.
 #[cold]
 fn push_image_marker(buffer: &mut String, image_url: &str) {
     let mut budget = PART_DIGEST_BYTES;
-    let digest = fold_sampled(fnv1a(FNV_OFFSET, b"input_image"), image_url, &mut budget);
+    let digest = fold_url(fnv1a(FNV_OFFSET, b"input_image"), image_url, &mut budget);
     push_marker(buffer, digest);
 }
 
@@ -1515,5 +1515,47 @@ mod tests {
         let max_req = make(json!([{"role": "user", "content": images(128, None)}]));
         max_req.validate().unwrap();
         assert_eq!(max_req.routing_text(), key_32);
+    }
+
+    #[test]
+    fn routing_text_ignores_presigned_signatures_on_input_image_urls() {
+        let key_of = |url: &str| {
+            make(json!([{"role": "user", "content": [image_part(url)]}])).routing_text()
+        };
+
+        for (signed_a, signed_b, unsigned) in [
+            (
+                "https://b.s3.amazonaws.com/a.jpg?X-Amz-Expires=3600&X-Amz-Signature=aaa",
+                "https://b.s3.amazonaws.com/a.jpg?X-Amz-Expires=600&X-Amz-Signature=bbb",
+                "https://b.s3.amazonaws.com/a.jpg",
+            ),
+            (
+                "https://storage.googleapis.com/b/a.jpg?X-Goog-Expires=3600&X-Goog-Signature=111",
+                "https://storage.googleapis.com/b/a.jpg?GoogleAccessId=svc&Expires=1700&Signature=222",
+                "https://storage.googleapis.com/b/a.jpg",
+            ),
+            (
+                "https://acct.blob.core.windows.net/c/a.jpg?sp=r&st=2026-01-01&se=2026-01-02&sig=aaa",
+                "https://acct.blob.core.windows.net/c/a.jpg?sp=r&st=2026-01-03&se=2026-01-04&sig=bbb",
+                "https://acct.blob.core.windows.net/c/a.jpg",
+            ),
+        ] {
+            let expected = key_of(unsigned);
+            assert_eq!(key_of(signed_a), expected);
+            assert_eq!(key_of(signed_b), expected);
+        }
+
+        assert_ne!(
+            key_of("https://cdn.example.com/a.jpg?id=1"),
+            key_of("https://cdn.example.com/a.jpg?id=2")
+        );
+        assert_ne!(
+            key_of("https://b.s3.amazonaws.com/a.jpg?versionId=1&X-Amz-Signature=aaa"),
+            key_of("https://b.s3.amazonaws.com/a.jpg?versionId=2&X-Amz-Signature=aaa")
+        );
+        assert_ne!(
+            key_of("data:image/png;base64,AAA?X-Amz-Signature=1"),
+            key_of("data:image/png;base64,AAA?X-Amz-Signature=2")
+        );
     }
 }

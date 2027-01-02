@@ -27,8 +27,8 @@ use crate::{
     model_card::ModelCard,
     profile::ProviderProfile,
     routing_marker::{
-        fnv1a, fold_capped, fold_sampled, fold_value, push_marker, FNV_OFFSET, PART_DIGEST_BYTES,
-        PART_MARKERS_A_REQUEST,
+        fnv1a, fold_capped, fold_sampled, fold_url, fold_value, push_marker, FNV_OFFSET,
+        PART_DIGEST_BYTES, PART_MARKERS_A_REQUEST,
     },
     validated::Normalizable,
 };
@@ -1663,7 +1663,7 @@ fn fold_image_block(state: u64, image: &ImageBlock, budget: &mut usize) -> u64 {
             let state = fold_capped(state, media_type, budget, cap);
             fold_sampled(state, data, budget)
         }
-        ImageSource::Url { url } => fold_sampled(fnv1a(state, b"image_url"), url, budget),
+        ImageSource::Url { url } => fold_url(fnv1a(state, b"image_url"), url, budget),
         ImageSource::File { file_id } => fold_sampled(fnv1a(state, b"image_file"), file_id, budget),
     }
 }
@@ -1689,7 +1689,7 @@ fn fold_document_block(state: u64, doc: &DocumentBlock, budget: &mut usize) -> u
             fold_sampled(state, data, budget)
         }
         DocumentSource::Text { data } => fold_sampled(fnv1a(state, b"doc_text"), data, budget),
-        DocumentSource::Url { url } => fold_sampled(fnv1a(state, b"doc_url"), url, budget),
+        DocumentSource::Url { url } => fold_url(fnv1a(state, b"doc_url"), url, budget),
         DocumentSource::File { file_id } => {
             fold_sampled(fnv1a(state, b"doc_file"), file_id, budget)
         }
@@ -8642,6 +8642,73 @@ mod tests {
         assert!(make(json!(next_turn))
             .routing_text()
             .starts_with(&make(json!(forty(40))).routing_text()));
+    }
+
+    #[test]
+    fn routing_text_ignores_presigned_signatures_on_image_and_document_urls() {
+        let make = |content: Value| -> CreateMessageRequest {
+            serde_json::from_value(json!({
+                "model": "claude-sonnet-4-5-20250929",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": content}]
+            }))
+            .unwrap()
+        };
+        let img = |url: &str| json!({"type": "image", "source": {"type": "url", "url": url}});
+        let doc = |url: &str| json!({"type": "document", "source": {"type": "url", "url": url}});
+
+        for (signed_a, signed_b, unsigned) in [
+            (
+                "https://b.s3.amazonaws.com/p.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=3600&X-Amz-Signature=aaa",
+                "https://b.s3.amazonaws.com/p.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=600&X-Amz-Signature=bbb",
+                "https://b.s3.amazonaws.com/p.png",
+            ),
+            (
+                "https://storage.googleapis.com/b/p.png?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Expires=3600&X-Goog-Signature=111",
+                "https://storage.googleapis.com/b/p.png?GoogleAccessId=svc&Expires=1700000000&Signature=222",
+                "https://storage.googleapis.com/b/p.png",
+            ),
+            (
+                "https://acct.blob.core.windows.net/c/p.png?sp=r&st=2026-01-01&se=2026-01-02&sig=aaa",
+                "https://acct.blob.core.windows.net/c/p.png?sp=r&st=2026-01-03&se=2026-01-04&sig=bbb",
+                "https://acct.blob.core.windows.net/c/p.png",
+            ),
+        ] {
+            let expected_img = make(json!([img(unsigned)])).routing_text();
+            assert_eq!(make(json!([img(signed_a)])).routing_text(), expected_img);
+            assert_eq!(make(json!([img(signed_b)])).routing_text(), expected_img);
+
+            let expected_doc = make(json!([doc(unsigned)])).routing_text();
+            assert_eq!(make(json!([doc(signed_a)])).routing_text(), expected_doc);
+            assert_eq!(make(json!([doc(signed_b)])).routing_text(), expected_doc);
+        }
+
+        assert_ne!(
+            make(json!([img(
+                "https://b.s3.amazonaws.com/p.png?versionId=v1&X-Amz-Signature=a"
+            )]))
+            .routing_text(),
+            make(json!([img(
+                "https://b.s3.amazonaws.com/p.png?versionId=v2&X-Amz-Signature=a"
+            )]))
+            .routing_text()
+        );
+        assert_ne!(
+            make(json!([doc("https://example.com/report.pdf?id=1")])).routing_text(),
+            make(json!([doc("https://example.com/report.pdf?id=2")])).routing_text()
+        );
+
+        let count_a: CountMessageTokensRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "messages": [{"role": "user", "content": [img("https://b.s3.amazonaws.com/p.png?X-Amz-Signature=aaa")]}]
+        }))
+        .unwrap();
+        let count_b: CountMessageTokensRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "messages": [{"role": "user", "content": [img("https://b.s3.amazonaws.com/p.png?X-Amz-Signature=bbb")]}]
+        }))
+        .unwrap();
+        assert_eq!(count_a.routing_text(), count_b.routing_text());
     }
 
     #[test]
