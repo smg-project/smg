@@ -269,22 +269,31 @@ impl Env {
     }
 
     fn can_remove_clear(&self, w: u32, s: usize, uniq: &FxHashSet<SequenceHash>) -> bool {
-        let mut by_run: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let mut by_batch: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
         for &h in uniq {
             let Some((at, g)) = self.maps[s].find(h) else {
                 continue;
             };
             if let Some((res, _)) = self.idx.resolve_from(at, g) {
-                by_run.entry(res.run).or_default().push(res.offset as usize);
+                by_batch
+                    .entry((res.run, at.run))
+                    .or_default()
+                    .push(res.offset as usize);
             }
         }
-        for (run_id, mut offs) in by_run {
+        for ((run_id, _), mut offs) in by_batch {
             let (run, _, Some(coverage)) = self.idx.run_writer_and_coverage(run_id) else {
                 continue;
             };
             let state = RunState::read(run, coverage);
             let current = self.idx.holding_of(state, w);
             let mut held = current.held(state.len);
+            let needs_partial_alloc = matches!(current, Holding::Full)
+                && (is_inline_partial(state.partials)
+                    || (state.partials != NONE && {
+                        let (slots, used) = self.idx.arena.partials_shape(state.partials);
+                        used >= slots
+                    }));
             offs.retain(|&o| o < held);
             offs.sort_unstable();
             offs.dedup();
@@ -297,7 +306,7 @@ impl Env {
                     low -= 1;
                     i -= 1;
                 }
-                if high + 1 < held || (low > 0 && matches!(current, Holding::Full)) {
+                if high + 1 < held || (low > 0 && needs_partial_alloc) {
                     return true;
                 }
                 held = low;
@@ -720,7 +729,10 @@ fn adversarial_twins_and_forced_run_id_reuse_match_first_name_oracle() {
                                 .filter(|(_, x)| **x == *pref)
                                 .map(|(&h, _)| h)
                                 .collect();
-                            (pick_hash(&mut r, pc), vec![t[t.len() - 1]])
+                            match pick_hash(&mut r, pc) {
+                                Some(ph) => (Some(ph), vec![t[t.len() - 1]]),
+                                None => (None, t),
+                            }
                         } else {
                             (None, t)
                         };
@@ -921,4 +933,62 @@ fn adversarial_four_slot_compaction_with_bucket_collisions_never_refuses_below_c
         env.drain(&[parent, children[0]], &mut r);
     }
     assert!(fifth_refusals > 0, "must hit 5th-child cap refusal");
+}
+
+#[test]
+fn can_remove_clear_pins_split_batches_partial_promotion_and_non_alloc_cases() {
+    let put = |e: &mut Env, s: usize, pairs: &[(u64, u64)], p: Option<u64>| {
+        let bs: Vec<_> = pairs.iter().map(|&(h, k)| blk(h, content(k, 0))).collect();
+        e.idx
+            .apply_stored(e.ws[s], &bs, p.map(SequenceHash), &mut e.maps[s])
+            .expect("put");
+    };
+    let rem = |e: &mut Env, s: usize, hs: &[u64]| {
+        let v: Vec<_> = hs.iter().map(|&h| SequenceHash(h)).collect();
+        e.idx.apply_removed(e.ws[s], &v, &mut e.maps[s]);
+    };
+    let can = |e: &Env, s: usize, hs: &[u64]| {
+        let u: FxHashSet<_> = hs.iter().map(|&h| SequenceHash(h)).collect();
+        e.can_remove_clear(e.ws[s], s, &u)
+    };
+    let end_runs = (RUN_DIR * RUN_CHUNK) as u32;
+
+    // Negative: tail removal of full [A, B] (`partials == NONE`) and 1 of 2 singleton roots.
+    let mut e0 = Env::new(8, &[0, 1], false);
+    put(&mut e0, 0, &[(1, 1), (2, 2)], None);
+    put(&mut e0, 1, &[(3, 3)], None);
+    put(&mut e0, 1, &[(4, 4)], None);
+    assert!(!can(&e0, 0, &[2]) && !can(&e0, 1, &[3]));
+
+    // Positive 1: split-batch hole clear at slab cap (2 runs: r0=[A], r1=[B, C]).
+    let mut e1 = Env::new(8, &[0, 1], false);
+    put(&mut e1, 1, &[(11, 10), (12, 11), (13, 12)], None);
+    put(&mut e1, 0, &[(1, 10), (2, 11), (3, 12)], None);
+    put(&mut e1, 0, &[(99, 99)], None);
+    rem(&mut e1, 0, &[99]);
+    e1.idx.slab.next.store(end_runs, Ordering::Relaxed);
+    rem(&mut e1, 0, &[1]);
+    put(&mut e1, 0, &[(4, 10), (2, 11)], None);
+    assert!(can(&e1, 0, &[2, 3]));
+    rem(&mut e1, 0, &[2, 3]);
+    assert!(e1.maps[0].is_empty());
+
+    // Positive 2: inline-partial promotion clear across direct + forwarded batches at arena cap.
+    let mut e2 = Env::new(8, &[0, 1, 2], false);
+    put(&mut e2, 0, &[(21, 20), (22, 21), (23, 22), (24, 23)], None);
+    rem(&mut e2, 0, &[22]);
+    put(&mut e2, 2, &[(31, 20), (32, 21), (33, 22)], None);
+    put(&mut e2, 0, &[(25, 24)], Some(24));
+    e2.idx.slab.next.store(end_runs, Ordering::Relaxed);
+    while e2.idx.slab.free.pop().is_some() {}
+    let a = &e2.idx.arena;
+    let qs = [a.free_arrays.as_ref(), &a.free_tables, &a.free_partials];
+    qs.into_iter()
+        .flatten()
+        .for_each(|q| while q.pop().is_some() {});
+    a.next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    assert!(can(&e2, 0, &[23, 24, 25]));
+    rem(&mut e2, 0, &[23, 24, 25]);
+    assert!(e2.maps[0].is_empty());
 }
