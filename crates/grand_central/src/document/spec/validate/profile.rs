@@ -363,6 +363,7 @@ fn scorer_of(
             };
             let above = |written: Option<f32>| written.is_some_and(|value| value > 0.0);
             let timed = p.accounting_time() != 0;
+            let backend_queue = backend_queue.then(sent);
             if above(p.decay) || above(p.temperature) || timed {
                 built_scorer(PrefixAffinity::tempered(p, gates).with_backend_queue(backend_queue))
             } else {
@@ -1102,7 +1103,8 @@ pub(super) fn check_profile(
             count,
             &stage_at,
         )?;
-        sizes_sends |= scorer.sizes_leases() || (sent.touched && scorer.needs().prompt_size);
+        let sizes_sent = sent.touched && !matches!(stage, ScoreStage::PrefixAffinity(_));
+        sizes_sends |= scorer.sizes_leases() || (sizes_sent && scorer.needs().prompt_size);
         let read = HashDepth::of_scorer(&stage, &view.boundaries, scorer.needs());
         depth.deepen(read, !matches!(stage, ScoreStage::PrefixAffinity(_)));
         scorers.push(WeightedScorer {

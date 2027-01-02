@@ -157,7 +157,7 @@ A fraction's range includes its ends unless its line says otherwise.
 | `least-requests` | Requests in flight. | The lowest count. |
 | `fewest-sessions` | Each worker's count of active sessions. | The fewest keys with requests in flight. |
 | `session-affinity` | The session table's pins for a single-plan request's key, or a host-set session hit. | The preferred pin, or the failover pin when no preferred survivor remains: it scores 1 and the others 0. |
-| `prefix-affinity` | The matched prefix depth and the request's size, with requests in flight, optionally active KV usage or backend backlog. Under a temperature, the request's seed. | The deepest holders that meet its spill and pressure rules. Under a temperature, the holders of a match drawn by depth. |
+| `prefix-affinity` | Matched prefix depth, request size, requests in flight, and optionally active KV usage, backend backlog, or sends no report shows yet. Under a temperature, the request's seed. | The deepest holders that meet its spill and pressure rules. Under a temperature, the holders of a match drawn by depth. |
 | `kv-pressure` | Nothing of its own: its score is flat. | No worker. It sets the gate that `prefix-affinity` and `warmup-slice` read. |
 | `warmup-slice` | A worker's admission age, its cache's growth and size, the prefix depth and requests in flight. | Young or thin workers, for a share of the misses. Some single requests warm nobody: see [below](#warmup-slice). |
 | `bucket` | The prefill prompt's size and the tokens booked on each worker. | The owner of the prompt's size range, or a usable owner near it. |
@@ -268,11 +268,15 @@ Excess active KV already allocated for pre-enqueue transfers is absorbed before 
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
-The cache-aware scorer sequence (`prefix-affinity`, `kv-pressure`, `least-load`, with or without `warmup-slice` ahead of it) also lets an eligible idle peer take a hit.
-A holder with no gateway-local requests in flight yields only when its complete backend report shows more waiting uncached tokens than both the retained prefix's token price and 1,024 tokens.
-The peer must have no local requests and no backend running or queued requests, according to its complete report.
-Missing or partial reports do not trigger this rule.
-Other scorer sequences do not opt into this rule by reading load reports for another purpose.
+The cache-aware scorer sequence (`prefix-affinity`, `kv-pressure`, `least-load`, with or without `warmup-slice` ahead of it) also lets an eligible peer take a backlogged hit.
+With no gateway-local requests on the holder, it yields to an idle peer when waiting uncached tokens exceed both the held prefix's token price and 1,024.
+That idle peer must have no local requests and report no running or queued requests.
+
+For single requests on up to 64 compared rows, a holder also yields when waiting uncached tokens exceed eight times its held price and 1,024.
+Confirmed queue-free peers (`queued == 0`, `waiting_uncached_tokens == 0`) with no unreflected send take priority over unreported peers, while confirmed queued or credited peers drop.
+Active KV limits, `decay`, `temperature`, `proportional`, `spill.prefix_margin_tokens`, or `accounting_ttl_ms` under `source: merged` turn this second rule off.
+Missing or partial reports trigger neither rule.
+Other scorer sequences do not opt into these rules by reading load reports for another purpose.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 
