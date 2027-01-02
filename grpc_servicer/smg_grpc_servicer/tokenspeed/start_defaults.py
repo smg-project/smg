@@ -30,10 +30,22 @@ _WHY = "two decode steps per prefill chunk shorten pauses (may raise TTFT for lo
 
 
 @dataclasses.dataclass(slots=True)
+class _Unresolved:
+    items: dict[str, tuple[Any, Any]] = dataclasses.field(default_factory=dict)
+    parent: _Unresolved | None = None
+
+    def root(self) -> _Unresolved:
+        cur = self
+        while cur.parent is not None:
+            cur = cur.parent
+        return cur
+
+
+@dataclasses.dataclass(slots=True)
 class _Entry:
     stated: frozenset[str] | None = None
     decided: bool = False
-    unresolved: dict[str, Any] = dataclasses.field(default_factory=dict)
+    unresolved: _Unresolved | None = None
 
 
 @dataclasses.dataclass(slots=True)
@@ -266,11 +278,17 @@ class _Write:
     done: bool = False
 
 
-def _restore_attr(args: Any, attr: str, old: Any, *, force: bool) -> None:
+def _same_value(a: Any, b: Any) -> bool:
+    return a is b or (type(a) is type(b) and bool(a == b))
+
+
+def _restore_attr(
+    args: Any, attr: str, old: Any, new: Any, *, force: bool, match_new: bool = False
+) -> None:
     if not force:
         try:
             cur = getattr(args, attr)
-            if cur is old or (type(cur) is type(old) and bool(cur == old)):
+            if not _same_value(cur, new) if match_new else _same_value(cur, old):
                 return
         except Exception:
             pass
@@ -278,15 +296,20 @@ def _restore_attr(args: Any, attr: str, old: Any, *, force: bool) -> None:
 
 
 def _restore_written(
-    args: Any, entries: Sequence[_Write], cause: BaseException | None, failed: dict[str, Any]
+    args: Any,
+    entries: Sequence[_Write],
+    cause: BaseException | None,
+    failed: dict[str, tuple[Any, Any]],
+    *,
+    match_new: bool = False,
 ) -> None:
     first_err: BaseException | None = None
     for item in reversed(entries):
         try:
-            _restore_attr(args, item.attr, item.old, force=item.done)
+            _restore_attr(args, item.attr, item.old, item.new, force=item.done, match_new=match_new)
             failed.pop(item.attr, None)
         except BaseException as err:
-            failed.setdefault(item.attr, item.old)
+            failed.setdefault(item.attr, (item.old, item.new))
             if first_err is None:
                 first_err = err
     if first_err is not None:
@@ -295,8 +318,34 @@ def _restore_written(
         raise first_err from cause
 
 
+def _share_unresolved(
+    entries: Sequence[_Entry],
+    seen_roots: set[int],
+    failed: dict[str, tuple[Any, Any]],
+) -> None:
+    # Unify all participants under one root in place so a repair through any entry clears the
+    # record for every other owner, including existing ones outside the current call.
+    roots: list[_Unresolved] = []
+    root_ids: set[int] = set()
+    for entry in entries:
+        if entry.unresolved is not None and id(r := entry.unresolved.root()) not in root_ids:
+            root_ids.add(id(r))
+            roots.append(r)
+            if id(r) not in seen_roots:
+                for attr, pair in r.items.items():
+                    failed.setdefault(attr, pair)
+    shared = roots[0] if roots else _Unresolved()
+    for other in roots[1:]:
+        other.items.clear()
+        other.parent = shared
+    shared.items.clear()
+    shared.items.update(failed)
+    for entry in entries:
+        entry.unresolved = shared
+
+
 def _apply_min_decoding(
-    args: Any, stated: Any, written: list[_Write], log: Any, failed: dict[str, Any]
+    args: Any, stated: Any, written: list[_Write], log: Any, failed: dict[str, tuple[Any, Any]]
 ) -> None:
     cur_min = getattr(args, _MIN_ATTR, False)
     # The threshold also gates --prefill-decode-min-interval; keep an explicit one unconditional.
@@ -407,22 +456,31 @@ def apply_start_defaults(
                     entry.decided = True
                 return {}
             stated = next((entry.stated for entry in entries if entry.stated is not None), None)
-            unresolved: dict[str, Any] = {}
+            entry_roots: list[_Unresolved] = []
+            seen_roots: set[int] = set()
+            unresolved: dict[str, tuple[Any, Any]] = {}
             for entry in entries:
-                for attr, old_v in entry.unresolved.items():
-                    unresolved.setdefault(attr, old_v)
+                if (
+                    entry.unresolved is not None
+                    and id(r := entry.unresolved.root()) not in seen_roots
+                ):
+                    seen_roots.add(id(r))
+                    entry_roots.append(r)
+                    for attr, pair in r.items.items():
+                        unresolved.setdefault(attr, pair)
         _ACTIVE.pending[arg_id] = (pending := {})
-        failed: dict[str, Any] = {}
+        failed: dict[str, tuple[Any, Any]] = {}
         try:
             if unresolved:
                 failed.update(unresolved)
                 todo = [
-                    _Write(attr, old_v, None) for attr, old_v in reversed(list(unresolved.items()))
+                    _Write(attr, old_v, new_v)
+                    for attr, (old_v, new_v) in reversed(list(unresolved.items()))
                 ]
-                _restore_written(args, todo, None, failed)
+                _restore_written(args, todo, None, failed, match_new=True)
                 with _STATE_LOCK:
-                    for entry in entries:
-                        entry.unresolved.clear()
+                    for root in entry_roots:
+                        root.root().items.clear()
             cur, applied = getattr(args, "prefill_decode_interval", False), {}
             if enabled and _should_default_interval(args, cur, stated):
                 val, kept = DEFAULT_PREFILL_DECODE_INTERVAL, 0 if cur is None else cur
@@ -468,18 +526,14 @@ def apply_start_defaults(
             _ACTIVE.pending.pop(arg_id, None)
             if failed:
                 with _STATE_LOCK:
-                    seen = {id(entry) for entry in entries}
-                    shared = dict(failed)
-                    for entry in entries:
-                        entry.unresolved.clear()
-                        entry.unresolved.update(shared)
-                        entry.unresolved = shared
-                    for item in pending.values():
-                        entry = (
+                    all_entries = [
+                        *entries,
+                        *(
                             item._for_args(args) if isinstance(item, StartDefaultsState) else item
-                        )
-                        if id(entry) not in seen:
-                            entry.unresolved.update(shared)
+                            for item in pending.values()
+                        ),
+                    ]
+                    _share_unresolved(all_entries, seen_roots, failed)
         with _STATE_LOCK:
             for entry in entries:
                 entry.decided = True
