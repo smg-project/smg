@@ -34,8 +34,7 @@ use smg_grpc_client::{
     vllm_proto, SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
 };
 use smg_worker::{
-    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
-    inference_pool::InferencePoolKey,
+    identity::basic::{ConnectionMode, RequestCompletionSink, RuntimeType, Worker, WorkerType},
     model_card::ModelCard,
     pd::prepared_input::CAPABILITY_LABEL,
     test_support::no_health_check,
@@ -85,10 +84,7 @@ use crate::{
             test_engine::serve_on_loopback,
             utils::error_reason_for_response,
         },
-        inference_pool::InferencePoolScope,
-        TenantRequestMeta,
     },
-    tenant::TenantKey,
 };
 
 const MODEL: &str = "m";
@@ -289,6 +285,7 @@ fn epd_context(
         load_guards: None,
         multimodal_inflight: None,
         pd_prefill_guard: Some(ahead),
+        requeue_hold: None,
         response: Default::default(),
     }
 }
@@ -859,8 +856,16 @@ async fn a_vllm_push_request_unlinks_staged_shm_on_pre_dispatch_returns() {
     }
 }
 
+#[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn pool_unavailable_on_non_last_attempt_unlinks_staged_shm() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::{
+        routers::{inference_pool::InferencePoolScope, TenantRequestMeta},
+        tenant::TenantKey,
+    };
+
     if !mm_shm_dev_writable() {
         return;
     }
@@ -1670,5 +1675,190 @@ async fn a_stale_prepared_encoder_releases_leased_pair_without_recording_dispatc
         for h in [a_srv, b_srv, c_srv, p_srv, d_srv] {
             h.abort();
         }
+    }
+}
+
+#[tokio::test]
+async fn pending_prepared_encoder_check_acquires_no_load_guards() {
+    #[derive(Debug, Default)]
+    struct CountingSink(AtomicUsize);
+
+    impl RequestCompletionSink for CountingSink {
+        fn request_completed(&self, _worker: &dyn Worker) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let spy = Arc::new(CountingSink::default());
+    let sink: Arc<dyn RequestCompletionSink> = Arc::clone(&spy) as Arc<dyn RequestCompletionSink>;
+    let enc_a = sglang_prepared_worker(
+        "grpc://127.0.0.1:19101",
+        WorkerType::Encode,
+        "10.0.0.1:5000",
+        None,
+    );
+    let enc_b = sglang_prepared_worker(
+        "grpc://127.0.0.1:19102",
+        WorkerType::Encode,
+        "10.0.0.2:5000",
+        None,
+    );
+    let enc_c = sglang_prepared_worker(
+        "grpc://127.0.0.1:19103",
+        WorkerType::Encode,
+        "10.0.0.3:5000",
+        None,
+    );
+    let prefill = sglang_prepared_worker(
+        "grpc://127.0.0.1:19104",
+        WorkerType::Prefill,
+        "10.0.0.1:5000",
+        None,
+    );
+    let decode = sglang_prepared_worker(
+        "grpc://127.0.0.1:19105",
+        WorkerType::Decode,
+        "10.0.0.1:5000",
+        None,
+    );
+    for enc in [&enc_a, &enc_b, &enc_c] {
+        enc.set_completion_sink(Some(Arc::clone(&sink)));
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    for w in [&enc_a, &enc_b, &enc_c, &prefill, &decode] {
+        registry.register(Arc::clone(w)).expect("register");
+    }
+
+    let (p_url, p_client, p_srv) = spawn_sglang_side(Role::Prefill).await;
+    let (_d_url, d_client, d_srv) = spawn_sglang_side(Role::Decode).await;
+    let _ = p_url;
+    let clients = ClientSelection::Disaggregated {
+        prefill: p_client,
+        decode: d_client,
+    };
+    let encoders = [Arc::clone(&enc_a), Arc::clone(&enc_b), Arc::clone(&enc_c)];
+    let mut ctx = epd_context(&encoders, &prefill, &decode, clients, 0);
+    ctx.wire.runtime = RuntimeType::Sglang;
+    ctx.wire.requires_media_refs = true;
+    ctx.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(
+        prepared_image_and_two_videos_plan(1),
+    )));
+    let plan = sglang_epd_plan("sg-no-phantom-load", 1);
+
+    pending_encoders_still_registered(&ctx, &plan, &registry, true)
+        .expect("live active encoders must pass");
+    assert_eq!(
+        spy.0.load(Ordering::SeqCst),
+        0,
+        "registration check must not acquire or drop WorkerLoadGuard on encoders"
+    );
+
+    assert!(registry.remove_by_url(enc_c.url()).is_some());
+    pending_encoders_still_registered(&ctx, &plan, &registry, true)
+        .expect("unused third encoder departing must still pass");
+    assert_eq!(
+        spy.0.load(Ordering::SeqCst),
+        0,
+        "registration check with unused encoder removed must not cycle encoder load"
+    );
+
+    assert!(registry.remove_by_url(enc_b.url()).is_some());
+    let err = pending_encoders_still_registered(&ctx, &plan, &registry, true)
+        .expect_err("active second encoder departing must fail");
+    assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(is_retryable_response(&err));
+    assert_eq!(
+        err.extensions().get::<FailedEncode>().map(|f| f.0.as_str()),
+        Some(enc_b.base_url())
+    );
+    assert_eq!(
+        spy.0.load(Ordering::SeqCst),
+        0,
+        "registration check rejecting stale encoder must not cycle encoder load"
+    );
+
+    let enc_d = sglang_prepared_worker(
+        "grpc://127.0.0.1:19106",
+        WorkerType::Encode,
+        "10.0.0.4:5000",
+        None,
+    );
+    let pool = [enc_a, enc_b, enc_c, enc_d];
+    for images in 0..=3usize {
+        for videos in 0..=3usize {
+            if images + videos == 0 {
+                continue;
+            }
+            let mut content = Vec::with_capacity(images + videos);
+            for i in 0..images {
+                content.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("https://example.test/i{i}.png")}
+                }));
+            }
+            for v in 0..videos {
+                content.push(serde_json::json!({
+                    "type": "video_url",
+                    "video_url": {"url": format!("https://example.test/v{v}.mp4")}
+                }));
+            }
+            let req = Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "model": MODEL,
+                    "messages": [{"role": "user", "content": content}]
+                }))
+                .expect("chat request"),
+            );
+            let rctx = RequestContext::for_chat(req, None, MODEL.into(), encode::test_components());
+            let prepared = encode::plan_prepared_input(&rctx)
+                .expect("valid plan")
+                .expect("non-empty media plan");
+            for num_enc in 1..=pool.len() {
+                let mut assignments: Vec<_> = (0..num_enc)
+                    .map(|item_index| EncodeWorkerAssignment {
+                        item_index,
+                        worker: Arc::clone(&pool[item_index]),
+                    })
+                    .collect();
+                assignments.push(EncodeWorkerAssignment {
+                    item_index: num_enc,
+                    worker: Arc::clone(&pool[0]),
+                });
+                let workers = WorkerSelection::Disaggregated {
+                    encode_assignments: Some(assignments),
+                    prefill: Arc::clone(&prefill),
+                    decode: Placed::from(Arc::clone(&decode)),
+                    runtime_type: RuntimeType::Sglang,
+                };
+                let derived: Vec<_> = prepared
+                    .active_encoders(&workers)
+                    .into_iter()
+                    .map(|w| w.url().to_owned())
+                    .collect();
+                let ExecutionPlan::EncodePrefillDecode {
+                    request: ProtoGenerateRequest::Sglang(mut sg),
+                } = sglang_epd_plan("sg-parity", 1)
+                else {
+                    panic!("expected SGLang EPD plan");
+                };
+                let laid_out: Vec<_> = prepared
+                    .clone()
+                    .job(&mut sg, &workers)
+                    .expect("layout job")
+                    .encoders()
+                    .iter()
+                    .map(|w| w.url().to_owned())
+                    .collect();
+                assert_eq!(
+                    derived, laid_out,
+                    "active_encoders must match laid-out job encoders for images={images} videos={videos} num_enc={num_enc}"
+                );
+            }
+        }
+    }
+
+    for h in [p_srv, d_srv] {
+        h.abort();
     }
 }

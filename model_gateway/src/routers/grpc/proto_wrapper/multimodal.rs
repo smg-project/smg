@@ -544,7 +544,7 @@ fn resolve_mm_tensor_payload(
         data.recycle();
         return MmTensorPayload::Remote(handle);
     }
-    if !shm_enabled || nbytes < min_bytes {
+    if !shm_enabled || nbytes == 0 || nbytes < min_bytes {
         if log_timing {
             tracing::info!(
                 engine,

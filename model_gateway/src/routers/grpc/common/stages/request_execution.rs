@@ -55,9 +55,7 @@ use crate::{
             backend_client::{BackendClient, EncodeDispatchFailure},
             common::stages::{
                 dispatch_metadata::weight_version_of,
-                encode::{
-                    EncodeDispatchPlan, PreparedEncodeJob, PreparedInputJob, PreparedInputPlan,
-                },
+                encode::{EncodeDispatchPlan, PreparedInputJob, PreparedInputPlan},
             },
             context::{
                 stage_output, ClientSelection, DispatchContext, EncodeOutputs, ExecutionPlan,
@@ -858,51 +856,35 @@ fn pending_encoders_still_registered(
     waited: bool,
 ) -> Result<(), Response> {
     let stale = |w: &&Arc<dyn Worker>| !registry.is_current_handle(w);
-    let (gone, retryable) = match ctx.encode_outputs.as_ref() {
+    let mut retryable = false;
+    let Some(w) = (match ctx.encode_outputs.as_ref() {
         Some(EncodeOutputs::Rendezvous { dispatch, .. }) => {
-            let mut ws = dispatch.jobs().iter().map(PreparedEncodeJob::worker);
-            (ws.find(stale).cloned(), false)
+            dispatch.jobs().iter().map(|j| j.worker()).find(stale)
         }
         Some(EncodeOutputs::Push(p)) if waited => {
             let fanout = p.fanout.iter().flat_map(|f| &f.assignments);
             let mut ws = std::iter::once(&p.encoder).chain(fanout.map(|a| &a.worker));
-            (ws.find(stale).cloned(), false)
+            ws.find(stale)
         }
         Some(EncodeOutputs::PreparedInput(input)) if waited => match (ctx.workers.as_ref(), plan) {
-            (
-                Some(w),
-                ExecutionPlan::EncodePrefillDecode {
-                    request: req @ ProtoGenerateRequest::Sglang(sg),
-                },
-            ) => {
-                let mut copy = sg.as_ref().clone();
-                let job = input.clone().job(&mut copy, w).map_err(|s| {
-                    let mut r = s.to_http_error("prepared_input", s.message().to_owned());
-                    mark_non_retryable(&mut r);
-                    r
-                })?;
-                let found = job.encoders().iter().find(stale).cloned();
-                (found, req.sampling_n() == 1)
+            (Some(w), ExecutionPlan::EncodePrefillDecode { request }) => {
+                retryable = request.sampling_n() == 1;
+                input.active_encoders(w).into_iter().find(stale)
             }
-            _ => return Ok(()),
+            _ => None,
         },
         _ => return Ok(()),
-    };
-    let Some(w) = gone else {
+    }) else {
         return Ok(());
     };
-    warn!(
-        worker = w.redacted_url(),
-        "Selected encode worker is no longer registered; aborting"
-    );
+    warn!(worker = w.redacted_url(), "Selected encode worker departed");
     let mut r = error::service_unavailable(
         "encode_worker_failed_to_start",
         "Encode worker failed to start: selected encode worker was deregistered or replaced",
     );
     mark_error_reason(&mut r, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
     if retryable {
-        r.extensions_mut()
-            .insert(FailedEncode(w.base_url().to_owned()));
+        r.extensions_mut().insert(FailedEncode(w.base_url().into()));
     } else {
         mark_non_retryable(&mut r);
     }

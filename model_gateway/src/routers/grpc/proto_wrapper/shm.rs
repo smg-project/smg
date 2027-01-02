@@ -273,32 +273,28 @@ pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
     cleanup_mm_shm_handles(&handles);
 }
 
-fn restage_handle(
-    h: &mut common::ShmHandle,
-    out: &mut Vec<common::ShmHandle>,
-) -> std::io::Result<()> {
-    let name = validate_tokenspeed_shm_name_for_cleanup(&h.name)
-        .ok_or_else(|| std::io::Error::other("invalid shm name"))?;
-    let (src, dst) = (tokenspeed_shm_path(name), next_tokenspeed_shm_name());
-    if std::fs::hard_link(&src, tokenspeed_shm_path(&dst)).is_ok() {
-        h.name = dst;
-    } else {
-        *h = write_tokenspeed_shm(&std::fs::read(&src)?)?;
-    }
-    out.push(h.clone());
-    Ok(())
-}
-
 pub(crate) fn restage_generate_request_shm(
     request: &mut ProtoGenerateRequest,
     out: &mut Vec<common::ShmHandle>,
 ) -> std::io::Result<()> {
+    let mut restage = |h: &mut common::ShmHandle| -> std::io::Result<()> {
+        let name = validate_tokenspeed_shm_name_for_cleanup(&h.name)
+            .ok_or_else(|| std::io::Error::other("invalid shm name"))?;
+        let (src, dst) = (tokenspeed_shm_path(name), next_tokenspeed_shm_name());
+        if std::fs::hard_link(&src, tokenspeed_shm_path(&dst)).is_ok() {
+            h.name = dst;
+        } else {
+            *h = write_tokenspeed_shm(&std::fs::read(&src)?)?;
+        }
+        out.push(h.clone());
+        Ok(())
+    };
     if let ProtoGenerateRequest::Vllm(r) = request {
         for m in r.mm_inputs.iter_mut().chain(&mut r.extra_mm_inputs) {
             let p = m.pixel_values.iter_mut();
             for t in p.chain(m.model_specific_tensors.values_mut()) {
                 if let Some(vllm::tensor_data::Payload::Shm(h)) = &mut t.payload {
-                    restage_handle(h, out)?;
+                    restage(h)?;
                 }
             }
         }
@@ -307,7 +303,7 @@ pub(crate) fn restage_generate_request_shm(
             let e = i.encoder_input.iter_mut();
             for t in e.chain(i.model_specific_tensors.values_mut()) {
                 if let Some(tokenspeed::tensor_data::Payload::Shm(h)) = &mut t.payload {
-                    restage_handle(h, out)?;
+                    restage(h)?;
                 }
             }
         }

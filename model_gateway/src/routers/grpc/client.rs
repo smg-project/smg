@@ -383,7 +383,7 @@ impl GrpcClient {
             (Self::Vllm(client), ProtoGenerateRequest::Vllm(boxed_req)) => {
                 let shm_handles = collect_vllm_generate_request_shm_handles(&boxed_req);
                 match client.generate_framed(*boxed_req).await {
-                    Ok(stream) => Ok(ProtoStream::Vllm(stream)),
+                    Ok(stream) => Ok(hold_shm(ProtoStream::Vllm(stream), shm_handles)),
                     Err(error) => {
                         cleanup_mm_shm_handles(&shm_handles);
                         Err(error)
@@ -401,7 +401,7 @@ impl GrpcClient {
             (Self::TokenSpeed(client), ProtoGenerateRequest::TokenSpeed(boxed_req)) => {
                 let shm_handles = collect_tokenspeed_generate_request_shm_handles(&boxed_req);
                 match client.generate_framed(*boxed_req).await {
-                    Ok(stream) => Ok(ProtoStream::TokenSpeed(stream)),
+                    Ok(stream) => Ok(hold_shm(ProtoStream::TokenSpeed(stream), shm_handles)),
                     Err(error) => {
                         cleanup_mm_shm_handles(&shm_handles);
                         Err(error)
@@ -784,6 +784,19 @@ fn engine_multimodal<T>(
         };
         proto
     })
+}
+
+fn hold_shm(mut stream: ProtoStream, handles: Vec<common_proto::ShmHandle>) -> ProtoStream {
+    struct Guard(Vec<common_proto::ShmHandle>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            cleanup_mm_shm_handles(&self.0);
+        }
+    }
+    if !handles.is_empty() {
+        stream.hold(Box::new(Guard(handles)));
+    }
+    stream
 }
 
 #[cfg(test)]

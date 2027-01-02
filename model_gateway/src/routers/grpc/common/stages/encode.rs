@@ -681,6 +681,19 @@ impl PreparedInputPlan {
         counts
     }
 
+    pub(crate) fn active_encoders<'a>(&self, w: &'a WorkerSelection) -> Vec<&'a Arc<dyn Worker>> {
+        let mut seen = HashSet::new();
+        let it = w.encode_assignments().unwrap_or_default().iter();
+        let mut out: Vec<_> = it
+            .map(|a| &a.worker)
+            .filter(|w| seen.insert(w.url()))
+            .collect();
+        let m = self.media_counts();
+        let (i, v) = (usize::from(m.images), usize::from(m.video));
+        out.truncate(i.max(v) + usize::from(v == 1 && i > 0 && i < out.len()));
+        out
+    }
+
     pub(crate) fn job(
         self,
         generation: &mut sglang_proto::GenerateRequest,
