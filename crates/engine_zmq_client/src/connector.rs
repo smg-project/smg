@@ -44,7 +44,8 @@ use crate::{
     protocol::{
         cache_hits::CacheHits, kv_transfer::KvTransferStats, sglang::SglangProtocol,
         tokenspeed::TokenSpeedProtocol, trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch,
-        EngineLoad, EngineOutput, EngineProtocol, UtilityReply, WaveEvent,
+        EngineLoad, EngineOutput, EngineProtocol, StepMetrics, StepTelemetry, UtilityReply,
+        WaveEvent,
     },
     transport::{
         run_output_loop_stamped, send_message, ConnectedEngine, ConnectedTransport, EngineId,
@@ -821,6 +822,8 @@ struct RoutingState {
     kv_transfer: HashMap<u32, KvTransferStats>,
     /// Cached prompt tokens by source per rank since the last [`Client::take_cache_hits`].
     cache_hits: HashMap<u32, CacheHits>,
+    step_telemetry: HashMap<u32, StepTelemetry>,
+    step_metrics: HashMap<u32, StepMetrics>,
     /// Per-rank in-flight floor, abort tracking, and idle-KV state, keyed by
     /// engine index.
     ranks: HashMap<u32, RankAccounting>,
@@ -858,6 +861,8 @@ impl RoutingState {
 
 /// Beyond this limit a filter can fence id reuse but cannot prove completion.
 const MAX_PENDING_ABORTS_PER_RANK: usize = 512;
+/// Pending KV-transfer duration samples kept per rank between metric drains.
+const MAX_PENDING_TRANSFER_DURATIONS: usize = 8_192;
 
 enum InputAck {
     Add {
@@ -1041,7 +1046,7 @@ struct ClientInner<P: EngineProtocol> {
     /// none, so a client nobody drains (the gateway's direct lane) keeps no
     /// growing series. Read by the dispatcher on every batch.
     kv_transfer_wanted: AtomicBool,
-    /// Set by [`Client::keep_cache_hits`]; until then the dispatcher sums no cache hits.
+    /// Set by [`Client::keep_cache_hits`]; until then the dispatcher sums no cache hits or step metrics.
     cache_hits_wanted: AtomicBool,
     /// Told at every write that may move the figures a load reader reads
     /// ([`Client::signal_loads`]); unset until a reader hands one over.
@@ -2207,6 +2212,20 @@ impl<P: EngineProtocol> Client<P> {
         reports
     }
 
+    /// Pending per-rank step telemetry deltas and KV-transfer durations since the last call.
+    pub fn take_step_metrics(&self) -> Vec<(u32, StepMetrics)> {
+        let map = std::mem::take(&mut self.inner.routing.lock().step_metrics);
+        let mut out: Vec<_> = map.into_iter().collect();
+        out.sort_unstable_by_key(|(i, _)| *i);
+        out
+    }
+
+    /// Cumulative step telemetry for `engine_index`, if any has arrived.
+    pub fn step_telemetry(&self, engine_index: u32) -> Option<StepTelemetry> {
+        let routing = self.inner.routing.lock();
+        routing.step_telemetry.get(&engine_index).copied()
+    }
+
     /// How long the engine has produced nothing while this client holds
     /// requests in flight on it that the engine reports on every step
     /// ([`EngineProtocol::reported_every_step`]): the time since its last
@@ -2271,7 +2290,7 @@ impl<P: EngineProtocol> Client<P> {
         self.inner.kv_transfer_wanted.store(true, Ordering::Relaxed);
     }
 
-    /// Sum the cached prompt tokens by source from now on: a client nobody drains sums none.
+    /// Sum cached prompt tokens by source and buffer step-telemetry deltas from now on.
     pub fn keep_cache_hits(&self) {
         self.inner.cache_hits_wanted.store(true, Ordering::Relaxed);
     }
@@ -2813,9 +2832,8 @@ impl<P: EngineProtocol> Dispatcher<P> {
         {
             inner.steps_reported.store(true, Ordering::Relaxed);
         }
-        let kv_transfer = batch
-            .kv_transfer
-            .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
+        let has_step =
+            batch.preemptions > 0 || batch.eager_step.is_some() || batch.kv_transfer.is_some();
         let cache_hits = batch
             .cache_hits
             .filter(|_| inner.cache_hits_wanted.load(Ordering::Relaxed));
@@ -2833,7 +2851,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
             .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
         let keys = inner.admitted_load_keys.as_ref();
         let admitted = keys.map_or(held, |k| k.contains(&batch.engine_index));
-        if batch.load.is_some() || kv_transfer.is_some() || cache_hits.is_some() {
+        if batch.load.is_some() || has_step || cache_hits.is_some() {
             if admitted {
                 let mut routing = inner.routing.lock();
                 if routing.closed {
@@ -2859,6 +2877,35 @@ impl<P: EngineProtocol> Dispatcher<P> {
                         },
                     );
                 }
+                if has_step {
+                    let at = received_at.into_std();
+                    let mut step = StepTelemetry {
+                        preemptions: batch.preemptions,
+                        eager_steps: u64::from(batch.eager_step == Some(true)),
+                        last_step_eager: batch.eager_step.map(|e| (e, at)),
+                        ..StepTelemetry::default()
+                    };
+                    let kv = batch.kv_transfer.as_deref();
+                    if inner.cache_hits_wanted.load(Ordering::Relaxed) {
+                        let m = routing.step_metrics.entry(batch.engine_index).or_default();
+                        if let Some(stats) = kv {
+                            let cap = MAX_PENDING_TRANSFER_DURATIONS;
+                            let d = stats.fold_into(&mut step, at, Some((&mut m.durations, cap)));
+                            m.dropped_durations = m.dropped_durations.saturating_add(d);
+                        }
+                        m.telemetry.merge(step);
+                    } else if let Some(stats) = kv {
+                        stats.fold_into(&mut step, at, None);
+                    }
+                    let slot = routing
+                        .step_telemetry
+                        .entry(batch.engine_index)
+                        .or_default();
+                    slot.merge(step);
+                }
+                let kv_transfer = batch
+                    .kv_transfer
+                    .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
                 if let Some(transfers) = kv_transfer {
                     routing
                         .kv_transfer
