@@ -7261,3 +7261,165 @@ async fn excluded_append_keeps_transient_admission_window_across_flush_orders() 
         );
     }
 }
+
+#[tokio::test]
+async fn excluded_append_keeps_retained_window_on_partial_poll_across_flush_orders() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let push_width = |width: u32| common::EngineLoad {
+        running_requests: 8,
+        max_running_requests: 8,
+        dp_rank_count: Some(width),
+        dp_rank_mask: None,
+        ..Default::default()
+    };
+    let poll_answer =
+        |count: i32, ranks: &[i32], window: i32, cap: i32, at: Instant| WorkerLoadResponse {
+            dp_rank_count: count,
+            source: LoadReportSource::Poll,
+            sampled_at: Some(at),
+            loads: ranks
+                .iter()
+                .map(|&dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    num_running_reqs: 8,
+                    max_running_requests: window,
+                    max_total_num_tokens: cap,
+                    sampled_at: Some(at),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+    struct Case<'a> {
+        name: &'a str,
+        init_count: i32,
+        init_ranks: &'a [i32],
+        pushed_width: u32,
+        reply_count: i32,
+        unverified: bool,
+        placeholder_rank2: bool,
+        init_window: u32,
+        want: u32,
+    }
+    let cases = [
+        Case {
+            name: "two-of-three",
+            init_count: 2,
+            init_ranks: &[0, 1],
+            pushed_width: 1,
+            reply_count: 3,
+            unverified: false,
+            placeholder_rank2: false,
+            init_window: 128,
+            want: 128,
+        },
+        Case {
+            name: "prior-floor-3",
+            init_count: 3,
+            init_ranks: &[0, 1, 2],
+            pushed_width: 1,
+            reply_count: 2,
+            unverified: false,
+            placeholder_rank2: false,
+            init_window: 192,
+            want: 192,
+        },
+        Case {
+            name: "unverified-2",
+            init_count: 2,
+            init_ranks: &[0, 1],
+            pushed_width: 1,
+            reply_count: 2,
+            unverified: true,
+            placeholder_rank2: false,
+            init_window: 128,
+            want: 128,
+        },
+        Case {
+            name: "placeholder-2",
+            init_count: 2,
+            init_ranks: &[0, 1],
+            pushed_width: 1,
+            reply_count: 2,
+            unverified: false,
+            placeholder_rank2: true,
+            init_window: 128,
+            want: 128,
+        },
+        Case {
+            name: "complete-w2",
+            init_count: 2,
+            init_ranks: &[0, 1],
+            pushed_width: 2,
+            reply_count: 2,
+            unverified: false,
+            placeholder_rank2: false,
+            init_window: 128,
+            want: 16,
+        },
+    ];
+
+    for case in &cases {
+        let name = case.name;
+        for flush_step in [0_u8, 1, 2] {
+            let url = format!("grpc://ph-excl-partial-{name}-{flush_step}.invalid:50051");
+            let w = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
+            registry.register(Arc::clone(&w)).expect("reg worker");
+
+            publish_poll_at(
+                &monitor,
+                &w,
+                t0,
+                poll_answer(case.init_count, case.init_ranks, 64, 1_000, t0),
+            );
+            assert_eq!(
+                monitor
+                    .load_snapshot()
+                    .sample_for(&w)
+                    .expect("initial complete poll published")
+                    .running_window,
+                Some(case.init_window),
+                "{name} initial window (flush_step={flush_step})"
+            );
+
+            let push = push_width(case.pushed_width);
+            monitor.apply_pushed_load(&w, 0, &push, t0 + Duration::from_millis(10));
+            if flush_step == 1 {
+                monitor.flush_pushed();
+            }
+            monitor.apply_pushed_load(&w, 1, &push, t0 + Duration::from_millis(30));
+            if flush_step == 2 {
+                monitor.flush_pushed();
+            }
+
+            let asked = t0 + Duration::from_millis(20);
+            let mut reply = poll_answer(case.reply_count, &[1, 2], 8, 0, asked);
+            reply.dp_rank_count_unverified = case.unverified;
+            if case.placeholder_rank2 {
+                reply.loads[1].is_placeholder = true;
+            }
+            publish_poll_at(&monitor, &w, asked, reply);
+
+            let snap = monitor.load_snapshot();
+            let sample = snap.sample_for(&w).expect("poll published");
+            let raw: Vec<(i32, bool)> = sample
+                .load
+                .loads
+                .iter()
+                .map(|r| (r.dp_rank, r.verdict_excluded))
+                .collect();
+            if flush_step == 0 {
+                assert_eq!(raw, [(0, true), (1, false), (2, false)], "{name}");
+            } else {
+                assert_eq!(raw, [(1, false), (2, false)], "{name}");
+            }
+            assert_eq!(
+                sample.running_window,
+                Some(case.want),
+                "{name}: admission window must match across flush orders (flush_step={flush_step})"
+            );
+        }
+    }
+}

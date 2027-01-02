@@ -138,9 +138,9 @@ impl LoadOutcome {
         self
     }
 
-    pub(super) fn keep_demoted(mut self) -> Self {
+    pub(super) fn keep_demoted(mut self, keep: bool) -> Self {
         if let Self::Report(sample, _) = &mut self {
-            sample.keep_demoted = true;
+            sample.keep_demoted = keep;
         }
         self
     }

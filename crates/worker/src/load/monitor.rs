@@ -712,7 +712,7 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 #[derive(Default)]
 struct MergedPoll {
     pushed: usize,
-    added_pushed: bool,
+    excluded_complete: bool,
     added_current: bool,
     replayed_push: bool,
     placeholder_preserved: bool,
@@ -1060,10 +1060,9 @@ impl PushedFile {
             }
         }
         let mut any_published = false;
-        for (row, sample) in load.loads.iter().zip(&mut self.samples) {
+        for (row, s) in load.loads.iter().zip(&mut self.samples) {
             if !row.verdict_excluded {
-                any_published |= sample.deferred & DEFER_SNAPSHOT != 0;
-                sample.deferred = 0;
+                any_published |= std::mem::take(&mut s.deferred) & DEFER_SNAPSHOT != 0;
             }
         }
         let keep_demoted = transient && !any_published;
@@ -1092,11 +1091,7 @@ impl PushedFile {
             freshness,
             report_fresh,
         );
-        let outcome = if keep_demoted {
-            outcome.keep_demoted()
-        } else {
-            outcome
-        };
+        let outcome = outcome.keep_demoted(keep_demoted);
         Some(if transient {
             outcome.transient_window()
         } else {
@@ -1155,10 +1150,8 @@ impl PushedFile {
     }
 
     fn rank_idx(&self, dp_rank: i32) -> Option<usize> {
-        self.report
-            .loads
-            .binary_search_by_key(&dp_rank, |r| r.dp_rank)
-            .ok()
+        let loads = &self.report.loads;
+        loads.binary_search_by_key(&dp_rank, |r| r.dp_rank).ok()
     }
 
     fn row_counts(&self, dp_rank: i32, version: Option<(u64, u64)>) -> bool {
@@ -1188,13 +1181,8 @@ impl PushedFile {
         version: Option<(u64, u64)>,
         remap_stamp: Option<PollStamp>,
     ) -> Cow<'a, WorkerLoadResponse> {
-        if version.is_some()
-            && remap_stamp.is_some()
-            && self
-                .samples
-                .iter()
-                .any(|s| !s.is_excluded() && !s.belongs_to(version))
-        {
+        let foreign = |s: &RankSample| !s.is_excluded() && !s.belongs_to(version);
+        if version.is_some() && remap_stamp.is_some() && self.samples.iter().any(foreign) {
             return Cow::Owned(self.remap_for_verdict(report, version, remap_stamp));
         }
         if report.loads.iter().all(|row| !row.verdict_excluded)
@@ -1220,17 +1208,14 @@ impl PushedFile {
         version: Option<(u64, u64)>,
         poll_stamp: Option<PollStamp>,
     ) -> WorkerLoadResponse {
-        let mut load = WorkerLoadResponse {
-            loads: report
-                .loads
-                .iter()
-                .filter(|r| self.row_counts(r.dp_rank, version))
-                .cloned()
-                .collect(),
-            ..Default::default()
-        };
-        for row in &mut load.loads {
-            row.verdict_excluded = false;
+        let mut load = WorkerLoadResponse::default();
+        for r in &report.loads {
+            if self.row_counts(r.dp_rank, version) {
+                load.loads.push(SchedulerLoadSnapshot {
+                    verdict_excluded: false,
+                    ..r.clone()
+                });
+            }
         }
         self.exclude_superseded_remap_ranks(&mut load, poll_stamp, version);
         load.loads.retain(|row| !row.verdict_excluded);
@@ -1239,12 +1224,8 @@ impl PushedFile {
 
     fn pushed_for_verdict(&self, version: Option<(u64, u64)>) -> Cow<'_, WorkerLoadResponse> {
         let adv = self.advertised_dp_ranks_for(version);
-        let cur = self
-            .samples
-            .iter()
-            .filter(|s| s.counts_for_verdict(version))
-            .count();
-        if adv > 0 && cur > adv {
+        let counts = |s: &&RankSample| s.counts_for_verdict(version);
+        if adv > 0 && self.samples.iter().filter(counts).count() > adv {
             return Cow::Owned(self.remap_for_verdict(&self.report, version, None));
         }
         self.for_verdict(&self.report, version, None)
@@ -1404,8 +1385,8 @@ impl RankSample {
         if self.is_excluded() {
             return ((None, None), 0);
         }
-        self.remap_key
-            .unwrap_or_else(|| ((self.version, self.received.or(self.asked)), self.seq))
+        let own = || ((self.version, self.received.or(self.asked)), self.seq);
+        self.remap_key.unwrap_or_else(own)
     }
 
     fn belongs_to(&self, version: Option<(u64, u64)>) -> bool {
@@ -2268,8 +2249,8 @@ impl<G: Generation> WorkerMonitor<G> {
         self.unqueue(file);
         file.queued = false;
         let same_members = load.loads.len() == listed;
-        let verified = !stale_version && same_members && width.verified;
-        let remapped = verified
+        let can_remap = !stale_version
+            && width.verified
             && !width.complete
             && file.pusher.dp_rank().is_none()
             && width.polled
@@ -2278,11 +2259,13 @@ impl<G: Generation> WorkerMonitor<G> {
                     .expected
                     .max(file.advertised_pushed_dp_ranks())
             && (width.polled >= on_file || file.confirms_pushed_set(&width));
+        let remapped = same_members && can_remap;
         if remapped {
             file.retain_rows(|row, _| width.ranks & rank_bit(row.dp_rank) != 0);
         }
         let retained = file.report.loads.len();
         let departed = retained < on_file;
+        let cov_before = file.coverage;
         if file.pusher.dp_rank().is_none() {
             let ranks = if same_members {
                 width.ranks
@@ -2338,6 +2321,24 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
+        let mut excluded_complete = !same_members
+            && !added_current
+            && listed > 0
+            && listed >= usize::try_from(load.dp_rank_count).unwrap_or(0)
+            && load.current_ranks().count() == listed
+            && !(outside && (!can_remap || pushed > load.loads.len() - listed));
+        if excluded_complete
+            && file.pusher.dp_rank().is_none()
+            && (*file.pusher.connection_mode() == ConnectionMode::Grpc
+                || load.current_ranks().any(|r| r.max_total_num_tokens > 0))
+        {
+            let mut cov = cov_before;
+            let reset = !stale_version && (width.complete || departed);
+            cov.observe(&width, width.ranks, reset, can_remap);
+            let floor = cov.floor().max(file.advertised_pushed_dp_ranks());
+            excluded_complete = !load.current_ranks().any(|r| r.is_placeholder)
+                && (can_remap || listed >= floor.max(file.report.loads.len()));
+        }
         if outside && (!remapped || pushed > 0) {
             let more = i32::try_from(load.loads.len() + 1).unwrap_or(i32::MAX);
             load.dp_rank_count = load.dp_rank_count.max(more);
@@ -2347,7 +2348,7 @@ impl<G: Generation> WorkerMonitor<G> {
         replayed_push &= pushed > 0 && pushed == load.loads.len() && !excluded && !departed;
         MergedPoll {
             pushed,
-            added_pushed: !same_members,
+            excluded_complete,
             added_current,
             replayed_push,
             placeholder_preserved,
@@ -2499,10 +2500,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
                     clear_deferred(&mut reports, &worker);
                     if track_batch {
-                        let had = self
-                            .published_demoted(&worker, Some(&batch_demoted))
-                            .is_some();
-                        batch_demoted.insert(key, (push.is_some() || had).then_some(true));
+                        let d = self.published_demoted(&worker, Some(&batch_demoted));
+                        batch_demoted.insert(key, (push.is_some() || d.is_some()).then_some(true));
                     }
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
                     outcomes.push((worker, outcome));
@@ -2537,9 +2536,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 } else if merge.replayed_push {
                     report = report.replayed();
                 }
-                if merge.keep_demoted {
-                    report = report.keep_demoted();
-                }
+                report = report.keep_demoted(merge.keep_demoted);
                 outcomes.push((Arc::clone(&worker), report));
                 group_loads.push((worker, load, merge.carries_capacity));
             }
@@ -2623,19 +2620,15 @@ impl<G: Generation> WorkerMonitor<G> {
         told
     }
 
-    fn published_demoted(
-        &self,
-        worker: &Arc<dyn Worker>,
-        batch: Option<&BatchDemoted>,
-    ) -> Option<bool> {
-        if let Some(&state) = batch.and_then(|b| b.get(&Arc::as_ptr(worker).addr())) {
+    fn published_demoted(&self, w: &Arc<dyn Worker>, batch: Option<&BatchDemoted>) -> Option<bool> {
+        if let Some(&state) = batch.and_then(|b| b.get(&Arc::as_ptr(w).addr())) {
             return state;
         }
         let snap = self.load_state.snapshot();
-        match snap.update_for(worker)? {
+        match snap.update_for(w)? {
             super::state::LoadUpdate::Withdrawn(_) => Some(true),
             super::state::LoadUpdate::Sample(s) if s.starting => None,
-            super::state::LoadUpdate::Sample(_) => Some(snap.report_for_worker(worker).is_none()),
+            super::state::LoadUpdate::Sample(_) => Some(snap.report_for_worker(w).is_none()),
         }
     }
 
@@ -2735,12 +2728,12 @@ impl<G: Generation> WorkerMonitor<G> {
                         let remap_union =
                             merged.added_current || all_pushed || merged.placeholder_preserved;
                         remap_poll = remap_union && load.dp_rank_count_unverified;
-                        let conflicting = load.dp_rank_count_unverified
+                        let conflicting = remap_poll
                             && file
                                 .as_deref()
                                 .is_some_and(|file| file.is_conflicting_remap_union(load));
-                        transient_window = conflicting && (remap_union || merged.added_pushed);
-                        if remap_poll && conflicting {
+                        transient_window = conflicting || merged.excluded_complete;
+                        if conflicting {
                             if let Some(file) = file.as_deref() {
                                 let at = Some((version, asked));
                                 file.exclude_superseded_remap_ranks(load, at, None);
@@ -2757,10 +2750,9 @@ impl<G: Generation> WorkerMonitor<G> {
                                 }
                             }
                         }
-                        keep_demoted = merged.placeholder_preserved
-                            && file
-                                .as_deref()
-                                .is_none_or(|f| !f.has_deferred(&load.loads, DEFER_SNAPSHOT));
+                        let no_def = |f: &PushedFile| !f.has_deferred(&load.loads, DEFER_SNAPSHOT);
+                        keep_demoted =
+                            merged.placeholder_preserved && file.as_deref().is_none_or(no_def);
                         has_pushed =
                             file.is_some() && (merged.pushed > 0 || pushed_count || file_floored);
                     }
