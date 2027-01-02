@@ -1165,10 +1165,18 @@ engines do not expose:
   JSON object stand in every load report of the worker, in the place of its
   own counts, until a later statement replaces them all or `DELETE` clears
   them. It takes `num_running_reqs`, `num_waiting_reqs`,
-  `num_waiting_uncached_tokens`, `num_used_tokens`, `max_total_num_tokens`,
-  `max_running_requests`, `token_usage`, `active_token_usage`,
-  `num_resident_tokens` and `values`. Each named value has a `name` and a
-  `value`, with an optional `unit` and `age_ms`. Common fields apply to
+  `num_skipped_waiting_reqs`, `num_waiting_uncached_tokens`, `num_used_tokens`,
+  `max_total_num_tokens`, `max_running_requests`, `token_usage`,
+  `active_token_usage`, `num_resident_tokens` and `values`. On vLLM-dialect
+  ZMQ ranks, `num_skipped_waiting_reqs` sets
+  `scheduler_stats.num_skipped_waiting_reqs` alongside runnable
+  `num_waiting_reqs` (nothing is subtracted, and it defaults to `0` when
+  omitted); gRPC `GetLoads`/pushed records and HTTP `/v1/loads` accept the
+  statement and ignore `num_skipped_waiting_reqs` (they have no such field),
+  while TokenSpeed and SGLang ZMQ ranks take no stated load at all (their
+  `zmq:<index>` names are not registered, so `/admin/load/{worker}` answers
+  `404`). Each named
+  value has a `name` and a `value`, with an optional `unit` and `age_ms`. Common fields apply to
   every rank. An optional `ranks` array has one object per rank, in order,
   whose fields take precedence on that rank. A count is not negative. A
   body it cannot read is answered 400 with the field's name, and what was

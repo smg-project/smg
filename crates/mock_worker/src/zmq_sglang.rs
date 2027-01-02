@@ -1344,4 +1344,131 @@ mod tests {
             .and_then(|(_, v)| v.as_bool());
         assert_eq!(ok, Some(true), "flush_cache must succeed when idle");
     }
+
+    #[tokio::test]
+    async fn sglang_zmq_live_rank_takes_no_stated_load() {
+        use engine_zmq_client::protocol::EngineLoad;
+        use tokio::sync::oneshot;
+
+        let idx = 6_004u32;
+        let name = format!("zmq:{idx}");
+        let dir = TempDir::new().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test spawns one SGLang rank and awaits it before returning"
+        )]
+        let rank = tokio::spawn(run_rank_until(
+            sglang_unit_cfg(idx),
+            hs.clone(),
+            idx,
+            None,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        let mut t = timeout(
+            TEST_TIMEOUT,
+            connect_handshake(&hs, 1, &inp, &out, TEST_TIMEOUT),
+        )
+        .await
+        .expect("hs timeout")
+        .expect("hs ok");
+        let eid = t.engines[0].engine_id.clone();
+        let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+        async fn run_one(
+            t: &mut ConnectedTransport,
+            eid: &EngineId,
+            layout: &SglangLayout,
+            rid: &str,
+        ) -> Vec<Option<EngineLoad>> {
+            let req = TokenizedGenerateReqInput {
+                rid: rid.into(),
+                input_ids: vec![7, 8],
+                sampling_params: SamplingParams {
+                    max_new_tokens: Some(1),
+                    ..SamplingParams::default()
+                },
+                stream: true,
+                ..TokenizedGenerateReqInput::default()
+            };
+            let (payload, aux) = SglangProtocol::encode_add(&SglangRequest::Generate(req), layout)
+                .expect("encode add");
+            timeout(
+                TEST_TIMEOUT,
+                send_message(
+                    &mut t.input_send,
+                    eid,
+                    SglangProtocol::add_frame(),
+                    Bytes::from(payload),
+                    aux,
+                ),
+            )
+            .await
+            .expect("send add timeout")
+            .expect("send add");
+
+            let mut loads = Vec::new();
+            let mut generated = 0usize;
+            loop {
+                let frames = timeout(TEST_TIMEOUT, t.output_socket.recv())
+                    .await
+                    .expect("recv timeout")
+                    .expect("recv ok")
+                    .into_vec();
+                let batch = SglangProtocol::decode_batch(&frames, layout).expect("decode batch");
+                let mut done = false;
+                for out in &batch.outputs {
+                    if out.request_id.as_str() == rid {
+                        generated += out.output_ids.len();
+                        if out.finish_reason.is_some() {
+                            assert_eq!(
+                                out.finish_reason.as_deref(),
+                                Some("length"),
+                                "{rid}: expected normal length finish, not abort"
+                            );
+                            assert_eq!(
+                                generated, 1,
+                                "{rid}: expected 1 generated token before accepting load"
+                            );
+                            done = true;
+                        }
+                    }
+                }
+                loads.push(batch.load);
+                if done {
+                    return loads;
+                }
+            }
+        }
+
+        let before = run_one(&mut t, &eid, &layout, "sg-before").await;
+        assert_eq!(before, vec![None]);
+
+        // Live SGLang ZMQ ranks do not register in stated_load, so POST /admin/load/{name}
+        // answers 404 ("unknown worker") and the rank's emitted batches stay unchanged.
+        assert_eq!(
+            crate::stated_load::replace(
+                &name,
+                Some(serde_json::json!({
+                    "num_waiting_reqs": 9,
+                    "num_skipped_waiting_reqs": 4,
+                })),
+            ),
+            Ok(None),
+            "live SGLang ZMQ rank {name} must not register in stated_load"
+        );
+
+        let after = run_one(&mut t, &eid, &layout, "sg-after").await;
+        assert_eq!(after, before);
+
+        let _ = stop_tx.send(());
+        timeout(TEST_TIMEOUT, rank)
+            .await
+            .expect("rank stop")
+            .expect("rank join");
+    }
 }
