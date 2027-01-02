@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use super::{
     job_queue::Job,
+    served_names::ServedNames,
     steps::local::{
         submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
         ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
@@ -70,7 +71,8 @@ async fn next_event(
 
 /// Spawns the task that follows the registry's events. It also walks the
 /// registry at its start and after a lag, when an event had no reader: for the
-/// peer groups, and with tokenizer autoload on for the tokenizers.
+/// names the request parser reads, for the peer groups, and with tokenizer
+/// autoload on for the tokenizers.
 pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
     // With autoload off the gateway manages no tokenizer.
     let manages_tokenizers = !app_context.router_config.disable_tokenizer_autoload;
@@ -86,11 +88,13 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
         reason = "the task ends with the registry; nothing waits at shutdown for a job it has not submitted"
     )]
     tokio::spawn(async move {
+        let mut served_names = ServedNames::default();
         let mut event = None;
         loop {
             let Some(context) = app_context.upgrade() else {
                 break;
             };
+            served_names.follow(&context.worker_registry, event.as_ref(), !events.is_empty());
             // A peer's tombstone skips the removal workflow. Use its cleanup
             // check here too, since the dial URL may have been registered again.
             // The walk after a lag cannot name removed URLs to close their pools.

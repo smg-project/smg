@@ -17,7 +17,8 @@ use axum::http::{header::RETRY_AFTER, StatusCode};
 use futures::Stream;
 use llm_tokenizer::TokenizerRegistry;
 use openai_protocol::{
-    messages::CountMessageTokensRequest, model_card::ModelCard, UNKNOWN_MODEL_ID,
+    messages::CountMessageTokensRequest, model_card::ModelCard, profile::ProviderProfile,
+    UNKNOWN_MODEL_ID,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1503,6 +1504,32 @@ async fn reconciliation_preserves_distinct_source_and_template_candidates_across
     };
     let (served, ()) = tokio::join!(serve, run);
     served.expect("controller stops");
+}
+
+#[tokio::test]
+async fn the_request_parser_learns_the_checkpoint_behind_a_registered_name() {
+    const FOO: &str = "worker-events/foo";
+    let app = app_context_for_tests(
+        RouterConfig::builder()
+            .round_robin_policy()
+            .build_unchecked(),
+        Arc::new(WorkerRegistry::new()),
+    );
+    spawn_worker_event_reactions(&app);
+    let worker = BasicWorkerBuilder::new("http://checkpoint-behind-foo:8000")
+        .model(ModelCard::new(FOO))
+        .label("model_path", "moonshotai/Kimi-K3")
+        .build();
+    let id = app
+        .worker_registry
+        .register(Arc::new(worker))
+        .expect("register the worker");
+    wait_for_event_fence(&app, "checkpoint-learned").await;
+    assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Kimi);
+
+    app.worker_registry.remove(&id);
+    wait_for_event_fence(&app, "checkpoint-forgotten").await;
+    assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Generic);
 }
 
 #[tokio::test]

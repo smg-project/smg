@@ -288,8 +288,9 @@ impl GrpcRouter {
                 .extension::<lora::NormalizedChatBase>()
                 .map(|_| served)
         });
-        let provider = ProviderProfile::for_resolved_model(model_id, target);
-        let validation = provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target);
+        let resolved = ProviderProfile::resolve(model_id, target);
+        let provider = resolved.provider;
+        let validation = resolved.prepare_chat(Arc::make_mut(&mut body));
         let result = match validation {
             Ok(()) => self.check_scope_at_admission(tenant_meta, served, false),
             Err(err) => self
@@ -652,8 +653,8 @@ impl GrpcRouter {
         let Some(effort) = config.as_mut().and_then(|config| config.effort.as_mut()) else {
             return Ok(());
         };
-        let provider = ProviderProfile::for_resolved_model(requested, canonical);
-        match provider.validate_messages_effort(requested, canonical, effort) {
+        let resolved = ProviderProfile::resolve(requested, canonical);
+        match resolved.messages_effort(effort) {
             Ok(level) if level == effort.as_str() => Ok(()),
             Ok(level) => {
                 *effort = level.to_owned();
@@ -1294,13 +1295,10 @@ fn canonicalize_responses_request<'a>(
     model_id: &'a str,
 ) -> (Cow<'a, str>, responses::ResponsesProfile, Option<Response>) {
     let canonical_model = worker_registry.resolve_model_alias(model_id);
-    let provider = ProviderProfile::for_resolved_model(model_id, canonical_model.as_deref());
+    let resolved = ProviderProfile::resolve(model_id, canonical_model.as_deref());
+    let provider = resolved.provider;
     let (prompt_effort, effort_refusal) = match body.reasoning.as_ref().and_then(|r| r.effort) {
-        Some(effort) => match provider.validate_responses_reasoning_effort(
-            model_id,
-            canonical_model.as_deref(),
-            effort.as_str(),
-        ) {
+        Some(effort) => match resolved.responses_effort(effort.as_str()) {
             Ok(level) => (Some(level), None),
             Err(err) => (
                 None,

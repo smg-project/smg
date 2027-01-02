@@ -18,22 +18,25 @@ pub(crate) enum Wire {
 impl Wire {
     /// Keep the selected profile authoritative when a model name refines its stream contract.
     pub(crate) fn of(profile: ProviderProfile, model: &str) -> Self {
+        Self::new(profile, profile.allows_small_initial_deltas(model))
+    }
+
+    /// `model` is the name as requested, and `canonical` what the route found behind it.
+    pub(crate) fn for_model(model: &str, canonical: Option<&str>) -> Self {
+        let resolved = ProviderProfile::resolve(model, canonical);
+        Self::new(resolved.provider, resolved.allows_small_initial_deltas())
+    }
+
+    fn new(profile: ProviderProfile, small_initial_deltas: bool) -> Self {
         match profile {
             ProviderProfile::DeepSeek => Self::DeepSeek,
-            ProviderProfile::Minimax if profile.allows_small_initial_deltas(model) => {
-                Self::MinimaxM31Flash
-            }
+            ProviderProfile::Minimax if small_initial_deltas => Self::MinimaxM31Flash,
             ProviderProfile::Minimax => Self::Minimax,
             ProviderProfile::Generic
             | ProviderProfile::OpenAi
             | ProviderProfile::Kimi
             | ProviderProfile::Zai => Self::OpenAi,
         }
-    }
-
-    /// Pass the model name as requested, including any alias, to match request validation.
-    pub(crate) fn for_model(model: &str) -> Self {
-        Self::of(ProviderProfile::for_model(model), model)
     }
 
     pub(crate) fn stream(self, options: Option<&StreamOptions>) -> StreamShape {

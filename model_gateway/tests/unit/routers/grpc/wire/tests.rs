@@ -34,8 +34,32 @@ fn the_model_refines_only_the_selected_profile() {
         ("gpt-4o", Wire::OpenAi),
         ("self-hosted-model", Wire::OpenAi),
     ] {
-        assert_eq!(Wire::for_model(model), wire, "{model}");
+        assert_eq!(Wire::for_model(model, None), wire, "{model}");
     }
+    for (alias, canonical, wire) in [
+        ("unrecorded/fast", "MiniMax-M3", Wire::Minimax),
+        (
+            "unrecorded/fast",
+            "MiniMax-M3.1-Flash",
+            Wire::MinimaxM31Flash,
+        ),
+        ("unrecorded/MiniMax-M3", "MiniMax-M3.1-Flash", Wire::Minimax),
+        (
+            "unrecorded/MiniMax-M3.1-Flash",
+            "MiniMax-M3",
+            Wire::MinimaxM31Flash,
+        ),
+    ] {
+        assert_eq!(Wire::for_model(alias, Some(canonical)), wire, "{alias}");
+    }
+
+    const PROD: &str = "chained/prod";
+    ProviderProfile::register_model_aliases([
+        ("chained/MiniMax-M3", PROD),
+        (PROD, "chained/MiniMax-M3.1-Flash"),
+    ]);
+    let found = Wire::for_model("chained/fast", Some(PROD));
+    assert_eq!(found, Wire::Minimax);
 }
 
 #[test]

@@ -41,19 +41,11 @@ impl<'a> ResolvedModel<'a> {
 
     /// Keep the alias in the typed body for the stream wire. Serialization writes the worker id.
     fn prepare_chat(&self, body: &mut ChatCompletionRequest) -> Result<(), Response> {
-        let canonical = self.canonical.as_deref();
-        let provider = if canonical.is_some() {
-            ProviderProfile::for_resolved_model(self.requested, canonical)
-        } else {
-            ProviderProfile::for_model(&body.model)
-        };
-        // A registered K3.1 mapping may have been shadowed by a directly served K3 id.
-        if canonical.is_some() || (provider == ProviderProfile::Kimi && body.thinking.is_some()) {
-            provider
-                .prepare_resolved_chat(body, self.requested, canonical)
-                .map_err(|err| openai_protocol::validated::validation_error_response(&err))?;
-        }
-        provider.normalize_chat_for_upstream(body);
+        let resolved = ProviderProfile::resolve(self.requested, self.canonical.as_deref());
+        resolved
+            .prepare_chat(body)
+            .map_err(|err| openai_protocol::validated::validation_error_response(&err))?;
+        resolved.provider.normalize_chat_for_upstream(body);
         Ok(())
     }
 }

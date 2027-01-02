@@ -2,7 +2,10 @@
 
 use axum::extract::FromRequest;
 use llm_tokenizer::encoders::kimi_k3_xtml;
-use openai_protocol::{profile::ProviderProfile, validated::ValidatedJson};
+use openai_protocol::{
+    profile::{ProviderProfile, ServedModel},
+    validated::ValidatedJson,
+};
 
 use super::*;
 use crate::routers::{common::lora, grpc::testing::tool};
@@ -166,6 +169,114 @@ async fn a_card_alias_named_for_a_vendor_gives_its_model_that_vendors_profile() 
             (StatusCode::OK, true),
         )
     );
+}
+
+#[tokio::test]
+async fn a_worker_named_apart_from_its_checkpoint_keeps_the_vendors_fields() {
+    const FOO: &str = "named-apart/foo";
+    const ALIAS: &str = "named-apart/prod";
+    let told = ServedModel {
+        checkpoints: ["kimi-k3"].into(),
+        aliases: [ALIAS.to_owned()].into(),
+    };
+    ProviderProfile::set_served_models(&[(FOO, &told)].into());
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(FOO).with_alias(ALIAS)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    for name in [FOO, ALIAS] {
+        assert_eq!(
+            required_call_constraint(&router, &seen, name).await,
+            Some(true),
+            "{name}: the tools of its system message reach the engine"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_parser_judges_a_live_alias_as_the_route_does() {
+    let user = json!([{"role": "user", "content": "hi"}]);
+    let orphan = json!([{"role": "tool", "tool_call_id": "one", "content": "ok"}]);
+    ProviderProfile::register_model_aliases([("judged/kimi-k2-fast", "judged/baz")]);
+    for (model, path, alias, name, value, code) in [
+        (
+            "judged/baz",
+            "Kimi-K2",
+            "judged/kimi-k3-fast",
+            "temperature",
+            json!(0.3),
+            None,
+        ),
+        (
+            "judged/Kimi-K3",
+            "Kimi-K3",
+            "judged/kimi-k2-prod",
+            "temperature",
+            json!(0.3),
+            Some("temperature_not_allowed"),
+        ),
+        (
+            "judged/foo",
+            "Kimi-K2",
+            "judged/kimi-k3",
+            "temperature",
+            json!(0.3),
+            None,
+        ),
+        (
+            "judged/glm-5.3",
+            "GLM-5.3",
+            "judged/fast",
+            "thinking",
+            json!({"type": "disabled"}),
+            Some("thinking_disabled_not_supported"),
+        ),
+        (
+            "judged/bar",
+            "deepseek-v4-pro",
+            "judged/glm-5.3-prod",
+            "messages",
+            orphan,
+            Some("tool_message_without_tool_calls"),
+        ),
+    ] {
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        let card = ModelCard::new(model).with_alias(alias);
+        serve(&ctx, &Seen::default(), card).await;
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+        let mut body = json!({"model": alias, "messages": user});
+        body[name] = value;
+        let told = ServedModel {
+            checkpoints: [ProviderProfile::checkpoint_release(Some(path), None)].into(),
+            aliases: [alias.to_owned()].into(),
+        };
+        ProviderProfile::set_served_models(&[(model, &told)].into());
+
+        let chat: ChatCompletionRequest =
+            serde_json::from_value(body.clone()).expect("a chat request");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let routed = router
+            .route_chat(None, &tenant, Arc::new(chat), alias)
+            .await;
+        let request = http::Request::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("an http request");
+        let parsed = ValidatedJson::<ChatCompletionRequest>::from_request(request, &()).await;
+        match code {
+            Some(code) => {
+                assert_chat_error(routed, code).await;
+                let refused = parsed.err().expect("the parser refuses too");
+                assert_chat_error(refused, code).await;
+            }
+            None => {
+                assert_eq!(routed.status(), StatusCode::OK, "{alias} of {model}");
+                assert!(parsed.is_ok(), "{alias} of {model}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -687,12 +798,19 @@ async fn direct_and_aliased_glm53_responses_refuse_effort_none() {
     const DIRECT: &str = "responses-glm53/glm-5.3";
     const FLASH: &str = "responses-glm53/glm-5.3-flash";
     const ALIAS: &str = "responses-glm53/fast";
+    const NAMED_APART: &str = "responses-glm53/foo";
     const OLDER: &str = "responses-glm53/glm-5.2";
+    let told = ServedModel {
+        checkpoints: ["glm-5.3"].into(),
+        ..ServedModel::default()
+    };
+    ProviderProfile::set_served_models(&[(NAMED_APART, &told)].into());
 
     let ctx = grpc_ctx(regular_routing_mode()).await;
     let seen = Seen::default();
     serve(&ctx, &seen, ModelCard::new(DIRECT).with_alias(ALIAS)).await;
     serve(&ctx, &seen, ModelCard::new(FLASH)).await;
+    serve(&ctx, &seen, ModelCard::new(NAMED_APART)).await;
     serve(&ctx, &seen, ModelCard::new(OLDER)).await;
     let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
@@ -702,6 +820,7 @@ async fn direct_and_aliased_glm53_responses_refuse_effort_none() {
         (DIRECT, true),
         (FLASH, false),
         (ALIAS, false),
+        (NAMED_APART, false),
         (OLDER, false),
     ] {
         let body: ResponsesRequest = validated(json!({

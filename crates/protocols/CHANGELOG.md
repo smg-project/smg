@@ -9,12 +9,13 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 - Chat requests for a Kimi K3.1 model such as `moonshotai/Kimi-K3.1-Pro` now accept
   `thinking.effort: "medium"` on every route. Kimi K3 still takes `low`, `high` or `max`.
   Between two configured K3-family names the target determines the version. A K2 name
-  configured for K3 still gets K2 validation at ingress. On gRPC and the regular and
-  prefill/decode HTTP routers, a live K3 checkpoint behind that name applies K3 defaults
-  and checks; an inactive mapping does not. An opaque checkpoint can still take its
-  version from its card alias. A direct version wins at dispatch only: if ingress already
-  refused `medium` for a K3.1 name mapped to K3, the route cannot undo that decision.
-  A normalized LoRA adapter uses the live base's contract, not its inactive mapping.
+  configured for K3 gets K2 validation at ingress until that K3 model is served. On gRPC
+  and the regular and prefill/decode HTTP routers, a live K3 checkpoint behind that name
+  applies K3 defaults and checks; an inactive mapping does not. An opaque checkpoint can
+  still take its version from its card alias. A direct version wins at dispatch only: if
+  ingress already refused `medium` for a K3.1 name mapped to K3, the route cannot undo
+  that decision. A normalized LoRA adapter uses the live base's contract, not its
+  inactive mapping.
 - Buffered Chat on both self-hosted HTTP routers now checks aliases against the same live
   target as gRPC before dispatch, including forced tool choices and GLM-5.3 and Kimi K3
   sampling and thinking. Both HTTP routes map the effort aliases `minimal`, `medium`,
@@ -67,6 +68,15 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   coding agent sends with each request, and in chat and Messages also images that the body
   holds, as base64 of a PNG, JPEG, GIF or WebP or as a `data:` URL. Anything else is
   `Unjudged`, other media included.
+- `ProviderProfile::set_served_models`, `ProviderProfile::checkpoint_release` and
+  `profile::ServedModel`. A host records what the workers of a model tell of it, and a model whose
+  name does not tell its checkpoint (`foo`, `kimi-prod`) follows the rules of the checkpoint they
+  loaded, as an alias of a model card follows those of the model it names, version included. A
+  version in the model's own name comes first, as do, where that names no vendor, its aliases
+  recorded by `ProviderProfile::register_model_aliases` where each of them tells one. A pool takes
+  a vendor's rules only while every checkpoint in it is known to be that vendor's.
+  `ProviderProfile::resolve` gives a route the profile of the model it found, and prepares the
+  request by the same reading of the workers.
 - Z.AI profile support for GLM-5.4 (`glm-5.4` / `glm_loop`), matching GLM-5.3-Flash sampling
   defaults, `temperature` in `[0, 1]`, `do_sample` boolean validation, `tool_reference` content
   parts, forced thinking (refusing `thinking.type: disabled`), and three-tier effort mapping

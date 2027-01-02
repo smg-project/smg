@@ -3122,7 +3122,7 @@ async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
 /// Dispatch uses the canonical worker but keeps the same stream contract as HTTP.
 #[tokio::test]
 async fn m31_flash_batching_follows_the_requested_alias() {
-    use openai_protocol::profile::ProviderProfile;
+    use openai_protocol::profile::{ProviderProfile, ServedModel};
 
     use crate::routers::grpc::{
         context::{ClientSelection, ExecutionPlanKind, PlanSettings, RequestContext},
@@ -3134,18 +3134,34 @@ async fn m31_flash_batching_follows_the_requested_alias() {
         wire::Wire,
     };
 
+    const M31: &str = "MiniMax-M3.1-Flash-worker";
     let aliases = [
-        ("MiniMax-M3-strict", "MiniMax-M3.1-Flash-worker"),
-        ("MiniMax-M3.1-Flash-fast", "MiniMax-M3-worker"),
-        ("MiniMax-M3.1-Flash-public", "shared-chat-worker"),
-        ("MiniMax-M3-public", "shared-chat-worker"),
+        ("MiniMax-M3-strict", M31, Wire::Minimax),
+        ("minimax-steady", M31, Wire::Minimax),
+        ("steady", M31, Wire::MinimaxM31Flash),
+        (
+            "MiniMax-M3.1-Flash-fast",
+            "MiniMax-M3-worker",
+            Wire::MinimaxM31Flash,
+        ),
+        (
+            "MiniMax-M3.1-Flash-public",
+            "shared-chat-worker",
+            Wire::MinimaxM31Flash,
+        ),
+        ("MiniMax-M3-public", "shared-chat-worker", Wire::Minimax),
     ];
-    ProviderProfile::register_model_aliases(aliases);
+    ProviderProfile::register_model_aliases(aliases.map(|(alias, model, _)| (alias, model)));
     let stage = ChatRequestBuildingStage::new(PlanSettings {
         inject_pd_metadata: false,
         plan_kind: ExecutionPlanKind::Single,
     });
-    for (alias, canonical) in aliases {
+    for (alias, canonical, wire) in aliases {
+        let told = ServedModel {
+            checkpoints: [ProviderProfile::checkpoint_release(Some(canonical), None)].into(),
+            aliases: [alias.to_owned()].into(),
+        };
+        ProviderProfile::set_served_models(&[(canonical, &told)].into());
         let app = grpc_ctx(regular_routing_mode()).await;
         register_tokenizer_for(&app, canonical, CHAT_TEMPLATE, ("Hello", 100)).await;
         register_worker(
@@ -3176,7 +3192,12 @@ async fn m31_flash_batching_follows_the_requested_alias() {
         let ResponseSpec::Chat(spec) = built.spec else {
             panic!("a chat spec");
         };
-        assert_eq!(spec.wire, Wire::for_model(alias), "{alias}");
+        assert_eq!(spec.wire, wire, "{alias}");
+        assert_eq!(
+            Wire::for_model(alias, Some(canonical)),
+            wire,
+            "{alias} over HTTP"
+        );
     }
 }
 

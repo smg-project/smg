@@ -1453,9 +1453,10 @@ impl Router {
         let is_stream = attempt.is_stream;
         let chat_wire = (is_stream && attempt.route == "/v1/chat/completions")
             .then(|| {
-                attempt
-                    .lease
-                    .with_view(|view| view.request.get_model().map(Wire::for_model))
+                attempt.lease.with_view(|view| {
+                    let model = view.request.get_model()?;
+                    Some(Wire::for_model(model, attempt.canonical_model))
+                })
             })
             .flatten();
         StreamRelayMode {
