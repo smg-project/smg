@@ -2150,6 +2150,460 @@ fn auto_bound_logs_kv_bound_and_uses_debug_for_per_tick_kv_steps() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn auto_bound_mixed_fleet_hot_worker_and_idle_legacy_or_zero_scrape_preserves_slot_bound() {
+    use std::collections::HashMap;
+
+    use smg_worker::{
+        load::state::TestFeed,
+        worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    for i in 0..16 {
+        registry
+            .register(ready_decode_worker(&format!("http://d{i}:8000"), 320))
+            .expect("register");
+    }
+    let bucket = Arc::new(TokenBucket::new(65_536, 0));
+    let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 65_536);
+    let feed = TestFeed::attached_to(|loads| {
+        bound.watch_workers(Arc::clone(&registry), loads);
+    });
+    assert_eq!(bucket.available_tokens(), 4608.0);
+
+    let mixed_legacy = || -> HashMap<String, WorkerLoadResponse> {
+        let mut m = kv_loads_map(16, 0, 0.95, None, false, 100_000);
+        for rep in m.values_mut() {
+            rep.loads[0].num_used_tokens = 95_000;
+        }
+        m.get_mut("http://d0:8000").unwrap().loads[0] = SchedulerLoadSnapshot {
+            num_running_reqs: 10,
+            num_used_tokens: 95_000,
+            max_total_num_tokens: 100_000,
+            token_usage: 0.98,
+            active_token_usage: Some(0.95),
+            max_running_requests: 320,
+            ..Default::default()
+        };
+        m
+    };
+    feed.publish(&mixed_legacy());
+    settle_tasks().await;
+    assert_eq!(
+        bucket.available_tokens(),
+        4608.0,
+        "1 hot worker with 15 idle legacy workers must not collapse to the KV floor"
+    );
+
+    // After tightening on full overload, 15 draining to idle legacy must trigger recovery.
+    feed.publish(&kv_loads_map(16, 10, 0.95, None, false, 100_000));
+    tokio::time::advance(Duration::from_millis(500)).await;
+    settle_tasks().await;
+    assert_eq!(bucket.available_tokens(), 126.0);
+
+    feed.publish(&mixed_legacy());
+    tokio::time::advance(Duration::from_millis(500)).await;
+    settle_tasks().await;
+    assert_eq!(
+        bucket.available_tokens(),
+        151.0,
+        "draining 15 legacy workers to idle prefix cache must recover (+20%)"
+    );
+
+    // Two 100-slot scraped workers: (1 running, 0%) + (20 running, 90%) -> 45% mean, no tighten.
+    let scrape_reg = Arc::new(WorkerRegistry::new());
+    scrape_reg
+        .register(ready_decode_worker("http://s0:8000", 100))
+        .expect("s0");
+    scrape_reg
+        .register(ready_decode_worker("http://s1:8000", 100))
+        .expect("s1");
+    let scrape_bucket = Arc::new(TokenBucket::new(4096, 0));
+    let scrape_bound = AutoAdmissionBound::new(Arc::clone(&scrape_bucket), 4096);
+    let scrape_feed = TestFeed::attached_to(|loads| {
+        scrape_bound.watch_workers(Arc::clone(&scrape_reg), loads);
+    });
+    assert_eq!(scrape_bucket.available_tokens(), 180.0);
+    let scrapes = HashMap::from([
+        (
+            "http://s0:8000".to_owned(),
+            WorkerLoadResponse {
+                dp_rank_count: 1,
+                dp_rank_count_unverified: true,
+                source: LoadReportSource::Scrape,
+                loads: vec![SchedulerLoadSnapshot {
+                    num_running_reqs: 1,
+                    token_usage: 0.0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ),
+        (
+            "http://s1:8000".to_owned(),
+            WorkerLoadResponse {
+                dp_rank_count: 1,
+                dp_rank_count_unverified: true,
+                source: LoadReportSource::Scrape,
+                loads: vec![SchedulerLoadSnapshot {
+                    num_running_reqs: 20,
+                    token_usage: 0.90,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ),
+    ]);
+    scrape_feed.publish(&scrapes);
+    settle_tasks().await;
+    assert_eq!(
+        scrape_bucket.available_tokens(),
+        180.0,
+        "measured 0% scrape with running request must keep 45% mean and 180 permits"
+    );
+}
+
+#[tokio::test]
+async fn auto_bound_partial_dp_push_preserves_advertised_width_into_complete_report() {
+    use std::time::Instant;
+
+    use smg_worker::worker::{LoadRecord, LoadTelemetry, SchedulerLoadSnapshot};
+
+    struct PartialDpRecord {
+        running: i32,
+        dp_rank_count: u32,
+    }
+    impl LoadRecord for PartialDpRecord {
+        fn age(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn telemetry(&self) -> LoadTelemetry {
+            LoadTelemetry::TOTAL_TOKENS
+        }
+        fn fields(&self) -> SchedulerLoadSnapshot {
+            SchedulerLoadSnapshot {
+                num_running_reqs: self.running,
+                num_total_reqs: self.running,
+                max_total_num_tokens: 100_000,
+                token_usage: 0.98,
+                active_token_usage: Some(0.95),
+                max_running_requests: 100,
+                ..Default::default()
+            }
+        }
+        fn values_sent(&self) -> usize {
+            0
+        }
+        fn engine_silence(&self) -> Option<Duration> {
+            None
+        }
+        fn reports_every_step(&self) -> bool {
+            true
+        }
+        fn prefill_pending(&self) -> Option<u64> {
+            None
+        }
+        fn dp_rank_count(&self) -> Option<u32> {
+            Some(self.dp_rank_count)
+        }
+    }
+
+    let mut config = RouterConfig {
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = AppContext::from_config(config, 30, None, None)
+        .await
+        .expect("app context");
+    let bucket = Arc::clone(ctx.rate_limiter.as_ref().expect("rate limiter"));
+    let monitor = ctx.worker_monitor.as_ref().expect("worker monitor");
+    let w = ready_decode_worker("grpc://dp2-gw.invalid:50051", 100);
+    ctx.worker_registry.register(Arc::clone(&w)).expect("reg");
+    monitor.start_event_loop();
+    wait_for_tokens(&bucket, 90.0).await;
+
+    let rec = PartialDpRecord {
+        running: 19,
+        dp_rank_count: 2,
+    };
+    let now = Instant::now();
+    monitor.apply_pushed_load(&w, 0, &rec, now);
+    monitor.flush_pushed_for_test();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while bucket.available_tokens() == 90.0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        bucket.available_tokens(),
+        30.0,
+        "1/2 partial push advertising 2 ranks must extrapolate 38 running -> 30 permits"
+    );
+
+    monitor.apply_pushed_load(&w, 1, &rec, now);
+    monitor.flush_pushed_for_test();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        bucket.available_tokens(),
+        30.0,
+        "2/2 complete push must hold 30 permits without getting stuck at 15"
+    );
+    monitor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_bound_stale_window_or_spec_scan_does_not_erase_newer_kv_overload() {
+    use std::{
+        any::Any,
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            mpsc as std_mpsc,
+        },
+    };
+
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{
+            basic::{BasicWorker, ConnectionMode, WorkerMetadata},
+            error::WorkerResult,
+        },
+        load::state::TestFeed,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+    };
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    type WindowHook = Box<dyn FnOnce() + Send>;
+
+    struct CountingHookWorker {
+        inner: BasicWorker,
+        calls: Arc<AtomicUsize>,
+        skip: Arc<AtomicUsize>,
+        hook: Arc<Mutex<Option<WindowHook>>>,
+    }
+
+    impl std::fmt::Debug for CountingHookWorker {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CountingHookWorker").finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for CountingHookWorker {
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn max_running_requests(&self) -> Option<u16> {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let run = self
+                .skip
+                .try_update(AtomicOrdering::SeqCst, AtomicOrdering::SeqCst, |v| {
+                    v.checked_sub(1)
+                })
+                .is_err();
+            if run {
+                let f = self.hook.lock().take();
+                if let Some(f) = f {
+                    f();
+                }
+            }
+            self.inner.max_running_requests()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let mk_hook_worker = |url: &str| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let skip = Arc::new(AtomicUsize::new(0));
+        let hook: Arc<Mutex<Option<WindowHook>>> = Arc::new(Mutex::new(None));
+        let worker: Arc<dyn Worker> = Arc::new(CountingHookWorker {
+            inner: BasicWorkerBuilder::new(url)
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .model(ModelCard::new("model-a"))
+                .label("max_running_requests", "100")
+                .build(),
+            calls: Arc::clone(&calls),
+            skip: Arc::clone(&skip),
+            hook: Arc::clone(&hook),
+        });
+        (worker, calls, skip, hook)
+    };
+    let overload_rep = || WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            num_running_reqs: 5,
+            max_total_num_tokens: 100_000,
+            token_usage: 0.98,
+            active_token_usage: Some(0.95),
+            max_running_requests: 100,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // Part A: stale on_windows callback must not erase a newer KV overload.
+    let (d0, _calls, skip, hook) = mk_hook_worker("http://d0:8000");
+    let d1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://d1:8000")
+            .status(WorkerStatus::Ready)
+            .worker_type(WorkerType::Decode)
+            .model(ModelCard::new("model-a"))
+            .label("max_running_requests", "100")
+            .build(),
+    );
+    let reg = Arc::new(WorkerRegistry::new());
+    reg.register(d0).expect("reg d0");
+    let bucket = Arc::new(TokenBucket::new(4096, 0));
+    let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
+    let feed = TestFeed::attached_to(|loads| {
+        bound.watch_workers(Arc::clone(&reg), loads);
+    });
+    assert_eq!(bucket.available_tokens(), 90.0);
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (proceed_tx, proceed_rx) = std_mpsc::channel();
+    skip.store(1, AtomicOrdering::SeqCst);
+    *hook.lock() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        tokio::task::block_in_place(|| {
+            let _ = proceed_rx.recv();
+        });
+    }));
+    reg.register(d1).expect("reg d1");
+    entered_rx.await.expect("on_windows entered hook");
+    feed.publish(&HashMap::from([
+        ("http://d0:8000".to_owned(), overload_rep()),
+        ("http://d1:8000".to_owned(), overload_rep()),
+    ]));
+    wait_for_tokens(&bucket, 8.0).await;
+    proceed_tx.send(()).expect("release on_windows");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        bucket.available_tokens(),
+        8.0,
+        "stale on_windows scan must not erase newer KV overload"
+    );
+
+    // Part B: stale set_spec re-enable scan must not erase a newer KV overload.
+    let (s0, s_calls, s_skip, s_hook) = mk_hook_worker("http://s0:8000");
+    let s_reg = Arc::new(WorkerRegistry::new());
+    s_reg.register(s0).expect("reg s0");
+    let s_bucket = Arc::new(TokenBucket::new(4096, 0));
+    let s_bound = AutoAdmissionBound::new(Arc::clone(&s_bucket), 4096);
+    let s_feed = TestFeed::attached_to(|loads| {
+        s_bound.watch_workers(Arc::clone(&s_reg), loads);
+    });
+    assert_eq!(s_bucket.available_tokens(), 90.0);
+    s_bound.set_spec(false, true);
+    assert_eq!(s_bucket.available_tokens(), 4096.0);
+
+    let (s_entered_tx, s_entered_rx) = oneshot::channel();
+    let (s_proceed_tx, s_proceed_rx) = std_mpsc::channel();
+    s_calls.store(0, AtomicOrdering::SeqCst);
+    s_skip.store(0, AtomicOrdering::SeqCst);
+    *s_hook.lock() = Some(Box::new(move || {
+        let _ = s_entered_tx.send(());
+        let _ = s_proceed_rx.recv();
+    }));
+    let b_clone = Arc::clone(&s_bound);
+    let spec_thread = std::thread::spawn(move || b_clone.set_spec(false, false));
+    s_entered_rx.await.expect("set_spec entered hook");
+    s_feed.publish(&HashMap::from([(
+        "http://s0:8000".to_owned(),
+        overload_rep(),
+    )]));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while s_calls.load(AtomicOrdering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    s_proceed_tx.send(()).expect("release set_spec");
+    tokio::task::spawn_blocking(move || spec_thread.join().expect("spec thread"))
+        .await
+        .expect("join");
+    assert_eq!(
+        s_bucket.available_tokens(),
+        4.0,
+        "stale set_spec re-enable scan must not lose newer KV overload"
+    );
+}
+
 #[test]
 #[expect(
     clippy::disallowed_methods,
