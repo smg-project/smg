@@ -12,6 +12,8 @@ trait Erased<T>: Send + Sync {
     fn inner_mut(&mut self) -> &mut T;
     #[cfg(feature = "in-process")]
     fn into_inner(self: Box<Self>) -> T;
+    #[cfg(feature = "in-process")]
+    fn into_arc(self: Arc<Self>) -> Arc<T>;
 }
 
 impl<T: Send + Sync + 'static> Erased<T> for T {
@@ -28,6 +30,11 @@ impl<T: Send + Sync + 'static> Erased<T> for T {
     #[cfg(feature = "in-process")]
     fn into_inner(self: Box<Self>) -> T {
         *self
+    }
+
+    #[cfg(feature = "in-process")]
+    fn into_arc(self: Arc<Self>) -> Arc<T> {
+        self
     }
 }
 
@@ -80,6 +87,14 @@ impl<T: Send + Sync + 'static> SyncArc<T> {
     /// Allocates `value` in an `Arc` behind an erased `Send + Sync` boundary.
     pub(crate) fn new(value: T) -> Self {
         Self(Arc::new(value))
+    }
+
+    pub(crate) fn from_arc(arc: Arc<T>) -> Self {
+        Self(arc)
+    }
+
+    pub(crate) fn into_arc(self) -> Arc<T> {
+        self.0.into_arc()
     }
 }
 

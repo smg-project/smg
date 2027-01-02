@@ -90,18 +90,19 @@ pub(crate) async fn tell_engine(
     let LoadFeed(mut channel, publish) = channel.into();
     let (mut told, mut gens) = (ToldLoads::default(), store.generations());
     let _ = *gens.borrow_and_update();
-    let mut newest = Arc::clone(&channel.borrow_and_update());
+    let initial = Arc::clone(&channel.borrow_and_update());
     let mut retry = false;
     let send = |s: &Arc<LoadSnapshot>| {
         let t = Instant::now();
         store.deciding(|w| w.applied().preconvert_loads(s, t, Some(false), |_| {}));
         _ = publish.as_ref().map(|tx| tx.send_replace(Arc::clone(s)));
     };
-    if !newest.is_empty() {
-        store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
-        retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), false);
-        send(&newest);
+    if !initial.is_empty() {
+        store.deciding(|w| tell(w, &objects, &initial, Instant::now()));
+        retry = !told.tell_keepers((&store, &objects, &gens), &initial, Vec::new(), false);
+        send(&initial);
     }
+    let mut newest = initial;
     let mut open = [true; 2];
     loop {
         tokio::select! {

@@ -338,15 +338,15 @@ fn engines_that_ask_an_empty_cell_at_once_each_get_one_value() {
 #[test]
 fn a_cell_of_many_values_falls_on_a_small_stack() {
     let (engine, list): (_, Arc<[Arc<dyn Worker>]>) = (engine(), Arc::new([]));
-    let mut tail: Option<crate::sync_barrier::SyncBox<Arc<Made>>> = None;
+    let mut tail: Option<crate::sync_barrier::SyncArc<Made>> = None;
     for under in 0..19_999 {
         let next = tail.map_or_else(OnceLock::new, OnceLock::from);
-        tail = Some(crate::sync_barrier::SyncBox::new(Arc::new(Made {
+        tail = Some(crate::sync_barrier::SyncArc::new(Made {
             under,
             warned: false,
             members: engine.pool_members(&list),
             next,
-        })));
+        }));
     }
     let first = Arc::new(Made {
         under: 19_999,

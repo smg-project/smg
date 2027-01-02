@@ -1086,7 +1086,7 @@ async fn preconvert_loads_covers_named_override_documents_and_drops_retired_outs
     .expect("spec 2 validates");
     engine.apply(spec2).expect("apply gen 2");
     let doc2 = engine.in_force();
-    let (app, [live, retired], _) = engine.collect_tracked(None);
+    let (app, [live, retired], _) = engine.collect_tracked(0, None);
     assert_eq!(app, Some(doc2.applied));
     assert!(engine.tracked.try_lock().is_some());
     assert!(

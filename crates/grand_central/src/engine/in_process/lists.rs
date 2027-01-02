@@ -34,7 +34,7 @@ pub struct ListCell(
 impl fmt::Debug for ListCell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut under = Vec::new();
-        let mut next = self.0.get();
+        let mut next = self.0.get().map(Arc::as_ref);
         while let Some(made) = next {
             under.push(made.under);
             next = made.next.get().map(|n| &**n);
@@ -48,10 +48,13 @@ impl fmt::Debug for ListCell {
 impl Drop for Made {
     /// The values fall one behind the other, not nested, so a long chain takes no deeper a stack.
     fn drop(&mut self) {
-        let mut next = self.next.take();
-        while let Some(mut made) = next.and_then(|n| Arc::into_inner(n.into_inner())) {
-            next = made.next.take();
+        #[cold]
+        fn drain(mut next: Option<crate::sync_barrier::SyncArc<Made>>) {
+            while let Some(mut made) = next.and_then(|n| Arc::into_inner(n.into_arc())) {
+                next = made.next.take();
+            }
         }
+        let _ = self.next.take().map(|n| drain(Some(n)));
     }
 }
 
@@ -126,18 +129,15 @@ impl ListCell {
         track: Option<&InProcess>,
         make: impl Fn(Option<&OnceLock<Arc<()>>>) -> PoolMembers,
     ) -> &'a PoolMembers {
-        let wrap = |m| {
-            let m = Arc::new(m);
-            let _ = track.map(|e| e.track_list(&m));
-            m
-        };
         let first = self.0.get_or_init(|| {
-            wrap(Made {
+            let made = Arc::new(Made {
                 under: number,
                 warned: false,
                 members: make(None),
                 next: OnceLock::new(),
-            })
+            });
+            let _ = track.map(|e| e.track_list(&made));
+            made
         });
         if first.under == number {
             return &first.members;
@@ -155,12 +155,14 @@ impl ListCell {
             let warn = !warned && older >= CHAIN_WARN_DEPTH;
             let next = made.next.get_or_init(|| {
                 filled = true;
-                crate::sync_barrier::SyncBox::new(wrap(Made {
+                let next = Arc::new(Made {
                     under: number,
                     warned: warn,
                     members: make(live),
                     next: OnceLock::new(),
-                }))
+                });
+                let _ = track.map(|e| e.track_list(&next));
+                crate::sync_barrier::SyncArc::from_arc(next)
             });
             if filled && warn {
                 warn_chain_growth(older);
@@ -259,7 +261,7 @@ pub(super) struct Made {
     pub(super) under: u64,
     warned: bool,
     pub(super) members: PoolMembers,
-    next: OnceLock<crate::sync_barrier::SyncBox<Arc<Made>>>,
+    next: OnceLock<crate::sync_barrier::SyncArc<Made>>,
 }
 
 #[cfg(feature = "follower")]
@@ -503,7 +505,7 @@ impl InProcess {
     #[must_use]
     pub fn conversions(&self, lent: LentList<'_>) -> u64 {
         let number = self.applied();
-        let mut next = lent.cell.0.get();
+        let mut next = lent.cell.0.get().map(Arc::as_ref);
         while let Some(made) = next {
             if made.under == number {
                 return made.members.conversions();

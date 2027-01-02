@@ -1436,7 +1436,7 @@ impl InProcess {
 pub(crate) const CATCHUP_PASSES: usize = 4;
 type List = Arc<lists::Made>;
 type Tracked = (Vec<(Weak<lists::Made>, u64)>, Weak<LoadSnapshot>, u64);
-type Step<'a> = Option<(u64, Option<&'a Arc<LoadSnapshot>>)>;
+type Snap<'a> = Option<&'a Arc<LoadSnapshot>>;
 type Staged = (List, StagedRows);
 pub(crate) struct StagedLoads(Option<(Arc<LoadSnapshot>, u64, u64)>, Vec<Staged>);
 
@@ -1448,48 +1448,43 @@ impl InProcess {
                 if t.0.len() == t.0.capacity() {
                     t.0.retain(|(w, _)| w.strong_count() > 0);
                 }
-                t.2 += 1;
-                let s = t.2;
-                t.0.push((Arc::downgrade(made), s));
+                let s = t.2 + 1;
+                (t.2, ()) = (s, t.0.push((Arc::downgrade(made), s)));
             }
         }
     }
 
-    pub(super) fn preconvert_member(&self, members: &PoolMembers) {
-        if let (false, Some(r)) = (members.workers().is_empty(), members.records.get()) {
+    pub(super) fn preconvert_member(&self, m: &PoolMembers) {
+        if let (false, Some(r)) = (m.workers().is_empty(), m.records.get()) {
             let last = self.tracked.lock().1.upgrade();
-            if let Some(loads) = last {
-                let at = (&self.clock, self.clock.micros(Instant::now()));
-                let _ = self.held(|| r.preconvert((members.workers(), &loads), at));
-            }
+            let at = || (&self.clock, self.clock.micros(Instant::now()));
+            let _ = last.map(|l| self.held(|| r.preconvert((m.workers(), &l), at())));
         }
     }
 
-    fn collect_tracked(&self, step: Step<'_>) -> (Option<u64>, [Vec<List>; 2], u64) {
-        let (mut live, mut retired, mut stale, mut prev) = (Vec::new(), Vec::new(), None, None);
+    fn collect_tracked(&self, from: u64, snap: Snap<'_>) -> (Option<u64>, [Vec<List>; 2], u64) {
+        let (mut out, mut stale, mut prev) = ([Vec::new(), Vec::new()], None, None);
         let (mut t, doc) = (self.tracked.lock(), self.document.load());
         let (app, seen) = (doc.wants_preconvert().then_some(doc.applied), t.2);
         if let Some(at) = app {
-            let from = step.map_or(0, |(s, _)| s);
-            if step.is_none() || seen > from {
+            if seen > from {
                 t.0.retain(|(w, s)| {
                     if *s <= from {
                         return w.strong_count() > 0;
                     }
                     w.upgrade().is_some_and(|m| {
                         let keep = m.under >= at;
-                        (if keep { &mut live } else { &mut retired }).push(m);
+                        out[usize::from(!keep)].push(m);
                         keep
                     })
                 });
             }
-            prev = step.and_then(|(_, l)| Some(mem::replace(&mut t.1, Arc::downgrade(l?))));
+            prev = snap.map(|l| mem::replace(&mut t.1, Arc::downgrade(l)));
         } else {
             stale = Some((mem::take(&mut t.0), mem::take(&mut t.1)));
         }
-        drop(t);
-        drop((stale, prev));
-        (app, [live, retired], seen)
+        drop((t, stale, prev));
+        (app, out, seen)
     }
 
     fn stage(&self, live: Vec<List>, l: &Arc<LoadSnapshot>, at: u64) -> Vec<Staged> {
@@ -1503,20 +1498,18 @@ impl InProcess {
     }
 
     pub(crate) fn stage_preconvert(&self, loads: &Arc<LoadSnapshot>, now: Instant) -> StagedLoads {
-        let (app, [live, _], seen) = self.collect_tracked(None);
-        let at = self.clock.micros(now);
+        let ((app, [live, _], seen), at) = (self.collect_tracked(0, None), self.clock.micros(now));
         let head = app.map(|_| (Arc::clone(loads), seen, at));
         StagedLoads(head, self.stage(live, loads, at))
     }
 
     pub(crate) fn finish_staged_pass(&self, StagedLoads(head, entries): &mut StagedLoads) -> bool {
         if let Some((loads, seen, at)) = head.as_mut() {
-            let (Some(app), [extra, _], now) = self.collect_tracked(Some((*seen, None))) else {
+            let (Some(app), [extra, _], now) = self.collect_tracked(*seen, None) else {
                 (*head, *entries) = (None, Vec::new());
                 return false;
             };
-            *seen = now;
-            entries.retain(|(m, _)| m.under >= app);
+            (*seen, ()) = (now, entries.retain(|(m, _)| m.under >= app));
             if !extra.is_empty() {
                 entries.extend(self.stage(extra, loads, *at));
                 return true;
@@ -1537,7 +1530,7 @@ impl InProcess {
                     r.publish_preconvert(&loads, b);
                 }
             }
-            let _ = self.collect_tracked(Some((u64::MAX, Some(&loads))));
+            let _ = self.collect_tracked(u64::MAX, Some(&loads));
         }
     }
 

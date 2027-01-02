@@ -169,13 +169,11 @@ impl Loaded<'_, '_> {
         members
     }
 
-    /// Off-path warm: fills the list cell and pre-converts from the standing snapshot when enabled.
     pub(crate) fn warm_members<'a>(self, lent: LentList<'a>) -> &'a PoolMembers {
-        let members = self.members_of(lent);
-        if self.document.spec.engine().preconvert_loads {
-            self.object.preconvert_member(members);
-        }
-        members
+        let m = self.members_of(lent);
+        let want = self.document.spec.engine().preconvert_loads;
+        let _ = want.then(|| self.object.preconvert_member(m));
+        m
     }
 
     /// Probes only the first entry: a different document at the head yields `None`, even if this

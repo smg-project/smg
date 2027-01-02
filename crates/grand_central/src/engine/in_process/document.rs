@@ -900,7 +900,7 @@ impl InProcess {
         let wakes = push.applied(&*self.document.load_full(), Instant::now());
         self.spec_applied();
         drop(held);
-        let _ = clear_tracked.then(|| self.collect_tracked(Some((u64::MAX, None))));
+        let _ = clear_tracked.then(|| self.collect_tracked(u64::MAX, None));
         drop(wakes);
         Ok(())
     }

@@ -796,9 +796,10 @@ impl Controller {
             Ok(())
         });
         // The store's engine has no task of its own to update admission load limits.
-        let feed = frame_loads::LoadFeed(raw_loads, Some(decider_loads_tx));
+        let published = frame_loads::LoadFeed(raw_loads, Some(decider_loads_tx));
+        let told_stop = stop.subscribe();
         let told =
-            frame_loads::tell_engine(Arc::clone(&store), workers.holder(), feed, stop.subscribe());
+            frame_loads::tell_engine(Arc::clone(&store), workers.holder(), published, told_stop);
         tasks.spawn(async move {
             told.await;
             Ok(())

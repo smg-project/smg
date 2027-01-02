@@ -1803,9 +1803,7 @@ impl PoolRecords {
             return None;
         }
         let built = self.build_reported((workers, loads), (live.clock, live.now_micros));
-        let out = self.publish(loads, built, false);
-        drop(claim);
-        Some(out)
+        Some((self.publish(loads, built, false), claim).0)
     }
 
     fn build_reported(&self, p: ListLoads<'_>, at: ClockAt<'_>) -> Arc<Reported> {
@@ -1869,26 +1867,21 @@ impl PoolRecords {
         })
     }
 
-    fn publish(&self, l: &Arc<LoadSnapshot>, new: Arc<Reported>, f: bool) -> Arc<Reported> {
-        let g = f
-            .then(|| self.publishing.lock())
-            .or_else(|| self.publishing.try_lock());
-        let Some(_g) = g else { return new };
-        let (cur, mut old) = (self.reported.load(), None);
-        let out = match cur.as_ref() {
-            Some(e) if e.is_of(l) => Arc::clone(e),
-            Some(e) if e.outlasts(l, new.since_micros, f) => Arc::clone(&new),
-            _ => {
-                old = self.reported.swap(Some(Arc::clone(&new)));
-                self.reported_snapshot
-                    .store(Arc::as_ptr(l) as usize, Ordering::Release);
-                self.conversions.fetch_add(1, Ordering::Relaxed);
-                Arc::clone(&new)
+    fn publish(&self, loads: &Arc<LoadSnapshot>, new: Arc<Reported>, f: bool) -> Arc<Reported> {
+        let p = &self.publishing;
+        let g = f.then(|| p.lock()).or_else(|| p.try_lock());
+        let Some(g) = g else { return new };
+        if let Some(e) = self.reported.load().as_ref() {
+            if e.is_of(loads) || e.outlasts(loads, new.since_micros, f) {
+                return if e.is_of(loads) { Arc::clone(e) } else { new };
             }
-        };
-        drop(_g);
-        drop((new, old));
-        out
+        }
+        let old = self.reported.swap(Some(Arc::clone(&new)));
+        self.reported_snapshot
+            .store(Arc::as_ptr(loads) as usize, Ordering::Release);
+        self.conversions.fetch_add(1, Ordering::Relaxed);
+        drop((g, old));
+        new
     }
 
     /// The record [`Self::write`] would write at `position` for one decision, `None` past the end
@@ -2051,9 +2044,8 @@ impl PoolRecords {
     }
 
     pub(crate) fn preconvert(&self, p: ListLoads<'_>, at: ClockAt<'_>) {
-        let _ = self
-            .build_preconvert(p, at)
-            .map(|b| self.publish_preconvert(p.1, b));
+        let b = self.build_preconvert(p, at);
+        let _ = b.map(|b| self.publish_preconvert(p.1, b));
     }
 }
 
