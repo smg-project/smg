@@ -404,6 +404,8 @@ fn decide_at(
                     let stated = frame.named_worker();
                     match stated.filter(|_| held_alone(spec, frame, &read, phase)) {
                         None => {
+                            let _ask = (held.places.is_some() && spec.engine().holds_labels())
+                                .then(|| PoolRecords::with_asking(asking.gateway, asking.wires));
                             let maker = maker.naming_entry(depth, spec.block_size());
                             if spec.engine().decides_apart() {
                                 let asked = (frame, &read, depth);
@@ -1085,12 +1087,21 @@ fn decide_sides(
                                 ..three
                             }
                         });
+                        let narrowed = prefills.places.is_some()
+                            || decodes.places.is_some()
+                            || encoders.places.is_some();
                         match (three, frame.named_worker()) {
                             (None, None) => {
+                                let _ask = (narrowed && spec.engine().holds_labels()).then(|| {
+                                    PoolRecords::with_asking(asking.gateway, asking.wires)
+                                });
                                 let room = Some(&mut said);
                                 front.decide_without_lease_beside(&maker, Some(&asker), now, room)
                             }
                             (Some(three), None) => {
+                                let _ask = (narrowed && spec.engine().holds_labels()).then(|| {
+                                    PoolRecords::with_asking(asking.gateway, asking.wires)
+                                });
                                 let (items, placed) = (three.items, three.placed);
                                 let (asker, room) = (Some(&asker), Some(&mut said));
                                 front
@@ -1560,6 +1571,8 @@ pub(crate) fn decide_decode(
                     } else {
                         maker
                     };
+                    let _ask = (decodes.places.is_some() && spec.engine().holds_labels())
+                        .then(|| PoolRecords::with_asking(asking.gateway, asking.wires));
                     front
                         .for_list_revision(list_rev)
                         .decide_decode_without_lease_beside(

@@ -105,13 +105,9 @@ impl Generation for Members {
         #[cfg(not(feature = "controller"))]
         let this = Self::uninitialized(Arc::clone(members));
         #[cfg(feature = "controller")]
-        let warm_fleet = WARM_WORLD.with(|w| w.borrow().is_some())
-            && this
-                .members
-                .iter()
-                .any(|m| m.model_id() == UNKNOWN_MODEL_ID);
-        #[cfg(feature = "controller")]
-        if warm_fleet || CARRY_RINGS.with(|c| !c.borrow().strong.is_empty()) {
+        if WARM_WORLD.with(|w| w.borrow().is_some())
+            || CARRY_RINGS.with(|c| !c.borrow().strong.is_empty())
+        {
             this.init_staged(None);
         } else {
             this.staged_reach = staged_reach(&this.members);
@@ -251,7 +247,7 @@ impl Drop for CarryRingsGuard {
     }
 }
 #[cfg(feature = "controller")]
-pub(crate) struct WarmWorldGuard(Option<Arc<StoreSnapshot>>);
+pub(super) struct WarmWorldGuard(Option<Arc<StoreSnapshot>>);
 #[cfg(feature = "controller")]
 impl Drop for WarmWorldGuard {
     fn drop(&mut self) {
@@ -261,25 +257,8 @@ impl Drop for WarmWorldGuard {
 #[cfg(feature = "controller")]
 pub(super) fn stage_warm_world(store: &MemoryStore) -> Option<WarmWorldGuard> {
     let w = store.snapshot();
-    (w.spec().generation() != 0 && !w.spec().engine().label_masks().is_empty())
+    (w.spec().generation() != 0 && w.spec().engine().holds_labels())
         .then(|| WarmWorldGuard(WARM_WORLD.with(|slot| slot.replace(Some(w)))))
-}
-#[cfg(feature = "controller")]
-fn warm_cuts(by_role: &ByRole) {
-    WARM_WORLD.with(|slot| {
-        if let Some(w) = slot
-            .borrow()
-            .as_ref()
-            .filter(|w| w.front().still_in_force())
-        {
-            for at in 0..4 {
-                if !by_role.cut.workers[at].is_empty() {
-                    let single = at == place(Role::Single);
-                    Members::warm_role(w, by_role.lent(at), &by_role.cut.reach[at], single);
-                }
-            }
-        }
-    });
 }
 
 #[cfg(feature = "in-process")]
@@ -488,17 +467,12 @@ impl Members {
             };
             ListCell::with_members(summary, decode_members)
         });
-        let by_role = ByRole {
+        ByRole {
             cut,
             cells,
             #[cfg(feature = "controller")]
             staged,
-        };
-        #[cfg(feature = "controller")]
-        if by_role.staged {
-            warm_cuts(&by_role);
         }
-        by_role
     }
 
     #[cfg(all(feature = "controller", debug_assertions))]
@@ -696,6 +670,23 @@ impl Members {
                 .cut_parts(&stated)
                 .into_cut(|reach| Arc::new(reach.map(ListReach::new)));
             let by_role = self.with_cells(cut);
+            #[cfg(feature = "controller")]
+            WARM_WORLD.with(|slot| {
+                if let Some(w) = slot
+                    .borrow()
+                    .as_ref()
+                    .filter(|w| w.front().still_in_force())
+                {
+                    for at in 0..4 {
+                        Self::warm_role(
+                            w,
+                            by_role.lent(at),
+                            &by_role.cut.reach[at],
+                            at == place(Role::Single),
+                        );
+                    }
+                }
+            });
             #[cfg(not(feature = "controller"))]
             let _ = model;
             #[cfg(feature = "controller")]
@@ -739,12 +730,13 @@ impl Members {
         reach: &ListReach,
         single: bool,
     ) {
+        if lent.workers.is_empty() {
+            return;
+        }
         for w in std::iter::once(w).chain(single.then(|| w.copies_world()).flatten()) {
             let m = w.front().members_of(lent);
-            if reach.is_staged() {
-                m.records(w.spec(), w.front().clock())
-                    .prepare_wire_cuts(reach);
-            }
+            m.records(w.spec(), w.front().clock())
+                .prepare_wire_cuts(reach);
         }
     }
 

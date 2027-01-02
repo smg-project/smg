@@ -2170,7 +2170,7 @@ impl<G: Generation> Objects<G> {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn stage_warm(store: &MemoryStore) -> Option<WarmWorldGuard> {
+    pub(super) fn stage_warm(store: &MemoryStore) -> Option<WarmWorldGuard> {
         (TypeId::of::<G>() == TypeId::of::<Members>())
             .then(|| stage_warm_world(store))
             .flatten()

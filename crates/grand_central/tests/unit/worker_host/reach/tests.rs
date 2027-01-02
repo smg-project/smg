@@ -381,4 +381,8 @@ impl ListReach {
         }
         self
     }
+
+    pub(crate) fn hold_merged_write(&self) -> Option<impl Drop + '_> {
+        self.local.as_ref().map(|local| local.merged.write())
+    }
 }

@@ -46,6 +46,10 @@ impl PoolRecords {
             builds
         })
     }
+
+    pub(crate) fn wire_cut_bitmap_words(&self) -> usize {
+        self.wire_cuts.get().map_or(0, |cuts| cuts.bits.len())
+    }
 }
 mod draw_reads;
 mod draws;

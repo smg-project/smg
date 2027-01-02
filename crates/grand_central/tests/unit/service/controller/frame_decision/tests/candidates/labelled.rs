@@ -457,6 +457,7 @@ fn host_local_owner_only_and_merged_wire_filtered_labelled_frames_borrow_cuts_an
         };
         let mut kept = Vec::new();
         let _ = PoolRecords::take_carrying_among_scans();
+        let _ask = PoolRecords::with_asking(GATEWAY, Some(WireModes::HTTP));
         let cut = records.carrying_among(mask, Some(merged), &mut kept);
         assert_eq!(cut.len(), 2);
         assert_eq!(
@@ -591,6 +592,7 @@ fn host_local_owner_only_and_merged_wire_filtered_labelled_frames_borrow_cuts_an
         };
         let mut kept = Vec::new();
         let _ = PoolRecords::take_carrying_among_scans();
+        let _ask = PoolRecords::with_asking(GATEWAY, Some(WireModes::HTTP));
         let cut = records.carrying_among(mask, Some(owner_only), &mut kept);
         assert_eq!(cut.len(), 1);
         assert_eq!(
@@ -751,4 +753,370 @@ fn a_veto_sheds_the_frame_its_bindings_one_worker_alone_can_take_until_the_veto_
     let last = end - Duration::from_millis(1);
     assert_eq!(answered(last), shed, "to the veto's last instant");
     assert_eq!(answered(end), only, "at the veto's end");
+}
+
+#[test]
+fn a_saturated_merge_cache_still_borrows_precomputed_wire_label_cuts_without_scanning() {
+    use crate::{
+        engine::records::PoolRecords,
+        service::controller::warm_lists,
+        store::Reachability,
+        worker_host::reach::{ListReach, Projected, Reach},
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let add = |name: &str, tier: &str, wire: WireModes, from: Reachability| {
+        let scheme = if wire == WireModes::HTTP {
+            "http"
+        } else {
+            "grpc"
+        };
+        let key = format!("{scheme}://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: wire,
+            reachable_from: from,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            labels: [("tier".to_owned(), tier.to_owned())].into(),
+            ..WorkerFacts::default()
+        };
+        written_ready(&store, &objects, facts)
+    };
+    let shared_http_gold = add("any-hg", "gold", WireModes::HTTP, Reachability::Any);
+    add("any-hs", "silver", WireModes::HTTP, Reachability::Any);
+    add("any-gg", "gold", WireModes::GRPC, Reachability::Any);
+    add("any-gs", "silver", WireModes::GRPC, Reachability::Any);
+    let mut owned = Vec::with_capacity(256);
+    for i in 0..256u64 {
+        let gw = GatewayId(100 + i);
+        let id = add(
+            &format!("own-hg-{i}"),
+            "gold",
+            WireModes::HTTP,
+            Reachability::Gateway(gw),
+        );
+        owned.push((gw, id));
+    }
+
+    store
+        .apply(held_to("gold", 1))
+        .expect("apply labelled spec");
+    warm_lists::warm_all(&store, &objects);
+    let now = Instant::now();
+    let _ = PoolRecords::take_wire_cut_builds();
+    let _ = PoolRecords::take_carrying_among_scans();
+    for &(gw, own_id) in &[owned[0], owned[127], owned[255]] {
+        let mut picks = BTreeSet::new();
+        for id in 1..=6u8 {
+            let mut frame = frame_for(MODEL, id, u64::from(id));
+            frame.constraints = Some(proto::Constraints {
+                wire_modes: u32::from(WireModes::HTTP.bits()),
+                ..proto::Constraints::default()
+            });
+            let decision = served(&store, &objects, frame, gw, (now, now), None);
+            let pick = decision.pick().expect("saturated HTTP pick");
+            picks.extend(pick.targets.as_slice().iter().map(|t| t.id));
+        }
+        assert_eq!(picks, BTreeSet::from([shared_http_gold, own_id]));
+    }
+    assert_eq!(PoolRecords::take_wire_cut_builds(), 0);
+    assert_eq!(
+        PoolRecords::take_carrying_among_scans(),
+        0,
+        "256-owner saturation must not skip HTTP wire-label cuts"
+    );
+
+    // Direct bounded-cache eviction saturation using with_local_bounds(2, 16).
+    let generation = objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("model gen");
+    let world = store.snapshot();
+    let lent = objects.lent(&generation, Role::Single);
+    let records = PoolRecords::new(lent.workers, world.spec(), world.front().clock());
+    let reach_workers: Vec<Reach> = objects.reach(&generation, Role::Single).workers().to_vec();
+    let bounded = ListReach::new(reach_workers).with_local_bounds(2, 16);
+    records.prepare_wire_cuts(&bounded);
+    let mask = world.spec().engine().label_masks()[0];
+    let mut kept = Vec::new();
+    let _ = PoolRecords::take_carrying_among_scans();
+    for round in 0..2 {
+        for &(gw, _) in &owned[..4] {
+            let mut hold = None;
+            let Projected::Narrowed(slice, _) =
+                bounded.project(gw, Some(WireModes::HTTP), None, &mut hold)
+            else {
+                panic!("expected narrowed HTTP slice on round {round}");
+            };
+            let _ask = PoolRecords::with_asking(gw, Some(WireModes::HTTP));
+            let cut = records.carrying_among(mask, Some(slice), &mut kept);
+            assert_eq!(cut.len(), 2);
+        }
+    }
+    assert_eq!(
+        PoolRecords::take_carrying_among_scans(),
+        0,
+        "with_local_bounds(2, 16) eviction must not cause carrying_among scans"
+    );
+}
+
+#[test]
+fn many_single_worker_owners_do_not_retain_quadratic_wire_cut_bitmaps() {
+    use smg_worker::{
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        test_support::no_health_check,
+    };
+
+    use crate::{
+        engine::{records::PoolRecords, DecisionClock},
+        store::Reachability,
+        worker_host::reach::{ListReach, Reach},
+    };
+
+    const OWNERS: usize = 512;
+    const MASKS: usize = 16;
+    let labels: Vec<String> = (0..MASKS).map(|i| format!("t=m{i}")).collect();
+    let bindings: Vec<String> = (0..MASKS)
+        .map(|i| format!(r#"{{"match":{{"model":"m{i}"}},"labels":["t=m{i}"],"profile":"turns"}}"#))
+        .collect();
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"labels":{}}},
+            "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "bindings":[{}]}}"#,
+        serde_json::to_string(&labels).expect("labels json"),
+        bindings.join(","),
+    );
+    let doc: PolicySpec = serde_json::from_str(&text).expect("multi-mask spec");
+    let spec = staged(&doc, &Controller::served_catalog(StageRegistry::builtin()));
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(OWNERS);
+    let mut reaches = Vec::with_capacity(OWNERS);
+    for i in 0..OWNERS {
+        let w = <BasicWorkerBuilder>::new(format!("http://own-{i}:8000"))
+            .health_config(no_health_check())
+            .label("t", format!("m{}", i % MASKS))
+            .build();
+        workers.push(Arc::new(w));
+        reaches.push(Reach {
+            wires: WireModes::HTTP,
+            from: Reachability::Gateway(GatewayId(1_000 + i as u64)),
+        });
+    }
+    let clock = DecisionClock::new();
+    let records = PoolRecords::new(&workers, &spec, &clock);
+    let reach = ListReach::new(reaches);
+    records.prepare_wire_cuts(&reach);
+    assert_eq!(
+        records.wire_cut_bitmap_words(),
+        0,
+        "small single-worker owner cuts and empty masks must retain zero pool-sized bitmap words"
+    );
+}
+
+#[test]
+fn wildcard_labelled_wire_filtered_decisions_on_tagged_single_model_fleet_do_not_scan() {
+    use smg_worker::UNKNOWN_MODEL_ID;
+
+    use crate::{engine::records::PoolRecords, service::controller::warm_lists};
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let add = |name: &str, tier: &str, wire: WireModes| {
+        let scheme = if wire == WireModes::HTTP {
+            "http"
+        } else {
+            "grpc"
+        };
+        let key = format!("{scheme}://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: wire,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            labels: [("tier".to_owned(), tier.to_owned())].into(),
+            ..WorkerFacts::default()
+        };
+        written_ready(&store, &objects, facts)
+    };
+    let hg0 = add("wc-hg0", "gold", WireModes::HTTP);
+    add("wc-hs0", "silver", WireModes::HTTP);
+    let gg0 = add("wc-gg0", "gold", WireModes::GRPC);
+    add("wc-gs0", "silver", WireModes::GRPC);
+
+    store
+        .apply(held_to("gold", 1))
+        .expect("apply labelled spec");
+    warm_lists::warm_all(&store, &objects);
+    let now = Instant::now();
+    let decide_wc = |id: u8, wire: WireModes| {
+        let mut frame = frame_for(UNKNOWN_MODEL_ID, id, u64::from(id));
+        frame.constraints = Some(proto::Constraints {
+            wire_modes: u32::from(wire.bits()),
+            ..proto::Constraints::default()
+        });
+        served(&store, &objects, frame, GATEWAY, (now, now), None)
+    };
+
+    let _ = PoolRecords::take_wire_cut_builds();
+    let _ = PoolRecords::take_carrying_among_scans();
+    let http_decision = decide_wc(1, WireModes::HTTP);
+    let http_pick = http_decision.pick().expect("wc HTTP pick");
+    assert_eq!(http_pick.targets.as_slice()[0].id, hg0);
+    let grpc_decision = decide_wc(2, WireModes::GRPC);
+    let grpc_pick = grpc_decision.pick().expect("wc gRPC pick");
+    assert_eq!(grpc_pick.targets.as_slice()[0].id, gg0);
+    assert_eq!(PoolRecords::take_wire_cut_builds(), 0);
+    assert_eq!(
+        PoolRecords::take_carrying_among_scans(),
+        0,
+        "labelled wildcard decisions over a single-model tagged fleet must not scan"
+    );
+
+    // Cold membership change with NO warm_all call must also prewarm fleet wire cuts.
+    let hg1 = add("wc-hg1", "gold", WireModes::HTTP);
+    let _ = PoolRecords::take_wire_cut_builds();
+    let _ = PoolRecords::take_carrying_among_scans();
+    let mut picks = BTreeSet::new();
+    for id in 3..=10 {
+        let decision = decide_wc(id, WireModes::HTTP);
+        let pick = decision.pick().expect("cold wc HTTP pick");
+        picks.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(picks, BTreeSet::from([hg0, hg1]));
+    assert_eq!(PoolRecords::take_wire_cut_builds(), 0);
+    assert_eq!(
+        PoolRecords::take_carrying_among_scans(),
+        0,
+        "cold wildcard decisions after membership change must not scan"
+    );
+}
+
+#[test]
+fn policy_republication_warms_wire_cuts_without_locking_live_merged_cache_or_building_in_again() {
+    use std::sync::mpsc;
+
+    use crate::{
+        document::operator::Format,
+        engine::records::PoolRecords,
+        service::controller::{policy::generations::Generations, replication::standby::Lag},
+        store::Reachability,
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = Arc::new(holder(&store));
+    let catalog = Arc::new(Controller::served_catalog(StageRegistry::builtin()));
+    let lag = Lag::new(Duration::ZERO).1;
+    let door = Arc::new(Generations::stating(
+        Arc::clone(&store),
+        catalog,
+        Arc::clone(&objects),
+        None,
+        lag,
+        None,
+    ));
+    let add = |name: &str, tier: &str, wire: WireModes, from: Reachability| {
+        let scheme = if wire == WireModes::HTTP {
+            "http"
+        } else {
+            "grpc"
+        };
+        let key = format!("{scheme}://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: wire,
+            reachable_from: from,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            labels: [("tier".to_owned(), tier.to_owned())].into(),
+            ..WorkerFacts::default()
+        };
+        written_ready(&store, &objects, facts)
+    };
+    let hg0 = add(
+        "repub-hg0",
+        "gold",
+        WireModes::HTTP,
+        Reachability::Gateway(GATEWAY),
+    );
+    let hg1 = add("repub-hg1", "gold", WireModes::HTTP, Reachability::Any);
+    add("repub-gg0", "gold", WireModes::GRPC, Reachability::Any);
+
+    let spec_json = |generation: u64| {
+        format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "view":{{"labels":["tier=gold"]}},
+                "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"labels":["tier=gold"],"profile":"turns"}}]}}"#
+        )
+    };
+    door.apply(spec_json(1).into_bytes(), Format::Json)
+        .expect("gen 1 applies");
+
+    let live_gen = objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("live gen");
+    let live_reach = objects.reach(&live_gen, Role::Single);
+    let merged_guard = live_reach
+        .hold_merged_write()
+        .expect("local pool has merged lock");
+
+    let (tx, rx) = mpsc::channel();
+    let door_bg = Arc::clone(&door);
+    let handle = std::thread::spawn(move || {
+        let _ = PoolRecords::take_wire_cut_builds();
+        let res = door_bg.apply(spec_json(2).into_bytes(), Format::Json);
+        let _ = tx.send(res.is_ok());
+    });
+    let outcome = rx.recv_timeout(Duration::from_millis(500));
+    drop(merged_guard);
+    handle.join().expect("republish thread joins");
+    assert_eq!(
+        outcome,
+        Ok(true),
+        "policy republication must not block on the live generation's LocalReach::merged lock"
+    );
+
+    let _ = PoolRecords::take_wire_cut_builds();
+    objects.publish_again();
+    assert_eq!(
+        PoolRecords::take_wire_cut_builds(),
+        0,
+        "Members::again during publish_again must not build wire cuts under registry locks"
+    );
+
+    // Re-apply gen 3 cleanly and verify zero builds / zero scans on narrowed HTTP decisions.
+    door.apply(spec_json(3).into_bytes(), Format::Json)
+        .expect("gen 3 applies");
+    let now = Instant::now();
+    let _ = PoolRecords::take_wire_cut_builds();
+    let _ = PoolRecords::take_carrying_among_scans();
+    let mut picks = BTreeSet::new();
+    for id in 1..=6u8 {
+        let mut frame = frame_for(MODEL, id, u64::from(id));
+        frame.constraints = Some(proto::Constraints {
+            wire_modes: u32::from(WireModes::HTTP.bits()),
+            ..proto::Constraints::default()
+        });
+        let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
+        let pick = decision.pick().expect("post-republish HTTP pick");
+        picks.extend(pick.targets.as_slice().iter().map(|t| t.id));
+    }
+    assert_eq!(picks, BTreeSet::from([hg0, hg1]));
+    assert_eq!(PoolRecords::take_wire_cut_builds(), 0);
+    assert_eq!(PoolRecords::take_carrying_among_scans(), 0);
 }

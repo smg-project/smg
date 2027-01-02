@@ -376,51 +376,6 @@ mod cache {
             }
         }
     }
-
-    pub(super) fn for_each_cut_slice(
-        reach: &ListReach,
-        mut f: impl FnMut(&[u32], Option<&Arc<[u32]>>),
-    ) {
-        for m in 0..WIRE_SETS {
-            let wires = (m != 0).then(|| WireModes::from_bits(m));
-            let Some(l) = &reach.local else {
-                if let Some(w) = wires.filter(|&w| !reach.whole(Some(w))) {
-                    let s = reach.by_wire.get(w, || reach.shared_index()).0;
-                    if !s.is_empty() {
-                        f(s, None);
-                    }
-                }
-                continue;
-            };
-            let (any, _, any_s) = l.any.places(&reach.workers, wires);
-            if !any.is_empty() {
-                f(any, None);
-            }
-            for (&gw, owner) in &l.owners {
-                let (own, _, own_s) = owner.places(&reach.workers, wires);
-                if !own.is_empty() {
-                    f(own, None);
-                }
-                let n = any.len() + own.len();
-                if any.is_empty() || own.is_empty() || n == reach.workers.len() {
-                    continue;
-                }
-                let key = (gw, (any_s << 4) | own_s);
-                let ok = {
-                    let t = l.merged.read();
-                    t.entries.contains_key(&key)
-                        || (t.entries.len() < t.max_entries && t.places + n <= t.max_places)
-                };
-                if ok {
-                    let mut hold = None;
-                    let _ = l.project(reach, gw, wires, &mut hold);
-                    if let Some(arc) = &hold {
-                        f(arc, Some(arc));
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -529,10 +484,6 @@ impl ListReach {
         self.local
             .as_ref()
             .map_or_else(|| self.by_wire.is_staged(), |l| l.is_staged())
-    }
-
-    pub(crate) fn for_each_cut_slice(&self, f: impl FnMut(&[u32], Option<&Arc<[u32]>>)) {
-        cache::for_each_cut_slice(self, f);
     }
 
     #[inline]

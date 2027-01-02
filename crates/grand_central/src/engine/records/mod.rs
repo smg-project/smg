@@ -52,8 +52,6 @@ use super::{
         PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
-#[cfg(feature = "controller")]
-use crate::worker_host::reach::ListReach;
 use crate::{
     document::spec::AppliedSpec,
     load::{
@@ -61,6 +59,11 @@ use crate::{
         ReportSignals, SignalCells, SignalColumn,
     },
     policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
+};
+#[cfg(feature = "controller")]
+use crate::{
+    store::{GatewayId, Reachability},
+    worker_host::reach::{ListReach, WIRE_SETS},
 };
 
 /// The fingerprint of the worker's address, so every object registered at one address shares it
@@ -213,6 +216,11 @@ thread_local! {
     static REPORTS_SUMMED: Cell<u32> = const { Cell::new(0) };
     #[cfg(feature = "controller")]
     static WIRE_CUT_STATS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+#[cfg(feature = "controller")]
+thread_local! {
+    static ASKING: Cell<Option<(GatewayId, Option<WireModes>)>> = const { Cell::new(None) };
 }
 
 macro_rules! with_unread {
@@ -808,19 +816,23 @@ struct Cut {
 
 #[cfg(feature = "controller")]
 #[derive(Debug)]
-struct WireCut {
+struct WireCuts {
+    or_wires: u8,
     places: Box<[u32]>,
     bits: Box<[u64]>,
-    /// Retains a `LocalReach::merged` slice so eviction cannot free and reuse its address.
-    _keep: Option<Arc<[u32]>>,
+    any: Box<[[(u32, u32); WIRE_SETS as usize]]>,
+    by_owner: FxHashMap<(GatewayId, u32), (u32, u32)>,
+    bits_at: FxHashMap<(u32, u32), usize>,
 }
 
 #[cfg(feature = "controller")]
-#[derive(Debug)]
-struct WireCuts {
-    entries: Box<[WireCut]>,
-    by_src: FxHashMap<(u64, usize, usize), usize>,
-    by_places: FxHashMap<(usize, usize), usize>,
+pub(crate) struct AskingGuard(Option<(GatewayId, Option<WireModes>)>);
+
+#[cfg(feature = "controller")]
+impl Drop for AskingGuard {
+    fn drop(&mut self) {
+        ASKING.set(self.0);
+    }
 }
 
 #[cold]
@@ -1305,8 +1317,8 @@ impl PoolRecords {
         met
     }
 
-    /// `reach` must be the reach of these records' own generation and role: entries are keyed by
-    /// the address of its slices, which its `Cut` keeps for as long as these records live.
+    /// Precomputes wire/label intersections from immutable `reach.workers()` independently of
+    /// `LocalReach`'s evictable merge cache; empty cuts share `&[]` and small cuts stay sparse.
     #[cfg(feature = "controller")]
     pub(crate) fn prepare_wire_cuts(&self, reach: &ListReach) {
         if self.carrying.is_empty() || self.wire_cuts.get().is_some() {
@@ -1315,43 +1327,115 @@ impl PoolRecords {
         let _ = self.wire_cuts.get_or_init(|| {
             #[cfg(test)]
             WIRE_CUT_STATS.with(|n| n.set((n.get().0, n.get().1 + 1)));
-            let (mut entries, mut by_src, mut by_places) =
-                (Vec::new(), FxHashMap::default(), FxHashMap::default());
+            let workers = reach.workers();
+            debug_assert_eq!(workers.len(), self.fixed.len());
+            let or_wires = workers.iter().fold(0u8, |a, w| a | w.wires.bits());
             let words = self.fixed.len().div_ceil(64);
-            reach.for_each_cut_slice(|s, keep| {
-                for c in &self.carrying {
-                    let key = (c.mask, s.as_ptr().addr(), s.len());
-                    if by_src.contains_key(&key) {
-                        continue;
-                    }
-                    let has = |&r: &u32| {
-                        c.bits
-                            .get(r as usize / 64)
-                            .is_some_and(|w| (w >> (r % 64)) & 1 != 0)
-                    };
-                    let places: Box<[u32]> = s.iter().copied().filter(has).collect();
-                    let mut bits = vec![0u64; words];
-                    for &r in &places {
-                        bits[r as usize / 64] |= 1 << (r % 64);
-                    }
-                    let at = entries.len();
-                    if !places.is_empty() {
-                        by_places.insert((places.as_ptr().addr(), places.len()), at);
-                    }
-                    entries.push(WireCut {
-                        places,
-                        bits: bits.into(),
-                        _keep: keep.cloned(),
-                    });
-                    by_src.insert(key, at);
+            let budget = (words * 64).max(1024);
+            let (mut places, mut bits) = (Vec::new(), Vec::new());
+            let (mut by_owner, mut bits_at) = (FxHashMap::default(), FxHashMap::default());
+            let mut any = Vec::with_capacity(self.carrying.len());
+            let (mut owned, mut tmp) = (FxHashMap::<GatewayId, Vec<u32>>::default(), Vec::new());
+            let mut push = |s: &[u32], whole: usize, merged: bool| -> (u32, u32) {
+                if s.is_empty() {
+                    return (0, 0);
                 }
-            });
+                if s.len() == whole {
+                    return (u32::MAX, 0);
+                }
+                if merged && places.len() + s.len() > (1 << 22) {
+                    return (u32::MAX, 1);
+                }
+                let slot = (places.len() as u32, s.len() as u32);
+                places.extend_from_slice(s);
+                if words > 0 && s.len() >= words && bits.len() + words <= budget {
+                    let off = bits.len();
+                    bits.resize(off + words, 0);
+                    for &r in s {
+                        bits[off + r as usize / 64] |= 1 << (r % 64);
+                    }
+                    bits_at.insert(slot, off);
+                }
+                slot
+            };
+            for (ci, c) in self.carrying.iter().enumerate() {
+                let (mut any_all, mut slots) = (Vec::new(), [(0u32, 0u32); WIRE_SETS as usize]);
+                owned.clear();
+                for &r in &c.places {
+                    match workers[r as usize].from {
+                        Reachability::Any => any_all.push(r),
+                        Reachability::Gateway(gw) => owned.entry(gw).or_default().push(r),
+                    }
+                }
+                for m in (0..WIRE_SETS).filter(|&m| m == 0 || m & !or_wires == 0) {
+                    let keep = |r: u32| m == 0 || workers[r as usize].wires.bits() & m != 0;
+                    let a: Vec<u32> = any_all.iter().copied().filter(|&r| keep(r)).collect();
+                    slots[usize::from(m)] = if m != 0 && a.len() == any_all.len() {
+                        slots[0]
+                    } else {
+                        push(&a, c.places.len(), false)
+                    };
+                    for (&gw, own) in &owned {
+                        tmp.clear();
+                        let mut i = 0;
+                        for &r in own.iter().filter(|&&r| keep(r)) {
+                            while i < a.len() && a[i] < r {
+                                tmp.push(a[i]);
+                                i += 1;
+                            }
+                            tmp.push(r);
+                        }
+                        if !tmp.is_empty() {
+                            tmp.extend_from_slice(&a[i..]);
+                            let base = (ci as u32) << 4;
+                            let slot = if m != 0 && tmp.len() == any_all.len() + own.len() {
+                                by_owner[&(gw, base)]
+                            } else {
+                                push(&tmp, c.places.len(), !a.is_empty())
+                            };
+                            by_owner.insert((gw, base | u32::from(m)), slot);
+                        }
+                    }
+                }
+                any.push(slots);
+            }
             Box::new(WireCuts {
-                entries: entries.into(),
-                by_src,
-                by_places,
+                or_wires,
+                places: places.into(),
+                bits: bits.into(),
+                any: any.into(),
+                by_owner,
+                bits_at,
             })
         });
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn with_asking(gateway: GatewayId, wires: Option<WireModes>) -> AskingGuard {
+        AskingGuard(ASKING.replace(Some((gateway, wires))))
+    }
+
+    #[cfg(feature = "controller")]
+    fn wire_cut_for(&self, mask: u64, gw: GatewayId, wires: Option<WireModes>) -> Option<&[u32]> {
+        let cuts = self.wire_cuts.get()?;
+        let Some(ci) = self.carrying.iter().position(|c| c.mask == mask) else {
+            return Some(&[]);
+        };
+        let m = match wires {
+            None => 0,
+            Some(w) if w.bits() & cuts.or_wires == 0 => return Some(&[]),
+            Some(w) => w.bits() & cuts.or_wires,
+        };
+        let (s, l) = (!cuts.by_owner.is_empty())
+            .then(|| cuts.by_owner.get(&(gw, ((ci as u32) << 4) | u32::from(m))))
+            .flatten()
+            .copied()
+            .unwrap_or_else(|| cuts.any[ci][usize::from(m)]);
+        match (s, l) {
+            (u32::MAX, 0) => Some(&self.carrying[ci].places),
+            (u32::MAX, _) => None,
+            _ => Some(&cuts.places[s as usize..(s + l) as usize]),
+        }
     }
 
     pub(crate) fn carrying_among<'a>(
@@ -1365,10 +1449,14 @@ impl PoolRecords {
             return cut;
         };
         #[cfg(feature = "controller")]
-        if let Some(cuts) = self.wire_cuts.get() {
-            let key = (mask, among.as_ptr().addr(), among.len());
-            if let Some(w) = cuts.by_src.get(&key).and_then(|&at| cuts.entries.get(at)) {
-                return &w.places;
+        if let Some((gw, wires)) = ASKING.get() {
+            if let Some(found) = self.wire_cut_for(mask, gw, wires) {
+                debug_assert!(among
+                    .iter()
+                    .copied()
+                    .filter(|p| cut.binary_search(p).is_ok())
+                    .eq(found.iter().copied()));
+                return found;
             }
         }
         #[cfg(all(test, feature = "controller"))]
@@ -1399,11 +1487,18 @@ impl PoolRecords {
         #[cfg(feature = "controller")]
         if found.is_none() {
             let cuts = self.wire_cuts.get()?;
-            let key = (places.as_ptr().addr(), places.len());
-            return cuts
-                .entries
-                .get(*cuts.by_places.get(&key)?)
-                .map(|w| &*w.bits);
+            let off = places
+                .as_ptr()
+                .addr()
+                .checked_sub(cuts.places.as_ptr().addr())?;
+            let step = size_of::<u32>();
+            let &at = (off < cuts.places.len() * step)
+                .then(|| {
+                    cuts.bits_at
+                        .get(&((off / step) as u32, places.len() as u32))
+                })
+                .flatten()?;
+            return cuts.bits.get(at..at + self.fixed.len().div_ceil(64));
         }
         found
     }

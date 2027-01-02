@@ -49,7 +49,8 @@ fn warm_fleet(
     force: bool,
 ) {
     let registry = objects.registry();
-    let cut_lazy = force || registry.contains_canonical_model(UNKNOWN_MODEL_ID);
+    let labelled = world.spec().engine().holds_labels();
+    let cut_lazy = force || labelled || registry.contains_canonical_model(UNKNOWN_MODEL_ID);
     let global = registry.global_generation();
     if !cut_lazy && registry.model_count() <= 1 {
         return;
