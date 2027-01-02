@@ -175,6 +175,10 @@ impl EngineProtocol for TokenSpeedProtocol {
         SlimOutputLayout::declared(&ready.positional_layouts)
     }
 
+    fn shared_layout(layouts: &[SlimOutputLayout]) -> SlimOutputLayout {
+        SlimOutputLayout::shared(layouts)
+    }
+
     fn decode_batch(
         frames: &[Bytes],
         layout: &SlimOutputLayout,
@@ -216,6 +220,7 @@ impl EngineProtocol for TokenSpeedProtocol {
             num_waiting_uncached_tokens: batch.num_waiting_uncached_tokens,
             estimated_running_prefill_tokens: batch.estimated_running_prefill_tokens,
             estimated_prefill_token_rate: batch.estimated_prefill_token_rate,
+            ..EngineLoad::default()
         });
         let outputs = batch.into_outputs()?;
         let finished_request_ids = finished_request_ids(&outputs);
@@ -226,6 +231,8 @@ impl EngineProtocol for TokenSpeedProtocol {
             load,
             kv_transfer: None,
             cache_hits: None,
+            preemptions: 0,
+            eager_step: None,
             wave: None,
             utility: None,
         })

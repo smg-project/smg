@@ -27,6 +27,7 @@ use crate::{
         },
         grpc::{multimodal::MediaFacts, regular::stages::transcription::family_for_members},
     },
+    sync_barrier::SyncBox,
 };
 
 type WorkerSnapshot = Arc<[Arc<dyn Worker>]>;
@@ -61,11 +62,8 @@ pub(crate) struct EncodeColumns {
 
 const KEPT_SPELLINGS: usize = 4;
 
-/// Every role in a PD or EPD selection must come from one generation; two lookups could pair
-/// workers that never coexisted. Alignment keeps the pools off the cache line every request writes.
 #[derive(Debug)]
-#[repr(align(128))]
-pub struct ModelWorkerSnapshot {
+struct SnapshotInner {
     routing: Arc<RoutingSnapshot>,
     lent: [OnceLock<PublishedList>; RoutingPool::COUNT],
     pd_pairs: [[OnceLock<Arc<PdPairIndex>>; PdPairingMode::COUNT]; PdWire::COUNT],
@@ -85,13 +83,19 @@ pub struct ModelWorkerSnapshot {
     served_models: Option<Arc<ServedModels>>,
 }
 
+/// Every role in a PD or EPD selection must come from one generation; two lookups could pair
+/// workers that never coexisted. Alignment keeps the pools off the cache line every request writes.
+#[derive(Debug)]
+#[repr(align(128))]
+pub struct ModelWorkerSnapshot(SyncBox<SnapshotInner>);
+
 impl ModelWorkerSnapshot {
     fn new(all: WorkerSnapshot) -> Self {
         Self::from_routing(Arc::new(RoutingSnapshot::of(all)))
     }
 
     fn from_routing(routing: Arc<RoutingSnapshot>) -> Self {
-        Self {
+        Self(SyncBox::new(SnapshotInner {
             routing,
             lent: std::array::from_fn(|_| OnceLock::new()),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
@@ -105,7 +109,7 @@ impl ModelWorkerSnapshot {
             aliased: false,
             transcription_family: None,
             served_models: None,
-        }
+        }))
     }
 
     /// Kept with the model id as spelled, since another spelling can read other cards' windows.
@@ -122,12 +126,12 @@ impl ModelWorkerSnapshot {
             return Some(WindowFloor::default());
         }
         let (spelling, floor) =
-            self.window_floors[pool.index()].get_or_init(|| (model_id.into(), read(workers)));
+            self.0.window_floors[pool.index()].get_or_init(|| (model_id.into(), read(workers)));
         (**spelling == *model_id).then_some(*floor)
     }
 
     pub(crate) fn cached_floor(&self, pool: RoutingPool, model: &str) -> Option<WindowFloor> {
-        let (s, f) = self.window_floors[pool.index()].get()?;
+        let (s, f) = self.0.window_floors[pool.index()].get()?;
         (**s == *model).then_some(*f)
     }
 
@@ -141,14 +145,14 @@ impl ModelWorkerSnapshot {
         if self.is_empty() {
             return None;
         }
-        self.labels.iter().find_map(|cell| {
+        self.0.labels.iter().find_map(|cell| {
             let (spelling, labels) = cell.get_or_init(|| (model_id.into(), read(self)));
             (**spelling == *model_id).then_some(labels)
         })
     }
 
     pub(crate) fn media(&self, read: impl FnOnce(&[Arc<dyn Worker>]) -> MediaFacts) -> &MediaFacts {
-        self.media.get_or_init(|| read(self))
+        self.0.media.get_or_init(|| read(self))
     }
 
     /// A worker of a non-built-in type may change an answer, so `read` says `None` for its pool and
@@ -158,20 +162,21 @@ impl ModelWorkerSnapshot {
         read: impl FnOnce(&[Arc<dyn Worker>]) -> Option<BodyFacts>,
     ) -> Option<BodyFacts> {
         *self
+            .0
             .body_facts
             .get_or_init(|| read(self.pool(RoutingPool::HttpRegular)))
     }
 
     pub(crate) fn aliased(&self) -> bool {
-        self.aliased
+        self.0.aliased
     }
 
     pub(crate) fn transcription_family(&self) -> Option<u8> {
-        self.transcription_family
+        self.0.transcription_family
     }
 
     fn with_family(mut self, family: Option<u8>) -> Self {
-        self.transcription_family = family;
+        self.0.transcription_family = family;
         self
     }
 
@@ -184,7 +189,7 @@ impl ModelWorkerSnapshot {
         offer: impl Fn(&dyn Worker) -> EncodeOffer,
     ) -> &EncodeColumns {
         let slot = usize::from(hinted) | (usize::from(detailed) << 1);
-        self.encode_columns[slot].get_or_init(|| {
+        self.0.encode_columns[slot].get_or_init(|| {
             let encoders = self.pool(RoutingPool::GrpcEncode);
             let prefills = self.pool(RoutingPool::GrpcPrefill);
             let offers = |pool: &WorkerSnapshot| -> Vec<EncodeOffer> {
@@ -213,17 +218,17 @@ impl ModelWorkerSnapshot {
     }
 
     pub(crate) fn encode_rule(&self, demand: usize) -> Option<&RuleCell> {
-        self.encode_rules.get(demand)
+        self.0.encode_rules.get(demand)
     }
 
     pub(crate) fn hash_ring(&self) -> Option<&Arc<HashRing>> {
-        self.hash_ring.get()
+        self.0.hash_ring.get()
     }
 
     /// `kept` only saves hashing: the cell always holds the ring of these members. A call that
     /// arrives during another's fill waits for it.
     pub(crate) fn fill_hash_ring(&self, kept: Option<Arc<HashRing>>) -> &Arc<HashRing> {
-        self.hash_ring.get_or_init(|| {
+        self.0.hash_ring.get_or_init(|| {
             let urls = || self.iter().map(|worker| worker.url());
             match kept {
                 Some(kept) if kept.is_over(urls()) => kept,
@@ -243,7 +248,7 @@ impl ModelWorkerSnapshot {
                 .all(|(worker, url)| &**url == worker.url());
         if same_list {
             // A fill that got there first put in a ring of the same content.
-            let _ = self.hash_ring.set(Arc::clone(ring));
+            let _ = self.0.hash_ring.set(Arc::clone(ring));
         }
     }
 
@@ -258,30 +263,30 @@ impl ModelWorkerSnapshot {
 
     #[cfg(test)]
     pub(crate) fn hash_ring_is_filled(&self) -> bool {
-        self.hash_ring.get().is_some()
+        self.0.hash_ring.get().is_some()
     }
 
     pub(crate) fn pd_pairs(&self, wire: PdWire, mode: PdPairingMode) -> Arc<PdPairIndex> {
-        self.pd_pairs[wire.index()][mode.index()]
-            .get_or_init(|| Arc::new(PdPairIndex::of(Arc::clone(&self.routing), wire, mode)))
+        self.0.pd_pairs[wire.index()][mode.index()]
+            .get_or_init(|| Arc::new(PdPairIndex::of(Arc::clone(&self.0.routing), wire, mode)))
             .clone()
     }
 
     pub(crate) fn routing(&self) -> &RoutingSnapshot {
-        &self.routing
+        &self.0.routing
     }
 
     pub(crate) fn pool(&self, pool: RoutingPool) -> &WorkerSnapshot {
-        self.routing.pool(pool)
+        self.0.routing.pool(pool)
     }
 
     pub(crate) fn lent(&self, pool: RoutingPool) -> LentList<'_> {
-        self.lent[pool.index()]
+        self.0.lent[pool.index()]
             .get_or_init(|| {
                 let workers = Arc::clone(self.pool(pool));
                 let facts = stated_facts(&workers);
-                let summary = self.routing.pool_summary(pool).cloned();
-                let index = self.routing.pool_member_index(pool).cloned();
+                let summary = self.0.routing.pool_summary(pool).cloned();
+                let index = self.0.routing.pool_member_index(pool).cloned();
                 PublishedList::stating_with_summary(workers, facts, summary)
                     .with_member_index(index)
             })
@@ -302,7 +307,7 @@ impl Deref for ModelWorkerSnapshot {
     type Target = [Arc<dyn Worker>];
 
     fn deref(&self) -> &Self::Target {
-        self.routing.members()
+        self.0.routing.members()
     }
 }
 
@@ -322,41 +327,41 @@ impl Generation for ModelWorkerSnapshot {
         let mut fleet =
             Self::from_routing(Arc::new(RoutingSnapshot::of_fleet(Arc::clone(members))));
         let aliases = aliases();
-        fleet.aliased = !aliases.is_empty();
-        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases)));
+        fleet.0.aliased = !aliases.is_empty();
+        fleet.0.served_models = Some(Arc::new(ServedModels::of(members, &aliases)));
         Some(fleet)
     }
 
     fn again(&self) -> Self {
-        let mut next = Self::from_routing(Arc::clone(&self.routing));
-        for (dst, src) in next.lent.iter_mut().zip(&self.lent) {
+        let mut next = Self::from_routing(Arc::clone(&self.0.routing));
+        for (dst, src) in next.0.lent.iter_mut().zip(&self.0.lent) {
             if let Some(list) = src.get() {
                 let _ = dst.set(list.again());
             }
         }
-        if let Some(ring) = self.hash_ring.get() {
-            let _ = next.hash_ring.set(Arc::clone(ring));
+        if let Some(ring) = self.0.hash_ring.get() {
+            let _ = next.0.hash_ring.set(Arc::clone(ring));
         }
         next
     }
 
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
         let mut fleet = self.again();
-        fleet.aliased = self.aliased;
-        fleet.served_models.clone_from(&self.served_models);
+        fleet.0.aliased = self.0.aliased;
+        fleet.0.served_models.clone_from(&self.0.served_models);
         Some(fleet)
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
-        self.routing.members()
+        self.0.routing.members()
     }
 
     fn again_model(&self, _model_id: &str) -> Option<Self> {
-        Some(self.again().with_family(self.transcription_family))
+        Some(self.again().with_family(self.0.transcription_family))
     }
 
     fn refreshed_model(&self, _model_id: &str) -> Option<Self> {
-        Some(Self::new(Arc::clone(self.members())).with_family(self.transcription_family))
+        Some(Self::new(Arc::clone(self.members())).with_family(self.0.transcription_family))
     }
 }
 
@@ -420,7 +425,7 @@ impl WorkerRegistryExt for WorkerRegistry {
 
     fn served_models(&self) -> Arc<ServedModels> {
         // A registry that never published a fleet holds a generation of no worker.
-        let fleet = self.global_generation().served_models.clone();
+        let fleet = self.global_generation().0.served_models.clone();
         fleet.unwrap_or_else(|| Arc::new(ServedModels::of(&[], &[])))
     }
 }

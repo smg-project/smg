@@ -2,6 +2,8 @@
 //! inference engine's shared radix/KV cache.
 use std::{
     collections::{HashMap, VecDeque},
+    convert::Infallible,
+    future::{ready, Ready},
     io::{self, Write},
     net::SocketAddr,
     sync::{
@@ -21,6 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures::StreamExt;
+use futures_util::future::Either;
 use openai_protocol::responses::{
     ResponseStatus, ResponseUsage, ResponsesRequest, ResponsesResponse, ResponsesUsage,
 };
@@ -28,7 +31,7 @@ use parking_lot::Mutex;
 use serde::{Serialize, Serializer as _};
 use serde_json::{json, Map, Value};
 use smg_external_router::sse::SseDecoder;
-use tower::ServiceExt;
+use tower::{Layer, Service, ServiceExt};
 
 use crate::{
     middleware::{auth::ServingAuthRejected, AuthConfig},
@@ -139,22 +142,76 @@ pub(super) async fn before_request_hooks(
     next.run(request).await
 }
 
-/// Bound histories cannot change tenants when a serving key is reassigned.
-/// This runs after authentication/tenant resolution, before admission.
-pub(super) async fn tenant_binding_guard(
-    request: Request<Body>,
-    next: axum::middleware::Next,
-) -> Response {
+fn check_tenant_binding(request: &Request<Body>) -> Result<(), Response> {
     if let Some(expected) = request.extensions().get::<SocketTurn>() {
         let matches = request
             .extensions()
             .get::<DataPlaneCaller>()
             .is_some_and(|current| current.tenant_key() == &expected.tenant);
         if !matches {
-            return tenant_changed();
+            return Err(tenant_changed());
         }
     }
+    Ok(())
+}
+
+/// Bound histories cannot change tenants when a serving key is reassigned.
+/// This runs after authentication/tenant resolution, before admission.
+#[cfg(test)]
+pub(super) async fn tenant_binding_guard(
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Err(response) = check_tenant_binding(&request) {
+        return response;
+    }
     next.run(request).await
+}
+
+/// Optional tenant-binding layer keeping `S` unnested in a single `ServiceBuilder` stack.
+#[derive(Clone)]
+pub(super) struct TenantBindingGuardLayer(pub(super) bool);
+
+impl<S> Layer<S> for TenantBindingGuardLayer {
+    type Service = TenantBindingGuardService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        TenantBindingGuardService {
+            inner,
+            enabled: self.0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct TenantBindingGuardService<S> {
+    inner: S,
+    enabled: bool,
+}
+
+impl<S> Service<Request<Body>> for TenantBindingGuardService<S>
+where
+    S: Service<Request<Body>, Response = Response, Error = Infallible>,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = Either<S::Future, Ready<Result<Response, Infallible>>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request<Body>) -> Self::Future {
+        if self.enabled {
+            if let Err(response) = check_tenant_binding(&request) {
+                return Either::Right(ready(Ok(response)));
+            }
+        }
+        Either::Left(self.inner.call(request))
+    }
 }
 
 pub(super) fn prewarm_response(request: ResponsesRequest) -> Response {

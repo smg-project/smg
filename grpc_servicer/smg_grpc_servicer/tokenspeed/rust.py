@@ -50,8 +50,10 @@ import argparse
 import contextlib
 import copy
 import dataclasses
+import hashlib
 import importlib
 import inspect
+import ipaddress
 import json
 import logging
 import multiprocessing
@@ -61,6 +63,7 @@ import threading
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from smg_grpc_servicer.config_view import positive_int
 from smg_grpc_servicer.constrained_decoding import (
     grammar_backend_entry,
     grammar_start_labels,
@@ -68,6 +71,7 @@ from smg_grpc_servicer.constrained_decoding import (
     tokenspeed_constrained_decoding_start,
     tokenspeed_grammar_backend,
 )
+from smg_grpc_servicer.hostport import host_flags, host_port, parse_tcp_port, split_tcp_host_port
 from smg_grpc_servicer.metrics_flag import add_metrics_arguments as _add_metrics_arguments
 from smg_grpc_servicer.pd_pairing import pairing_protocol_from_env
 from smg_grpc_servicer.redact import redact_secrets
@@ -104,6 +108,7 @@ from smg_grpc_servicer.tokenspeed import (
     METRICS_HOST_FLAG,
     METRICS_PORT_ENV,
     METRICS_PORT_FLAG,
+    start_defaults,
 )
 from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView, advertise_running_window
 from smg_grpc_servicer.tokenspeed.kv_events import resolve_kv_events_config
@@ -389,7 +394,128 @@ def model_facts(server_args: Any, model_config: Any | None = None) -> dict[str, 
     }
 
 
-def server_facts(server_args: Any) -> dict[str, Any]:
+def _usable_peer_host(raw: Any) -> str:
+    host = str(raw or "").strip()
+    bare = host[1:-1].strip() if host.startswith("[") and host.endswith("]") else host
+    if not bare or "[" in bare or "]" in bare or any(ch.isspace() for ch in bare):
+        return ""
+    if ":" in bare:
+        try:
+            ipaddress.IPv6Address(bare)
+        except ValueError:
+            return ""
+    return "" if host_flags(bare)[1] else bare
+
+
+def _peer_prefix_host(server_args: Any) -> str:
+    explicit = _usable_peer_host(getattr(server_args, "peer_prefix_host", None))
+    if explicit:
+        return explicit
+    with contextlib.suppress(ImportError, OSError, ValueError):
+        from tokenspeed.runtime.utils.network import get_local_ip_by_remote
+
+        if detected := _usable_peer_host(get_local_ip_by_remote()):
+            return detected
+    return _usable_peer_host(getattr(server_args, "host", None))
+
+
+def _first_positive_int(*values: Any, default: int) -> int:
+    for value in values:
+        if (parsed := positive_int(value)) is not None:
+            return parsed
+    return default
+
+
+def _arg_str(server_args: Any, name: str, default: str = "") -> str:
+    return str(getattr(server_args, name, None) or "").strip() or default
+
+
+def _engine_registers_peer_prefix() -> bool:
+    try:
+        zmq_wire = importlib.import_module("tokenspeed.runtime.engine.zmq_wire")
+    except ImportError as error:
+        if isinstance(error, ModuleNotFoundError) and error.name == "tokenspeed":
+            return False  # no engine installed (the launcher's unit tests)
+        raise ServicerConfigError(
+            f"The Rust servicer cannot read the peer prefix capability off this engine "
+            f"build ({error}): its wire module does not import"
+        ) from None
+    ready = getattr(zmq_wire, "WireEngineCoreReadyResponse", None)
+    if ready is None:
+        raise ServicerConfigError(
+            "The Rust servicer cannot read the peer prefix capability off this engine "
+            "build: tokenspeed.runtime.engine.zmq_wire lacks WireEngineCoreReadyResponse"
+        )
+    fields = getattr(ready, "__struct_fields__", None)
+    if fields is not None:
+        return "peer_prefix_endpoint" in fields and "peer_prefix_identity" in fields
+    return hasattr(ready, "peer_prefix_endpoint") and hasattr(ready, "peer_prefix_identity")
+
+
+def peer_prefix_fallback(server_args: Any, *, model_dtype: Any = None) -> dict[str, Any]:
+    """Derive peer prefix endpoints and identity from ``ServerArgs`` when the
+    engine's ready handshake omits them; the Rust servicer prefers handshake values."""
+    view = EngineConfigView(server_args).server_args
+    port = positive_int(getattr(server_args, "peer_prefix_port", None))
+    if (
+        view.disaggregation_mode == "encode"
+        or port is None
+        or port > 65535
+        or _engine_registers_peer_prefix()
+    ):
+        return {}
+    host = _peer_prefix_host(server_args)
+    if not host:
+        logger.warning(
+            "--peer-prefix-port %s is set but no routable host resolved (set "
+            "--peer-prefix-host); not advertising a peer prefix endpoint",
+            port,
+        )
+        return {}
+    mapping = getattr(server_args, "mapping", None)
+    weight_version = view.weight_version.strip()
+    resolved_dtype = _dtype_name(model_dtype).strip()
+    if resolved_dtype == "auto":
+        resolved_dtype = ""
+    payload = {
+        "source": "server_args_v1",
+        "model": view.model,
+        "revision": str(view.revision or "").strip(),
+        "weight_version": "" if weight_version == "default" else weight_version,
+        "dtype": resolved_dtype or _dtype_name(_arg_str(server_args, "dtype", "auto")),
+        "kv_cache_dtype": _dtype_name(_arg_str(server_args, "kv_cache_dtype", "auto")),
+        "kv_cache_quant_method": _arg_str(server_args, "kv_cache_quant_method", "none"),
+        "quantization": _arg_str(server_args, "quantization"),
+        "tp_size": _first_positive_int(
+            getattr(getattr(mapping, "attn", None), "tp_size", None),
+            getattr(server_args, "attn_tp_size", None),
+            getattr(server_args, "tp_size", None),
+            getattr(server_args, "tensor_parallel_size", None),
+            default=1,
+        ),
+        "pp_size": _first_positive_int(
+            getattr(mapping, "pp_size", None),
+            getattr(server_args, "pipeline_parallel_size", None),
+            getattr(server_args, "pp_size", None),
+            default=1,
+        ),
+        "block_size": _first_positive_int(
+            getattr(server_args, "prefix_granularity", None),
+            getattr(server_args, "page_size", None),
+            getattr(server_args, "block_size", None),
+            default=0,
+        ),
+    }
+    address = host_port(host, port)
+    dp_size = view.attention_dp_size or 1
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return {
+        "peer_prefix_endpoints": [f"{address}/{r}" if r else address for r in range(dp_size)],
+        "peer_prefix_identity": hashlib.sha256(encoded).hexdigest(),
+    }
+
+
+def server_facts(server_args: Any, *, model_dtype: Any = None) -> dict[str, Any]:
     """``TokenSpeedGrpcServer`` keyword arguments for ``GetServerInfo`` and
     ``GetLoads``: the server args as the Router's label source (with the
     attention-DP width and the operator's pairing protocol, as the Python
@@ -439,11 +565,13 @@ def server_facts(server_args: Any) -> dict[str, Any]:
         from tokenspeed.version import __version__ as tokenspeed_version
     except ImportError:  # the launcher's unit tests run without TokenSpeed
         tokenspeed_version = ""
+    scheduler_info: dict[str, Any] = {"shm_namespace_id": _shm_namespace_id()}
+    scheduler_info.update(peer_prefix_fallback(server_args, model_dtype=model_dtype))
     return {
         "server_args_json": json.dumps(
             redact_secrets(_make_json_serializable(args_dict)), sort_keys=True
         ),
-        "scheduler_info_json": json.dumps({"shm_namespace_id": _shm_namespace_id()}),
+        "scheduler_info_json": json.dumps(scheduler_info),
         "tokenspeed_version": str(tokenspeed_version),
         "max_running_requests": running_window(server_args),
         "data_parallel_size": dp_size or 1,
@@ -564,6 +692,98 @@ def kv_events_unpublishable(server_args: Any, model_config: Any = None) -> str |
     )
 
 
+_EXCLUDE_PORT_LABEL = (
+    f"servicer handshake/metrics port ({HANDSHAKE_PORT_ENV} / {METRICS_PORT_FLAG})"
+)
+
+
+def _tcp_raw_port(endpoint: str) -> str | None:
+    if not endpoint.startswith("tcp://"):
+        return None
+    host, raw_port = split_tcp_host_port(endpoint)
+    if not host or (":" in host and not endpoint.startswith("tcp://[")):
+        return None
+    return raw_port
+
+
+def _is_numeric_port(raw: str) -> bool:
+    digits = raw[1:] if raw[:1] in "+-" else raw
+    return bool(digits) and digits.isascii() and digits.isdigit()
+
+
+def _reserved_port_labels(
+    server_args: Any, exclude: Iterable[int | None] = ()
+) -> dict[int, list[str]]:
+    mode = EngineConfigView(server_args).server_args.disaggregation_mode
+    dist_raw = str(getattr(server_args, "dist_init_addr", None) or "").strip()
+    dist = None
+    if dist_raw and not positive_int(getattr(server_args, "node_rank", None)):
+        dist = parse_tcp_port(_tcp_raw_port(dist_raw if "://" in dist_raw else f"tcp://{dist_raw}"))
+    raw_boot = getattr(server_args, "disaggregation_bootstrap_port", None)
+    boot = () if isinstance(raw_boot, bool) else bootstrap_ports(server_args)
+    peer = None if mode == "encode" else getattr(server_args, "peer_prefix_port", None)
+    labels: dict[int, list[str]] = {}
+    for flag, raw in (
+        ("--port", getattr(server_args, "port", None)),
+        ("--grpc-port", getattr(server_args, "grpc_port", None)),
+        *(("--disaggregation-bootstrap-port", p) for p in boot),
+        *(("--metrics-port", p) for p in engine_metrics_ports(server_args)),
+        ("--peer-prefix-port", peer),
+        ("--dist-init-addr", dist),
+        *((_EXCLUDE_PORT_LABEL, p) for p in exclude),
+    ):
+        if (port := positive_int(raw)) and port <= 65535:
+            if flag != _EXCLUDE_PORT_LABEL or port not in labels:
+                labels.setdefault(port, []).append(flag)
+    return labels
+
+
+def reserved_launch_ports(server_args: Any) -> tuple[int, ...]:
+    """Fixed TCP ports TokenSpeed binds beside ``--port`` and servicer listeners."""
+    return tuple(p for p, fs in _reserved_port_labels(server_args).items() if set(fs) - {"--port"})
+
+
+def validate_kv_events_ports(server_args: Any, *, exclude: Iterable[int | None] = ()) -> None:
+    """Reject explicit ``--kv-events-config`` TCP ranges colliding with reserved ports."""
+    view = EngineConfigView(server_args).server_args
+    if view.disaggregation_mode == "encode" or not (
+        cfg := resolve_kv_events_config(server_args, log=False)
+    ):
+        return
+    dp_size = view.attention_dp_size or 1
+    labels, blocks = _reserved_port_labels(server_args, exclude), []
+    for field, ep in (("endpoint", cfg.endpoint), ("replay_endpoint", cfg.replay_endpoint)):
+        if (raw_port := _tcp_raw_port(ep)) is None:
+            continue
+        if (base := parse_tcp_port(raw_port, allow_zero=True)) is None:
+            if _is_numeric_port(raw_port):
+                raise ServicerConfigError(
+                    f"--kv-events-config {field}={ep!r} (dp_size={dp_size}) has invalid TCP port "
+                    f"{raw_port!r} (must be 0..65535)"
+                )
+            continue
+        if base == 0:
+            continue
+        last = base + dp_size - 1
+        span = f"{base}..{last}" if dp_size > 1 else str(base)
+        if last > 65535:
+            raise ServicerConfigError(
+                f"--kv-events-config {field}={ep!r} (dp_size={dp_size}) binds {span} (>65535)"
+            )
+        ports = range(base, last + 1)
+        if hits := [f"{p} ({'/'.join(labels[p])})" for p in ports if p in labels]:
+            raise ServicerConfigError(
+                f"--kv-events-config {field}={ep!r} (dp_size={dp_size}, ports {span}) collides "
+                f"with {', '.join(hits)}; pick a disjoint base or omit --kv-events-config"
+            )
+        blocks.append(ports)
+    if len(blocks) == 2 and (overlap := sorted(set(blocks[0]) & set(blocks[1]))):
+        raise ServicerConfigError(
+            f"--kv-events-config endpoint={cfg.endpoint!r} and replay_endpoint="
+            f"{cfg.replay_endpoint!r} overlap on port(s) {overlap} (dp_size={dp_size})"
+        )
+
+
 def default_kv_events_config(
     server_args: Any,
     environ: Mapping[str, str] | None = None,
@@ -581,7 +801,11 @@ def default_kv_events_config(
     (:func:`kv_events_unpublishable`, on ``model_config`` when the caller has
     TokenSpeed's ``ModelConfig`` already): then the publisher stays off and
     the reason is logged once. ``unless`` is that question as the caller asks
-    it (the launcher keeps the answer for its facts)."""
+    it (the launcher keeps the answer for its facts). Also excludes
+    :func:`reserved_launch_ports` and validates explicit configs."""
+    if getattr(server_args, "kv_events_config", None) not in (None, ""):
+        validate_kv_events_ports(server_args, exclude=exclude)
+        return None
     return apply_kv_events_default(
         server_args,
         default_kv_events_json,
@@ -589,7 +813,7 @@ def default_kv_events_config(
         environ=environ,
         ranks=EngineConfigView(server_args).server_args.attention_dp_size or 1,
         unless=unless or (lambda: kv_events_unpublishable(server_args, model_config)),
-        exclude=exclude,
+        exclude=(*reserved_launch_ports(server_args), *exclude),
         replay=True,
     )
 
@@ -1056,12 +1280,16 @@ class TokenSpeedLauncher(RustLauncher):
     # The chunk-remainders knob's setting (:func:`read_remainders_setting`),
     # read in ``prepare`` with the launcher's other knobs.
     _remainders: str = DEFAULT_REMAINDERS
+    _start_defaults_state: start_defaults.StartDefaultsState | None = None
 
     def prepare(self, args: Any) -> None:
         # Read before any engine work, whether or not the warm-up runs and
         # whatever the role: a bad value is the same named exit as a bad
         # warm-up level, not a start that ignores it.
         self._remainders = read_remainders_setting()
+        if self._start_defaults_state is None:
+            self._start_defaults_state = start_defaults.StartDefaultsState()
+        start_defaults.apply_start_defaults(args, state=self._start_defaults_state)
 
     def metrics_bind_address(
         self, args: Any, environ: Mapping[str, str] | None = None
@@ -1078,7 +1306,7 @@ class TokenSpeedLauncher(RustLauncher):
         return self._cached_model_config
 
     def listener_ports(self, args: Any) -> tuple[int, ...]:
-        return (*bootstrap_ports(args), *engine_metrics_ports(args))
+        return reserved_launch_ports(args)
 
     def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
         # An encode worker runs the vision tower only, with no KV cache to
@@ -1096,7 +1324,8 @@ class TokenSpeedLauncher(RustLauncher):
         return default_kv_events_config(args, unless=unpublishable, exclude=exclude)
 
     def facts(self, args: Any) -> dict[str, Any]:
-        facts = {**model_facts(args, self.model_config(args)), **server_facts(args)}
+        model = model_facts(args, self.model_config(args))
+        facts = {**model, **server_facts(args, model_dtype=model.get("model_dtype"))}
         if self._kv_events_left_off:
             # One more launcher-derived entry of the server args: the Rust
             # servicer refuses SubscribeKvEvents with it in place of its
