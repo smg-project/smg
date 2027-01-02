@@ -2208,10 +2208,14 @@ async fn startup_with_bind_failure_releases_metrics_and_probe_ports_for_immediat
                     ..ServerConfig::minimal(router_config)
                 };
 
-                let err =
+                let Err(err) =
                     startup_with_metrics_handle(config, Extensions::new(), Some(recorder.handle()))
                         .await
-                        .expect_err("startup_with must fail when data port is already occupied");
+                else {
+                    panic!(
+                        "startup_with must fail when data port is already occupied (with_probe = {with_probe})"
+                    );
+                };
                 let msg = err.to_string();
                 if msg.contains(&expected_http_err) {
                     break reserved;
@@ -2223,17 +2227,23 @@ async fn startup_with_bind_failure_releases_metrics_and_probe_ports_for_immediat
                 tries += 1;
                 assert!(
                     is_side_port_collision && tries < 8,
-                    "expected HTTP listener bind failure ({expected_http_err}), got: {msg} (on Linux, reserved ports accept only SO_REUSEADDR binds)"
+                    "expected HTTP listener bind failure ({expected_http_err}, with_probe = {with_probe}), got: {msg} (on Linux, reserved ports accept only SO_REUSEADDR binds)"
                 );
             }
         };
         let [metrics_port, probe_port] = reserved.ports;
 
-        std::net::TcpListener::bind(("127.0.0.1", metrics_port))
-            .expect("metrics port must be immediately rebindable after startup_with fails");
+        std::net::TcpListener::bind(("127.0.0.1", metrics_port)).unwrap_or_else(|e| {
+            panic!(
+                "metrics port {metrics_port} must be immediately rebindable after startup_with fails (with_probe = {with_probe}): {e}"
+            )
+        });
         if with_probe {
-            std::net::TcpListener::bind(("127.0.0.1", probe_port))
-                .expect("probe port must be immediately rebindable after startup_with fails");
+            std::net::TcpListener::bind(("127.0.0.1", probe_port)).unwrap_or_else(|e| {
+                panic!(
+                    "probe port {probe_port} must be immediately rebindable after startup_with fails (with_probe = {with_probe}): {e}"
+                )
+            });
         }
 
         drop(reserved);
