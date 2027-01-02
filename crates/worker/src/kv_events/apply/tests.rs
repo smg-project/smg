@@ -1944,8 +1944,8 @@ fn promoting_a_preseeded_group_preserves_copies_and_drops_tokenless_stores() {
 
     apply_events(
         &[
-            group_store(1, None, None, &[8]),
             removal_in(1, 8),
+            group_store(1, None, None, &[8]),
             main_store_in(1, 8, &SECOND),
         ],
         w1,
@@ -2544,3 +2544,5 @@ fn cap_refusal_that_empties_worker_map_refreshes_group_dropped_when_pending_is_f
         "cap-emptied restart must refresh counters.group_dropped immediately"
     );
 }
+
+mod group_copies;
