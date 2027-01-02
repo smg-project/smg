@@ -282,6 +282,12 @@ fn parse_media_refs(
     Ok(items)
 }
 
+pub(super) fn ec_transfer_params_sent(req: &vllm::GenerateRequest) -> bool {
+    req.ec_transfer_params_json
+        .as_deref()
+        .is_some_and(|params| !params.is_empty())
+}
+
 pub(super) async fn process_media_refs(
     state: &State,
     req: &mut vllm::GenerateRequest,
@@ -330,7 +336,7 @@ pub(super) async fn process_media_refs(
             .unwrap_or(0.0),
         want_identity: req.kv_transfer_params_json.is_some()
             || req.kv_transfer_params.is_some()
-            || super::generate::ec_transfer_params_sent(req),
+            || ec_transfer_params_sent(req),
     };
     let waited = Instant::now();
     let permit = gate.acquire().await.map_err(refused)?;

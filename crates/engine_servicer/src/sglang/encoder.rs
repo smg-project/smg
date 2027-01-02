@@ -3153,6 +3153,89 @@ impl EncoderRuntime {
             }
         }
     }
+
+    fn scheduler_load(&self) -> sg::SchedulerLoad {
+        let (running, waiting) = self.loads();
+        sg::SchedulerLoad {
+            num_running_reqs: i32::try_from(running).unwrap_or(i32::MAX),
+            num_waiting_reqs: i32::try_from(waiting).unwrap_or(i32::MAX),
+            num_total_reqs: i32::try_from(running.saturating_add(waiting)).unwrap_or(i32::MAX),
+            max_running_requests: i32::try_from(self.config.max_active).unwrap_or(i32::MAX),
+            ..Default::default()
+        }
+    }
+
+    fn engine_load(&self) -> common::EngineLoad {
+        let (running, waiting) = self.loads();
+        common::EngineLoad {
+            running_requests: u32::try_from(running).unwrap_or(u32::MAX),
+            waiting_requests: u32::try_from(waiting).unwrap_or(u32::MAX),
+            max_running_requests: u32::try_from(self.config.max_active).unwrap_or(u32::MAX),
+            dp_rank_mask: smg_grpc_client::engine_load::dp_rank_mask(1),
+            ..Default::default()
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let mut cap = self.config.capabilities.clone();
+        cap.role = "encoder".into();
+        normalized_capabilities(cap, self.ready())
+    }
+
+    fn model_info(&self) -> sg::GetModelInfoResponse {
+        let c = &self.config;
+        sg::GetModelInfoResponse {
+            model_path: c.model_path.clone(),
+            tokenizer_path: c.tokenizer_path.clone(),
+            served_model_name: c.served_model_name.clone(),
+            model_type: c.model_type.clone(),
+            is_generation: true,
+            supports_vision: true,
+            ..Default::default()
+        }
+    }
+
+    fn server_info(&self) -> Result<sg::GetServerInfoResponse, Status> {
+        let c = &self.config;
+        let mut args = serde_json::json!({
+            "model_path": c.model_path,
+            "served_model_name": c.served_model_name,
+            "supports_vision": true,
+            "mm_processor": "smg",
+            "mm_media_ref_schemes": "http,https,data",
+            "sg_computation_role": "encoder",
+            "sglang_prepared": serde_json::to_string(&self.capabilities())
+                .map_err(|error| Status::internal(error.to_string()))?,
+            "max_running_requests": c.max_active,
+        });
+        if !c.mm_item_limits.is_empty() {
+            args["mm_item_limits"] = Value::String(c.mm_item_limits.clone());
+        }
+        Ok(sg::GetServerInfoResponse {
+            server_args: Some(crate::proto_json::struct_from_json(&args.to_string())),
+            active_requests: self.scheduler_load().num_total_reqs,
+            ..Default::default()
+        })
+    }
+
+    async fn await_warmup_or_drain(
+        &self,
+        done_rx: oneshot::Receiver<Result<(EncoderArtifact, Arc<EncoderMemory>), Status>>,
+    ) -> Result<(EncoderArtifact, Arc<EncoderMemory>), Status> {
+        let mut drain = self.drain_tx.subscribe();
+        tokio::select! {
+            biased;
+            _ = drain.wait_for(|&draining| draining) => {
+                Err(Status::cancelled("encoder shutting down"))
+            }
+            result = done_rx => match result {
+                Ok(outcome) => outcome,
+                Err(_) => Err(Status::unavailable(
+                    "encoder server runtime stopped during warmup preprocessing",
+                )),
+            },
+        }
+    }
 }
 
 struct CancelOnDrop(watch::Sender<bool>);
@@ -3220,20 +3303,7 @@ struct EncoderService {
 
 impl EncoderService {
     fn load(&self) -> sg::SchedulerLoad {
-        let (running, waiting) = self.runtime.loads();
-        sg::SchedulerLoad {
-            num_running_reqs: i32::try_from(running).unwrap_or(i32::MAX),
-            num_waiting_reqs: i32::try_from(waiting).unwrap_or(i32::MAX),
-            num_total_reqs: i32::try_from(running.saturating_add(waiting)).unwrap_or(i32::MAX),
-            max_running_requests: i32::try_from(self.runtime.config.max_active).unwrap_or(i32::MAX),
-            ..Default::default()
-        }
-    }
-
-    fn capability(&self) -> Capabilities {
-        let mut cap = self.runtime.config.capabilities.clone();
-        cap.role = "encoder".into();
-        normalized_capabilities(cap, self.runtime.ready())
+        self.runtime.scheduler_load()
     }
 }
 
@@ -3280,14 +3350,7 @@ impl crate::load_stream::RankedLoads for EncoderService {
         if rank != 0 {
             return None;
         }
-        let (running, waiting) = self.runtime.loads();
-        Some(common::EngineLoad {
-            running_requests: u32::try_from(running).unwrap_or(u32::MAX),
-            waiting_requests: u32::try_from(waiting).unwrap_or(u32::MAX),
-            max_running_requests: u32::try_from(self.runtime.config.max_active).unwrap_or(u32::MAX),
-            dp_rank_mask: smg_grpc_client::engine_load::dp_rank_mask(1),
-            ..Default::default()
-        })
+        Some(self.runtime.engine_load())
     }
 }
 
@@ -3328,42 +3391,14 @@ impl sg::sglang_scheduler_server::SglangScheduler for EncoderService {
         &self,
         _: Request<sg::GetModelInfoRequest>,
     ) -> Result<Response<sg::GetModelInfoResponse>, Status> {
-        let c = &self.runtime.config;
-        Ok(Response::new(sg::GetModelInfoResponse {
-            model_path: c.model_path.clone(),
-            tokenizer_path: c.tokenizer_path.clone(),
-            served_model_name: c.served_model_name.clone(),
-            model_type: c.model_type.clone(),
-            is_generation: true,
-            supports_vision: true,
-            ..Default::default()
-        }))
+        Ok(Response::new(self.runtime.model_info()))
     }
 
     async fn get_server_info(
         &self,
         _: Request<sg::GetServerInfoRequest>,
     ) -> Result<Response<sg::GetServerInfoResponse>, Status> {
-        let c = &self.runtime.config;
-        let mut args = serde_json::json!({
-            "model_path": c.model_path,
-            "served_model_name": c.served_model_name,
-            "supports_vision": true,
-            "mm_processor": "smg",
-            "mm_media_ref_schemes": "http,https,data",
-            "sg_computation_role": "encoder",
-            "sglang_prepared": serde_json::to_string(&self.capability())
-                .map_err(|error| Status::internal(error.to_string()))?,
-            "max_running_requests": c.max_active,
-        });
-        if !c.mm_item_limits.is_empty() {
-            args["mm_item_limits"] = Value::String(c.mm_item_limits.clone());
-        }
-        Ok(Response::new(sg::GetServerInfoResponse {
-            server_args: Some(crate::proto_json::struct_from_json(&args.to_string())),
-            active_requests: self.load().num_total_reqs,
-            ..Default::default()
-        }))
+        Ok(Response::new(self.runtime.server_info()?))
     }
 
     async fn get_loads(
@@ -3525,20 +3560,9 @@ impl EncoderServer {
                 .await;
             let _ = done_tx.send(outcome);
         });
-        let mut drain = self.runtime.drain_tx.subscribe();
+        let waiter_runtime = self.runtime.clone();
         let waiter = self.handle.spawn(async move {
-            let outcome = tokio::select! {
-                biased;
-                _ = drain.wait_for(|&draining| draining) => {
-                    Err(Status::cancelled("encoder shutting down"))
-                }
-                result = done_rx => match result {
-                    Ok(outcome) => outcome,
-                    Err(_) => Err(Status::unavailable(
-                        "encoder server runtime stopped during warmup preprocessing",
-                    )),
-                },
-            };
+            let outcome = waiter_runtime.await_warmup_or_drain(done_rx).await;
             let _ = tx.send(outcome);
         });
         match rx.recv_timeout(timeout) {

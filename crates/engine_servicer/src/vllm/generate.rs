@@ -8,7 +8,12 @@ use smg_grpc_client::vllm_proto as vllm;
 use tokio::time::Instant;
 use tonic::Status;
 
-use super::{encoder_cache, media::process_media_refs, trace::RequestTrace, State};
+use super::{
+    encoder_cache,
+    media::{ec_transfer_params_sent, process_media_refs},
+    trace::RequestTrace,
+    State,
+};
 use crate::{
     choice::{Plain, Shape, StopMatched},
     load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe, QueuedTokens},
@@ -34,12 +39,6 @@ pub(super) async fn generate(
 const NO_ENCODER_CACHE: &str = "ec_transfer_params_json sent but this worker runs no \
                                 encoder-cache connector; check this worker's \
                                 supports_ec_transfer label";
-
-pub(super) fn ec_transfer_params_sent(req: &vllm::GenerateRequest) -> bool {
-    req.ec_transfer_params_json
-        .as_deref()
-        .is_some_and(|params| !params.is_empty())
-}
 
 pub(super) const REQUEST_LINE_TARGET: &str = "engine_servicer::request";
 
