@@ -6,7 +6,7 @@
 use std::{future::poll_fn, time::Duration};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http_body_util::{BodyExt, Limited, StreamBody};
+use http_body_util::{BodyExt, LengthLimitError, Limited, StreamBody};
 use prost::{
     encoding::{encode_key, encode_varint, encoded_len_varint, key_len, string, WireType},
     Message,
@@ -614,7 +614,6 @@ fn call_request<B>(
 }
 
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
-
 /// A status in the headers is a trailers-only response: the error it names, or an empty stream when
 /// OK. Non-200 HTTP responses check bounded trailers and fail before returning an accepted stream.
 async fn response_stream<B, R>(
@@ -653,31 +652,36 @@ async fn non_200_error<B: http_body::Body>(head: http::response::Parts, body: Op
 where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    use http::StatusCode as S;
     use tonic::Code;
     let mut missing = body.is_some();
-    if let Some(body) = body.filter(|b| !b.is_end_stream()) {
+    let is_grpc = head.headers.get("content-type").is_some_and(|v| {
+        let b = v.as_bytes();
+        let m = b[..b.iter().position(|&c| c == b';').unwrap_or(b.len())].trim_ascii();
+        m.len() >= 16
+            && m[..16].eq_ignore_ascii_case(b"application/grpc")
+            && matches!(m.get(16), None | Some(b'+'))
+    });
+    if let Some(body) = body.filter(|b| is_grpc && !b.is_end_stream()) {
         let read = Limited::new(body, MAX_ERROR_BODY_BYTES).collect();
-        if let Ok(Ok(c)) = tokio::time::timeout(Duration::from_secs(2), read).await {
-            if let Some(s) = c.trailers().and_then(Status::from_header_map) {
-                if s.code() != Code::Ok {
-                    return s;
-                }
-                missing = false;
-            }
+        match tokio::time::timeout(Duration::from_secs(2), read).await {
+            Ok(Ok(c)) => match c.trailers().and_then(Status::from_header_map) {
+                Some(s) if s.code() != Code::Ok => return s,
+                Some(_) => missing = false,
+                None => {}
+            },
+            Ok(Err(e)) if !e.is::<LengthLimitError>() => return Status::from_error(e),
+            Ok(Err(_)) | Err(_) => {}
         }
     }
-    let code = match head.status {
-        S::BAD_REQUEST => Code::Internal,
-        S::UNAUTHORIZED => Code::Unauthenticated,
-        S::FORBIDDEN => Code::PermissionDenied,
-        S::NOT_FOUND => Code::Unimplemented,
-        S::TOO_MANY_REQUESTS | S::BAD_GATEWAY | S::SERVICE_UNAVAILABLE | S::GATEWAY_TIMEOUT => {
-            Code::Unavailable
-        }
+    let n = head.status.as_u16();
+    let code = match n {
+        400 => Code::Internal,
+        401 => Code::Unauthenticated,
+        403 => Code::PermissionDenied,
+        404 => Code::Unimplemented,
+        429 | 502 | 503 | 504 => Code::Unavailable,
         _ => Code::Unknown,
     };
-    let n = head.status.as_u16();
     let msg = if missing {
         format!("grpc-status header missing, mapped from HTTP status code {n}")
     } else {
@@ -1107,6 +1111,7 @@ mod tests {
             .await
             .expect_err("oversized non-200 body must stop at byte limit");
         assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(!crate::is_transport_failure(&err));
 
         tokio::time::pause();
         let pending_body = tonic::body::Body::new(StreamBody::new(futures::stream::pending::<
@@ -1114,12 +1119,122 @@ mod tests {
         >()));
         let wire = http::Response::builder()
             .status(http::StatusCode::SERVICE_UNAVAILABLE)
+            .header("content-type", "application/grpc")
             .body(pending_body)
             .unwrap();
         let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
             .await
-            .expect_err("stalled non-200 body must time out and fall back to HTTP status");
+            .expect_err("stalled non-200 gRPC body must time out and fall back to HTTP status");
         assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(!crate::is_transport_failure(&err));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_200_non_grpc_stalled_body_rejects_immediately() {
+        let start = tokio::time::Instant::now();
+        for content_type in [Some("text/plain"), Some("text/html; charset=utf-8"), None] {
+            let pending_body = tonic::body::Body::new(StreamBody::new(futures::stream::pending::<
+                Result<http_body::Frame<Bytes>, Status>,
+            >()));
+            let mut builder =
+                http::Response::builder().status(http::StatusCode::SERVICE_UNAVAILABLE);
+            if let Some(ct) = content_type {
+                builder = builder.header("content-type", ct);
+            }
+            let wire = builder.body(pending_body).unwrap();
+            let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
+                .await
+                .expect_err("non-gRPC non-200 must reject immediately");
+            assert_eq!(err.code(), tonic::Code::Unavailable, "ct={content_type:?}");
+            assert_eq!(
+                tokio::time::Instant::now(),
+                start,
+                "non-gRPC non-200 must not wait for stalled body (ct={content_type:?})"
+            );
+        }
+
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("3"));
+        trailers.insert("grpc-message", HeaderValue::from_static("bad proto"));
+        let frames: Vec<Result<http_body::Frame<Bytes>, Status>> =
+            vec![Ok(http_body::Frame::trailers(trailers))];
+        let body = tonic::body::Body::new(StreamBody::new(futures::stream::iter(frames)));
+        let wire = http::Response::builder()
+            .status(http::StatusCode::BAD_REQUEST)
+            .header("content-type", "application/grpc+proto; charset=utf-8")
+            .body(body)
+            .unwrap();
+        let err = response_stream::<_, vllm::GenerateResponse>(wire, None)
+            .await
+            .expect_err("application/grpc+proto non-200 must still inspect trailers");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "bad proto");
+    }
+
+    #[tokio::test]
+    async fn non_200_grpc_trailer_read_propagates_h2_reset_with_transport_source() {
+        use tokio::{net::TcpListener, sync::oneshot};
+
+        for (reason, expected_code) in [
+            (h2::Reason::CANCEL, tonic::Code::Cancelled),
+            (h2::Reason::INTERNAL_ERROR, tonic::Code::Internal),
+        ] {
+            let (reset_tx, reset_rx) = oneshot::channel::<()>();
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            #[expect(clippy::disallowed_methods, reason = "test-only h2 reset peer")]
+            let server = tokio::spawn(async move {
+                let (io, _) = listener.accept().await.expect("accept");
+                let mut h2 = h2::server::handshake(io).await.expect("h2");
+                if let Some(Ok((_req, mut respond))) = h2.accept().await {
+                    let reply = http::Response::builder()
+                        .status(http::StatusCode::BAD_REQUEST)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .expect("reply");
+                    if let Ok(mut send) = respond.send_response(reply, false) {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "test-only delayed h2 reset"
+                        )]
+                        tokio::spawn(async move {
+                            let _ = reset_rx.await;
+                            send.send_reset(reason);
+                        });
+                    }
+                }
+                let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+            });
+
+            let dial = smg_worker::worker::EngineDial::default();
+            let mut channel =
+                Channel::unconnected_with(&url, crate::DEFAULT_CONNECT_TIMEOUT, &dial)
+                    .expect("channel");
+            let request = call_request(
+                "/vllm.grpc.engine.VllmEngine/Generate",
+                http::HeaderMap::new(),
+                tonic::body::Body::empty(),
+            )
+            .expect("request");
+            poll_fn(|cx| GrpcService::<tonic::body::Body>::poll_ready(&mut channel, cx))
+                .await
+                .expect("ready");
+            let response = GrpcService::<tonic::body::Body>::call(&mut channel, request)
+                .await
+                .expect("HTTP 400 response head");
+            assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+            let _ = reset_tx.send(());
+            let err = response_stream::<_, vllm::GenerateResponse>(response, None)
+                .await
+                .expect_err("HTTP 400 followed by RST_STREAM must fail");
+            assert_eq!(err.code(), expected_code, "reason={reason:?}");
+            assert!(
+                crate::is_transport_failure(&err),
+                "HTTP 400 followed by RST_STREAM({reason:?}) must preserve h2 transport error source"
+            );
+            drop(channel);
+            let _ = server.await;
+        }
     }
 
     #[tokio::test]

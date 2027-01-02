@@ -22,7 +22,7 @@ use crate::{
     observability::otel_trace::OtelTraceInjector,
     routers::grpc::{
         proto_wrapper::{
-            cleanup_generate_request_shm, cleanup_untracked_mm_shm_handles,
+            cleanup_generate_request_shm, cleanup_mm_shm_handles,
             collect_tokenspeed_generate_request_shm_handles,
             collect_vllm_generate_request_shm_handles, finish_tokenspeed_request,
             finish_vllm_request, ProtoEmbedComplete, ProtoEmbedRequest, ProtoGenerateRequest,
@@ -385,7 +385,7 @@ impl GrpcClient {
                 match client.generate_framed(*boxed_req).await {
                     Ok(stream) => Ok(ProtoStream::Vllm(stream)),
                     Err(error) => {
-                        cleanup_untracked_mm_shm_handles(&shm_handles);
+                        cleanup_mm_shm_handles(&shm_handles);
                         Err(error)
                     }
                 }
@@ -403,7 +403,7 @@ impl GrpcClient {
                 match client.generate_framed(*boxed_req).await {
                     Ok(stream) => Ok(ProtoStream::TokenSpeed(stream)),
                     Err(error) => {
-                        cleanup_untracked_mm_shm_handles(&shm_handles);
+                        cleanup_mm_shm_handles(&shm_handles);
                         Err(error)
                     }
                 }

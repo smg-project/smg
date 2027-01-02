@@ -5,12 +5,10 @@
 //! planted symlink is never followed, no file is clobbered and no data shows under a loose umask.
 
 use std::{
-    cell::Cell,
     fs::{read_dir, remove_file, OpenOptions},
     future::Future,
     io::Write,
     path::{Path, PathBuf},
-    pin::Pin,
     process,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -243,6 +241,9 @@ pub fn collect_tokenspeed_generate_request_shm_handles(
 }
 
 pub fn cleanup_mm_shm_handles(handles: &[common::ShmHandle]) {
+    if TRACKED_SEND.get() {
+        return;
+    }
     for handle in handles {
         let Some(name) = validate_tokenspeed_shm_name_for_cleanup(&handle.name) else {
             tracing::warn!(
@@ -277,103 +278,93 @@ fn generate_request_shm_handles(request: &ProtoGenerateRequest) -> Vec<common::S
         | ProtoGenerateRequest::Mlx(_) => Vec::new(),
     }
 }
-
 pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
-    cleanup_untracked_mm_shm_handles(&generate_request_shm_handles(request));
+    cleanup_mm_shm_handles(&generate_request_shm_handles(request));
 }
 
-pub(crate) fn cleanup_untracked_mm_shm_handles(handles: &[common::ShmHandle]) {
-    if !TRACKED_SEND.get() {
-        cleanup_mm_shm_handles(handles);
+struct ResetTracked(bool);
+impl Drop for ResetTracked {
+    fn drop(&mut self) {
+        TRACKED_SEND.set(self.0);
     }
 }
-
 struct ShmCleanupInner(Mutex<Vec<common::ShmHandle>>);
-
 impl Drop for ShmCleanupInner {
     fn drop(&mut self) {
+        let _r = ResetTracked(TRACKED_SEND.replace(false));
         cleanup_mm_shm_handles(self.0.get_mut());
     }
 }
-
 #[derive(Clone, Default)]
 pub(crate) struct ShmCleanupGuard(Option<Arc<ShmCleanupInner>>);
-
+#[derive(Default)]
+pub struct ShmSendGuard(Option<Box<(Arc<ShmCleanupInner>, Vec<common::ShmHandle>)>>);
 tokio::task_local! {
     static ACTIVE_SHM_GUARD: ShmCleanupGuard;
 }
-
 thread_local! {
-    static TRACKED_SEND: Cell<bool> = const { Cell::new(false) };
+    static TRACKED_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-
-pub(crate) struct ShmSendGuard(Option<Box<(Arc<ShmCleanupInner>, Vec<common::ShmHandle>)>>);
-
 impl ShmCleanupGuard {
     pub(crate) fn collect<'a>(reqs: impl Iterator<Item = &'a ProtoGenerateRequest>) -> Self {
         let handles: Vec<_> = reqs.flat_map(generate_request_shm_handles).collect();
         Self((!handles.is_empty()).then(|| Arc::new(ShmCleanupInner(Mutex::new(handles)))))
     }
-
-    pub(crate) async fn scope<F: Future>(self, fut: F) -> F::Output {
-        ACTIVE_SHM_GUARD.scope(self, fut).await
+    pub(crate) fn scope<F: Future>(self, fut: F) -> impl Future<Output = F::Output> {
+        ACTIVE_SHM_GUARD.scope(self, fut)
     }
-
     pub(crate) fn track_current(req: &ProtoGenerateRequest) -> ShmSendGuard {
-        ACTIVE_SHM_GUARD
-            .try_with(|g| g.track_send(req))
-            .unwrap_or(ShmSendGuard(None))
+        let tracked = ACTIVE_SHM_GUARD.try_with(|g| g.track_send(req));
+        tracked.unwrap_or_default()
     }
-
-    pub(crate) fn track_send(&self, request: &ProtoGenerateRequest) -> ShmSendGuard {
-        let inner = self.0.as_ref().and_then(|g| {
-            let sent = generate_request_shm_handles(request);
+    pub(crate) fn track_send(&self, req: &ProtoGenerateRequest) -> ShmSendGuard {
+        ShmSendGuard(self.0.as_ref().and_then(|g| {
+            let mut sent = generate_request_shm_handles(req);
+            if !sent.is_empty() {
+                let owned = g.0.lock();
+                sent.retain(|s| owned.iter().any(|h| h.name == s.name));
+            }
             (!sent.is_empty()).then(|| Box::new((Arc::clone(g), sent)))
-        });
-        ShmSendGuard(inner)
+        }))
     }
 }
-
 pin_project! {
     /// Field order guarantees a cancelled `send` drops before `guard` can unlink `/dev/shm`.
-    pub(crate) struct GuardedSend<F> {
-        #[pin]
-        send: F,
-        guard: ShmSendGuard,
-    }
+    pub(crate) struct GuardedSend<F> { #[pin] send: F, guard: ShmSendGuard }
 }
-
-impl<F: Future<Output = Result<T, E>>, T, E> Future for GuardedSend<F> {
-    type Output = Result<T, E>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        struct Reset(bool);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                TRACKED_SEND.set(self.0);
-            }
-        }
+impl<F: Future<Output = Result<super::ProtoStream, E>>, E> Future for GuardedSend<F> {
+    type Output = Result<super::ProtoStream, E>;
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let _t = this
-            .guard
-            .0
-            .is_some()
-            .then(|| Reset(TRACKED_SEND.replace(true)));
+        let active = this.guard.0.is_some();
+        let _t = active.then(|| ResetTracked(TRACKED_SEND.replace(true)));
         let Poll::Ready(out) = this.send.poll(cx) else {
             return Poll::Pending;
         };
-        if let Some(inner) = out.is_ok().then(|| this.guard.0.take()).flatten() {
-            let (guard, sent) = &*inner;
-            let mut handles = guard.0.lock();
-            handles.retain(|h| !sent.iter().any(|s| s.name == h.name));
-        }
-        Poll::Ready(out)
+        Poll::Ready(out.map(|stream| {
+            let Some(inner) = this.guard.0.take() else {
+                return stream;
+            };
+            let (g, sent) = &*inner;
+            g.0.lock()
+                .retain(|h| !sent.iter().any(|s| s.name == h.name));
+            stream.restore_shm_on_first_error(ShmSendGuard(Some(inner)))
+        }))
     }
 }
-
 impl ShmSendGuard {
     pub(crate) fn guard<F>(self, send: F) -> GuardedSend<F> {
         GuardedSend { send, guard: self }
+    }
+    pub(crate) fn on_first_item(self, is_err: bool) {
+        if let (true, Some(inner)) = (is_err, self.0) {
+            let mut owned = inner.0 .0.lock();
+            for h in inner.1 {
+                if !owned.iter().any(|e| e.name == h.name) {
+                    owned.push(h);
+                }
+            }
+        }
     }
 }
 
@@ -723,5 +714,23 @@ mod tests {
         let refused = |_: &mut [u8]| Err(std::io::Error::other("refused"));
         assert!(write_tokenspeed_shm_with(4, refused).is_err());
         assert!(write_epd_shm_with(4, refused).is_err());
+    }
+
+    #[test]
+    fn shm_cleanup_guard_scope_does_not_double_future_size() {
+        let make_inner = || async {
+            let buf = [7_u8; 4096];
+            std::future::pending::<()>().await;
+            buf[0]
+        };
+        let inner = make_inner();
+        let inner_size = size_of_val(&inner);
+        assert!(inner_size >= 4096);
+        let scoped = ShmCleanupGuard::default().scope(inner);
+        let scoped_size = size_of_val(&scoped);
+        assert!(
+            scoped_size < inner_size + 512,
+            "scope must return TaskLocalFuture directly without doubling inner future size (inner={inner_size}, scoped={scoped_size})"
+        );
     }
 }

@@ -440,13 +440,10 @@ pub(crate) struct SequentialPlan {
     streaming: bool,
 }
 
-pub(crate) fn batch_skips_prefill(
-    workers: &WorkerSelection,
-    reqs: &[ProtoGenerateRequest],
-) -> bool {
+pub(crate) fn batch_skips_prefill(ws: &WorkerSelection, reqs: &[ProtoGenerateRequest]) -> bool {
     !reqs.is_empty()
         && reqs.iter().all(|r| r.sampling_n() > 1)
-        && workers
+        && ws
             .prefill_worker()
             .is_none_or(|w| connector_mode_for_worker(w.as_ref()) != KvConnectorMode::Store)
 }
@@ -662,25 +659,24 @@ pub(crate) async fn execute_sequential_pd(
     let kv_connector_label = plan.mode.metrics_label();
     if !plan.relay_kv_params && plan.mode != KvConnectorMode::Store {
         debug_assert!(!plan.stripped_mm_decode);
-        if let ProtoGenerateRequest::Vllm(request) = &mut proto_request {
-            request.ec_transfer_params_json = None;
+        if let ProtoGenerateRequest::Vllm(r) = &mut proto_request {
+            r.ec_transfer_params_json = None;
         }
-        if let Some(rank) = workers.decode_worker().and_then(|w| w.dp_rank()) {
-            proto_request.set_data_parallel_rank(rank as i32);
+        if let Some(d) = workers.decode_worker() {
+            if !worker_registry.is_current_handle(d) {
+                return Err(deregistered_decode_response(d.as_ref()));
+            }
+            if let Some(rank) = d.dp_rank() {
+                proto_request.set_data_parallel_rank(rank as i32);
+            }
         }
         debug!(request_id = %proto_request.request_id(), "vLLM PD gRPC n>1: dispatching to decode only");
-        if let Some(d) = workers
-            .decode_worker()
-            .filter(|w| !worker_registry.is_current_handle(w))
-        {
-            return Err(deregistered_decode_response(d.as_ref()));
-        }
         let decode_count = prefill.skipped();
         if let (Some(behind), Some(decode)) = (behind, workers.decode()) {
             behind.guards.map_decode(|ahead| decode.sent(ahead));
         }
         let sides = PdSides::of(workers, ledger, &proto_request, plan.streaming);
-        let (decode_stream, decode_sent) = sequential_decode_side(
+        let (stream, sent) = sequential_decode_side(
             &sides,
             &plan,
             proto_request,
@@ -692,8 +688,8 @@ pub(crate) async fn execute_sequential_pd(
         .await?;
         Metrics::record_pd_kv_connector_mode(kv_connector_label);
         return Ok(ExecutionResult::Single {
-            stream: decode_stream,
-            dispatch_start: batch_dispatched_at.unwrap_or(decode_sent),
+            stream,
+            dispatch_start: batch_dispatched_at.unwrap_or(sent),
         });
     }
 

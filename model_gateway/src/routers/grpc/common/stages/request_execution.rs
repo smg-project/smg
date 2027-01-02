@@ -671,7 +671,6 @@ fn require_prefill_guard<G>(guard: Option<G>) -> Result<G, Response> {
 
 pub(crate) trait PrefillSend {
     fn sent(self) -> Result<(PrefillLoadGuard, CountAtSend), Response>;
-
     fn skipped(self) -> CountAtSend;
 
     fn batch_dispatched_at(&self) -> Option<Instant> {
@@ -684,7 +683,6 @@ impl PrefillSend for PrefillAhead {
     fn sent(self) -> Result<(PrefillLoadGuard, CountAtSend), Response> {
         Ok(PrefillAhead::sent(self))
     }
-
     fn skipped(mut self) -> CountAtSend {
         self.take_count()
     }
@@ -697,7 +695,6 @@ impl PrefillSend for SubRequestLoad {
     fn sent(self) -> Result<(PrefillLoadGuard, CountAtSend), Response> {
         Ok((require_prefill_guard(self.0)?, self.1))
     }
-
     fn skipped(self) -> CountAtSend {
         self.1
     }
@@ -2072,7 +2069,7 @@ async fn execute_parallel_pd(
     let (prefill_count, decode_count) = (counts.next(), counts.next());
     let prefill_cooled = prefill_worker.cloned();
     let decode_cooled = workers.decode_worker().cloned();
-    let prefill_shm = ShmCleanupGuard::track_current(&prefill_request);
+    let shm = ShmCleanupGuard::track_current(&prefill_request);
     let mut prefill_dispatch: SideDispatch = Box::pin(dispatch_prefill_within(
         PrefillWait {
             bound: bound.clone(),
@@ -2081,8 +2078,7 @@ async fn execute_parallel_pd(
         Box::pin(async move {
             let count = prefill_count.unwrap_or_default();
             let sent = prefill_client.generate_with_cache_session(prefill_request, None, count);
-            let mut stream =
-                cool_down_stream(prefill_shm.guard(sent).await, prefill_cooled.as_ref())?;
+            let mut stream = cool_down_stream(shm.guard(sent).await, prefill_cooled.as_ref())?;
             if let Some(tx) = prepared_prefill {
                 relay_prefill_layout(stream.next(), tx).await?;
             }
@@ -2714,14 +2710,12 @@ impl Retirement {
 }
 
 pub(crate) const RETIRE_DISPATCH_MAX_WAIT: Duration = Duration::from_secs(30);
-
 tokio::task_local! {
     static RETIRE_DEADLINE: tokio::time::Instant;
 }
 
 /// Dropping the abandoned side's stream as soon as it arrives is the only thing that releases its
-/// engine-side room early; a stalled dispatch is cancelled after [`RETIRE_DISPATCH_MAX_WAIT`] so
-/// neither the task nor any SHM guard it carries can pin resources forever.
+/// engine-side room early; stalled dispatches cancel after [`RETIRE_DISPATCH_MAX_WAIT`].
 #[expect(
     clippy::disallowed_methods,
     reason = "the abandoned PD side is retired off the request path and bounded by RETIRE_DISPATCH_MAX_WAIT"
@@ -2733,17 +2727,19 @@ pub(crate) fn retire_pd_side(
     dispatch: SideDispatch,
     retirement: Retirement,
 ) {
-    let deadline = RETIRE_DEADLINE
-        .try_with(|d| *d)
-        .unwrap_or_else(|_| tokio::time::Instant::now() + RETIRE_DISPATCH_MAX_WAIT);
+    let now = tokio::time::Instant::now();
+    let d = RETIRE_DEADLINE.try_with(|d| *d);
+    let deadline = d.unwrap_or(now + RETIRE_DISPATCH_MAX_WAIT);
+    let bound_ms =
+        u64::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX);
     tokio::spawn(RETIRE_DEADLINE.scope(deadline, async move {
         let Ok(result) = tokio::time::timeout_at(deadline, dispatch).await else {
             warn!(
                 side = side.name(),
                 worker = worker.redacted_url(),
                 cause = retirement.cause(),
-                "Abandoned PD side dispatch timed out after {}s; cancelling",
-                RETIRE_DISPATCH_MAX_WAIT.as_secs()
+                bound_ms,
+                "Abandoned PD side dispatch did not settle within its retirement bound; cancelling"
             );
             return;
         };
@@ -3912,7 +3908,62 @@ pub(crate) mod tests {
 
         use smg_grpc_client::vllm_proto::{self, tensor_data::Payload};
 
-        use crate::routers::grpc::proto_wrapper::{mm_shm_dev_writable, write_tokenspeed_shm_with};
+        use crate::{
+            observability::logging::test_support::test_subscriber,
+            routers::grpc::proto_wrapper::{mm_shm_dev_writable, write_tokenspeed_shm_with},
+        };
+
+        #[derive(Clone, Debug)]
+        struct WarnEvent {
+            message: String,
+            bound_ms: Option<u64>,
+        }
+
+        #[derive(Clone, Default)]
+        struct BoundCapture(Arc<parking_lot::Mutex<Vec<WarnEvent>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BoundCapture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct Visitor {
+                    message: String,
+                    bound_ms: Option<u64>,
+                }
+                impl tracing::field::Visit for Visitor {
+                    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                        if field.name() == "bound_ms" {
+                            self.bound_ms = Some(value);
+                        }
+                    }
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.message = format!("{value:?}");
+                        }
+                    }
+                }
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut v = Visitor {
+                        message: String::new(),
+                        bound_ms: None,
+                    };
+                    event.record(&mut v);
+                    self.0.lock().push(WarnEvent {
+                        message: v.message,
+                        bound_ms: v.bound_ms,
+                    });
+                }
+            }
+        }
+
+        let captured = BoundCapture::default();
+        let _sub = test_subscriber(captured.clone());
 
         struct CleanupOnPanic(Option<PathBuf>);
         impl Drop for CleanupOnPanic {
@@ -3985,7 +4036,10 @@ pub(crate) mod tests {
 
         let wrapped: SideDispatch = Box::pin(dispatch_prefill_within(
             PrefillWait {
-                bound: Some(bound_from(Instant::now(), Duration::from_secs(10))),
+                bound: Some(bound_from(
+                    tokio::time::Instant::now().into_std(),
+                    Duration::from_secs(10),
+                )),
                 encode: None,
             },
             inner_dispatch,
@@ -4004,7 +4058,7 @@ pub(crate) mod tests {
         );
         drop(shm_guard);
 
-        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
@@ -4028,6 +4082,16 @@ pub(crate) mod tests {
         assert!(
             !shm_path.exists(),
             "/dev/shm must be reclaimed at the original retirement cutoff"
+        );
+        let warn_events = captured.0.lock().clone();
+        let timeout_warn = warn_events
+            .iter()
+            .find(|e| e.message.contains("Abandoned PD side dispatch"))
+            .expect("nested retirement timeout must emit a warning");
+        assert_eq!(
+            timeout_warn.bound_ms,
+            Some(20_000),
+            "nested retirement warning must log remaining bound_ms (20000), got {timeout_warn:?}"
         );
         panic_guard.0 = None;
     }
