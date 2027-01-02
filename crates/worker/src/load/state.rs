@@ -9,11 +9,12 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, Weak,
     },
     time::Instant,
 };
 
+use once_cell::race::OnceBox;
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 
@@ -1360,9 +1361,28 @@ pub struct LoadSnapshot {
     sequence: u64,
     delta_len: u8,
     deltas: [ChangedKeys; DELTA_HISTORY],
-    /// Lazily allocated per-generation pin state for feedless overflow retry discovery; stays
-    /// uninitialized behind a load feed so `LoadSnapshot` clone and drop add no work.
-    internal_pins: OnceLock<Arc<AtomicU64>>,
+    /// Lazily allocated lock-free per-generation pin state for feedless overflow retry discovery;
+    /// stays uninitialized behind a load feed so `LoadSnapshot` clone and drop add no work.
+    internal_pins: OnceBox<Arc<AtomicU64>>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_PIN_COUNTER_CAS_HOOK: std::cell::Cell<Option<fn()>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_pin_counter_cas_hook(hook: Option<fn()>) {
+    BEFORE_PIN_COUNTER_CAS_HOOK.set(hook);
+}
+
+#[cfg(test)]
+#[inline]
+fn before_pin_counter_cas_hook() {
+    if let Some(f) = BEFORE_PIN_COUNTER_CAS_HOOK.get() {
+        f();
+    }
 }
 
 impl Clone for LoadSnapshot {
@@ -1380,7 +1400,7 @@ impl Clone for LoadSnapshot {
             sequence: self.sequence,
             delta_len: self.delta_len,
             deltas: self.deltas.clone(),
-            internal_pins: OnceLock::new(),
+            internal_pins: OnceBox::new(),
         }
     }
 }
@@ -1407,10 +1427,12 @@ impl LoadSnapshot {
 
     #[inline]
     pub(crate) fn pin_counter(&self) -> Arc<AtomicU64> {
-        Arc::clone(
-            self.internal_pins
-                .get_or_init(|| Arc::new(AtomicU64::new(0))),
-        )
+        Arc::clone(self.internal_pins.get_or_init(|| {
+            let fresh = Box::new(Arc::new(AtomicU64::new(0)));
+            #[cfg(test)]
+            before_pin_counter_cas_hook();
+            fresh
+        }))
     }
 
     #[inline]

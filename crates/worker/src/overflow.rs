@@ -6226,4 +6226,118 @@ mod tests {
         );
         drop(view);
     }
+
+    #[test]
+    fn concurrent_feedless_lookups_do_not_block_during_pin_counter_init() {
+        use std::sync::mpsc::{self, Receiver, Sender};
+
+        use crate::load::state::set_before_pin_counter_cas_hook;
+
+        let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+        let d0 = make_worker("grpc://ov-pin-race-d0:40820", WorkerType::Decode);
+        let unrelated = make_worker("grpc://ov-pin-race-p0:40821", WorkerType::Prefill);
+        let workers = vec![Arc::clone(&d0)];
+        registry.register(Arc::clone(&d0)).unwrap();
+        registry.register(Arc::clone(&unrelated)).unwrap();
+
+        let state = LoadState::new(Arc::clone(&registry));
+        let index = PoolOverflowIndex::new(
+            &workers,
+            OverflowSideRule::Decode {
+                surge_kv_threshold_permille: 680,
+                target_ceiling_permille: 450,
+            },
+            &[],
+        )
+        .unwrap();
+
+        let g1 = publish_worker_load(&state, &d0, load_resp(800, 1, 0));
+        let g2 = publish_worker_load(&state, &unrelated, load_resp(100, 0, 0));
+        let g3 = publish_worker_load(&state, &unrelated, load_resp(110, 0, 0));
+
+        let view = index.snapshot_for(&workers, Some(&g1)).unwrap();
+        assert!(Arc::ptr_eq(
+            &index.snapshot_for(&workers, Some(&g3)).unwrap(),
+            &view
+        ));
+        assert!(g2.existing_pin_counter().is_none());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+
+        let t1 = {
+            let index = PoolOverflowIndex {
+                inner: Arc::clone(&index.inner),
+            };
+            let workers = workers.clone();
+            let g2 = Arc::clone(&g2);
+            std::thread::spawn(move || {
+                std::thread_local! {
+                    static PAUSE: std::cell::RefCell<Option<(Sender<()>, Receiver<()>)>> =
+                        const { std::cell::RefCell::new(None) };
+                }
+                PAUSE.set(Some((entered_tx, release_rx)));
+                set_before_pin_counter_cas_hook(Some(|| {
+                    if let Some((entered, release)) = PAUSE.take() {
+                        let _ = entered.send(());
+                        let _ = release.recv();
+                    }
+                }));
+                let res = index.snapshot_for_status(&workers, Some(&g2));
+                set_before_pin_counter_cas_hook(None);
+                res
+            })
+        };
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first lookup must enter pin_counter initializer");
+
+        let t2 = {
+            let index = PoolOverflowIndex {
+                inner: Arc::clone(&index.inner),
+            };
+            let workers = workers.clone();
+            let g2 = Arc::clone(&g2);
+            std::thread::spawn(move || {
+                let res = index.snapshot_for_status(&workers, Some(&g2));
+                let _ = second_tx.send(res);
+            })
+        };
+
+        let second = second_rx.recv_timeout(Duration::from_secs(5));
+        let _ = release_tx.send(());
+        let first = t1.join().expect("first lookup thread panicked");
+        t2.join().expect("second lookup thread panicked");
+
+        let SnapshotLookup::Matched(second_view) =
+            second.expect("competing lookup must complete while first initializer is paused")
+        else {
+            panic!("competing lookup must match covered view");
+        };
+        let SnapshotLookup::Matched(first_view) = first else {
+            panic!("first lookup must match covered view");
+        };
+        assert!(Arc::ptr_eq(&first_view, &view));
+        assert!(Arc::ptr_eq(&second_view, &view));
+        let counter = g2
+            .existing_pin_counter()
+            .expect("pin counter must be installed");
+        let g2_seq = g2.stream_sequence().1;
+        let coverage = view.coverage.load();
+        let matches: Vec<_> = coverage
+            .sources
+            .iter()
+            .filter(|&&(seq, _)| seq == g2_seq)
+            .collect();
+        assert_eq!(matches.len(), 1, "g2 must be recorded once");
+        assert!(matches[0]
+            .1
+            .pins
+            .as_ref()
+            .is_some_and(|pins| Arc::ptr_eq(pins, &counter)));
+        assert_eq!(Arc::strong_count(&counter), 3);
+        drop((coverage, counter, g1, g2, g3, view, first_view, second_view));
+    }
 }
