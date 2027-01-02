@@ -34,7 +34,6 @@ _DIRTY_ATTR = "_smg_start_defaults_dirty"
 class _Entry:
     stated: frozenset[str] | None = None
     decided: bool = False
-    owner: weakref.ref[StartDefaultsState] | None = None
 
 
 class _DirtyMark(frozenset):
@@ -57,40 +56,48 @@ _STATE_LOCK = threading.RLock()
 _ARG_LOCKS: dict[int, _ArgLock] = {}
 _WEAK_STATE: dict[int, tuple[weakref.ref[Any], _Entry]] = {}
 _DIRTY_ARGS: dict[int, tuple[str, Any, set[str]]] = {}
+_STATES: dict[int, weakref.ref[StartDefaultsState]] = {}
 _LAUNCH_STATE: ContextVar[tuple[tuple[Any, _Entry, _Entry | None], ...]] = ContextVar(
     "_LAUNCH_STATE", default=()
 )
 _ACTIVE = _ActiveArgs()
 
 
+def _drop_state(sid: int, ref: weakref.ref[StartDefaultsState]) -> None:
+    with _STATE_LOCK:
+        if _STATES.get(sid) is ref:
+            del _STATES[sid]
+
+
 class StartDefaultsState:
     """Caller-owned start-default state for non-weakrefable argument objects.
 
-    Keeps each non-weakrefable args object passed with it alive until the state is dropped, so
-    keep one per launch. Weakrefable args never use it. Inside a ``launch_context`` for the same
-    args, CLI provenance stays scoped to the context while completed decisions are shared with any
-    state passed to the context or to ``apply_start_defaults``.
+    Keeps each non-weakrefable args object passed with it alive until the state is dropped or
+    closed, so keep one per launch. Slot-only args that fail rollback remain pinned until
+    ``discard_dirty_args`` is called. Weakrefable args never use this state. Inside a
+    ``launch_context`` for the same args, CLI provenance stays scoped to the context while
+    completed decisions are shared with any state passed to the context or to
+    ``apply_start_defaults``.
     """
 
     def __init__(self) -> None:
         self._entries: dict[int, tuple[Any, _Entry]] = {}
+        sid = id(self)
+        with _STATE_LOCK:
+            _STATES[sid] = weakref.ref(self, lambda r, k=sid: _drop_state(k, r))
 
     def _for_args(self, args: Any) -> _Entry:
         with _STATE_LOCK:
             key = id(args)
             if (entry := self._entries.get(key)) is not None:
                 return entry[1]
-            self._entries[key] = (args, state := _Entry(owner=weakref.ref(self)))
+            self._entries[key] = (args, state := _Entry())
             return state
 
     def close(self) -> None:
-        """Release tracked non-weakrefable args and dirty records bound only to this state."""
+        """Release tracked non-weakrefable args held by this state."""
         with _STATE_LOCK:
-            keys, sid, dirty = tuple(self._entries), id(self), _DIRTY_ARGS
             self._entries.clear()
-            for k in keys:
-                if (r := dirty.get(k)) and r[0] == "owners" and r[1].pop(sid, None) and not r[1]:
-                    del dirty[k]
 
 
 def _drop_weak(key: int, ref: weakref.ref[Any]) -> None:
@@ -286,49 +293,21 @@ def _dirty_mark(args: Any) -> _DirtyMark | None:
     return None
 
 
-def _drop_dirty(key: int, token: Any, sid: int | None = None) -> None:
+def _drop_dirty(key: int, ref: weakref.ref[Any]) -> None:
     with _STATE_LOCK:
         rec = _DIRTY_ARGS.get(key)
-        if rec and sid is None and rec[0] == "ref" and rec[1] is token:
+        if rec and rec[0] == "ref" and rec[1] is ref:
             del _DIRTY_ARGS[key]
-        elif rec and sid is not None and rec[0] == "owners" and rec[1].get(sid) is token:
-            del rec[1][sid]
-            if not rec[1]:
-                del _DIRTY_ARGS[key]
 
 
-def _dirty_matches(key: int, rec: tuple[str, Any, set[str]], args: Any) -> bool:
-    k, h, _ = rec
-    if k != "owners":
-        return (h() if k == "ref" else h) is args
-    return any((st := r()) and st._entries.get(key, (None,))[0] is args for r in h.values())
-
-
-def _bind_owners(key: int, owners: dict[int, Any], args: Any, states: Iterable[Any]) -> None:
-    for st in states:
-        st._for_args(args)
-        if (old := owners.get(sid := id(st))) is None or old() is not st:
-            owners[sid] = weakref.ref(st, lambda r, k=key, s=sid: _drop_dirty(k, r, s))
-
-
-def _owner_states(args: Any, state: Any, pending: Any = None) -> set[StartDefaultsState]:
-    raw = [o for obj, _, o in _LAUNCH_STATE.get() if obj is args and o]
-    raw += list(pending.values()) if pending else []
-    sts = {x.owner() for x in raw if isinstance(x, _Entry) and x.owner}
-    sts |= {x for x in (*raw, state) if isinstance(x, StartDefaultsState)}
-    return {st for st in sts if st is not None}
-
-
-def _dirty_attrs(args: Any, state: StartDefaultsState | None = None) -> set[str]:
+def _dirty_attrs(args: Any) -> set[str]:
     with _STATE_LOCK:
-        if (rec := _DIRTY_ARGS.get(key := id(args))) and _dirty_matches(key, rec, args):
-            if rec[0] == "owners":
-                _bind_owners(key, rec[1], args, _owner_states(args, state))
+        if (rec := _DIRTY_ARGS.get(id(args))) and (rec[1]() if rec[0] == "ref" else rec[1]) is args:
             return set(rec[2])
     return set(mark) if (mark := _dirty_mark(args)) else set()
 
 
-def _mark_dirty(args: Any, attrs: Iterable[str], states: Iterable[Any] = ()) -> None:
+def _mark_dirty(args: Any, attrs: Iterable[str]) -> None:
     if not (names := set(attrs)):
         return
     key, ref = id(args), None
@@ -341,26 +320,22 @@ def _mark_dirty(args: Any, attrs: Iterable[str], states: Iterable[Any] = ()) -> 
             if _dirty_mark(args) is mark:
                 return
     with _STATE_LOCK:
-        if (rec := _DIRTY_ARGS.get(key)) and _dirty_matches(key, rec, args):
+        if (rec := _DIRTY_ARGS.get(key)) and (rec[1]() if rec[0] == "ref" else rec[1]) is args:
             rec[2].update(names)
         else:
-            holder: Any = ref if ref is not None else ({} if states else args)
-            kind = "ref" if ref is not None else ("owners" if states else "pin")
-            _DIRTY_ARGS[key] = (rec := (kind, holder, names))
-        if rec[0] == "owners":
-            _bind_owners(key, rec[1], args, states)
+            _DIRTY_ARGS[key] = ("ref", ref, names) if ref is not None else ("pin", args, names)
 
 
 def discard_dirty_args(args: Any) -> bool:
     """Release process-global rollback-failure tracking for discarded slot-only ``args``."""
     with _STATE_LOCK:
         rec = _DIRTY_ARGS.get(key := id(args))
-        if not rec or rec[0] == "ref" or not _dirty_matches(key, rec, args):
+        if not rec or rec[0] != "pin" or rec[1] is not args:
             return False
-        for ref in list(rec[1].values()) if rec[0] == "owners" else ():
-            if (st := ref()) and st._entries.get(key, (None,))[0] is args:
-                del st._entries[key]
         del _DIRTY_ARGS[key]
+        for ref in tuple(_STATES.values()):
+            if (st := ref()) is not None and st._entries.get(key, (None,))[0] is args:
+                del st._entries[key]
         return True
 
 
@@ -493,7 +468,7 @@ def apply_start_defaults(
                 if state is not None:
                     pending[id(state)] = state
             return {}
-        if dirty := _dirty_attrs(args, state):
+        if dirty := _dirty_attrs(args):
             names = ", ".join(sorted(dirty))
             raise RuntimeError(
                 f"Start-default rollback left arguments dirty ({names}); pass fresh ServerArgs"
@@ -553,7 +528,7 @@ def apply_start_defaults(
         finally:
             _ACTIVE.pending.pop(arg_id, None)
             if written:
-                _mark_dirty(args, (w.attr for w in written), _owner_states(args, state, pending))
+                _mark_dirty(args, (w.attr for w in written))
         with _STATE_LOCK:
             for entry in entries:
                 entry.decided = True

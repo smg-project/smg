@@ -3055,6 +3055,7 @@ def test_incomplete_rollback_taints_args_and_rejects_every_retry():
     assert fresh_slotted.prefill_decode_interval == 2
     assert fresh_slotted.max_consecutive_prefill_rounds == 4
     assert fresh_slotted.prefill_interval_min_decoding == 48
+    assert start_defaults.discard_dirty_args(slotted) is True
 
 
 def test_dirty_rollback_rejects_retry_without_overwriting_caller_settings():
@@ -3248,6 +3249,8 @@ def test_dirty_taint_shared_across_reentrant_and_multi_state_owners():
         pair.max_consecutive_prefill_rounds,
         pair.prefill_interval_min_decoding,
     ) == (0, 0, 48)
+    assert start_defaults.discard_dirty_args(reentrant) is True
+    assert start_defaults.discard_dirty_args(pair) is True
 
 
 def test_non_validation_value_errors_propagate_and_do_not_cache(monkeypatch, caplog):
@@ -3690,6 +3693,7 @@ def test_dirty_rollback_rejects_all_owners_and_sorts_fields_independent_of_order
             args.max_consecutive_prefill_rounds,
             args.prefill_interval_min_decoding,
         ) == (0, 0, 48)
+        assert start_defaults.discard_dirty_args(args) is True
     assert messages[0] == messages[1]
 
     # 2. Multiple failed restorations sort field names identically regardless of owner order.
@@ -3715,6 +3719,7 @@ def test_dirty_rollback_rejects_all_owners_and_sorts_fields_independent_of_order
         ):
             start_defaults.apply_start_defaults(args, state=second)
         diff_msgs.append(str(exc.value))
+        assert start_defaults.discard_dirty_args(args) is True
     assert diff_msgs[0] == diff_msgs[1]
     assert "max_consecutive_prefill_rounds, prefill_interval_min_decoding" in diff_msgs[0]
 
@@ -3765,6 +3770,7 @@ def test_dirty_rollback_rejects_all_owners_and_sorts_fields_independent_of_order
             start_defaults.apply_start_defaults(args, state=second)
         with pytest.raises(RuntimeError, match="dirty"):
             start_defaults.apply_start_defaults(args, state=s_clean)
+        assert start_defaults.discard_dirty_args(args) is True
 
 
 def test_dirty_args_reject_fresh_owner_at_entry_without_reentry_or_writes(caplog):
@@ -3935,6 +3941,9 @@ def test_dirty_args_reject_fresh_owner_at_entry_without_reentry_or_writes(caplog
             off_args, state=fresh, environ={start_defaults.START_DEFAULTS_ENV: "off"}
         )
     assert not off_args.reenter_called
+    assert start_defaults.discard_dirty_args(args) is True
+    assert start_defaults.discard_dirty_args(min_args) is True
+    assert start_defaults.discard_dirty_args(off_args) is True
 
 
 def test_reentrant_call_during_rollback_preserves_restoration(caplog):
@@ -4051,6 +4060,7 @@ def test_reentrant_call_during_rollback_preserves_restoration(caplog):
     for owner in (fresh, clean_rb, brand_new, None):
         with pytest.raises(RuntimeError, match="dirty"):
             start_defaults.apply_start_defaults(args, state=owner)
+    assert start_defaults.discard_dirty_args(args) is True
 
     # 3. Companion rollback failing min restore with re-entrant cap/pdi restores cap/pdi cleanly.
     args = _SlottedRollbackReentry()
@@ -4081,6 +4091,7 @@ def test_reentrant_call_during_rollback_preserves_restoration(caplog):
     for owner in (fresh, clean_rb, brand_new, None):
         with pytest.raises(RuntimeError, match="dirty"):
             start_defaults.apply_start_defaults(args, state=owner)
+    assert start_defaults.discard_dirty_args(args) is True
 
     # 4. pdi TypeError rollback with re-entrant pdi setter restores pdi cleanly and logs warning.
     args = _SlottedRollbackReentry()
@@ -4199,6 +4210,7 @@ def test_dirty_args_reject_at_entry_before_any_reads_writes_or_validation(caplog
         args.prefill_interval_min_decoding,
     ) == (0, 0, 0)
     assert not any("Start default:" in r.message for r in caplog.records)
+    assert start_defaults.discard_dirty_args(args) is True
 
 
 def test_success_logging_failure_rolls_back_and_tainted_args_reject_before_logging():
@@ -4289,6 +4301,7 @@ def test_success_logging_failure_rolls_back_and_tainted_args_reject_before_loggi
             args.max_consecutive_prefill_rounds,
             args.prefill_interval_min_decoding,
         ) == want
+        assert start_defaults.discard_dirty_args(args) is True
 
     # 2. Non-dirty ValueError from success logging rolls back and propagates without caching.
     args = _SlottedLogReentry()
@@ -4442,6 +4455,7 @@ def test_failed_rollback_taints_slotted_args_across_fresh_context_and_new_state(
         owned.max_consecutive_prefill_rounds,
         owned.prefill_interval_min_decoding,
     ) == (0, 0, 48)
+    assert start_defaults.discard_dirty_args(owned) is True
 
     # 3. Weakrefable tainted args release their dirty-map entry on garbage collection.
     class _WeakFailedRestore:
@@ -4815,6 +4829,9 @@ def test_interrupted_companion_rollback_preserves_dirty_taint_and_restores_inter
     args4.fail_min_write = False
     with start_defaults.launch_context(args4, ["--model", "org/m"], state=state4):
         assert start_defaults.apply_start_defaults(args4, state=state4) == _DEFAULT_APPLIED
+    assert start_defaults.discard_dirty_args(args) is True
+    assert start_defaults.discard_dirty_args(args2) is True
+    assert start_defaults.discard_dirty_args(args3) is True
 
 
 def test_non_weakref_dirty_args_do_not_leak_and_support_explicit_disposal():
@@ -4836,7 +4853,7 @@ def test_non_weakref_dirty_args_do_not_leak_and_support_explicit_disposal():
 
         def __init__(self, marker: _Marker) -> None:
             self.disaggregation_mode = "null"
-            self.prefill_decode_interval = 0
+            self.prefill_decode_interval: int | None = 0
             self.max_consecutive_prefill_rounds = 0
             self._min = 0
             self.fail_min_restore = True
@@ -4878,12 +4895,16 @@ def test_non_weakref_dirty_args_do_not_leak_and_support_explicit_disposal():
             if value != 0 and self.fail_min_restore:
                 raise RuntimeError("min write failed")
 
-    # 1. 128 slot-only failed payloads owned by StartDefaultsState release when states are dropped
-    # (including cyclic references between args and StartDefaultsState).
-    def _run_slotted_states() -> list[weakref.ref[_Marker]]:
+    # 1. 128 slot-only failed payloads owned by StartDefaultsState stay rejected across owner
+    # collection and release on explicit discard_dirty_args() (including cyclic state references).
+    def _run_slotted_states() -> tuple[
+        list[weakref.ref[_Marker]], list[weakref.ref[start_defaults.StartDefaultsState]]
+    ]:
         refs: list[weakref.ref[_Marker]] = []
+        owner_refs: list[weakref.ref[start_defaults.StartDefaultsState]] = []
         for idx in range(128):
             state = start_defaults.StartDefaultsState()
+            owner_refs.append(weakref.ref(state))
             marker = _Marker()
             refs.append(weakref.ref(marker))
             args = _SlottedPayload(marker)
@@ -4894,17 +4915,20 @@ def test_non_weakref_dirty_args_do_not_leak_and_support_explicit_disposal():
                 pytest.raises(RuntimeError, match="min restore failed"),
             ):
                 start_defaults.apply_start_defaults(args, state=state)
+            del state
             args.fail_min_restore = False
             with (
                 start_defaults.launch_context(args, ["--model", "org/m"]),
                 pytest.raises(RuntimeError, match="dirty"),
             ):
                 start_defaults.apply_start_defaults(args)
-        return refs
+            assert start_defaults.discard_dirty_args(args) is True
+        return refs, owner_refs
 
-    state_refs = _run_slotted_states()
+    state_refs, owner_state_refs = _run_slotted_states()
     gc.collect()
     assert sum(r() is not None for r in state_refs) == 0
+    assert sum(r() is not None for r in owner_state_refs) == 0
 
     # 2. 128 non-weakrefable dict-backed payloads use an instance-local marker with no global
     # registry retention and release automatically on GC even without StartDefaultsState.
@@ -4937,7 +4961,8 @@ def test_non_weakref_dirty_args_do_not_leak_and_support_explicit_disposal():
     gc.collect()
     assert sum(r() is not None for r in dict_refs) == 0
 
-    # 3. Multi-owner StartDefaultsState keeps slot-only taint until the last owner closes/drops.
+    # 3. Closing or collecting all owning StartDefaultsState objects still keeps slot-only taint
+    # active until explicit discard_dirty_args().
     marker_multi = _Marker()
     ref_multi = weakref.ref(marker_multi)
     s1, s2 = start_defaults.StartDefaultsState(), start_defaults.StartDefaultsState()
@@ -4951,10 +4976,17 @@ def test_non_weakref_dirty_args_do_not_leak_and_support_explicit_disposal():
     with pytest.raises(RuntimeError, match="dirty"):
         start_defaults.apply_start_defaults(multi, state=s2)
     s1.close()
-    with pytest.raises(RuntimeError, match="dirty"):
-        start_defaults.apply_start_defaults(multi)
     s2.close()
+    del s1, s2
+    gc.collect()
+    with (
+        start_defaults.launch_context(multi, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(multi)
     multi_id = id(multi)
+    assert start_defaults.discard_dirty_args(multi) is True
+    assert start_defaults.discard_dirty_args(multi) is False
     del marker_multi, multi
     gc.collect()
     assert ref_multi() is None
@@ -5090,5 +5122,113 @@ def test_non_weakref_dirty_args_do_not_leak_and_support_explicit_disposal():
     del dirty_marker, dirty_sibling
     gc.collect()
     assert dirty_ref() is None
+    clean_sibling.prefill_decode_interval = None
     assert start_defaults.apply_start_defaults(clean_sibling, state=shared_state) == {}
+    assert clean_sibling.prefill_decode_interval is None
     shared_state.close()
+
+
+def test_slotted_dirty_args_stay_rejected_after_owner_state_collected():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _Marker:
+        pass
+
+    class _SlottedCompanionFail:
+        __slots__ = (
+            "disaggregation_mode",
+            "prefill_decode_interval",
+            "max_consecutive_prefill_rounds",
+            "_min",
+            "fail_min_write",
+            "fail_min_restore",
+            "marker",
+        )
+
+        def __init__(self, marker: _Marker) -> None:
+            self.disaggregation_mode = "null"
+            self.prefill_decode_interval = 0
+            self.max_consecutive_prefill_rounds = 0
+            self._min = 0
+            self.fail_min_write = True
+            self.fail_min_restore = True
+            self.marker = marker
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0:
+                if self.fail_min_restore:
+                    raise RuntimeError("min restore failed")
+                self._min = 0
+                return
+            self._min = value
+            if self.fail_min_write:
+                raise TypeError("min write rejected")
+
+    # 1. Collecting the first StartDefaultsState inside the same launch_context must keep
+    # still-live slot-only args rejected instead of caching 2/0/48.
+    marker = _Marker()
+    marker_ref = weakref.ref(marker)
+    args = _SlottedCompanionFail(marker)
+    state = start_defaults.StartDefaultsState()
+    state_ref = weakref.ref(state)
+    with start_defaults.launch_context(args, ["--model", "org/m"]):
+        with pytest.raises(RuntimeError, match="min restore failed"):
+            start_defaults.apply_start_defaults(args, state=state)
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (0, 0, 48)
+        del state
+        gc.collect()
+        assert state_ref() is None
+        args.fail_min_write = False
+        args.fail_min_restore = False
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(args)
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (0, 0, 48)
+
+    # 2. Retry in a fresh launch_context or with a new (or closed) StartDefaultsState also fails
+    # closed until explicit discard_dirty_args(args).
+    next_state = start_defaults.StartDefaultsState()
+    with (
+        start_defaults.launch_context(args, ["--model", "org/m"], state=next_state),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(args, state=next_state)
+    next_state.close()
+    with (
+        start_defaults.launch_context(args, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(args)
+    assert (
+        args.prefill_decode_interval,
+        args.max_consecutive_prefill_rounds,
+        args.prefill_interval_min_decoding,
+    ) == (0, 0, 48)
+
+    # 3. Explicit disposal releases both _DIRTY_ARGS and any live state reference.
+    still_live_state = start_defaults.StartDefaultsState()
+    with (
+        start_defaults.launch_context(args, ["--model", "org/m"], state=still_live_state),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(args, state=still_live_state)
+    args_id = id(args)
+    assert start_defaults.discard_dirty_args(args) is True
+    assert start_defaults.discard_dirty_args(args) is False
+    del marker, args
+    gc.collect()
+    assert marker_ref() is None
+    assert args_id not in start_defaults._DIRTY_ARGS
+    still_live_state.close()
