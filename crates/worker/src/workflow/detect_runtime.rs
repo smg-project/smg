@@ -5,28 +5,42 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use reqwest::{Client, StatusCode};
 use tokio::time::{sleep_until, Instant};
 use tracing::{debug, warn};
-use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
+#[cfg(test)]
+use wfaas::StepId;
+use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
+#[cfg(test)]
+use super::registration::DETECT_RUNTIME_STEP;
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
+    detect_connection::registration_transport,
     host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
     model_list::ModelsResponse,
     reach::{grpc_health_answer_guarded, grpc_probe, http_base_url},
-    registration::{DETECT_RUNTIME_STEP, DETECT_RUNTIME_TIMEOUT_SECS},
+    registration::DETECT_RUNTIME_TIMEOUT_SECS,
     runtimes::{listed, runtime_of_owner, HttpRuntime, GRPC_DETECTION_ORDER, HTTP_RUNTIMES},
 };
+#[cfg(test)]
+use crate::identity::basic::ConnectionMode;
 use crate::{
     connection::{
         backend_tls::PoolTlsPolicyGuard, engine::EngineConnector,
         http_client::STALE_POOL_TLS_POLICY,
     },
-    identity::{
-        basic::{ConnectionMode, RuntimeType},
-        endpoint::Endpoint,
-        metadata::http_route_url,
-    },
+    identity::{basic::RuntimeType, endpoint::Endpoint, metadata::http_route_url},
+    runtime_profile::RuntimeProfile,
     worker::EngineDial,
 };
+
+const MAX_DETECT_TIMEOUT_SECS: u64 = 946_080_000;
+const HTTP_FALLBACK_RUNTIME: RuntimeType = RuntimeProfile::http_fallback_runtime();
+
+fn add_deadline(start: Instant, delta: Duration) -> Instant {
+    start
+        .checked_add(delta)
+        .or_else(|| start.checked_add(Duration::from_secs(MAX_DETECT_TIMEOUT_SECS)))
+        .unwrap_or(start)
+}
 
 fn ensure_policy_current(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<(), String> {
     if policy_guard.is_some_and(|guard| !guard.is_current()) {
@@ -48,7 +62,7 @@ async fn detect_grpc_runtime(
 
 /// Even an engine still loading or draining identifies its runtime by answering; connection
 /// detection already checked health.
-async fn detect_grpc_runtime_with(
+pub(super) async fn detect_grpc_runtime_with(
     connector: &dyn EngineConnector,
     url: &str,
     timeout_secs: u64,
@@ -56,9 +70,13 @@ async fn detect_grpc_runtime_with(
 ) -> Result<RuntimeType, String> {
     dial.check_grpc_with_tls(url, connector.supports_tls())?;
     let mut errors = Vec::new();
+    let timeout_secs = timeout_secs.min(MAX_DETECT_TIMEOUT_SECS);
     let budget = Duration::from_secs(timeout_secs);
     let n = GRPC_DETECTION_ORDER.len();
-    let (deadline, hedge) = (Instant::now() + budget, budget / (n * 2) as u32);
+    let (deadline, hedge) = (
+        add_deadline(Instant::now(), budget),
+        budget / (n * 2) as u32,
+    );
     let mut errs = [const { None }; GRPC_DETECTION_ORDER.len()];
     let mut pending = FuturesUnordered::new();
     let (mut next, mut latest, mut hedge_at) = (0usize, None, deadline);
@@ -66,7 +84,8 @@ async fn detect_grpc_runtime_with(
         loop {
             if latest.is_none() && next < n {
                 let (i, rt) = (next, GRPC_DETECTION_ORDER[next]);
-                (next, latest, hedge_at) = (i + 1, Some(i), (Instant::now() + hedge).min(deadline));
+                let at = add_deadline(Instant::now(), hedge).min(deadline);
+                (next, latest, hedge_at) = (i + 1, Some(i), at);
                 let fut = grpc_health_answer_guarded(connector, url, timeout_secs, rt, dial);
                 pending.push(async move { (i, fut.await) });
             }
@@ -126,9 +145,9 @@ async fn probe_models_endpoint(
     let models_url = http_route_url(&http_base_url(url), "/v1/models");
     let shown = Endpoint::redacted_str(&models_url);
 
-    let mut req = client
-        .get(&models_url)
-        .timeout(Duration::from_secs(timeout_secs));
+    let mut req = client.get(&models_url).timeout(Duration::from_secs(
+        timeout_secs.min(MAX_DETECT_TIMEOUT_SECS),
+    ));
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
@@ -223,7 +242,7 @@ async fn probe_path(
     Ok((!status.is_success()).then_some((status, smg_unknown)))
 }
 
-async fn detect_http_runtime(
+pub(super) async fn detect_http_runtime(
     url: &str,
     timeout_secs: u64,
     client: &Client,
@@ -231,13 +250,14 @@ async fn detect_http_runtime(
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<RuntimeType, String> {
     ensure_policy_current(policy_guard)?;
+    let timeout_secs = timeout_secs.min(MAX_DETECT_TIMEOUT_SECS);
     let (budget, now) = (Duration::from_secs(timeout_secs), Instant::now());
-    let deadline = now + budget;
+    let deadline = add_deadline(now, budget);
     let mut models_fut = Box::pin(probe_models_endpoint(url, timeout_secs, client, api_key));
     let mut models_probe = tokio::select! {
         biased;
         probe = &mut models_fut => Some(probe),
-        () = sleep_until(now + budget / 2) => None,
+        () = sleep_until(add_deadline(now, budget / 2)) => None,
     };
     match &models_probe {
         Some(ModelsProbe::Detected(runtime)) => {
@@ -279,7 +299,8 @@ async fn detect_http_runtime(
     }
     let mut probes = [const { None }; HTTP_RUNTIMES.len()];
     // Hold a legacy-only answer for a slow `/v1/models` until one tenth of the budget remains.
-    let (legacy_deadline, mut legacy_only_winner) = (deadline - budget / 10, false);
+    let (legacy_deadline, mut legacy_only_winner) =
+        (deadline.checked_sub(budget / 10).unwrap_or(now), false);
     while !pending.is_empty() || models_probe.is_none() {
         tokio::select! {
             biased;
@@ -393,7 +414,7 @@ async fn detect_http_runtime(
     };
     match models_probe {
         // A gateway in front of an engine reports its own owner and serves no row's primary path;
-        // register it as generic instead of rejecting a healthy worker.
+        // register it as the configured HTTP fallback runtime instead of rejecting a healthy worker.
         ModelsProbe::UnrecognizedOwnedBy(owned_by) => {
             let probed = HTTP_RUNTIMES
                 .iter()
@@ -405,10 +426,10 @@ async fn detect_http_runtime(
                 owned_by = ?owned_by,
                 "Could not identify backend engine: /v1/models responded but its \
                  owned_by is not a known engine, and neither {probed} is exposed; \
-                 registering as `generic` OpenAI-compatible. Set runtime_type on \
+                 registering as `{HTTP_FALLBACK_RUNTIME}` OpenAI-compatible. Set runtime_type on \
                  the worker to override."
             );
-            Ok(RuntimeType::Generic)
+            Ok(HTTP_FALLBACK_RUNTIME)
         }
         ModelsProbe::Failed(models_failure) => {
             let paths: String = HTTP_RUNTIMES
@@ -477,53 +498,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             connection_mode
         );
 
-        let detected = match connection_mode {
-            ConnectionMode::Http => {
-                let (client, request_base_url, policy_guard) =
-                    context.data.http_target_with_guard(DETECT_RUNTIME_STEP)?;
-                let request_url = request_base_url.as_deref().unwrap_or(&config.url);
-                detect_http_runtime(
-                    request_url,
-                    timeout,
-                    &client,
-                    config.api_key.as_deref(),
-                    policy_guard.as_ref(),
-                )
-                .await
-                .map_err(|e| WorkflowError::StepFailed {
-                    step_id: StepId::new(DETECT_RUNTIME_STEP),
-                    message: format!(
-                        "HTTP backend detection failed for {}: {}",
-                        Endpoint::redacted_str(&config.url),
-                        e
-                    ),
-                })?
-            }
-            ConnectionMode::Grpc => {
-                let policy_guard = context.data.check_pool_tls_guard(DETECT_RUNTIME_STEP)?;
-                let connector = host.engine_connector();
-                let dial =
-                    EngineDial::for_key(config.api_key.as_deref()).with_policy_guard(policy_guard);
-                detect_grpc_runtime_with(connector.as_ref(), &config.url, timeout, &dial)
-                    .await
-                    .map_err(|e| WorkflowError::StepFailed {
-                        step_id: StepId::new(DETECT_RUNTIME_STEP),
-                        message: format!(
-                            "gRPC backend detection failed for {}: {}",
-                            Endpoint::redacted_str(&config.url),
-                            e
-                        ),
-                    })?
-            }
-            // The ZMQ handshake is shared across the runtimes, so the runtime cannot be probed
-            // here; its host settles it.
-            ConnectionMode::Zmq => {
-                debug!(
-                    "No runtime is told apart over ZMQ for {}",
-                    Endpoint::redacted_str(&config.url)
-                );
-                return Ok(StepResult::Success);
-            }
+        let Some(detected) = registration_transport(*connection_mode)
+            .detect_runtime(host.as_ref(), &context.data, timeout)
+            .await?
+        else {
+            return Ok(StepResult::Success);
         };
 
         debug!(

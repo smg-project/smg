@@ -26,7 +26,7 @@ use crate::{
         vllm::{
             output::{
                 decode_engine_core_outputs, decode_packed_engine_core_outputs, DpControlMessage,
-                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
+                EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
             },
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
             stats::SchedulerStats,
@@ -35,14 +35,22 @@ use crate::{
     },
 };
 
+/// vLLM V1 counts only referenced blocks in `kv_cache_usage` (unreferenced prefix-cache blocks sit
+/// in the free queue), so a valid ratio is already the active one.
+fn active_kv_ratio(usage: f64) -> Option<f64> {
+    (0.0..=1.0)
+        .contains(&usage)
+        .then_some(if usage == 0.0 { 0.0 } else { usage })
+}
+
 impl From<SchedulerStats> for EngineLoad {
     fn from(stats: SchedulerStats) -> Self {
         Self {
             num_running: stats.num_running_reqs,
-            num_waiting: stats
-                .num_waiting_reqs
-                .saturating_add(stats.num_skipped_waiting_reqs),
+            num_waiting: stats.num_waiting_reqs,
+            num_skipped_waiting: stats.num_skipped_waiting_reqs,
             kv_cache_usage: stats.kv_cache_usage,
+            active_kv_usage: active_kv_ratio(stats.kv_cache_usage),
             ..Self::default()
         }
     }
@@ -122,6 +130,18 @@ impl VllmLayout {
 /// decodes [`EngineCoreOutputs`] back.
 pub struct VllmProtocol;
 
+/// Whether a JSON object sets `"do_remote_prefill": true`, skipping other fields without
+/// allocating a `serde_json::Value` DOM.
+pub fn kv_transfer_json_has_remote_prefill(json: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct RemotePrefillFlag {
+        #[serde(default)]
+        do_remote_prefill: bool,
+    }
+    json.trim_start().starts_with('{')
+        && serde_json::from_str::<RemotePrefillFlag>(json).is_ok_and(|flag| flag.do_remote_prefill)
+}
+
 fn transfer_flag(request: &EngineCoreRequest, key: &str) -> bool {
     request
         .sampling_params
@@ -131,6 +151,15 @@ fn transfer_flag(request: &EngineCoreRequest, key: &str) -> bool {
         .and_then(|params| params.get(key))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
+}
+
+fn count_preemptions(outputs: &[EngineCoreOutput]) -> u64 {
+    outputs
+        .iter()
+        .filter_map(|output| output.events.as_deref())
+        .flatten()
+        .filter(|event| event.r#type == EngineCoreEventType::Preempted)
+        .count() as u64
 }
 
 impl EngineProtocol for VllmProtocol {
@@ -147,10 +176,21 @@ impl EngineProtocol for VllmProtocol {
     }
 
     fn prompt_tokens(request: &Self::Request) -> u64 {
-        request
+        if request.abort_immediately {
+            return 0;
+        }
+        let len = request
             .prompt_token_ids
             .as_ref()
-            .map_or(0, |ids| ids.len() as u64)
+            .map_or(0, |ids| ids.len() as u64);
+        let skips_kv = request.sampling_params.as_ref().is_some_and(|params| {
+            params.prompt_logprobs.is_some() || params.skip_reading_prefix_cache == Some(true)
+        });
+        if transfer_flag(request, "do_remote_prefill") && !skips_kv {
+            len.min(1)
+        } else {
+            len
+        }
     }
 
     fn reported_every_step(_request: &Self::Request) -> bool {
@@ -248,6 +288,7 @@ impl EngineProtocol for VllmProtocol {
         match decoded {
             EngineCoreOutputs::RequestBatch(batch) => Ok(EngineBatch {
                 engine_index: batch.engine_index,
+                preemptions: count_preemptions(&batch.outputs),
                 outputs: batch
                     .outputs
                     .into_iter()
@@ -263,6 +304,7 @@ impl EngineProtocol for VllmProtocol {
                 load: batch.scheduler_stats.map(EngineLoad::from),
                 kv_transfer: batch.kv_transfer,
                 cache_hits: batch.cache_hits,
+                eager_step: batch.eager_step,
                 wave: None,
                 utility: None,
             }),
@@ -433,23 +475,53 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_load_includes_deferred_waiting() {
-        for (runnable, deferred, total) in [
-            (0, 4, 4),
-            (3, 4, 7),
-            (3, 0, 3),
-            (0, 0, 0),
-            (u64::MAX, 1, u64::MAX),
-        ] {
+    fn scheduler_load_excludes_deferred_waiting_from_runnable_queue() {
+        for (runnable, deferred) in [(0, 4), (3, 4), (3, 0), (0, 0), (u64::MAX, 1)] {
             let load = EngineLoad::from(SchedulerStats {
                 num_running_reqs: 2,
                 num_waiting_reqs: runnable,
                 num_skipped_waiting_reqs: deferred,
                 kv_cache_usage: 0.5,
             });
-            assert_eq!(load.num_waiting, total);
+            assert_eq!(load.num_waiting, runnable);
+            assert_eq!(load.num_skipped_waiting, deferred);
             assert_eq!(load.num_running, 2);
             assert_eq!(load.kv_cache_usage, 0.5);
+            assert_eq!(load.active_kv_usage, Some(0.5));
+        }
+    }
+
+    #[test]
+    fn scheduler_load_populates_and_sanitizes_active_kv_usage() {
+        for (raw, expected) in [(0.0, 0.0), (-0.0, 0.0), (0.25, 0.25), (1.0, 1.0)] {
+            let load = EngineLoad::from(SchedulerStats {
+                num_running_reqs: 1,
+                kv_cache_usage: raw,
+                ..Default::default()
+            });
+            assert_eq!(load.active_kv_usage, Some(expected));
+            if expected == 0.0 {
+                assert!(load.active_kv_usage.unwrap().is_sign_positive());
+            }
+        }
+        for invalid in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.001,
+            -1.0,
+            1.001,
+            1.5,
+        ] {
+            let load = EngineLoad::from(SchedulerStats {
+                num_running_reqs: 1,
+                kv_cache_usage: invalid,
+                ..Default::default()
+            });
+            assert_eq!(
+                load.active_kv_usage, None,
+                "invalid kv_cache_usage={invalid} must leave active_kv_usage unset"
+            );
         }
     }
 
@@ -533,6 +605,117 @@ mod tests {
                 served,
                 "{version}"
             );
+        }
+    }
+
+    #[test]
+    fn prompt_tokens_bounds_pd_decode_and_immediate_abort() {
+        use std::collections::HashMap;
+
+        use crate::protocol::vllm::sampling::EngineCoreSamplingParams;
+
+        let with_kv = |len: Option<usize>,
+                       kv: serde_json::Value,
+                       prompt_logprobs: Option<i32>,
+                       skip_cache: Option<bool>,
+                       abort_immediately: bool| EngineCoreRequest {
+            request_id: "r".to_string(),
+            prompt_token_ids: len.map(|n| vec![1; n]),
+            sampling_params: Some(EngineCoreSamplingParams {
+                prompt_logprobs,
+                skip_reading_prefix_cache: skip_cache,
+                extra_args: Some(HashMap::from([("kv_transfer_params".to_string(), kv)])),
+                ..EngineCoreSamplingParams::default()
+            }),
+            abort_immediately,
+            ..EngineCoreRequest::default()
+        };
+
+        let regular = EngineCoreRequest {
+            request_id: "plain".to_string(),
+            prompt_token_ids: Some(vec![1; 500]),
+            ..EngineCoreRequest::default()
+        };
+        assert_eq!(VllmProtocol::prompt_tokens(&regular), 500);
+
+        let prefill = with_kv(
+            Some(500),
+            serde_json::json!({ "do_remote_decode": true, "do_remote_prefill": false }),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&prefill), 500);
+
+        let decode = with_kv(
+            Some(32_000),
+            serde_json::json!({ "do_remote_prefill": true, "do_remote_decode": false }),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&decode), 1);
+
+        let empty_decode = with_kv(
+            Some(0),
+            serde_json::json!({ "do_remote_prefill": true }),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&empty_decode), 0);
+
+        let none_decode = with_kv(
+            None,
+            serde_json::json!({ "do_remote_prefill": true }),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&none_decode), 0);
+
+        let scored_decode = with_kv(
+            Some(500),
+            serde_json::json!({ "do_remote_prefill": true }),
+            Some(0),
+            None,
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&scored_decode), 500);
+
+        let skip_cache_decode = with_kv(
+            Some(500),
+            serde_json::json!({ "do_remote_prefill": true }),
+            None,
+            Some(true),
+            false,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&skip_cache_decode), 500);
+
+        let notice = with_kv(
+            Some(500),
+            serde_json::json!({ "do_remote_prefill": true }),
+            None,
+            None,
+            true,
+        );
+        assert_eq!(VllmProtocol::prompt_tokens(&notice), 0);
+
+        assert!(kv_transfer_json_has_remote_prefill(
+            r#"  {"do_remote_prefill":true,"remote_block_ids":[1,2,3]}"#
+        ));
+        for rejected in [
+            "",
+            "[true]",
+            "true",
+            "{}",
+            r#"{"do_remote_prefill":false}"#,
+            r#"{"do_remote_prefill":"true"}"#,
+            r#"{"do_remote_prefill":null}"#,
+            r#"{"do_remote_prefill":true,"bad":"#,
+            r#"{"do_remote_prefill":true} trailing"#,
+        ] {
+            assert!(!kv_transfer_json_has_remote_prefill(rejected), "{rejected}");
         }
     }
 }

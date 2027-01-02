@@ -1716,6 +1716,10 @@ class TestParseRouterArgs:
         assert router_args.queue_timeout_secs == 120
         assert router_args.rate_limit_tokens_per_second == 100
 
+        assert parse_router_args([]).queue_size is None
+        assert parse_router_args(["--queue-size", "0"]).queue_size == 0
+        assert parse_router_args(["--queue-size", "100"]).queue_size == 100
+
     def test_parse_health_check_args(self):
         """Test parsing health check arguments."""
         args = [
@@ -2918,7 +2922,7 @@ class TestPdPairingMode:
 class TestGrandCentral:
     def test_the_switch_and_document_have_defaults(self):
         for args in (RouterArgs(), parse_router_args([])):
-            assert args.grand_central == "off"
+            assert args.grand_central == "on"
             assert args.policy_spec is None
 
     @pytest.mark.parametrize("value", ["on", "off"])

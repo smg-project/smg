@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use crate::{
-    load_tracker::ChoiceLoad,
+    load_tracker::{ChoiceLoad, PrefillSample},
     metrics::{complete_finish_reason, ChoiceMetrics},
     servicer::WireState,
     stop_match::StopMatcher,
@@ -26,23 +26,43 @@ use crate::{
 pub(crate) trait EngineChoice:
     FrontendFinish + Stream<Item = Result<vllm::GenerateResponse, Status>> + Unpin + Send
 {
-    /// Computed tokens and engine start and end times in seconds; `None` without engine timing.
-    fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
+    /// Engine-reported prefill timing; `None` without engine timing.
+    fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
         None
+    }
+    fn output_window(&self) -> Option<(Instant, Instant)> {
+        None
+    }
+
+    fn suppresses_prefill_probe(&self) -> bool {
+        false
     }
 }
 
 pub(crate) trait MatchesStops: EngineChoice {}
 
 impl EngineChoice for VllmGenerateStream {
-    fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
+    fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
         VllmGenerateStream::take_prefill_sample(self)
+            .map(|(tokens, start, end)| PrefillSample::EngineInterval(tokens, start, end))
+    }
+
+    fn suppresses_prefill_probe(&self) -> bool {
+        VllmGenerateStream::suppresses_prefill_probe(self)
     }
 }
 
 impl EngineChoice for SglangGenerateStream {}
 
-impl EngineChoice for TokenSpeedGenerateStream {}
+impl EngineChoice for TokenSpeedGenerateStream {
+    fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
+        TokenSpeedGenerateStream::take_prefill_sample(self)
+            .map(|(tokens, prefill, tail, at)| PrefillSample::Anchored(tokens, prefill, tail, at))
+    }
+    fn output_window(&self) -> Option<(Instant, Instant)> {
+        TokenSpeedGenerateStream::output_window(self)
+    }
+}
 
 impl EngineChoice for TrtllmGenerateStream {}
 
@@ -120,12 +140,22 @@ impl<S: Shape> Plain<S> {
     #[inline]
     fn account(&mut self, item: &vllm::GenerateResponse) -> Result<(), Status> {
         let loads = &self.state.shared().loads;
-        if let Some((tokens, start, end)) = self
+        let window = self.inner.as_ref().and_then(EngineChoice::output_window);
+        if let Some(sample) = self
             .inner
             .as_mut()
             .and_then(EngineChoice::take_prefill_sample)
         {
-            loads.prefill_computed(self.load.rank(), tokens, start, end);
+            self.load.prefill_computed(loads, sample);
+        } else if self
+            .inner
+            .as_ref()
+            .is_some_and(EngineChoice::suppresses_prefill_probe)
+        {
+            self.load.disarm_prefill_probe();
+        }
+        if let Some((admitted, _)) = window {
+            self.load.admitted_at(admitted);
         }
         if let Some(engine) = self.inner.as_mut() {
             self.shape.record_output(engine, item);
@@ -137,12 +167,15 @@ impl<S: Shape> Plain<S> {
                     .metrics
                     .chunk(tokens, chunk.prompt_tokens, chunk.cached_tokens)
                     .unwrap_or_else(Instant::now);
+                if tokens == 0 {
+                    return Ok(());
+                }
                 self.load.count_prompt(
                     loads,
                     &self.request_id,
                     chunk.prompt_tokens,
                     chunk.cached_tokens,
-                    at,
+                    window.map_or(at, |(_, received)| received),
                 );
                 self.load.generated(loads, tokens, at);
             }
@@ -152,7 +185,7 @@ impl<S: Shape> Plain<S> {
                     &self.request_id,
                     complete.prompt_tokens,
                     complete.cached_tokens,
-                    Instant::now(),
+                    window.map_or_else(Instant::now, |(_, received)| received),
                 );
                 self.metrics.complete(
                     &complete.finish_reason,
@@ -240,6 +273,7 @@ where
         if inner.has_parked_complete() {
             return None;
         }
+        self.load.commit_provisional(&self.state.shared().loads);
         let complete = inner.complete_with_matched_stop(matched);
         self.shape.record_output(inner, &complete);
         self.metrics.string_stop();

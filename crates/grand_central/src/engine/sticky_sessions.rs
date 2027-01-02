@@ -6,7 +6,7 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard, RwLock};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     document::spec::{Assignment, Recovery, RulePlaced},
@@ -190,6 +190,31 @@ struct Entry {
     /// a write fronts or appends a pin or the pin is put back. One byte of the slot's padding.
     tie: ClaimTie,
     hidden_reader: bool,
+}
+
+const DEPARTED_SET_THRESHOLD: usize = 8;
+
+enum Departed<'a> {
+    Slice(&'a [WorkerId]),
+    Set(FxHashSet<WorkerId>),
+}
+
+impl<'a> Departed<'a> {
+    fn new(workers: &'a [WorkerId]) -> Self {
+        if workers.len() > DEPARTED_SET_THRESHOLD {
+            Self::Set(workers.iter().copied().collect())
+        } else {
+            Self::Slice(workers)
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: WorkerId) -> bool {
+        match self {
+            Self::Slice(workers) => workers.contains(&id),
+            Self::Set(workers) => workers.contains(&id),
+        }
+    }
 }
 
 impl Entry {
@@ -507,20 +532,20 @@ impl Entry {
     }
 
     /// `false` if it removed the key's last pin (a key that held none stays).
-    fn unpin(&mut self, workers: &[WorkerId]) -> bool {
+    fn unpin(&mut self, workers: &Departed<'_>) -> bool {
         let before = self.pins;
         let had_pin = self.pins[0] != WorkerId(0);
         if matches!(
             self.tie,
             ClaimTie::WithdrawnReturnsToFirstPin | ClaimTie::WithdrawnReturnsToSecondPin
-        ) && (workers.contains(&self.leased) || workers.contains(&self.pins[0]))
+        ) && (workers.contains(self.leased) || workers.contains(self.pins[0]))
         {
             self.tie = ClaimTie::None;
         }
-        if workers.contains(&self.pins[1]) {
+        if workers.contains(self.pins[1]) {
             self.pins[1] = WorkerId(0);
         }
-        if workers.contains(&self.pins[0]) {
+        if workers.contains(self.pins[0]) {
             self.pins = [self.pins[1], WorkerId(0)];
         }
         self.hidden_reader |= self.pins != before && self.oldest_reader_micros == 0;
@@ -963,7 +988,7 @@ impl SessionTable {
         self.next_sweep_micros.store(0, Ordering::Relaxed);
         drop(absent);
         if let Some(first) = first {
-            self.drop_pins(&[first]);
+            self.drop_pins(&Departed::Slice(&[first]));
         }
     }
 
@@ -1040,11 +1065,12 @@ impl SessionTable {
         if workers.iter().all(|&worker| worker == WorkerId(0)) {
             return;
         }
-        self.absent.lock().retain(|(id, _)| !workers.contains(id));
-        self.drop_pins(workers);
+        let departed = Departed::new(workers);
+        self.absent.lock().retain(|(id, _)| !departed.contains(*id));
+        self.drop_pins(&departed);
     }
 
-    fn drop_pins(&self, workers: &[WorkerId]) {
+    fn drop_pins(&self, workers: &Departed<'_>) {
         for shard in &self.shards {
             self.retain(shard, |entry| entry.unpin(workers));
         }
@@ -1143,10 +1169,11 @@ impl SessionTable {
         if walk_lock.is_none() && !idle {
             return;
         }
+        let departed = Departed::new(&ended);
         for shard in &self.shards {
             self.retain(shard, |entry| {
                 let stays = !idle || entry.expires_at_micros > now_micros;
-                stays && entry.unpin(&ended)
+                stays && entry.unpin(&departed)
             });
         }
         drop(walk_lock);

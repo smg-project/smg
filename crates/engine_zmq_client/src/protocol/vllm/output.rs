@@ -144,13 +144,15 @@ where
 
 impl SpecDecodeMetrics {
     /// Accepted draft tokens over the request, as the Python servicer sums them (`sum(j * n for j,
-    /// n in enumerate(histogram))`).
+    /// n in enumerate(histogram))`), saturating at `u64::MAX` on overflow.
     pub fn accepted_tokens(&self) -> u64 {
         self.histogram
             .iter()
             .enumerate()
-            .map(|(accepted, steps)| accepted as u64 * steps)
-            .sum()
+            .fold(0u64, |total, (accepted, &steps)| {
+                let accepted = u64::try_from(accepted).unwrap_or(u64::MAX);
+                total.saturating_add(accepted.saturating_mul(steps))
+            })
     }
 }
 
@@ -365,12 +367,22 @@ struct WireSchedulerStats {
         deserialize_with = "cache_hits::connector_hits"
     )]
     connector_hits: Option<Box<CacheHits>>,
+    #[serde(
+        rename = "cudagraph_stats",
+        default,
+        deserialize_with = "cudagraph_eager"
+    )]
+    eager_step: Option<bool>,
 }
 
-type StatsBeside = (Option<Box<KvTransferStats>>, Option<Box<CacheHits>>);
+type StatsBeside = (
+    Option<Box<KvTransferStats>>,
+    Option<Box<CacheHits>>,
+    Option<bool>,
+);
 
 impl WireSchedulerStats {
-    /// The load and, when the step recorded any, the connector's samples and cache hits.
+    /// The load and, when the step recorded any, connector samples, cache hits, and eager flag.
     fn split(self) -> (SchedulerStats, StatsBeside) {
         let Self {
             num_running_reqs,
@@ -380,6 +392,7 @@ impl WireSchedulerStats {
             kv_connector_stats,
             local_hits,
             connector_hits,
+            eager_step,
         } = self;
         let load = SchedulerStats {
             num_running_reqs,
@@ -393,12 +406,28 @@ impl WireSchedulerStats {
             .filter(|stats| !stats.is_empty())
             .map(Box::new);
         let hits = CacheHits::of_step(local_hits, connector_hits);
-        (load, (transfers, hits))
+        (load, (transfers, hits, eager_step))
     }
 }
 
-/// The same map on the send side: the load fields and, when the batch carries
-/// connector samples or cache hits, their wire form.
+/// Lenient read of `cudagraph_stats.runtime_mode`; absent, nil, or malformed shapes yield `None`.
+fn cudagraph_eager<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    let Some(OpaqueValue::Map(entries)) = Option::<OpaqueValue>::deserialize(d)? else {
+        return Ok(None);
+    };
+    Ok(entries.iter().rev().find_map(|(k, v)| {
+        let mode = (k.as_str() == Some("runtime_mode"))
+            .then_some(v)?
+            .as_str()?
+            .trim();
+        (!mode.is_empty())
+            .then(|| mode.eq_ignore_ascii_case("none") || mode.eq_ignore_ascii_case("eager"))
+    }))
+}
+
+/// The same map on the send side: load fields plus optional connector, cache-hit, and graph stats.
 #[derive(Serialize)]
 struct WireSchedulerStatsOut {
     num_running_reqs: u64,
@@ -411,6 +440,8 @@ struct WireSchedulerStatsOut {
     prefix_cache_stats: Option<WireCacheStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     connector_prefix_cache_stats: Option<WireCacheStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cudagraph_stats: Option<OpaqueValue>,
 }
 
 impl WireSchedulerStatsOut {
@@ -429,6 +460,12 @@ impl WireSchedulerStatsOut {
             kv_connector_stats: batch.kv_transfer.as_ref().map(|stats| stats.to_wire()),
             prefix_cache_stats,
             connector_prefix_cache_stats,
+            cudagraph_stats: batch.eager_step.map(|e| {
+                OpaqueValue::Map(vec![(
+                    "runtime_mode".into(),
+                    if e { "NONE" } else { "FULL" }.into(),
+                )])
+            }),
         })
     }
 }
@@ -451,6 +488,8 @@ pub struct RequestBatchOutputs {
     pub kv_transfer: Option<Box<KvTransferStats>>,
     /// The step's cached prompt tokens by source, when any.
     pub cache_hits: Option<Box<CacheHits>>,
+    /// Whether this step ran without a CUDA graph (`Some(true)` = eager, `Some(false)` = graphed).
+    pub eager_step: Option<bool>,
     pub timestamp: f64,
     pub finished_requests: Option<BTreeSet<String>>,
 }
@@ -578,12 +617,12 @@ impl WireEngineCoreOutputs {
             wave_complete,
             start_wave,
         } = self;
-        let (scheduler_stats, (kv_transfer, cache_hits)) = match scheduler_stats {
+        let (scheduler_stats, (kv_transfer, cache_hits, eager_step)) = match scheduler_stats {
             Some(stats) => {
                 let (load, beside) = stats.split();
                 (Some(load), beside)
             }
-            None => (None, (None, None)),
+            None => (None, (None, None, None)),
         };
         let has_request_payload =
             !outputs.is_empty() || scheduler_stats.is_some() || finished_requests.is_some();
@@ -607,6 +646,7 @@ impl WireEngineCoreOutputs {
                     scheduler_stats,
                     kv_transfer,
                     cache_hits,
+                    eager_step,
                     timestamp,
                     finished_requests,
                 }
@@ -1327,6 +1367,161 @@ mod tests {
                     .with(cache_hits::CacheHitSource::ExternalUnspecified, 1)
             )
         );
+        assert_eq!(decoded.eager_step, Some(false));
+    }
+
+    #[test]
+    fn cudagraph_stats_decodes_eager_flag_and_tolerates_missing_or_malformed() {
+        use rmpv::Value;
+
+        use crate::protocol::{
+            vllm::{VllmLayout, VllmProtocol},
+            EngineProtocol,
+        };
+
+        let map = |pairs: Vec<(&str, Value)>| {
+            Value::Map(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (Value::from(k), v))
+                    .collect(),
+            )
+        };
+        let decode_cg = |cg: Option<Value>| {
+            let mut stats = vec![
+                ("num_running_reqs", Value::from(2u64)),
+                ("num_waiting_reqs", Value::from(0u64)),
+                ("kv_cache_usage", Value::from(0.25f64)),
+            ];
+            if let Some(cg) = cg {
+                stats.push(("cudagraph_stats", cg));
+            }
+            let mut envelope = wire_array(&batch(Vec::new()));
+            envelope[2] = map(stats);
+            let frame = Bytes::from(encode_value(&Value::Array(envelope)));
+            decode_engine_core_outputs(&[frame])
+                .unwrap()
+                .into_request_batch()
+                .expect("request batch")
+        };
+
+        for (mode, expected) in [
+            ("NONE", Some(true)),
+            ("none", Some(true)),
+            ("EAGER", Some(true)),
+            (" eager ", Some(true)),
+            ("FULL", Some(false)),
+            ("PIECEWISE", Some(false)),
+            ("FULL_AND_PIECEWISE", Some(false)),
+            ("FULL_DECODE_ONLY", Some(false)),
+            ("", None),
+            ("   ", None),
+        ] {
+            let cg = map(vec![
+                ("num_unpadded_tokens", Value::from(8u64)),
+                ("runtime_mode", Value::from(mode)),
+            ]);
+            assert_eq!(decode_cg(Some(cg)).eager_step, expected, "mode={mode:?}");
+        }
+
+        assert_eq!(decode_cg(None).eager_step, None);
+        assert_eq!(
+            decode_cg(Some(map(vec![("num_unpadded_tokens", Value::from(8u64))]))).eager_step,
+            None
+        );
+        let dup = map(vec![
+            ("runtime_mode", Value::from("FULL")),
+            ("runtime_mode", Value::from("NONE")),
+        ]);
+        assert_eq!(decode_cg(Some(dup)).eager_step, Some(true));
+
+        for bad_mode in [
+            Value::Nil,
+            Value::from(0u64),
+            Value::from(true),
+            Value::Array(vec![Value::from("NONE")]),
+            map(vec![("mode", Value::from("NONE"))]),
+        ] {
+            let cg = map(vec![("runtime_mode", bad_mode.clone())]);
+            let decoded = decode_cg(Some(cg));
+            assert_eq!(decoded.scheduler_stats.unwrap().num_running_reqs, 2);
+            assert_eq!(decoded.eager_step, None, "bad runtime_mode {bad_mode:?}");
+        }
+
+        for non_map in [
+            Value::Nil,
+            Value::from(false),
+            Value::from(1u64),
+            Value::from(-1i64),
+            Value::from(1.5f64),
+            Value::from("NONE"),
+            Value::Binary(vec![1]),
+            Value::Array(vec![Value::from("NONE")]),
+            Value::Ext(1, vec![1]),
+        ] {
+            let decoded = decode_cg(Some(non_map.clone()));
+            assert_eq!(decoded.scheduler_stats.unwrap().num_running_reqs, 2);
+            assert_eq!(decoded.eager_step, None, "non-map {non_map:?}");
+        }
+
+        for eager in [Some(true), Some(false), None] {
+            let sent = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                scheduler_stats: Some(SchedulerStats::default()),
+                eager_step: eager,
+                ..Default::default()
+            });
+            let frame = encoded_frame(&sent);
+            let back = decode_engine_core_outputs(&frame)
+                .unwrap()
+                .into_request_batch()
+                .unwrap();
+            assert_eq!(back.eager_step, eager);
+            if eager.is_none() {
+                let val = decode_value(&frame[0]).unwrap();
+                let Value::Array(top) = val else { panic!() };
+                let Value::Map(stats) = &top[2] else { panic!() };
+                assert!(!stats
+                    .iter()
+                    .any(|(k, _)| k.as_str() == Some("cudagraph_stats")));
+            }
+        }
+
+        let packed_envelope = Value::Array(vec![
+            Value::from(0u64),
+            Value::Array(vec![Value::Array(vec![
+                Value::from("req-packed"),
+                Value::Array(vec![Value::from(5u64)]),
+                Value::Nil,
+                Value::Nil,
+                Value::Nil,
+                Value::Nil,
+                Value::Array(vec![map(vec![
+                    ("type", Value::from(3u64)),
+                    ("timestamp", Value::from(1.0f64)),
+                ])]),
+            ])]),
+            map(vec![
+                ("num_running_reqs", Value::from(1u64)),
+                ("num_waiting_reqs", Value::from(0u64)),
+                ("kv_cache_usage", Value::from(0.5f64)),
+                (
+                    "cudagraph_stats",
+                    map(vec![("runtime_mode", Value::from("NONE"))]),
+                ),
+            ]),
+            Value::from(1.0f64),
+            Value::Nil,
+            Value::Nil,
+            Value::Nil,
+            Value::Nil,
+            Value::Nil,
+            Value::Nil,
+        ]);
+        let packed_frame = Bytes::from(encode_value(&packed_envelope));
+        let packed =
+            VllmProtocol::decode_batch(&[packed_frame], &VllmLayout::PackedLogprobs).unwrap();
+        assert_eq!(packed.eager_step, Some(true));
+        assert_eq!(packed.preemptions, 1);
     }
 
     #[test]
@@ -1438,6 +1633,38 @@ mod tests {
         assert!(
             inline <= 296,
             "EngineCoreOutput is {inline} bytes inline; a payload most outputs do not carry belongs in a box"
+        );
+    }
+
+    #[test]
+    fn spec_decode_accepted_tokens_saturates_on_overflowing_histogram() {
+        let with_hist = |histogram: Vec<u64>| SpecDecodeMetrics {
+            histogram,
+            ..Default::default()
+        };
+        assert_eq!(with_hist(vec![]).accepted_tokens(), 0);
+        assert_eq!(with_hist(vec![u64::MAX]).accepted_tokens(), 0);
+        assert_eq!(with_hist(vec![1, 3, 1]).accepted_tokens(), 5);
+        assert_eq!(with_hist(vec![0, 2, 3, 4]).accepted_tokens(), 20);
+        assert_eq!(with_hist(vec![0, 0, u64::MAX]).accepted_tokens(), u64::MAX);
+        assert_eq!(with_hist(vec![0, u64::MAX, 1]).accepted_tokens(), u64::MAX);
+
+        let outputs = batch(vec![EngineCoreOutput {
+            request_id: "req-overflow".into(),
+            spec_decode_metrics: Some(Box::new(with_hist(vec![0, 0, u64::MAX]))),
+            ..Default::default()
+        }]);
+        let decoded = decode_engine_core_outputs(&encoded_frame(&outputs))
+            .unwrap()
+            .into_request_batch()
+            .unwrap();
+        assert_eq!(
+            decoded.outputs[0]
+                .spec_decode_metrics
+                .as_deref()
+                .unwrap()
+                .accepted_tokens(),
+            u64::MAX
         );
     }
 }

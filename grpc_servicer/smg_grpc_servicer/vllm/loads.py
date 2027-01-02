@@ -29,6 +29,7 @@ unit-tested without vLLM installed.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import deque
@@ -216,6 +217,15 @@ class LoadTracker:
                 return
 
 
+def _active_kv_usage(kv_usage: float | None) -> float | None:
+    if kv_usage is None or isinstance(kv_usage, bool):
+        return None
+    raw = float(kv_usage)
+    if not math.isfinite(raw) or not 0.0 <= raw <= 1.0:
+        return None
+    return 0.0 if raw == 0.0 else raw
+
+
 def scheduler_load_fields(
     num_running: int,
     num_waiting: int,
@@ -230,6 +240,7 @@ def scheduler_load_fields(
     tracker's estimate for that rank, with ``num_used_tokens`` and
     ``utilization`` derived from the KV usage as the SGLang servicer derives
     them. A missing estimate leaves its fields unset."""
+    active = _active_kv_usage(kv_usage)
     kv_usage = max(0.0, float(kv_usage or 0.0))
     running = _clamp_int32(num_running)
     waiting = _clamp_int32(num_waiting)
@@ -241,6 +252,11 @@ def scheduler_load_fields(
         "token_usage": kv_usage,
         "utilization": kv_usage,
     }
+    if (
+        active is not None
+        and "active_token_usage" in vllm_engine_pb2.SchedulerLoad.DESCRIPTOR.fields_by_name
+    ):
+        fields["active_token_usage"] = active
     if estimate is not None:
         fields.update(
             num_waiting_uncached_tokens=_clamp_int32(estimate.queued_token_work),

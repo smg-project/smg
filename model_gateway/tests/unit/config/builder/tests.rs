@@ -208,6 +208,7 @@ fn a_document_with_the_switch_off_is_refused() {
     .expect("the document is written");
     let refusal = RouterConfig::builder()
         .igw(true)
+        .grand_central(false)
         .maybe_policy_spec_path(Some(path))
         .build()
         .expect_err("the document needs the controller");
@@ -224,6 +225,7 @@ fn a_document_given_without_its_path_needs_the_switch_too() {
     let document = PolicySpec::preset("random").expect("the preset");
     let config = RouterConfig {
         enable_igw: true,
+        grand_central: false,
         policy_spec: Some(document),
         ..RouterConfig::default()
     };
