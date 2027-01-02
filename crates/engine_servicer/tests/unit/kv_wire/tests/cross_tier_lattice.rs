@@ -1291,3 +1291,473 @@ fn unresolved_sync_nameless_gap_unsalted_and_inferred_or_unsalted_eviction_trans
         Some("tenant-b")
     );
 }
+
+#[test]
+fn monotonic_join_empty_batch_spill_persisted_confirmation_and_gap_unsalted_parent() {
+    use crate::engine_hash::{
+        sglang_chain, sglang_salt_seed, vllm_block, vllm_event_int, VllmExtraKey,
+    };
+
+    // 1) Child carrying explicit cache_salt still recovers missing lora_name from disambiguated
+    // inferred parent when the salt matches (never overwriting the explicit cache_salt).
+    let (explicit_child_salt, _) = normalize_all(vec![one(vec![
+        with(
+            store_on("GPU", &[1100], None, &[1, 2, 3, 4]),
+            "extra_keys",
+            json!([["adapter2", "tenant2"]]),
+        ),
+        store_on("GPU", &[1101], Some(1100), &[5, 6, 7, 8]),
+        remove_on("GPU", &[1100]),
+        with(
+            store_on("CPU", &[1101], Some(1100), &[5, 6, 7, 8]),
+            "lora_name",
+            json!("adapter2"),
+        ),
+        with(
+            store_on("CPU", &[1102], Some(1101), &[9, 10, 11, 12]),
+            "cache_salt",
+            json!("tenant2"),
+        ),
+    ])]);
+    assert_eq!(
+        stored(&explicit_child_salt[0].events[4])
+            .lora_name
+            .as_deref(),
+        Some("adapter2")
+    );
+    assert_eq!(
+        stored(&explicit_child_salt[0].events[4])
+            .cache_salt
+            .as_deref(),
+        Some("tenant2")
+    );
+
+    // 2) Multi-tier clear_gap_blocks retains bounded None for resolved unsalted parent CPU A even
+    // when no tier currently holds a salted copy of A (so CPU B(A) stays resolved unsalted).
+    let mut unsalted_gap = Normalizer::new();
+    let mut ug_id = 0;
+    let _ = normalize(
+        &mut unsalted_gap,
+        one(vec![
+            with(
+                store_on("GPU", &[1110, 1111], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+                "cache_salt",
+                json!("stale-gpu-salt"),
+            ),
+            remove_on("GPU", &[1110]),
+            store_on("CPU", &[1110], None, &[1, 2, 3, 4]),
+        ]),
+        0,
+        &mut ug_id,
+    );
+    unsalted_gap.clear_gap_blocks(Some(0));
+    let ug_post = normalize(
+        &mut unsalted_gap,
+        one(vec![
+            store_on("CPU", &[1111], Some(1110), &[5, 6, 7, 8]),
+            store_on("CPU", &[1112], Some(1111), &[9, 10, 11, 12]),
+        ]),
+        5,
+        &mut ug_id,
+    );
+    assert_eq!(stored(&ug_post.events[1]).cache_salt, None);
+
+    // 3) Repeated partial stores with missing parent share one Arc across hashes (zero per-hash clones).
+    let mut shared = Normalizer::new();
+    let mut sh_id = 0;
+    let hashes: Vec<i64> = (1120..1128).collect();
+    let toks: Vec<u32> = (1..=32).collect();
+    let big_salt = "s".repeat(1024);
+    for seq in 0..2u64 {
+        let _ = normalize(
+            &mut shared,
+            one(vec![with(
+                store_on("CPU", &hashes, Some(999_120), &toks),
+                "cache_salt",
+                json!(big_salt),
+            )]),
+            seq,
+            &mut sh_id,
+        );
+    }
+    let cpu_ns = &shared.ranks[&0].tiers[&(KvCacheTier::Host as i32)].namespaces;
+    let first_arc = &cpu_ns[&hashes[0]];
+    for &h in &hashes[1..] {
+        assert!(
+            Arc::ptr_eq(first_arc, &cpu_ns[&h]),
+            "repeated partial store must share one Arc across all hashes"
+        );
+    }
+
+    // 4) Unresolved non-root spill carrying extra_keys=[["adapter"]] (alt_salt=None) is promoted
+    // when evicted GPU copy confirms ("adapter", "tenant") over stale DISK gap.
+    let mut non_root_inf = Normalizer::new();
+    let mut nri_id = 0;
+    let _ = normalize(
+        &mut non_root_inf,
+        one(vec![with(
+            store_on("DISK", &[1131], None, &[5, 6, 7, 8]),
+            "cache_salt",
+            json!("stale-disk-1131"),
+        )]),
+        0,
+        &mut nri_id,
+    );
+    non_root_inf.clear_gap_blocks(Some(0));
+    let nri_post = normalize(
+        &mut non_root_inf,
+        one(vec![
+            with(
+                with(
+                    store_on("GPU", &[1130], None, &[1, 2, 3, 4]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "cache_salt",
+                json!("tenant"),
+            ),
+            store_on("GPU", &[1131], Some(1130), &[5, 6, 7, 8]),
+            remove_on("GPU", &[1130]),
+            with(
+                store_on("CPU", &[1131], Some(1130), &[5, 6, 7, 8]),
+                "extra_keys",
+                json!([["adapter"]]),
+            ),
+            remove_on("GPU", &[1131]),
+            store_on("CPU", &[1132], Some(1131), &[9, 10, 11, 12]),
+        ]),
+        5,
+        &mut nri_id,
+    );
+    assert_eq!(
+        stored(&nri_post.events[5]).lora_name.as_deref(),
+        Some("adapter")
+    );
+    assert_eq!(
+        stored(&nri_post.events[5]).cache_salt.as_deref(),
+        Some("tenant")
+    );
+
+    // 5) Batched empty-incoming CPU [b, c](a) spill after GPU a eviction recovers GPU b's salt for
+    // both b and c, the forwarded event, and subsequent children of c even after GPU b eviction.
+    let d_a = vllm_block(
+        None,
+        &[1, 2, 3, 4],
+        Some(&[VllmExtraKey::CacheSalt("salt-batch".to_string())]),
+    );
+    let d_b = vllm_block(Some(&d_a), &[5, 6, 7, 8], None);
+    let d_c = vllm_block(Some(&d_b), &[9, 10, 11, 12], None);
+    let (va, vb, vc) = (
+        vllm_event_int(&d_a),
+        vllm_event_int(&d_b),
+        vllm_event_int(&d_c),
+    );
+    let (batched_spill, _) = normalize_all(vec![one(vec![
+        with(
+            store_on("GPU", &[va], None, &[1, 2, 3, 4]),
+            "extra_keys",
+            json!([["salt-batch"]]),
+        ),
+        store_on("GPU", &[vb], Some(va), &[5, 6, 7, 8]),
+        remove_on("GPU", &[va]),
+        store_on("CPU", &[vb, vc], Some(va), &[5, 6, 7, 8, 9, 10, 11, 12]),
+        remove_on("GPU", &[vb]),
+        store_on("CPU", &[1140], Some(vc), &[13, 14, 15, 16]),
+    ])]);
+    assert_eq!(
+        stored(&batched_spill[0].events[3]).cache_salt.as_deref(),
+        Some("salt-batch")
+    );
+    assert_eq!(
+        stored(&batched_spill[0].events[5]).cache_salt.as_deref(),
+        Some("salt-batch")
+    );
+
+    // 6) Monotonic compatible-field join: [A, B](P, lora) -> A(P, salt) -> [A, B, C](P, lora)
+    // joins A=("adapter", "tenant") with B=("adapter", None) for forwarded chain and C's children.
+    let (mono, _) = normalize_all(vec![one(vec![
+        with(
+            store_on(
+                "CPU",
+                &[1150, 1151],
+                Some(999_150),
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+            "lora_name",
+            json!("adapter"),
+        ),
+        with(
+            store_on("CPU", &[1150], Some(999_150), &[1, 2, 3, 4]),
+            "cache_salt",
+            json!("tenant"),
+        ),
+        with(
+            store_on(
+                "CPU",
+                &[1150, 1151, 1152],
+                Some(999_150),
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            ),
+            "lora_name",
+            json!("adapter"),
+        ),
+        store_on("CPU", &[1153], Some(1152), &[13, 14, 15, 16]),
+    ])]);
+    assert_eq!(
+        stored(&mono[0].events[2]).lora_name.as_deref(),
+        Some("adapter")
+    );
+    assert_eq!(
+        stored(&mono[0].events[2]).cache_salt.as_deref(),
+        Some("tenant")
+    );
+    assert_eq!(
+        stored(&mono[0].events[3]).lora_name.as_deref(),
+        Some("adapter")
+    );
+    assert_eq!(
+        stored(&mono[0].events[3]).cache_salt.as_deref(),
+        Some("tenant")
+    );
+
+    // 7) Persisted confirmation on peer inferred root survives both CPU eviction and clear_gap_blocks.
+    let mut persist = Normalizer::new();
+    let mut p_id = 0;
+    let p0 = normalize(
+        &mut persist,
+        one(vec![
+            with(
+                store_on("GPU", &[1160], None, &[1, 2, 3, 4]),
+                "extra_keys",
+                json!([["adapter", "tenant"]]),
+            ),
+            with(
+                with(
+                    store_on("CPU", &[1160], None, &[1, 2, 3, 4]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "cache_salt",
+                json!("tenant"),
+            ),
+            remove_on("CPU", &[1160]),
+            store_on("GPU", &[1161], Some(1160), &[5, 6, 7, 8]),
+        ]),
+        0,
+        &mut p_id,
+    );
+    assert_eq!(stored(&p0.events[3]).lora_name.as_deref(), Some("adapter"));
+    assert_eq!(stored(&p0.events[3]).cache_salt.as_deref(), Some("tenant"));
+    persist.clear_gap_blocks(Some(0));
+    let p1 = normalize(
+        &mut persist,
+        one(vec![store_on("GPU", &[1162], Some(1160), &[9, 10, 11, 12])]),
+        5,
+        &mut p_id,
+    );
+    assert_eq!(stored(&p1.events[0]).lora_name.as_deref(), Some("adapter"));
+    assert_eq!(stored(&p1.events[0]).cache_salt.as_deref(), Some("tenant"));
+
+    // 8) Evicting a hash-matching digest from CPU replaces GPU's mismatched digest so DISK child verifies.
+    let seed = sglang_salt_seed("tenant-ev-dig");
+    let chain = sglang_chain(&[61, 62, 63, 64, 65, 66, 67, 68], 4, Some(&seed));
+    let (h0, h1) = (chain[0].1, chain[1].1);
+    let mut dig = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut d_id = 0;
+    let _ = normalize(
+        &mut dig,
+        one(vec![
+            with(
+                store_on("CPU", &[h0], None, &[61, 62, 63, 64]),
+                "cache_salt",
+                json!("tenant-ev-dig"),
+            ),
+            store_on("GPU", &[h0], None, &[99, 99, 99, 99]),
+            remove_on("CPU", &[h0]),
+            store_on("DISK", &[h1], Some(h0), &[65, 66, 67, 68]),
+        ]),
+        0,
+        &mut d_id,
+    );
+    assert_eq!(
+        (
+            dig.counts().hash_checked,
+            dig.counts().hash_mismatch,
+            dig.counts().hash_unverifiable
+        ),
+        (3, 1, 0)
+    );
+}
+
+#[test]
+fn brand_new_confirming_tier_persists_inferred_root_across_gap() {
+    let mut n = Normalizer::new();
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![
+            with(
+                store_on("GPU", &[1200], None, &[1, 2, 3, 4]),
+                "extra_keys",
+                json!([["adapter", "tenant"]]),
+            ),
+            with(
+                with(
+                    store_on("CPU", &[1200], None, &[1, 2, 3, 4]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "cache_salt",
+                json!("tenant"),
+            ),
+        ]),
+        0,
+        &mut id,
+    );
+    n.clear_gap_blocks(Some(0));
+    let out = normalize(
+        &mut n,
+        one(vec![store_on("GPU", &[1201], Some(1200), &[5, 6, 7, 8])]),
+        5,
+        &mut id,
+    );
+    assert_eq!(stored(&out.events[0]).lora_name.as_deref(), Some("adapter"));
+    assert_eq!(stored(&out.events[0]).cache_salt.as_deref(), Some("tenant"));
+}
+
+#[test]
+fn unresolved_inferred_and_explicit_partial_join_preserves_gap_namespace() {
+    let mut n = Normalizer::new();
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![
+            with(
+                with(
+                    store_on("DISK", &[1210], None, &[1, 2, 3, 4]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "cache_salt",
+                json!("gap-salt"),
+            ),
+            with(
+                with(
+                    store_on("DISK", &[1215], None, &[1, 2, 3, 4]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "cache_salt",
+                json!("salt-x"),
+            ),
+        ]),
+        0,
+        &mut id,
+    );
+    n.clear_gap_blocks(Some(0));
+    let out = normalize(
+        &mut n,
+        one(vec![
+            with(
+                store_on("CPU", &[1210], Some(9210), &[1, 2, 3, 4]),
+                "extra_keys",
+                json!([["adapter"]]),
+            ),
+            with(
+                store_on("CPU", &[1210], Some(9210), &[1, 2, 3, 4]),
+                "lora_name",
+                json!("adapter"),
+            ),
+            store_on("CPU", &[1211], Some(1210), &[5, 6, 7, 8]),
+            with(
+                store_on("CPU", &[1215], Some(9215), &[1, 2, 3, 4]),
+                "extra_keys",
+                json!([["salt-x"]]),
+            ),
+            with(
+                store_on("CPU", &[1215], Some(9215), &[1, 2, 3, 4]),
+                "cache_salt",
+                json!("salt-x"),
+            ),
+            store_on("CPU", &[1216], Some(1215), &[5, 6, 7, 8]),
+        ]),
+        5,
+        &mut id,
+    );
+    assert_eq!(stored(&out.events[2]).lora_name.as_deref(), Some("adapter"));
+    assert_eq!(
+        stored(&out.events[2]).cache_salt.as_deref(),
+        Some("gap-salt")
+    );
+    assert_eq!(stored(&out.events[5]).lora_name.as_deref(), Some("adapter"));
+    assert_eq!(stored(&out.events[5]).cache_salt.as_deref(), Some("salt-x"));
+}
+
+#[test]
+fn join_partial_rejects_confirmed_absent_field_contradictions() {
+    let (out, _) = normalize_all(vec![one(vec![
+        with(
+            store_on("GPU", &[1220], None, &[1, 2, 3, 4]),
+            "lora_name",
+            json!("adapter"),
+        ),
+        with(
+            store_on("DISK", &[1220], None, &[1, 2, 3, 4]),
+            "cache_salt",
+            json!("salt"),
+        ),
+        store_on("CPU", &[1220], Some(9220), &[1, 2, 3, 4]),
+        with(
+            store_on("GPU", &[1225], None, &[1, 2, 3, 4]),
+            "cache_salt",
+            json!("salt"),
+        ),
+        with(
+            store_on("CPU", &[1225], Some(9225), &[1, 2, 3, 4]),
+            "lora_name",
+            json!("adapter"),
+        ),
+        with(
+            store_on("GPU", &[1230], None, &[1, 2, 3, 4]),
+            "lora_name",
+            json!("adapter"),
+        ),
+        with(
+            store_on("CPU", &[1230], Some(9230), &[1, 2, 3, 4]),
+            "cache_salt",
+            json!("salt"),
+        ),
+        remove_on("GPU", &[1230]),
+        store_on("CPU", &[1231], Some(1230), &[5, 6, 7, 8]),
+    ])]);
+    assert_eq!(stored(&out[0].events[2]).lora_name.as_deref(), None);
+    assert_eq!(stored(&out[0].events[2]).cache_salt.as_deref(), None);
+    assert_eq!(
+        stored(&out[0].events[4]).lora_name.as_deref(),
+        Some("adapter")
+    );
+    assert_eq!(stored(&out[0].events[4]).cache_salt.as_deref(), None);
+    assert_eq!(stored(&out[0].events[8]).lora_name.as_deref(), None);
+    assert_eq!(
+        stored(&out[0].events[8]).cache_salt.as_deref(),
+        Some("salt")
+    );
+}
+
+#[test]
+fn same_tier_resolved_unsalted_copy_not_overwritten_by_cross_tier_salted_peer() {
+    let (out, _) = normalize_all(vec![one(vec![
+        with(
+            store_on("GPU", &[1240], None, &[1, 2, 3, 4]),
+            "cache_salt",
+            json!("dev-only-salt"),
+        ),
+        store_on("CPU", &[1240], None, &[1, 2, 3, 4]),
+        store_on("CPU", &[1240], Some(9240), &[1, 2, 3, 4]),
+        store_on("CPU", &[1241], Some(1240), &[5, 6, 7, 8]),
+    ])]);
+    assert_eq!(stored(&out[0].events[2]).lora_name.as_deref(), None);
+    assert_eq!(stored(&out[0].events[2]).cache_salt.as_deref(), None);
+    assert_eq!(stored(&out[0].events[3]).lora_name.as_deref(), None);
+    assert_eq!(stored(&out[0].events[3]).cache_salt.as_deref(), None);
+}

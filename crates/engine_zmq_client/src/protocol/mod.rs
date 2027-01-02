@@ -95,6 +95,8 @@ pub(crate) fn finished_request_ids<O: EngineOutput>(outputs: &[O]) -> Vec<FrameS
     ids
 }
 
+pub use self::kv_transfer::{StepMetrics, StepTelemetry};
+
 /// One decoded engine tick: the per-request outputs plus the piggybacked load signal and any
 /// out-of-band finished ids.
 pub struct EngineBatch<O> {
@@ -108,6 +110,8 @@ pub struct EngineBatch<O> {
     pub kv_transfer: Option<Box<KvTransferStats>>,
     /// The tick's cached prompt tokens by source, if any (`None` on most ticks: hence boxed).
     pub cache_hits: Option<Box<CacheHits>>,
+    pub preemptions: u64,
+    pub eager_step: Option<bool>,
     /// Wave-control notification from a lockstep engine group (`None` on every
     /// ordinary tick).
     pub wave: Option<WaveEvent>,
@@ -123,6 +127,8 @@ impl<O> Default for EngineBatch<O> {
             load: None,
             kv_transfer: None,
             cache_hits: None,
+            preemptions: 0,
+            eager_step: None,
             wave: None,
             utility: None,
         }
