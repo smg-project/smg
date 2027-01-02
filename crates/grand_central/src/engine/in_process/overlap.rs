@@ -16,9 +16,8 @@ use std::{
 
 use arc_swap::ArcSwapOption;
 use kv_index::{
-    chain_prefix_hash, hash_token_head, live_holders_in, record_in, salt::content_hash_with_seed,
-    ChainIndex, ContentHash, GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree,
-    Tree as StringTree,
+    hash_token_head, live_holders_in, record_in, salt::content_hash_with_seed, ChainIndex,
+    GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree, Tree as StringTree,
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -222,27 +221,7 @@ fn keep_within_groups(
 ) {
     if let Some(groups) = groups {
         let mut prefixes = PREFIXES.try_with(Cell::take).unwrap_or_default();
-        if groups.cap_inferred_deepest(block_hashes, cap, kept, &mut prefixes) {
-            let _ = PREFIXES.try_with(|list| list.set(prefixes));
-            keep_deepest(kept, cap, below);
-            return;
-        }
-        let table = groups.read();
-        prefixes.clear();
-        kept.retain_mut(|(worker, depth)| {
-            let Some(view) = table.view(*worker) else {
-                return true;
-            };
-            let until = (*depth as usize).min(block_hashes.len());
-            for &hash in block_hashes.get(prefixes.len()..until).unwrap_or_default() {
-                let prefix = prefixes.last().map_or(SequenceHash(hash), |&last| {
-                    chain_prefix_hash(last, ContentHash(hash))
-                });
-                prefixes.push(prefix);
-            }
-            *depth = (*depth).min(view.cap(&prefixes, *depth, block_size as usize).depth);
-            *depth > 0
-        });
+        groups.cap_deepest(block_hashes, block_size as usize, cap, kept, &mut prefixes);
         let _ = PREFIXES.try_with(|list| list.set(prefixes));
     }
     keep_deepest(kept, cap, below);

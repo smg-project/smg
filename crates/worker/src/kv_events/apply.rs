@@ -351,6 +351,21 @@ fn apply_stored<I: BlockIndex>(
                     placed,
                     tier,
                 );
+                if let Some(view) = &worker_blocks.groups {
+                    let refused_held: Vec<SequenceHash> = blocks[placed..]
+                        .iter()
+                        .zip(&indexed[placed..])
+                        .filter(|(_, &was)| was)
+                        .map(|(b, _)| b.seq_hash)
+                        .collect();
+                    if !refused_held.is_empty() {
+                        view.main_copies_for_rank(
+                            worker_blocks.active_rank,
+                            tier as usize,
+                            &refused_held,
+                        );
+                    }
+                }
                 (placed > 0 || parent_seq_hash.is_some()).then_some((parent_seq_hash, placed, true))
             }
         }
@@ -1156,10 +1171,17 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         if self.blocks.len() == 0 {
             return;
         }
+        let mut held = Vec::new();
         for seq_hash in hashes {
             if self.blocks.contains_key(seq_hash) {
                 self.note_stored(std::iter::once(seq_hash), &[true], 0, tier);
+                if self.groups.is_some() {
+                    held.push(seq_hash);
+                }
             }
+        }
+        if let (Some(view), false) = (&self.groups, held.is_empty()) {
+            view.main_copies_for_rank(self.active_rank, tier as usize, &held);
         }
     }
 

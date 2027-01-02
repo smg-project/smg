@@ -128,7 +128,7 @@ fn open_feed(sink: &KvAdapter, row: WorkerId) {
 }
 
 fn feed_of(sink: &Arc<KvAdapter>, row: WorkerId, url: &str) -> Arc<KvAdapter> {
-    let begun = sink.begin_with_runtime(row, (MODEL, url), (None, false), || true);
+    let begun = sink.begin_with_runtime(row, (MODEL, url), None, || true);
     sink.handle(begun.expect("the row begins"))
 }
 

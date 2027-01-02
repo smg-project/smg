@@ -55,11 +55,12 @@ pub const MAMBA_MAX_STATES_PER_PATH_LABEL: &str = "mamba_max_states_per_path";
 pub const HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL: &str = "hybrid_cache_checkpoints_level";
 pub const HYBRID_CACHE_CHECKPOINT_POLICY_LABEL: &str = "hybrid_cache_checkpoint_policy";
 
-/// Whether groupless KV events on `worker` follow SGLang's one-state-per-path leaf/branch rule.
-#[cfg(feature = "runtime")]
-pub fn infers_mamba_state(worker: &dyn Worker) -> bool {
-    let labels = &worker.metadata().spec.labels;
-    let get = |k: &str| labels.get(k).map(String::as_str);
+fn parse_mamba_cap(value: &str) -> Option<i64> {
+    value.parse::<i64>().ok().filter(|&n| n == -1 || n >= 1)
+}
+
+/// Whether groupless KV events follow SGLang's one-state-per-path leaf/branch rule.
+pub fn infers_mamba_state_labels<'a>(get: impl Fn(&str) -> Option<&'a str>) -> bool {
     let policy = get(HYBRID_CACHE_CHECKPOINT_POLICY_LABEL);
     if get(USES_MAMBA_RADIX_CACHE_LABEL) != Some("true")
         || !matches!(policy, None | Some("decode") | Some("both"))
@@ -69,33 +70,49 @@ pub fn infers_mamba_state(worker: &dyn Worker) -> bool {
     if let Some(cap) =
         get(MAMBA_PATH_STATE_CAP_LABEL).or_else(|| get(MAMBA_MAX_STATES_PER_PATH_LABEL))
     {
-        return cap == "1";
+        return parse_mamba_cap(cap) == Some(1);
     }
     get(HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL) == Some("2") && policy != Some("both")
+}
+
+/// Whether groupless KV events on `worker` follow SGLang's one-state-per-path leaf/branch rule.
+#[cfg(feature = "runtime")]
+pub fn infers_mamba_state(worker: &dyn Worker) -> bool {
+    let labels = &worker.metadata().spec.labels;
+    infers_mamba_state_labels(|k| labels.get(k).map(String::as_str))
+}
+
+/// Validates one explicit recurrent-state cache label; unrecognized keys are allowed.
+pub fn validate_mamba_cache_label(key: &str, value: &str) -> Result<(), &'static str> {
+    match key {
+        USES_MAMBA_RADIX_CACHE_LABEL if value != "true" && value != "false" => {
+            Err("uses_mamba_radix_cache must be \"true\" or \"false\"")
+        }
+        MAMBA_PATH_STATE_CAP_LABEL if parse_mamba_cap(value).is_none() => {
+            Err("mamba_path_state_cap must be -1 or a positive integer")
+        }
+        MAMBA_MAX_STATES_PER_PATH_LABEL if parse_mamba_cap(value).is_none() => {
+            Err("mamba_max_states_per_path must be -1 or a positive integer")
+        }
+        HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL if value != "2" && value != "3" => {
+            Err("hybrid_cache_checkpoints_level must be \"2\" or \"3\"")
+        }
+        HYBRID_CACHE_CHECKPOINT_POLICY_LABEL if !matches!(value, "both" | "prefill" | "decode") => {
+            Err("hybrid_cache_checkpoint_policy must be \"both\", \"prefill\", or \"decode\"")
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Validates explicit recurrent-state cache labels; absent labels are allowed.
 pub fn validate_mamba_cache_labels(labels: &HashMap<String, String>) -> Result<(), String> {
     for (k, v) in labels {
-        let want = match k.as_str() {
-            USES_MAMBA_RADIX_CACHE_LABEL if v != "true" && v != "false" => "\"true\" or \"false\"",
-            MAMBA_PATH_STATE_CAP_LABEL | MAMBA_MAX_STATES_PER_PATH_LABEL
-                if !v.parse::<i64>().is_ok_and(|n| n == -1 || n >= 1) =>
-            {
-                "-1 or a positive integer"
+        if let Err(why) = validate_mamba_cache_label(k, v) {
+            if has_control_character(v) {
+                return Err(format!("label '{k}' must not contain control characters"));
             }
-            HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL if v != "2" && v != "3" => "\"2\" or \"3\"",
-            HYBRID_CACHE_CHECKPOINT_POLICY_LABEL
-                if !matches!(v.as_str(), "both" | "prefill" | "decode") =>
-            {
-                "\"both\", \"prefill\", or \"decode\""
-            }
-            _ => continue,
-        };
-        if has_control_character(v) {
-            return Err(format!("label '{k}' must not contain control characters"));
+            return Err(format!("label {why}, not {v:?}"));
         }
-        return Err(format!("label '{k}' must be {want}, not {v:?}"));
     }
     Ok(())
 }
@@ -371,7 +388,9 @@ mod tests {
 
     use super::flat_labels;
     #[cfg(feature = "runtime")]
-    use super::{accepts_media_refs, runs_gateway_pipeline};
+    use super::{
+        accepts_media_refs, infers_mamba_state, runs_gateway_pipeline, validate_mamba_cache_labels,
+    };
     #[cfg(feature = "runtime")]
     use crate::{
         identity::{basic::Worker, builder::BasicWorkerBuilder},
@@ -549,5 +568,41 @@ mod tests {
             labels,
             kept.map(|(key, value)| (key.to_string(), value.to_string()))
         );
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn noncanonical_one_state_cap_spellings_enable_inference() {
+        for key in ["mamba_path_state_cap", "mamba_max_states_per_path"] {
+            for val in ["1", "01", "+1"] {
+                let labels = std::collections::HashMap::from([
+                    ("uses_mamba_radix_cache".to_string(), "true".to_string()),
+                    (key.to_string(), val.to_string()),
+                ]);
+                assert_eq!(
+                    validate_mamba_cache_labels(&labels),
+                    Ok(()),
+                    "{key}={val} should validate"
+                );
+                let worker = <BasicWorkerBuilder>::new("grpc://worker:9000")
+                    .label("uses_mamba_radix_cache", "true")
+                    .label(key, val)
+                    .build();
+                assert!(
+                    infers_mamba_state(&worker),
+                    "{key}={val} accepted by validator must enable inference"
+                );
+            }
+            for val in ["2", "02", "+2", "-1"] {
+                let worker = <BasicWorkerBuilder>::new("grpc://worker:9000")
+                    .label("uses_mamba_radix_cache", "true")
+                    .label(key, val)
+                    .build();
+                assert!(
+                    !infers_mamba_state(&worker),
+                    "{key}={val} must keep inference disabled"
+                );
+            }
+        }
     }
 }

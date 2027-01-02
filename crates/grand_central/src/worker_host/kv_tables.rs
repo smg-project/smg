@@ -19,7 +19,10 @@ pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, 
 use kv_index::{ChainIndex, GroupViews};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
+use smg_worker::{
+    kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason},
+    labels::infers_mamba_state_labels,
+};
 
 use super::kv_cursor::{BatchAdmission, RankCursor};
 use crate::{engine::view::WorkerId, store::workers::WorkerRow};
@@ -41,6 +44,7 @@ struct Held {
     worker: u32,
     map: ChainBlockMap,
     emptied: u64,
+    infer_state: bool,
 }
 
 impl Blocks for Held {
@@ -75,6 +79,10 @@ impl LaneWriter<'_> {
     /// state beside the map resets it when the next batch reads another value.
     pub fn emptied(&self) -> u64 {
         self.held.emptied
+    }
+
+    pub(crate) fn infer_state(&self) -> bool {
+        self.held.infer_state
     }
 
     pub(crate) fn map(&mut self) -> &mut ChainBlockMap {
@@ -433,13 +441,22 @@ pub struct KvTables {
 }
 
 impl KvTables {
-    /// Called under the holder's lock; the caller reports the refusal once it has let that go.
+    #[cfg(test)]
     pub(super) fn member(&self, row: &WorkerRow) -> Option<Refusal> {
+        self.member_with_resync(row).0
+    }
+
+    /// Called under the holder's lock; the caller reports the refusal once it has let that go.
+    /// The boolean is true when enabling inference cleared a populated lane and needs a resync.
+    pub(super) fn member_with_resync(&self, row: &WorkerRow) -> (Option<Refusal>, bool) {
         let facts = &row.facts;
         let model = indexed_under(row);
+        let infer_state = infers_mamba_state_labels(|k| facts.labels.get(k).map(String::as_str));
         let stands = self.holds_lane_of(row.id, model.map(String::as_str), facts.dp_rank);
         match stands {
-            Some(true) => return None,
+            Some(true) => {
+                return (None, self.set_lane_infer_state(row.id, infer_state));
+            }
             Some(false) => self.free_lane(row.id),
             None => {}
         }
@@ -447,7 +464,9 @@ impl KvTables {
         let table = &mut *table;
         let refused = table.overflowed.get_mut(&row.id);
         let stood = refused.is_some_and(|refused| mem::take(&mut refused.stands));
-        let model = model?;
+        let Some(model) = model else {
+            return (None, false);
+        };
         let held = table
             .indexes
             .entry(model.as_str().into())
@@ -467,7 +486,7 @@ impl KvTables {
             {
                 refused.count += 1;
             }
-            return Some(Refusal { first });
+            return (Some(Refusal { first }), false);
         };
         held.index.take(worker);
         held.lanes += 1;
@@ -486,6 +505,7 @@ impl KvTables {
                 worker,
                 map: ChainBlockMap::new(),
                 emptied: emptying(),
+                infer_state,
             }),
         };
         table.lanes.insert(
@@ -502,7 +522,44 @@ impl KvTables {
                 lane: Arc::new(LaneSlot::new(lane)),
             },
         );
-        None
+        (None, false)
+    }
+
+    fn set_lane_infer_state(&self, id: WorkerId, infer_state: bool) -> bool {
+        let slot = self
+            .table
+            .lock()
+            .lanes
+            .get(&id)
+            .map(|e| Arc::clone(&e.lane));
+        let Some(slot) = slot else {
+            return false;
+        };
+        let mut lane = slot.lock();
+        let Some(held) = &mut lane.held else {
+            return false;
+        };
+        if held.infer_state == infer_state {
+            return false;
+        }
+        held.infer_state = infer_state;
+        if !infer_state {
+            if let Some(view) = held.index.groups.get(held.worker) {
+                view.set_inferred_state(false);
+            }
+            false
+        } else if !held.map.is_empty()
+            && !held
+                .index
+                .groups
+                .get(held.worker)
+                .is_some_and(|view| !view.groups().is_empty())
+        {
+            lane.start_over();
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether the lane the row holds is that of `model` and `rank`; `None` where it holds none.

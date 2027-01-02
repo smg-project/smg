@@ -7,9 +7,9 @@ use std::{
 use prost::Message as _;
 
 use super::{
-    bootstrap_port, event, member, page, patch, refused, registration, removed, replaced,
-    replication, row, start_again, status, status_changed, told_change, told_part, told_row,
-    Refused, KEY_BYTES, LABELS, NAME_BYTES, ROW_BYTES, URL_BYTES, VALUE_BYTES,
+    bootstrap_port, event, member, page, patch, rank_registration, refused, registration, removed,
+    replaced, replication, row, start_again, status, status_changed, told_change, told_part,
+    told_row, Refused, KEY_BYTES, LABELS, NAME_BYTES, ROW_BYTES, URL_BYTES, VALUE_BYTES,
 };
 use crate::{
     engine::{

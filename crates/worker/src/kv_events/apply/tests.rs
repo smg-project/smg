@@ -2752,3 +2752,134 @@ fn arena_cap_truncation_suppresses_inferred_leaf_credit_until_clear() {
     );
     assert_eq!(view.cap(&prefixes, 1, 4).depth, 0);
 }
+
+#[test]
+fn held_copy_credits_from_parentless_and_refused_stores_keep_inferred_checkpoint() {
+    use std::cell::Cell;
+
+    struct TruncatingCapIndex {
+        inner: KvIndex,
+        limit_next: Cell<Option<usize>>,
+    }
+
+    impl BlockIndex for TruncatingCapIndex {
+        type Held = ChainBlockMap;
+
+        fn apply_stored(
+            &self,
+            worker: u32,
+            blocks: &[StoredBlock],
+            parent: Option<SequenceHash>,
+            held: &mut ChainBlockMap,
+        ) -> Result<(), ApplyError> {
+            if let Some(placed) = self.limit_next.take() {
+                if placed > 0 {
+                    self.inner
+                        .apply_stored(worker, &blocks[..placed], parent, held)?;
+                }
+                return Err(ApplyError::ArenaCapReached { placed });
+            }
+            self.inner.apply_stored(worker, blocks, parent, held)
+        }
+
+        fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut ChainBlockMap) {
+            self.inner.apply_removed(worker, hashes, held);
+        }
+
+        fn apply_cleared(&self, worker: u32, held: &mut ChainBlockMap) {
+            self.inner.apply_cleared(worker, held);
+        }
+
+        fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+            BlockIndex::groups(&self.inner, worker)
+        }
+    }
+
+    // Sequence 1: parentless duplicate store of C while B is evicted credits main and inference.
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://held-copy:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    wb.set_inferred_state(true);
+
+    let full: Vec<u32> = TOKENS
+        .iter()
+        .chain(SECOND.iter())
+        .chain(THIRD.iter())
+        .copied()
+        .collect();
+    let full_hashes = compute_request_content_hashes(&full, 4);
+    let full_prefixes = request_prefix_hashes(&full_hashes);
+
+    let block_b = KvBlocksStored {
+        parent_block_hash: Some(1),
+        ..stored_event(2, &SECOND)
+    };
+    let block_c = KvBlocksStored {
+        parent_block_hash: Some(2),
+        ..stored_event(3, &THIRD)
+    };
+    apply_stored(&stored_event(1, &TOKENS), w1, &indexer, &mut wb);
+    apply_stored(&block_b, w1, &indexer, &mut wb);
+    apply_stored(&block_c, w1, &indexer, &mut wb);
+    let view = indexer.groups().get(w1).expect("inferred view");
+
+    apply_removed(&removed_event(2), w1, &indexer, &mut wb);
+    apply_stored(&block_c, w1, &indexer, &mut wb);
+    apply_stored(&block_b, w1, &indexer, &mut wb);
+
+    apply_removed(&removed_event(3), w1, &indexer, &mut wb);
+    assert_eq!(overlap(&indexer, w1, &full_hashes), 3);
+    assert_eq!(view.cap(&full_prefixes, 3, 4).depth, 3);
+    assert_eq!(view.cap(&full_prefixes, 2, 4).depth, 0);
+
+    apply_removed(&removed_event(3), w1, &indexer, &mut wb);
+    assert_eq!(overlap(&indexer, w1, &full_hashes), 2);
+    assert_eq!(view.cap(&full_prefixes, 2, 4).depth, 2);
+
+    // Sequence 2: ArenaCapReached refused tail containing an already-held block credits inference.
+    let trunc = TruncatingCapIndex {
+        inner: KvIndex::chain(),
+        limit_next: Cell::new(None),
+    };
+    let w2 = trunc.inner.intern_worker("http://held-tail:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    wb2.set_inferred_state(true);
+
+    let ab_tokens: Vec<u32> = TOKENS.iter().chain(SECOND.iter()).copied().collect();
+    let ab_hashes = compute_request_content_hashes(&ab_tokens, 4);
+    let ab_prefixes = request_prefix_hashes(&ab_hashes);
+    apply_events(
+        &[store_event(KvBlocksStored {
+            blocks: vec![block(10, &TOKENS), block(11, &SECOND)],
+            ..Default::default()
+        })],
+        w2,
+        &trunc,
+        &mut wb2,
+    );
+    let view2 = trunc.inner.groups().get(w2).expect("inferred view");
+    assert_eq!(view2.cap(&ab_prefixes, 2, 4).depth, 2);
+
+    trunc.limit_next.set(Some(1));
+    apply_events(
+        &[store_event(KvBlocksStored {
+            blocks: vec![block(12, &THIRD), block(11, &SECOND)],
+            ..Default::default()
+        })],
+        w2,
+        &trunc,
+        &mut wb2,
+    );
+    apply_events(
+        &[KvCacheEvent {
+            data: Some(kv_cache_event::Data::Removed(removed_event(11))),
+            ..Default::default()
+        }],
+        w2,
+        &trunc,
+        &mut wb2,
+    );
+    assert_eq!(overlap(&trunc.inner, w2, &ab_hashes), 2);
+    assert_eq!(view2.cap(&ab_prefixes, 2, 4).depth, 2);
+    assert_eq!(view2.cap(&ab_prefixes, 1, 4).depth, 0);
+}

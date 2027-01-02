@@ -28,7 +28,6 @@ use smg_worker::{
         port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
         KvBatchDisposition, KvEventFeed, KvEventHost, KvGapOutcome,
     },
-    labels::infers_mamba_state,
     metrics::writers::Metrics,
     registry::Generation,
     runtime::WorkerRuntime,
@@ -311,7 +310,6 @@ struct Feed {
     /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
     learned_size: AtomicU64,
     has_other_ranks: AtomicBool,
-    infer_state: bool,
 }
 
 impl KvAdapter {
@@ -536,7 +534,7 @@ impl KvAdapter {
         (model, url): (&str, &str),
         stands: impl Fn() -> bool,
     ) -> Result<(), SkipReason> {
-        self.begin_with_runtime(row, (model, url), (None, false), stands)
+        self.begin_with_runtime(row, (model, url), None, stands)
             .map(|_| ())
     }
 
@@ -544,7 +542,7 @@ impl KvAdapter {
         &self,
         row: WorkerId,
         (model, url): (&str, &str),
-        meta: (Option<Arc<WorkerRuntime>>, bool),
+        runtime: Option<Arc<WorkerRuntime>>,
         stands: impl Fn() -> bool,
     ) -> Result<u64, SkipReason> {
         let mut releases = true;
@@ -580,7 +578,7 @@ impl KvAdapter {
                 }
                 let fed = rows.fed.get(&row).map_or(&[][..], Vec::as_slice);
                 let generation =
-                    self.opened_with_runtime(row, model, url, meta.clone(), !fed.is_empty());
+                    self.opened_with_runtime(row, model, url, runtime.clone(), !fed.is_empty());
                 let written = [&row].into_iter().chain(fed);
                 let cells: Vec<_> = written
                     .filter_map(|&id| Some((id, Arc::clone(&rows.written.get(&id)?.applied))))
@@ -620,7 +618,7 @@ impl KvAdapter {
             .fed
             .get(&row)
             .is_some_and(|fed| !fed.is_empty());
-        self.opened_with_runtime(row, model, url, (None, false), has_other_ranks);
+        self.opened_with_runtime(row, model, url, None, has_other_ranks);
     }
 
     fn opened_with_runtime(
@@ -628,7 +626,7 @@ impl KvAdapter {
         row: WorkerId,
         model: &str,
         url: &str,
-        (runtime, infer_state): (Option<Arc<WorkerRuntime>>, bool),
+        runtime: Option<Arc<WorkerRuntime>>,
         has_other_ranks: bool,
     ) -> u64 {
         let mut feeds = self.feeds.lock();
@@ -644,7 +642,6 @@ impl KvAdapter {
             generation,
             learned_size: AtomicU64::new(0),
             has_other_ranks: AtomicBool::new(has_other_ranks),
-            infer_state,
         };
         feeds.insert(row, Arc::new(feed));
         self.feeds_view.store(Arc::new(feeds.clone()));
@@ -763,8 +760,8 @@ impl KvAdapter {
         let (outcome, note) =
             self.tables
                 .admit_noted_cached(row, rank, cached_lane, facts, &mut |lane| {
+                    state.set_inferred_state(lane.infer_state());
                     if *emptied != Some(lane.emptied()) {
-                        state.set_inferred_state(feed.infer_state);
                         state.index_emptied_in(&Lane(lane), lane.worker());
                     }
                     let worker = lane.worker();
@@ -1076,10 +1073,9 @@ where
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> Option<KvEventFeed<Self::Sink>> {
-        let meta = (worker.runtime_state(), infers_mamba_state(worker.as_ref()));
         let ticket = ticket.and_then(|row| {
             self.sink
-                .begin_with_runtime(row, (model, worker.url()), meta, || {
+                .begin_with_runtime(row, (model, worker.url()), worker.runtime_state(), || {
                     self.row_of(worker) == Some(row)
                 })
                 .map(|generation| (self.sink.handle(generation), row))

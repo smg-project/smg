@@ -11,8 +11,7 @@ use std::{
     },
 };
 
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use rustc_hash::FxHashSet;
+use parking_lot::{RwLock, RwLockReadGuard};
 
 use crate::{
     block::{chain_prefix_hash, ContentHash, SequenceHash},
@@ -106,7 +105,41 @@ struct Named {
 }
 
 type Pos = (SequenceHash, SequenceHash);
-type SharedGuard<'a> = Option<(u32, RwLockWriteGuard<'a, InferredIndex>)>;
+type Flips = Vec<(SequenceHash, bool)>;
+
+#[derive(Default)]
+struct BitSet(Vec<u64>);
+
+impl BitSet {
+    fn put(&mut self, bit: u32, on: bool) -> bool {
+        let (w, m) = (bit as usize / 64, 1u64 << (bit & 63));
+        if on {
+            if self.0.len() <= w {
+                self.0.resize(w + 1, 0);
+            }
+            self.0[w] |= m;
+            return false;
+        }
+        if let Some(word) = self.0.get_mut(w) {
+            *word &= !m;
+            while self.0.last() == Some(&0) {
+                self.0.pop();
+            }
+        }
+        self.0.is_empty()
+    }
+
+    fn contains(&self, bit: u32) -> bool {
+        self.0
+            .get(bit as usize / 64)
+            .is_some_and(|w| w & (1u64 << (bit & 63)) != 0)
+    }
+
+    #[inline]
+    fn word(&self, idx: usize) -> u64 {
+        self.0.get(idx).copied().unwrap_or(0)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct InferredBlock {
@@ -114,31 +147,31 @@ struct InferredBlock {
     parent: Option<Pos>,
     copies: [u8; 2],
     truncated: bool,
+    live: bool,
 }
 
 #[derive(Default)]
 struct InferredIndex {
-    holders: KeyedMap<SequenceHash, Vec<u32>>,
-    active: FxHashSet<u32>,
-    explicit: FxHashSet<u32>,
+    holders: KeyedMap<SequenceHash, BitSet>,
+    active: BitSet,
+    explicit: BitSet,
 }
 
 impl InferredIndex {
     fn set_holder(&mut self, px: SequenceHash, worker: u32, add: bool) {
         if add {
-            self.holders.entry(px).or_default().push(worker);
-        } else if let Some(ws) = self.holders.get_mut(&px) {
-            if let Some(at) = ws.iter().position(|&w| w == worker) {
-                ws.swap_remove(at);
-            }
-            if ws.is_empty() {
-                self.holders.remove(&px);
-            }
+            self.holders.entry(px).or_default().put(worker, true);
+        } else if self
+            .holders
+            .get_mut(&px)
+            .is_some_and(|b| b.put(worker, false))
+        {
+            self.holders.remove(&px);
         }
     }
 
     fn clear_worker(&mut self, worker: u32, checkpoints: &KeyedMap<SequenceHash, u32>) {
-        self.active.remove(&worker);
+        self.active.put(worker, false);
         for &px in checkpoints.keys() {
             self.set_holder(px, worker, false);
         }
@@ -148,21 +181,21 @@ impl InferredIndex {
 #[derive(Default)]
 struct InferredState {
     blocks: KeyedMap<(i32, SequenceHash), InferredBlock>,
-    children: KeyedMap<(i32, SequenceHash, SequenceHash), u32>,
+    children: KeyedMap<(i32, SequenceHash, SequenceHash), Vec<SequenceHash>>,
     checkpoints: KeyedMap<SequenceHash, u32>,
     placed: bool,
 }
 
 impl InferredState {
-    fn is_cp(c: u32, truncated: bool) -> bool {
+    fn is_cp(c: usize, truncated: bool) -> bool {
         c >= 2 || (c == 0 && !truncated)
     }
 
-    fn count(&self, rank: i32, h: SequenceHash, px: SequenceHash) -> u32 {
-        self.children.get(&(rank, h, px)).copied().unwrap_or(0)
+    fn count(&self, rank: i32, h: SequenceHash, px: SequenceHash) -> usize {
+        self.children.get(&(rank, h, px)).map_or(0, Vec::len)
     }
 
-    fn mark(&mut self, px: SequenceHash, add: bool, idx: &mut SharedGuard<'_>) {
+    fn mark(&mut self, px: SequenceHash, add: bool, flips: &mut Flips) {
         let flip = if add {
             let c = self.checkpoints.entry(px).or_insert(0);
             *c += 1;
@@ -174,29 +207,80 @@ impl InferredState {
             false
         };
         if flip {
-            if let Some((w, g)) = idx.as_mut() {
-                g.set_holder(px, *w, add);
+            if flips.last() == Some(&(px, !add)) {
+                flips.pop();
+            } else {
+                flips.push((px, add));
             }
         }
     }
 
-    fn adjust(&mut self, rank: i32, parent: Option<Pos>, delta: i32, idx: &mut SharedGuard<'_>) {
+    fn propagate(&mut self, rank: i32, (h, px): Pos, live: bool, flips: &mut Flips) {
+        let Some(mut stack) = self.children.get(&(rank, h, px)).cloned() else {
+            return;
+        };
+        while let Some(ch) = stack.pop() {
+            let Some((px, truncated)) = self
+                .blocks
+                .get_mut(&(rank, ch))
+                .filter(|b| b.live != live)
+                .map(|b| {
+                    b.live = live;
+                    (b.prefix, b.truncated)
+                })
+            else {
+                continue;
+            };
+            let count = if let Some(kids) = self.children.get(&(rank, ch, px)) {
+                stack.extend_from_slice(kids);
+                kids.len()
+            } else {
+                0
+            };
+            if Self::is_cp(count, truncated) {
+                self.mark(px, live, flips);
+            }
+        }
+    }
+
+    fn link_child(
+        &mut self,
+        rank: i32,
+        parent: Option<Pos>,
+        child: SequenceHash,
+        add: bool,
+        flips: &mut Flips,
+    ) {
         let Some((h, px)) = parent else { return };
         let key = (rank, h, px);
-        let before = self.children.get(&key).copied().unwrap_or(0);
-        let after = before.saturating_add_signed(delta);
-        if after == 0 {
-            self.children.remove(&key);
+        let (before, after) = if add {
+            let kids = self.children.entry(key).or_default();
+            kids.push(child);
+            (kids.len() - 1, kids.len())
+        } else if let Some(kids) = self.children.get_mut(&key) {
+            let before = kids.len();
+            if let Some(at) = kids.iter().position(|&c| c == child) {
+                kids.swap_remove(at);
+            }
+            let after = kids.len();
+            if after == 0 {
+                self.children.remove(&key);
+            }
+            (before, after)
         } else {
-            self.children.insert(key, after);
-        }
-        if let Some(p) = self.blocks.get(&(rank, h)).filter(|p| p.prefix == px) {
+            return;
+        };
+        if let Some(p) = self
+            .blocks
+            .get(&(rank, h))
+            .filter(|p| p.prefix == px && p.live)
+        {
             let (was, now) = (
                 Self::is_cp(before, p.truncated),
                 Self::is_cp(after, p.truncated),
             );
             if was != now {
-                self.mark(px, now, idx);
+                self.mark(px, now, flips);
             }
         }
     }
@@ -207,46 +291,69 @@ impl InferredState {
         parent: Option<Pos>,
         (hash, prefix): Pos,
         mut truncated: bool,
-        idx: &mut SharedGuard<'_>,
+        flips: &mut Flips,
     ) {
         let link = parent.filter(|&(p, _)| p != hash);
         let mut copies = [0u8; 2];
         if let Some(old) = self.blocks.get(&(rank, hash)).copied() {
-            if old.prefix == prefix && old.parent == link && (old.truncated || !truncated) {
+            if old.prefix == prefix && old.parent == link {
                 if let Some(b) = self.blocks.get_mut(&(rank, hash)) {
                     b.copies[tier] = b.copies[tier].saturating_add(1).min(COPIES_CAP);
                 }
+                if truncated && !old.truncated {
+                    self.mark_truncated(rank, hash, flips);
+                }
                 return;
             }
+            copies = old.copies;
             if old.prefix == prefix {
-                (truncated, copies) = (truncated | old.truncated, old.copies);
+                truncated |= old.truncated;
             }
-            self.drop_block(rank, 0, hash, true, idx);
+            self.drop_block(rank, 0, hash, true, flips);
         }
         copies[tier] = copies[tier].saturating_add(1).min(COPIES_CAP);
-        self.adjust(rank, link, 1, idx);
-        let cp = Self::is_cp(self.count(rank, hash, prefix), truncated);
-        let block = InferredBlock {
-            prefix,
-            parent: link,
-            copies,
-            truncated,
-        };
-        self.blocks.insert((rank, hash), block);
+        let live = link.is_none_or(|(ph, ppx)| {
+            self.blocks
+                .get(&(rank, ph))
+                .is_some_and(|p| p.prefix == ppx && p.live)
+        });
+        self.link_child(rank, link, hash, true, flips);
+        let cp = live && Self::is_cp(self.count(rank, hash, prefix), truncated);
+        self.blocks.insert(
+            (rank, hash),
+            InferredBlock {
+                prefix,
+                parent: link,
+                copies,
+                truncated,
+                live,
+            },
+        );
         if cp {
-            self.mark(prefix, true, idx);
+            self.mark(prefix, true, flips);
+        }
+        if live {
+            self.propagate(rank, (hash, prefix), true, flips);
         }
         self.placed = true;
     }
 
-    fn mark_truncated(&mut self, rank: i32, hash: SequenceHash, idx: &mut SharedGuard<'_>) {
+    fn note_copies(&mut self, rank: i32, tier: usize, hashes: &[SequenceHash]) {
+        for &h in hashes {
+            if let Some(b) = self.blocks.get_mut(&(rank, h)) {
+                b.copies[tier] = b.copies[tier].saturating_add(1).min(COPIES_CAP);
+            }
+        }
+    }
+
+    fn mark_truncated(&mut self, rank: i32, hash: SequenceHash, flips: &mut Flips) {
         let Some(b) = self.blocks.get_mut(&(rank, hash)).filter(|b| !b.truncated) else {
             return;
         };
-        let px = b.prefix;
+        let (px, live) = (b.prefix, b.live);
         b.truncated = true;
-        if self.count(rank, hash, px) == 0 {
-            self.mark(px, false, idx);
+        if live && self.count(rank, hash, px) == 0 {
+            self.mark(px, false, flips);
         }
     }
 
@@ -256,7 +363,7 @@ impl InferredState {
         tier: usize,
         hash: SequenceHash,
         force: bool,
-        idx: &mut SharedGuard<'_>,
+        flips: &mut Flips,
     ) {
         if !force {
             if let Some(b) = self.blocks.get_mut(&(rank, hash)) {
@@ -270,17 +377,17 @@ impl InferredState {
             }
         }
         if let Some(b) = self.blocks.remove(&(rank, hash)) {
-            if Self::is_cp(self.count(rank, hash, b.prefix), b.truncated) {
-                self.mark(b.prefix, false, idx);
+            if b.live {
+                if Self::is_cp(self.count(rank, hash, b.prefix), b.truncated) {
+                    self.mark(b.prefix, false, flips);
+                }
+                self.propagate(rank, (hash, b.prefix), false, flips);
             }
-            self.adjust(rank, b.parent, -1, idx);
+            self.link_child(rank, b.parent, hash, false, flips);
         }
     }
 
-    fn clear(&mut self, shared: Option<&(u32, Arc<RwLock<InferredIndex>>)>) {
-        if let Some((w, idx)) = shared {
-            idx.write().clear_worker(*w, &self.checkpoints);
-        }
+    fn clear(&mut self) {
         self.blocks.clear();
         self.children.clear();
         self.checkpoints.clear();
@@ -304,34 +411,44 @@ struct Memberships {
     shared_holders: KeyedMap<(SequenceHash, u8), usize>,
     inferred_state: Option<InferredState>,
     shared: Option<(u32, Arc<RwLock<InferredIndex>>)>,
+    shared_active: bool,
+    shared_explicit: bool,
 }
 
 impl Memberships {
-    fn sync_shared(&self, had_groups: bool) {
+    fn flush_shared(&mut self, flips: &[(SequenceHash, bool)]) {
         let Some((w, shared)) = &self.shared else {
             return;
         };
-        let gained = !had_groups && !self.groups.is_empty();
-        if !gained && self.inferred_state.is_none() {
+        let explicit = !self.groups.is_empty();
+        let active =
+            !self.incomplete && !explicit && self.inferred_state.as_ref().is_some_and(|s| s.placed);
+        if flips.is_empty() && active == self.shared_active && explicit == self.shared_explicit {
             return;
         }
         let mut g = shared.write();
-        if gained {
-            g.explicit.insert(*w);
+        for &(px, add) in flips {
+            g.set_holder(px, *w, add);
         }
-        if !self.incomplete
-            && self.groups.is_empty()
-            && self.inferred_state.as_ref().is_some_and(|s| s.placed)
-        {
-            g.active.insert(*w);
-        } else {
-            g.active.remove(w);
+        if active != self.shared_active {
+            g.active.put(*w, active);
+            self.shared_active = active;
+        }
+        if explicit != self.shared_explicit {
+            g.explicit.put(*w, explicit);
+            self.shared_explicit = explicit;
         }
     }
+
     fn clear_inferred(&mut self) {
-        let shared = self.shared.clone();
         if let Some(inferred) = &mut self.inferred_state {
-            inferred.clear(shared.as_ref());
+            if let Some((w, shared)) = &self.shared {
+                if self.shared_active || !inferred.checkpoints.is_empty() {
+                    shared.write().clear_worker(*w, &inferred.checkpoints);
+                    self.shared_active = false;
+                }
+            }
+            inferred.clear();
         }
     }
 
@@ -444,11 +561,23 @@ impl WorkerGroups {
     fn detach_shared(&self) {
         let inner = &mut *self.inner.write();
         if let Some((w, shared)) = inner.shared.take() {
-            let mut g = shared.write();
-            if let Some(s) = &inner.inferred_state {
-                g.clear_worker(w, &s.checkpoints);
+            if inner.shared_active
+                || inner.shared_explicit
+                || inner
+                    .inferred_state
+                    .as_ref()
+                    .is_some_and(|s| !s.checkpoints.is_empty())
+            {
+                let mut g = shared.write();
+                if let Some(s) = &inner.inferred_state {
+                    g.clear_worker(w, &s.checkpoints);
+                } else {
+                    g.active.put(w, false);
+                }
+                g.explicit.put(w, false);
             }
-            g.explicit.remove(&w);
+            inner.shared_active = false;
+            inner.shared_explicit = false;
         }
     }
 
@@ -457,7 +586,6 @@ impl WorkerGroups {
     /// with zero width and counts. Its blocks stay: it caps as if new only after [`Self::clear`].
     pub fn learn(&self, index: u32, kind: Option<GroupKind>, width: u32) {
         let inner = &mut *self.inner.write();
-        let had = !inner.groups.is_empty();
         if width == 0 && kind == Some(GroupKind::Main) {
             if let Some(group) = inner.groups.iter_mut().find(|group| group.index == index) {
                 *group = Group {
@@ -478,7 +606,7 @@ impl WorkerGroups {
             }
         }
         group.width = group.width.max(width);
-        inner.sync_shared(had);
+        inner.flush_shared(&[]);
     }
 
     pub fn knows(&self, index: u32) -> bool {
@@ -495,10 +623,13 @@ impl WorkerGroups {
         if enabled {
             inner.incomplete |= !inner.by_engine.is_empty() && inner.inferred_state.is_none();
             inner.inferred_state.get_or_insert_with(Default::default);
-            inner.sync_shared(!inner.groups.is_empty());
+            inner.flush_shared(&[]);
         } else if let Some(old) = inner.inferred_state.take() {
             if let Some((w, shared)) = &inner.shared {
-                shared.write().clear_worker(*w, &old.checkpoints);
+                if inner.shared_active || !old.checkpoints.is_empty() {
+                    shared.write().clear_worker(*w, &old.checkpoints);
+                    inner.shared_active = false;
+                }
             }
         }
     }
@@ -524,7 +655,6 @@ impl WorkerGroups {
         truncated: bool,
     ) -> usize {
         let inner = &mut *self.inner.write();
-        let had = !inner.groups.is_empty();
         let mut prev = match parent {
             Some(parent) => match inner
                 .inferred_state
@@ -536,20 +666,16 @@ impl WorkerGroups {
                 None => {
                     inner.unnamed += blocks.len() as u64;
                     inner.incomplete = true;
-                    inner.sync_shared(had);
+                    inner.flush_shared(&[]);
                     return 0;
                 }
             },
             None => None,
         };
-        let shared = inner
-            .inferred_state
-            .is_some()
-            .then(|| inner.shared.clone())
-            .flatten();
-        let mut idx = shared.as_ref().map(|(w, s)| (*w, s.write()));
+        let mut flips = Vec::new();
         let mut parent_hash = parent;
         let mut placed = 0;
+        let tier = tier.min(1);
         for (i, &(hash, content)) in blocks.iter().enumerate() {
             let prefix = match prev {
                 Some(prev) => chain_prefix_hash(prev, content),
@@ -573,11 +699,11 @@ impl WorkerGroups {
             if let Some(inferred) = &mut inner.inferred_state {
                 let tail = truncated && i + 1 == blocks.len();
                 inferred.stored(
-                    (rank, tier.min(1)),
+                    (rank, tier),
                     parent_hash.zip(prev),
                     (hash, prefix),
                     tail,
-                    &mut idx,
+                    &mut flips,
                 );
             }
             if let Some(pending) = inner.pending.remove(&hash) {
@@ -593,12 +719,22 @@ impl WorkerGroups {
         }
         if truncated && blocks.is_empty() {
             if let (Some(p), Some(inferred)) = (parent, &mut inner.inferred_state) {
-                inferred.mark_truncated(rank, p, &mut idx);
+                inferred.mark_truncated(rank, p, &mut flips);
             }
         }
-        drop(idx);
-        inner.sync_shared(had);
+        inner.flush_shared(&flips);
         placed
+    }
+
+    /// Mirrors held-copy credits from rejected or partially refused stores into `(rank, tier)`.
+    pub fn main_copies_for_rank(&self, rank: i32, tier: usize, hashes: &[SequenceHash]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let inner = &mut *self.inner.write();
+        if let Some(inferred) = &mut inner.inferred_state {
+            inferred.note_copies(rank, tier.min(1), hashes);
+        }
     }
 
     /// Keep the prefix for a removed main block until its last retaining group lets go.
@@ -622,17 +758,14 @@ impl WorkerGroups {
                 }
             }
         }
-        let shared = inner
-            .inferred_state
-            .is_some()
-            .then(|| inner.shared.clone())
-            .flatten();
+        let mut flips = Vec::new();
         if let Some(inferred) = &mut inner.inferred_state {
-            let mut idx = shared.as_ref().map(|(w, s)| (*w, s.write()));
+            let tier = tier.min(1);
             for &hash in rank_gone {
-                inferred.drop_block(rank, tier.min(1), hash, false, &mut idx);
+                inferred.drop_block(rank, tier, hash, false, &mut flips);
             }
         }
+        inner.flush_shared(&flips);
     }
 
     /// Single-group form of [`Self::stored`].
@@ -648,7 +781,6 @@ impl WorkerGroups {
     /// Return `(placed, unplaced)` block counts per store and add both to each selected group.
     pub fn stored(&self, mask: u16, hashes: &[SequenceHash]) -> (usize, usize) {
         let inner = &mut *self.inner.write();
-        let had = !inner.groups.is_empty();
         let (mut placed, mut unplaced) = (0usize, 0usize);
         for &hash in hashes {
             if mask == 0 {
@@ -671,7 +803,7 @@ impl WorkerGroups {
             inner.groups[at].placed += placed as u64;
             inner.groups[at].unplaced += unplaced as u64;
         }
-        inner.sync_shared(had);
+        inner.flush_shared(&[]);
         (placed, unplaced)
     }
 
@@ -762,7 +894,7 @@ impl WorkerGroups {
         if blocks > 0 {
             let mut inner = self.inner.write();
             inner.incomplete = true;
-            inner.sync_shared(!inner.groups.is_empty());
+            inner.flush_shared(&[]);
         }
     }
 
@@ -897,8 +1029,119 @@ fn bits(mask: u16) -> impl Iterator<Item = u32> {
     (0..MAX_GROUPS).filter(move |group| mask & (1 << group) != 0)
 }
 
+#[derive(Default)]
+struct SweepScratch {
+    inferred: Vec<(u32, u32)>,
+    explicit: Vec<(u32, u32)>,
+    live: Vec<u64>,
+    active_words: Vec<usize>,
+    done: Vec<u64>,
+    done_words: Vec<usize>,
+}
+
 thread_local! {
-    static RAW_DEPTHS: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+    static SWEEP_SCRATCH: Cell<SweepScratch> = const {
+        Cell::new(SweepScratch {
+            inferred: Vec::new(),
+            explicit: Vec::new(),
+            live: Vec::new(),
+            active_words: Vec::new(),
+            done: Vec::new(),
+            done_words: Vec::new(),
+        })
+    };
+}
+
+fn ensure_prefixes(hashes: &[u64], prefixes: &mut Vec<SequenceHash>, want: usize) {
+    let want = want.min(hashes.len());
+    for &h in hashes.get(prefixes.len()..want).unwrap_or_default() {
+        let px = prefixes
+            .last()
+            .map_or(SequenceHash(h), |&p| chain_prefix_hash(p, ContentHash(h)));
+        prefixes.push(px);
+    }
+}
+
+fn set_word_bits(words: &mut Vec<u64>, active: &mut Vec<usize>, k: usize, bits: u64) {
+    if words.len() <= k {
+        words.resize(k + 1, 0);
+    }
+    if words[k] == 0 {
+        active.push(k);
+    }
+    words[k] |= bits;
+}
+
+fn sweep_inferred(
+    g: &InferredIndex,
+    hashes: &[u64],
+    cap: usize,
+    kept: &mut Vec<(u32, u32)>,
+    prefixes: &mut Vec<SequenceHash>,
+    scratch: &mut SweepScratch,
+) {
+    if scratch.inferred.is_empty() {
+        return;
+    }
+    scratch.inferred.sort_unstable_by_key(|&(_, d)| Reverse(d));
+    let max_d = (scratch.inferred[0].1 as usize).min(hashes.len());
+    if max_d == 0 {
+        return;
+    }
+    ensure_prefixes(hashes, prefixes, max_d);
+    kept.sort_unstable_by_key(|&(_, d)| Reverse(d));
+    let (ni_len, mut ni_pos, mut inf_pos, mut emitted) = (kept.len(), 0usize, 0usize, 0usize);
+    for j in (0..max_d).rev() {
+        let d = (j + 1) as u32;
+        while ni_pos < ni_len && kept[ni_pos].1 > d {
+            ni_pos += 1;
+        }
+        if ni_pos + emitted >= cap {
+            break;
+        }
+        while inf_pos < scratch.inferred.len() && scratch.inferred[inf_pos].1 >= d {
+            let w = scratch.inferred[inf_pos].0;
+            inf_pos += 1;
+            let (k, m) = (w as usize / 64, 1u64 << (w & 63));
+            if !scratch.done.get(k).is_some_and(|&word| word & m != 0) {
+                set_word_bits(&mut scratch.live, &mut scratch.active_words, k, m);
+            }
+        }
+        if scratch.active_words.is_empty() {
+            if inf_pos == scratch.inferred.len() {
+                break;
+            }
+            continue;
+        }
+        if let Some(cp) = g.holders.get(&prefixes[j]) {
+            let mut i = 0;
+            while i < scratch.active_words.len() {
+                let k = scratch.active_words[i];
+                let mut hit = scratch.live[k] & cp.word(k);
+                if hit != 0 {
+                    scratch.live[k] &= !hit;
+                    set_word_bits(&mut scratch.done, &mut scratch.done_words, k, hit);
+                    while hit != 0 {
+                        let w = (k as u32) * 64 + hit.trailing_zeros();
+                        kept.push((w, d));
+                        emitted += 1;
+                        hit &= hit - 1;
+                    }
+                    if scratch.live[k] == 0 {
+                        scratch.active_words.swap_remove(i);
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    for k in scratch.active_words.drain(..) {
+        scratch.live[k] = 0;
+    }
+    for k in scratch.done_words.drain(..) {
+        scratch.done[k] = 0;
+    }
 }
 
 /// One model's views by interned worker ID.
@@ -980,74 +1223,93 @@ impl GroupViews {
         }
     }
 
-    /// Bounded `O(D)` cap for inferred-only fleets; returns `false` when explicit groups exist.
-    pub fn cap_inferred_deepest(
+    /// Bounded cap over plain, explicit-group, and inferred-state holders.
+    pub fn cap_deepest(
         &self,
         hashes: &[u64],
+        block_size: usize,
         cap: usize,
         kept: &mut Vec<(u32, u32)>,
         prefixes: &mut Vec<SequenceHash>,
-    ) -> bool {
-        let Some(g) = self
-            .inferred
-            .get()
-            .map(|s| s.read())
-            .filter(|g| g.explicit.is_empty())
-        else {
-            return false;
+    ) {
+        if cap == 0 {
+            kept.clear();
+            return;
+        }
+        if kept.is_empty() {
+            return;
+        }
+        let Some(shared) = self.inferred.get() else {
+            return;
         };
-        let mut raw = RAW_DEPTHS.try_with(Cell::take).unwrap_or_default();
-        let (mut max_d, mut max_w, mut any) = (0usize, 0usize, false);
+        let mut scratch = SWEEP_SCRATCH.try_with(Cell::take).unwrap_or_default();
+        scratch.inferred.clear();
+        scratch.explicit.clear();
+        prefixes.clear();
+
+        let g = shared.read();
         kept.retain(|&(w, d)| {
-            if d == 0 || !g.active.contains(&w) {
-                return d > 0;
+            if d == 0 {
+                return false;
             }
-            let i = w as usize;
-            if raw.len() <= i {
-                raw.resize(i + 1, 0);
+            if g.active.contains(w) {
+                scratch.inferred.push((w, d));
+                false
+            } else if g.explicit.contains(w) {
+                scratch.explicit.push((w, d));
+                false
+            } else {
+                true
             }
-            raw[i] = raw[i].max(d);
-            (max_d, max_w, any) = (max_d.max(d as usize), max_w.max(i), true);
-            false
         });
-        if any {
-            prefixes.clear();
-            let max_d = max_d.min(hashes.len());
-            for &h in &hashes[..max_d] {
-                let px = prefixes
-                    .last()
-                    .map_or(SequenceHash(h), |&p| chain_prefix_hash(p, ContentHash(h)));
-                prefixes.push(px);
-            }
-            kept.sort_unstable_by_key(|&(_, d)| Reverse(d));
-            let (ni_len, mut ni_pos, mut emitted) = (kept.len(), 0usize, 0usize);
-            for j in (0..max_d).rev() {
-                let d = (j + 1) as u32;
-                while ni_pos < ni_len && kept[ni_pos].1 > d {
-                    ni_pos += 1;
-                }
-                if ni_pos + emitted >= cap {
-                    break;
-                }
-                for &w in g.holders.get(&prefixes[j]).map_or(&[][..], Vec::as_slice) {
-                    if let Some(slot) = raw.get_mut(w as usize).filter(|r| **r >= d) {
-                        *slot = 0;
-                        kept.push((w, d));
-                        emitted += 1;
+        if scratch.explicit.is_empty() {
+            sweep_inferred(&g, hashes, cap, kept, prefixes, &mut scratch);
+            drop(g);
+        } else {
+            drop(g);
+            let cap_explicit = |list: &[(u32, u32)],
+                                kept: &mut Vec<(u32, u32)>,
+                                prefixes: &mut Vec<SequenceHash>| {
+                let table = self.read();
+                for &(w, d) in list {
+                    let capped = match table.view(w) {
+                        Some(view) => {
+                            ensure_prefixes(hashes, prefixes, d as usize);
+                            d.min(view.cap(prefixes, d, block_size).depth)
+                        }
+                        None => d,
+                    };
+                    if capped > 0 {
+                        kept.push((w, capped));
                     }
                 }
+            };
+            cap_explicit(&scratch.explicit, kept, prefixes);
+            if !scratch.inferred.is_empty() {
+                scratch.explicit.clear();
+                let mut g = shared.read();
+                scratch.inferred.retain(|&(w, d)| {
+                    if g.active.contains(w) {
+                        true
+                    } else if g.explicit.contains(w) {
+                        scratch.explicit.push((w, d));
+                        false
+                    } else {
+                        kept.push((w, d));
+                        false
+                    }
+                });
+                if !scratch.explicit.is_empty() {
+                    drop(g);
+                    cap_explicit(&scratch.explicit, kept, prefixes);
+                    g = shared.read();
+                }
+                sweep_inferred(&g, hashes, cap, kept, prefixes, &mut scratch);
             }
-            if cap == 0 {
-                kept.clear();
-            }
-            raw[..=max_w].fill(0);
         }
-        if raw.capacity() > 1024 {
-            raw.clear();
-            raw.shrink_to(1024);
-        }
-        let _ = RAW_DEPTHS.try_with(|c| c.set(raw));
-        true
+        scratch.inferred.clear();
+        scratch.explicit.clear();
+        let _ = SWEEP_SCRATCH.try_with(|c| c.set(scratch));
     }
 
     /// Blocks retained by non-main groups over every worker's view.

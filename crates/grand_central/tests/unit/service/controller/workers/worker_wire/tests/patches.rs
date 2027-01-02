@@ -247,3 +247,48 @@ fn a_patch_is_held_to_the_bounds_of_the_row_it_would_make() {
     let other = keyed(vec![("a".to_owned(), "b".repeat(VALUE_BYTES))]);
     assert!(patch(&other, &stated).is_ok_and(|made| made.is_some()));
 }
+
+#[test]
+fn malformed_mamba_cache_labels_are_refused_on_registration_and_patch() {
+    let bare = facts(&spec(), None).expect("a bare row");
+    for (k, v) in [
+        ("uses_mamba_radix_cache", "ture"),
+        ("mamba_path_state_cap", "one"),
+        ("mamba_path_state_cap", "0"),
+        ("mamba_max_states_per_path", "-2"),
+        ("hybrid_cache_checkpoints_level", "4"),
+        ("hybrid_cache_checkpoint_policy", "invalid"),
+    ] {
+        let mut reg = spec();
+        reg.labels.insert(k.to_owned(), v.to_owned());
+        assert!(
+            facts(&reg, None).is_err(),
+            "registration must refuse {k}={v:?}"
+        );
+        assert!(
+            rank_registration(&reg, (&format!("{URL}#1"), 1, 2), |_| None).is_err(),
+            "rank_registration must refuse {k}={v:?}"
+        );
+        let req = proto::PatchWorkerRequest {
+            labels: [(k.to_owned(), v.to_owned())].into(),
+            ..Default::default()
+        };
+        assert!(patch(&req, &bare).is_err(), "patch must refuse {k}={v:?}");
+    }
+    let mut valid = spec();
+    valid.labels.extend([
+        ("uses_mamba_radix_cache".to_owned(), "true".to_owned()),
+        ("mamba_path_state_cap".to_owned(), "+1".to_owned()),
+        ("hybrid_cache_checkpoints_level".to_owned(), "2".to_owned()),
+        (
+            "hybrid_cache_checkpoint_policy".to_owned(),
+            "decode".to_owned(),
+        ),
+    ]);
+    assert!(facts(&valid, None).is_ok());
+    let valid_patch = proto::PatchWorkerRequest {
+        labels: [("mamba_path_state_cap".to_owned(), "01".to_owned())].into(),
+        ..Default::default()
+    };
+    assert!(patch(&valid_patch, &bare).is_ok());
+}

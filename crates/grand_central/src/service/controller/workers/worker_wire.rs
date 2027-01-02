@@ -493,7 +493,7 @@ fn label(name: &str, value: &str, path: &'static str) -> Result<(), Refused> {
     if value.len() > VALUE_BYTES {
         return Err(refused(path, "a label's value is at most 4096 bytes"));
     }
-    Ok(())
+    smg_worker::labels::validate_mamba_cache_label(name, value).map_err(|why| refused(path, why))
 }
 
 pub(crate) fn page(

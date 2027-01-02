@@ -1232,3 +1232,139 @@ fn sglang_recurrent_state_worker_caps_groupless_overlaps_across_dp_ranks() {
         assert_eq!(kept, vec![(n0, 2)]);
     }
 }
+
+#[test]
+fn dp_ranks_resolve_and_refresh_inferred_state_per_row() {
+    use crate::store::WorkerPatch;
+
+    let store = Arc::new(MemoryStore::new());
+    let tables = Arc::new(KvTables::default());
+    let objects = Arc::new(
+        Objects::new(Arc::new(WorkerRegistry::<Members>::new()))
+            .with_kv_tables(Arc::clone(&tables)),
+    );
+
+    let mut labels0 = BTreeMap::new();
+    labels0.insert("uses_mamba_radix_cache".to_owned(), "true".to_owned());
+    labels0.insert("mamba_path_state_cap".to_owned(), "2".to_owned());
+    let mut facts0 = rank_facts(ENGINE_URL.to_owned(), 0, 2);
+    facts0.labels = labels0.clone();
+    let r0 = objects
+        .upsert(&store, facts0, Registrant::Control)
+        .expect("rank 0 upsert")
+        .id();
+
+    let mut labels1 = BTreeMap::new();
+    labels1.insert("uses_mamba_radix_cache".to_owned(), "true".to_owned());
+    labels1.insert("mamba_path_state_cap".to_owned(), "1".to_owned());
+    let mut facts1 = rank_facts(format!("{ENGINE_URL}#1"), 1, 2);
+    facts1.labels = labels1.clone();
+    let r1 = objects
+        .upsert(&store, facts1, Registrant::Control)
+        .expect("rank 1 upsert")
+        .id();
+
+    let host = KvHost::new(Arc::clone(&objects));
+    let w0 = objects.registry().get_by_url(ENGINE_URL).expect("rank 0");
+    let (sink, stream) = host
+        .open(host.enroll(&w0, MODEL), &w0, MODEL)
+        .expect("carrier feed");
+
+    let groupless = |pairs: &[(i64, u32)]| {
+        Data::Stored(KvBlocksStored {
+            blocks: pairs
+                .iter()
+                .map(|&(hash, block_id)| KvBlock {
+                    block_hash: hash,
+                    token_ids: tokens_for(block_id).to_vec(),
+                    block_size: BLOCK_SIZE as i32,
+                    ..KvBlock::default()
+                })
+                .collect(),
+            ..KvBlocksStored::default()
+        })
+    };
+
+    let b0 = make_batch(1, 0, None, [groupless(&[(10, 1), (11, 2), (12, 3)])]);
+    let b1 = make_batch(1, 1, None, [groupless(&[(20, 1), (21, 2), (22, 3)])]);
+    assert_eq!(
+        sink.admit(stream, 0, batch_facts(&b0), &b0),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        sink.admit(stream, 1, batch_facts(&b1), &b1),
+        BatchOutcome::Applied
+    );
+
+    let rig = Rig {
+        tables: Arc::clone(&tables),
+        sink: Arc::clone(&sink),
+        stream,
+        ranks: vec![r0, r1],
+    };
+    let interior = prompt_hashes(&[1, 2], NS_PLAIN);
+    let full = prompt_hashes(&[1, 2, 3], NS_PLAIN);
+
+    // Rank 0 has cap 2 (uncapped), rank 1 has cap 1 (capped interior hits).
+    assert!(rig.worker_view(r0).is_none());
+    assert_eq!(rig.raw_overlaps(&interior).get(&r0), Some(&2));
+    assert_eq!(rig.capped_overlap(r1, &interior).depth, 0);
+    assert_eq!(rig.capped_overlap(r1, &full).depth, 3);
+
+    // Patch rank 1 to cap 2 -> immediately lifts cap on rank 1 while retaining blocks.
+    let mut sig = objects.subscribe_event_signals();
+    let carrier_oid = objects.object(r0).expect("rank 0 object id");
+    assert!(objects
+        .patch(
+            &store,
+            r1,
+            WorkerPatch {
+                labels: Some(labels0.clone()),
+                ..Default::default()
+            },
+            1,
+        )
+        .is_some());
+    assert_eq!(rig.capped_overlap(r1, &interior).depth, 2);
+    assert!(!sig.has_changed().expect("watch open"));
+
+    // Patch rank 0 to cap 1 -> drops stale uncapped blocks, requests carrier resync, and caps new stores.
+    assert!(objects
+        .patch(
+            &store,
+            r0,
+            WorkerPatch {
+                labels: Some(labels1.clone()),
+                ..Default::default()
+            },
+            1,
+        )
+        .is_some());
+    assert!(sig.has_changed().expect("watch open"));
+    assert!(objects.take_signals_reset().contains(&carrier_oid));
+    sig.mark_unchanged();
+    assert_eq!(rig.raw_overlaps(&interior).get(&r0), None);
+    let b0_next = make_batch(2, 0, None, [groupless(&[(30, 1), (31, 2), (32, 3)])]);
+    assert_eq!(
+        sink.admit(stream, 0, batch_facts(&b0_next), &b0_next),
+        BatchOutcome::Applied
+    );
+    assert_eq!(rig.capped_overlap(r0, &interior).depth, 0);
+    assert_eq!(rig.capped_overlap(r0, &full).depth, 3);
+
+    // Patch rank 1 back to cap 1 while populated -> clears rank 1 and signals carrier resync too.
+    assert!(objects
+        .patch(
+            &store,
+            r1,
+            WorkerPatch {
+                labels: Some(labels1),
+                ..Default::default()
+            },
+            2,
+        )
+        .is_some());
+    assert!(sig.has_changed().expect("watch open"));
+    assert!(objects.take_signals_reset().contains(&carrier_oid));
+    assert_eq!(rig.raw_overlaps(&interior).get(&r1), None);
+}
