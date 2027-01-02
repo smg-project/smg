@@ -568,11 +568,12 @@ mod shadow_plugin_membership {
         document::{AppliedSpec, Needs, PolicySpec},
         engine::{
             decision::{shed, Decision, ShedReason, Target},
-            framework::{DecisionScope, Scorer, TieBand},
-            view::{Candidate, PoolFacts, RequestFacts, WorkerId},
+            framework::{DecisionScope, Scorer, Scratch, TieBand},
+            view::{Candidate, Constraints, PoolFacts, RequestFacts, Role, WorkerId},
+            InProcess,
         },
         plugins::shared::{BoundPlugin, Failure, Fallback, Loaded},
-        stages::{registry::StageRegistry, Lifecycle},
+        stages::{registry::StageRegistry, Forwarding, Lifecycle},
         store::{MemoryStore, WorkerFacts},
         tracking::lease::{
             EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
@@ -1501,7 +1502,7 @@ bindings:
         let doc1 = make_doc("live-a", 1);
         let doc2 = make_doc("live-b", 2);
         let spec1 = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("gen 1");
-        let engine = crate::engine::InProcess::new(spec1);
+        let engine = InProcess::new(spec1);
         let spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("gen 2");
         let validate_copies = spec2.copies_validator();
         engine.apply(spec2).expect("apply gen 2 keeping shadowed");
@@ -1561,7 +1562,7 @@ bindings:
 
         let spec1 = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("gen 1");
         let validate_copies = spec1.copies_validator();
-        let engine = crate::engine::InProcess::new(spec1);
+        let engine = InProcess::new(spec1);
 
         let spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("gen 2");
         engine.apply(spec2).expect("apply gen 2 rebuilding a-live");
@@ -1605,7 +1606,7 @@ bindings:
         plain_doc.generation = 1;
         let plain_spec = AppliedSpec::validate_in(&plain_doc, &catalog, &[]).expect("plain gen 1");
         let plain_validator = plain_spec.copies_validator();
-        let plain_engine = crate::engine::InProcess::new(plain_spec);
+        let plain_engine = InProcess::new(plain_spec);
         let live_spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("live gen 2");
         plain_engine.apply(live_spec2).expect("apply live gen 2");
         let copy3 = plain_validator(&copies_doc, &catalog, &[]).expect("copy via plain validator");
@@ -1708,7 +1709,7 @@ bindings:
         let doc2 = make_doc("live-b", 2);
         let copies_doc = doc2.for_copies().expect("for_copies");
         let spec1 = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("gen 1");
-        let engine = crate::engine::InProcess::new(spec1);
+        let engine = InProcess::new(spec1);
         let spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("gen 2");
         let validate_copies = spec2.copies_validator();
 
@@ -1791,7 +1792,7 @@ bindings:
         let doc2 = make_doc(2);
         let copies_doc = doc2.for_copies().expect("for_copies");
         let spec1 = AppliedSpec::validate_in(&doc1, &cat1, &[]).expect("gen 1");
-        let engine = crate::engine::InProcess::new(spec1);
+        let engine = InProcess::new(spec1);
         let old = engine.spec();
 
         let spec2 = AppliedSpec::validate_in(&doc2, &cat2, &[]).expect("gen 2");
@@ -1888,8 +1889,8 @@ bindings:
             &[],
         )
         .expect("copy gen 1");
-        let live_engine = crate::engine::InProcess::new(live_spec1);
-        let copy_engine = crate::engine::InProcess::new(copy_spec1);
+        let live_engine = InProcess::new(live_spec1);
+        let copy_engine = InProcess::new(copy_spec1);
 
         let live_spec2 = AppliedSpec::validate_in(&doc2, &cat_live, &[]).expect("live gen 2");
         live_engine.apply(live_spec2).expect("apply live gen 2");
@@ -2017,5 +2018,384 @@ bindings:
             copy4.engine().on_membership(&w3);
             assert_eq!(shadow_only.counts(), (0, expected_added, 0));
         }
+    }
+
+    #[test]
+    fn dropping_or_retiring_owning_copy_engine_hands_membership_to_survivor() {
+        let shadow_only = SharedPlugin::new("shadow-b", EventSet::of([EventKind::Membership]));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&shadow_only).expect("register shadow-b");
+
+        let plain_live_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+profiles:
+  p: { pick: random }
+bindings:
+  - match: { model: \"*\" }
+    profile: p
+",
+        )
+        .expect("parse plain live");
+        let shadow_only_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shadow-b: {}
+profiles:
+  shadow-p:
+    score: [shadow-b]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: shadow-p
+",
+        )
+        .expect("parse shadow-only");
+
+        let live_spec =
+            AppliedSpec::validate_in(&plain_live_doc, &catalog, &[]).expect("valid live");
+        let validate = live_spec.copies_validator();
+        let copy1 = validate(&shadow_only_doc, &catalog, &[]).expect("copy1");
+        let copy2 = validate(&shadow_only_doc, &catalog, &[]).expect("copy2");
+        let first = InProcess::new(copy1);
+        let second = InProcess::new(copy2);
+
+        let _ = first.limits_rates();
+        drop(first);
+        second.joined("http://w1:8000");
+        assert_eq!(
+            shadow_only.counts(),
+            (0, 1, 0),
+            "dropping an owning copy engine must retire its claim even while thread-local KEPT holds its snapshot"
+        );
+
+        let copy3 = validate(&shadow_only_doc, &catalog, &[]).expect("copy3");
+        let third = InProcess::new(copy3);
+        second.retire();
+        third.joined("http://w2:8000");
+        assert_eq!(
+            shadow_only.counts(),
+            (0, 2, 0),
+            "retiring an owning copy engine must release its claim before its last Arc drops"
+        );
+    }
+
+    #[test]
+    fn plugin_free_reload_links_uninitialized_claim_registry_across_validators() {
+        let shadow_only = SharedPlugin::new("shadow-b", EventSet::of([EventKind::Membership]));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&shadow_only).expect("register shadow-b");
+
+        let make_plain = |generation: u64| -> PolicySpec {
+            let mut doc: PolicySpec = serde_yaml::from_str(
+                "\
+apiVersion: smg.policy/v1
+profiles:
+  p: { pick: random }
+bindings:
+  - match: { model: \"*\" }
+    profile: p
+",
+            )
+            .expect("parse plain");
+            doc.generation = generation;
+            doc
+        };
+        let shadow_only_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shadow-b: {}
+profiles:
+  shadow-p:
+    score: [shadow-b]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: shadow-p
+",
+        )
+        .expect("parse shadow-only");
+
+        let spec1 = AppliedSpec::validate_in(&make_plain(1), &catalog, &[]).expect("gen 1");
+        let engine = InProcess::new(spec1);
+        let old = engine.spec();
+        let spec2 = AppliedSpec::validate_in(&make_plain(2), &catalog, &[]).expect("gen 2");
+        engine.apply(spec2).expect("apply plugin-free gen 2");
+
+        let copy1 = old.copies_validator()(&shadow_only_doc, &catalog, &[]).expect("old copy");
+        let copy2 =
+            engine.spec().copies_validator()(&shadow_only_doc, &catalog, &[]).expect("cur copy");
+        assert!(
+            copy1.engine().hears().contains(EventKind::Membership)
+                ^ copy2.engine().hears().contains(EventKind::Membership),
+            "validators from before and after a plugin-free reload must share one claim hub"
+        );
+        let w1 = Membership::Added(WorkerId(1));
+        copy1.engine().on_membership(&w1);
+        copy2.engine().on_membership(&w1);
+        assert_eq!(shadow_only.counts(), (0, 1, 0));
+
+        drop(copy1);
+        copy2
+            .engine()
+            .on_membership(&Membership::Added(WorkerId(2)));
+        assert_eq!(shadow_only.counts(), (0, 2, 0));
+    }
+
+    #[test]
+    fn unchanged_copy_profile_keeps_local_stage_state_across_reload_when_copy_owns_claim() {
+        #[derive(Debug, Default)]
+        struct CursorScorer(AtomicUsize);
+
+        impl Lifecycle for CursorScorer {}
+
+        impl Scorer for CursorScorer {
+            fn name(&self) -> &'static str {
+                "cursor"
+            }
+
+            fn score(
+                &self,
+                _: &RequestFacts<'_>,
+                _: &[Candidate],
+                kept: &[u32],
+                out: &mut [f32],
+            ) -> TieBand {
+                let turn = self.0.fetch_add(1, Ordering::Relaxed) % kept.len();
+                out.fill(0.0);
+                out[turn] = 1.0;
+                TieBand::NORMALIZED
+            }
+        }
+
+        let p_live = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let p_copy = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let mut cat_live = StageRegistry::builtin().holding_labels().sending_copies();
+        cat_live.plugin(&p_live).expect("register live shared-p");
+        cat_live
+            .scorer("cursor", || Box::new(CursorScorer::default()))
+            .expect("register live cursor");
+        let mut cat_copy = StageRegistry::builtin().holding_labels().sending_copies();
+        cat_copy.plugin(&p_copy).expect("register copy shared-p");
+        cat_copy
+            .scorer("cursor", || Box::new(CursorScorer::default()))
+            .expect("register copy cursor");
+
+        let make_doc = |generation: u64| -> PolicySpec {
+            let mut doc: PolicySpec = serde_yaml::from_str(
+                "\
+apiVersion: smg.policy/v1
+plugins:
+  shared-p: {}
+profiles:
+  shadowed:
+    score: [shared-p, cursor]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: shadowed
+    shadow: { percent: 100 }
+",
+            )
+            .expect("parse policy");
+            doc.generation = generation;
+            doc
+        };
+
+        let doc1 = make_doc(1);
+        let live_spec1 = AppliedSpec::validate_in(&doc1, &cat_live, &[]).expect("live gen 1");
+        let copy_spec1 = live_spec1.copies_validator()(
+            &doc1.for_copies().expect("copies gen 1"),
+            &cat_copy,
+            &[],
+        )
+        .expect("copy gen 1");
+        let copy_engine = InProcess::new(copy_spec1);
+
+        let workers = [
+            Candidate::ready(0, WorkerId(10), Role::Single),
+            Candidate::ready(1, WorkerId(20), Role::Single),
+        ];
+        let decide_once = |engine: &InProcess| -> WorkerId {
+            let spec = engine.spec();
+            let mut scratch = Scratch::default();
+            let decision = spec.engine().decide(
+                &RequestFacts {
+                    model: "m",
+                    ..RequestFacts::default()
+                },
+                &PoolFacts::default(),
+                &workers,
+                &Constraints::default(),
+                &mut scratch,
+            );
+            decision
+                .pick()
+                .expect("picked")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        };
+
+        let profile_before = Arc::clone(&copy_engine.spec().engine().profiles()[0]);
+        assert_eq!(decide_once(&copy_engine), WorkerId(10));
+
+        let doc2 = make_doc(2);
+        let copy_spec2 = live_spec1.copies_validator()(
+            &doc2.for_copies().expect("copies gen 2"),
+            &cat_copy,
+            &[],
+        )
+        .expect("copy gen 2");
+        copy_engine.apply(copy_spec2).expect("apply copy gen 2");
+
+        assert!(
+            Arc::ptr_eq(&profile_before, &copy_engine.spec().engine().profiles()[0]),
+            "unchanged copy profile owning a membership claim must be kept across reload"
+        );
+        assert_eq!(
+            decide_once(&copy_engine),
+            WorkerId(20),
+            "kept copy profile must retain local scorer state across reload"
+        );
+        copy_engine.joined("http://w1:8000");
+        assert_eq!(p_copy.counts(), (0, 1, 0));
+
+        let doc3 = make_doc(3);
+        let copy_spec3 = live_spec1.copies_validator()(
+            &doc3.for_copies().expect("copies gen 3"),
+            &cat_copy,
+            &[],
+        )
+        .expect("copy gen 3");
+        copy_engine.apply(copy_spec3).expect("apply copy gen 3");
+        assert!(Arc::ptr_eq(
+            &profile_before,
+            &copy_engine.spec().engine().profiles()[0]
+        ));
+        assert_eq!(decide_once(&copy_engine), WorkerId(10));
+        copy_engine.joined("http://w2:8000");
+        assert_eq!(p_copy.counts(), (0, 2, 0));
+    }
+
+    #[test]
+    fn removing_profile_with_panicking_forwards_to_completes_apply_and_retires_claim() {
+        #[derive(Debug)]
+        struct PanicsInForwardsTo;
+
+        impl Lifecycle for PanicsInForwardsTo {
+            fn forwards_to<'a>(&'a self, _: &mut Forwarding<'a>) {
+                panic!("forwards_to must not run during claim retirement")
+            }
+        }
+
+        impl Scorer for PanicsInForwardsTo {
+            fn name(&self) -> &'static str {
+                "panic-forwards"
+            }
+
+            fn score(
+                &self,
+                _: &RequestFacts<'_>,
+                _: &[Candidate],
+                _: &[u32],
+                _: &mut [f32],
+            ) -> TieBand {
+                TieBand::NORMALIZED
+            }
+        }
+
+        let shared = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&shared).expect("register shared-p");
+        catalog
+            .scorer("panic-forwards", || Box::new(PanicsInForwardsTo))
+            .expect("register panic-forwards");
+
+        let doc1: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+generation: 1
+plugins:
+  shared-p: {}
+profiles:
+  gone:
+    score: [shared-p, panic-forwards]
+    pick: best
+  stay:
+    pick: random
+bindings:
+  - match: { model: \"gone-*\" }
+    profile: gone
+  - match: { model: \"*\" }
+    profile: stay
+",
+        )
+        .expect("parse gen 1");
+        let doc2: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+generation: 2
+profiles:
+  stay:
+    pick: random
+bindings:
+  - match: { model: \"*\" }
+    profile: stay
+",
+        )
+        .expect("parse gen 2");
+        let copy_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shared-p: {}
+profiles:
+  shadow-p:
+    score: [shared-p]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: shadow-p
+",
+        )
+        .expect("parse copy");
+
+        let store = MemoryStore::new();
+        let spec1 = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("valid gen 1");
+        store.apply(spec1).expect("apply gen 1");
+        let old = store.snapshot();
+        let copy = old.spec().copies_validator()(&copy_doc, &catalog, &[]).expect("copy");
+        assert!(!copy.engine().hears().contains(EventKind::Membership));
+
+        let spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("valid gen 2");
+        store
+            .apply(spec2)
+            .expect("removing profile with panicking forwards_to must publish cleanly");
+        assert_eq!(store.snapshot().spec().generation(), 2);
+        assert!(
+            copy.engine().hears().contains(EventKind::Membership),
+            "removed profile claim must retire without invoking forwards_to"
+        );
+        copy.engine()
+            .on_membership(&Membership::Added(WorkerId(99)));
+        assert_eq!(shared.counts(), (1, 1, 0));
+        drop(old);
+
+        let spec_drop = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("valid drop gen");
+        let engine_drop = InProcess::new(spec_drop);
+        let copy_drop =
+            engine_drop.spec().copies_validator()(&copy_doc, &catalog, &[]).expect("copy drop");
+        assert!(!copy_drop.engine().hears().contains(EventKind::Membership));
+        let _ = engine_drop.limits_rates();
+        drop(engine_drop);
+        assert!(copy_drop.engine().hears().contains(EventKind::Membership));
+        copy_drop
+            .engine()
+            .on_membership(&Membership::Added(WorkerId(100)));
+        assert_eq!(shared.counts(), (1, 2, 0));
     }
 }

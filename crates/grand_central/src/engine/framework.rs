@@ -7629,11 +7629,11 @@ impl Engine {
             let filters = filters.map(|f| (f.name(), f.needs(), EventSet::NONE, [false; 2]));
             let scorers = of.scorers.iter().map(|w| &w.scorer).map(|s| {
                 let calls = [s.keeps_loads(), s.needs_lifecycle()];
-                (s.name(), s.needs(), s.hears(), calls)
+                (s.name(), s.needs(), s.stable_hears(), calls)
             });
             let picker = &of.picker;
             let calls = [picker.keeps_loads(), picker.needs_lifecycle()];
-            let picker = (picker.name(), picker.needs(), picker.hears(), calls);
+            let picker = (picker.name(), picker.needs(), picker.stable_hears(), calls);
             filters.chain(scorers).chain([picker]).collect::<Vec<_>>()
         };
         let forwarded = |of: &Profile| {

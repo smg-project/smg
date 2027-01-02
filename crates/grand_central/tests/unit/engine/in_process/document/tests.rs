@@ -10,7 +10,6 @@ use std::{
     time::Instant,
 };
 
-use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
 use super::{InForce, Loaded, SpecHandle};
@@ -58,18 +57,16 @@ impl InProcess {
     /// Each such profile holds a document of its own, so the 65,535 profile numbers of the process
     /// cannot be spent by a spec; the numbers are taken from the engine's own document.
     pub(crate) fn with_no_number(self) -> Self {
-        let mut document = Arc::into_inner(self.document)
-            .expect("an engine no thread shares holds its document alone")
-            .into_inner();
+        let mut document = self
+            .document
+            .swap(Arc::new(InForce::of(AppliedSpec::unbound())));
         let held = Arc::get_mut(&mut document);
         let held = held.expect("an engine no thread shares holds its document alone");
         for named in &mut held.named {
             named.number = None;
         }
-        Self {
-            document: Arc::new(ArcSwap::new(document)),
-            ..self
-        }
+        self.document.store(document);
+        self
     }
 
     pub(crate) fn decide_without_lease(

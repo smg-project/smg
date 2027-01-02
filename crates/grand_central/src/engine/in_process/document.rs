@@ -869,7 +869,7 @@ impl InProcess {
         self.document.store(next);
         standing
             .spec
-            .retire_unkept_claims(&self.document.load().spec);
+            .retire_claims(Some(&self.document.load().spec));
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();

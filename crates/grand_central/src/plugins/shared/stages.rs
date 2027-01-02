@@ -148,13 +148,13 @@ impl<B: BoundPlugin> PluginHold for BuildHold<B> {
 
     fn scorer(&self) -> Box<dyn Scorer> {
         let mut stage = PluginScorer::new((self.0)(), None);
-        stage.forwards.deduplicate_membership(self.3.as_deref());
+        stage.forwards.claim(self.3.as_deref());
         Box::new(stage)
     }
 
     fn picker(&self, failure: Failure) -> Box<dyn Picker> {
         let mut stage = PluginPicker::new((self.0)(), None).failing(failure);
-        stage.forwards.deduplicate_membership(self.3.as_deref());
+        stage.forwards.claim(self.3.as_deref());
         Box::new(stage)
     }
 }
@@ -188,7 +188,7 @@ impl<B: BoundPlugin> Forwards<B> {
     }
 
     #[cfg_attr(not(feature = "in-process"), expect(clippy::unused_self))]
-    fn deduplicate_membership(&mut self, claims: Option<&ClaimTrack>) {
+    fn claim(&mut self, claims: Option<&ClaimTrack>) {
         #[cfg(feature = "in-process")]
         if let Some(claims) = claims.filter(|_| self.observes.contains(EventKind::Membership)) {
             self.membership = Some(claims.claim(self.bound.plugin_id()));
@@ -252,6 +252,10 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
         self.observes
     }
 
+    fn stable_hears(&self) -> EventSet {
+        self.observes
+    }
+
     fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
         walk.record(
             self,
@@ -260,7 +264,7 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
             self.observes,
             self.bound.sized_lease_events(),
             #[cfg(feature = "in-process")]
-            self.membership.as_ref(),
+            self.membership.is_some(),
         );
     }
 }
@@ -609,6 +613,20 @@ macro_rules! forward_lifecycle {
                 self.fallback
                     .as_ref()
                     .map_or(forwards, |fallback| forwards.union(fallback.hears()))
+            }
+
+            fn stable_hears(&self) -> EventSet {
+                let forwards = self.forwards.observes;
+                self.fallback
+                    .as_ref()
+                    .map_or(forwards, |fallback| forwards.union(fallback.stable_hears()))
+            }
+
+            fn retire_claim(&self) {
+                #[cfg(feature = "in-process")]
+                if let Some(claim) = &self.forwards.membership {
+                    claim.retire();
+                }
             }
 
             // The plugin outlives the stage, and a fallback does not.

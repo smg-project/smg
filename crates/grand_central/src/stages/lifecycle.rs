@@ -2,10 +2,6 @@ use std::{any::type_name, collections::hash_map::Entry, fmt, ptr};
 
 use rustc_hash::FxHashMap;
 
-#[cfg(feature = "in-process")]
-use crate::engine::framework::Profile;
-#[cfg(all(feature = "in-process", any(feature = "wasm", feature = "controller")))]
-use crate::stages::registry::MembershipClaim;
 use crate::{
     engine::decision::{Decision, Target},
     tracking::lease::{EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
@@ -89,6 +85,14 @@ pub trait Lifecycle: Send + Sync {
             to.stage(part, EventSet::ALL);
         }
     }
+
+    #[doc(hidden)]
+    fn stable_hears(&self) -> EventSet {
+        self.hears()
+    }
+
+    #[doc(hidden)]
+    fn retire_claim(&self) {}
 
     #[doc(hidden)]
     fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
@@ -241,8 +245,6 @@ pub struct PluginWalk {
     sized: Vec<usize>,
     #[cfg(feature = "in-process")]
     graph: Option<Graph>,
-    #[cfg(feature = "in-process")]
-    retire_claims: bool,
 }
 
 impl PluginWalk {
@@ -254,7 +256,7 @@ impl PluginWalk {
         keeps_loads: bool,
     ) -> Option<(usize, EventSet)> {
         #[cfg(feature = "in-process")]
-        let all = self.graph.is_some() || self.retire_claims;
+        let all = self.graph.is_some();
         #[cfg(not(feature = "in-process"))]
         let all = false;
         #[cfg(not(feature = "in-process"))]
@@ -272,7 +274,7 @@ impl PluginWalk {
                         idx == 0,
                         key.1,
                         plugin_id,
-                        stage.hears().bits(),
+                        stage.stable_hears().bits(),
                         keeps_loads,
                         stage.needs_lifecycle(),
                         mask.bits(),
@@ -351,41 +353,20 @@ impl PluginWalk {
         id: usize,
         observes: EventSet,
         sized: EventSet,
-        #[cfg(feature = "in-process")] claim: Option<&MembershipClaim>,
+        #[cfg(feature = "in-process")] claimed: bool,
     ) {
-        #[cfg(feature = "in-process")]
-        if self.retire_claims {
-            if let Some(claim) = claim {
-                claim.retire();
-            }
-            return;
-        }
-        if let Some((idx, fresh)) = self.enter(stage, mask, Some(id), false) {
+        #[cfg(not(feature = "in-process"))]
+        let claimed = false;
+        if let Some((_, fresh)) = self.enter(stage, mask, Some(id), claimed) {
             #[cfg(feature = "in-process")]
-            if let Some(g) = &mut self.graph {
-                g.nodes[idx].0 .3 = observes.bits();
-                g.nodes[idx].0 .4 = claim.is_some();
+            if self.graph.is_some() {
                 return;
             }
-            #[cfg(not(feature = "in-process"))]
-            let _ = idx;
             if fresh.intersection(observes).intersects(sized) && !self.sized.contains(&id) {
                 self.sized.push(id);
             }
         }
     }
-}
-
-#[cfg(feature = "in-process")]
-pub(crate) fn retire_profile_claims(profile: &Profile) {
-    let mut walk = PluginWalk {
-        retire_claims: true,
-        ..Default::default()
-    };
-    for w in &profile.scorers {
-        w.scorer.plugins_of(EventSet::ALL, &mut walk);
-    }
-    profile.picker.plugins_of(EventSet::ALL, &mut walk);
 }
 
 pub(crate) fn sized_plugins_of(s: &dyn Lifecycle, f: &mut dyn FnMut(usize)) {
@@ -507,6 +488,14 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
 
     fn hears(&self) -> EventSet {
         (**self).hears()
+    }
+
+    fn stable_hears(&self) -> EventSet {
+        (**self).stable_hears()
+    }
+
+    fn retire_claim(&self) {
+        (**self).retire_claim();
     }
 
     fn lasting_part(&self) -> Option<&dyn Lifecycle> {

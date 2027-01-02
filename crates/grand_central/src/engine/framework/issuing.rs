@@ -929,10 +929,6 @@ impl Lifecycle for Engine {
         let has_m = self.profiles.iter().any(|p| {
             p.picker.hears().contains(m) || p.scorers.iter().any(|w| w.scorer.hears().contains(m))
         });
-        if has_m {
-            base.with(m)
-        } else {
-            base
-        }
+        has_m.then_some(m).map_or(base, |m| base.with(m))
     }
 }

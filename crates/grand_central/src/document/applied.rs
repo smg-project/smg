@@ -20,7 +20,7 @@ use crate::engine::{
     Refusals,
 };
 #[cfg(feature = "in-process")]
-use crate::stages::{lifecycle::retire_profile_claims, registry::ClaimHub};
+use crate::stages::{registry::ClaimHub, Lifecycle};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -112,13 +112,10 @@ impl OverloadRoles {
     }
 }
 
+// Kept behind `Arc` so `AppliedSpec` stays `Freeze` (`readonly` on `&AppliedSpec`).
 #[cfg(feature = "in-process")]
 #[derive(Debug, Default)]
-struct SpecShared {
-    refusals: Refusals,
-    // Kept behind `Arc` so `AppliedSpec` stays `Freeze` (`readonly` on `&AppliedSpec`).
-    claims: OnceLock<Arc<ClaimHub>>,
-}
+struct SpecShared(Refusals, OnceLock<Arc<ClaimHub>>);
 
 /// A decision must load the gateway's vetoes, engine and generation number together from one
 /// [snapshot](crate::store::StoreSnapshot::spec) so the engine and rows agree.
@@ -215,7 +212,7 @@ impl AppliedSpec {
         #[cfg(feature = "in-process")]
         let track = (!document.plugins.is_empty()).then(|| prior.unwrap_or_else(ClaimTrack::live));
         #[cfg(not(feature = "in-process"))]
-        let track: Option<Arc<ClaimTrack>> = prior;
+        let track = prior;
         let purpose = if cfg!(feature = "in-process") {
             BuildFor::Application(&mut checked, track.as_ref())
         } else {
@@ -232,10 +229,8 @@ impl AppliedSpec {
             .then(|| document.for_copies())
             .flatten()
         {
-            let copy_track = track
-                .as_ref()
-                .map(|t| ClaimTrack::of(Arc::clone(&t.hub), false));
-            let built = Self::build(&copies, catalog, denied_headers, None, copy_track)?;
+            let copy = track.as_ref().map(|t| ClaimTrack::copy(&t.0));
+            let built = Self::build(&copies, catalog, denied_headers, None, copy)?;
             for (at, b) in document.bindings.iter().enumerate() {
                 let Some(shadow) = &b.shadow else {
                     continue;
@@ -254,7 +249,7 @@ impl AppliedSpec {
         };
         #[cfg(feature = "in-process")]
         if let Some(track) = track {
-            let _ = spec.shared.claims.set(Arc::clone(&track.hub));
+            let _ = spec.shared.1.set(Arc::clone(&track.0));
         }
         Ok(spec)
     }
@@ -266,11 +261,10 @@ impl AppliedSpec {
         &self,
     ) -> impl Fn(&PolicySpec, &StageRegistry, &[&str]) -> Result<Self, SpecError> + Send + Sync + 'static
     {
-        let claims = Arc::clone(self.shared.claims.get_or_init(Arc::default));
+        let claims = Arc::clone(self.shared.1.get_or_init(Arc::default));
         move |doc, catalog, denied| {
             ClaimHub::with_build_lock(&claims, |root| {
-                let track = ClaimTrack::of(Arc::clone(root), false);
-                Self::build(doc, catalog, denied, None, Some(track))
+                Self::build(doc, catalog, denied, None, Some(ClaimTrack::copy(root)))
             })
         }
     }
@@ -343,10 +337,7 @@ impl AppliedSpec {
             held_base: 0,
             key_sources,
             #[cfg(feature = "in-process")]
-            shared: Arc::new(SpecShared {
-                refusals: Refusals::of(document),
-                claims: OnceLock::new(),
-            }),
+            shared: Arc::new(SpecShared(Refusals::of(document), OnceLock::new())),
             #[cfg(feature = "in-process")]
             copied: document.copied_bindings(),
             #[cfg(feature = "controller")]
@@ -456,7 +447,7 @@ impl AppliedSpec {
 
     #[cfg(feature = "in-process")]
     pub(crate) fn refusals(&self) -> &Refusals {
-        &self.shared.refusals
+        &self.shared.0
     }
 
     /// The resolved signals, for building cells in the order expected by
@@ -565,22 +556,22 @@ impl AppliedSpec {
 
     #[cfg(feature = "in-process")]
     fn merge_claims_into(&self, standing: &Self) {
-        let (s, o) = (&standing.shared.claims, &self.shared.claims);
-        if let Some(seed) = s.get().or_else(|| o.get()) {
-            let prev = s.get_or_init(|| Arc::clone(seed));
-            ClaimHub::merge(o.get_or_init(|| Arc::clone(prev)), prev);
-        }
+        let prev = standing
+            .shared
+            .1
+            .get_or_init(|| self.shared.1.get().cloned().unwrap_or_default());
+        ClaimHub::merge(self.shared.1.get_or_init(|| Arc::clone(prev)), prev);
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn retire_unkept_claims(&self, next: &Self) {
-        next.merge_claims_into(self);
-        if !self.built_from.plugins.is_empty() {
-            let kept = next.engine.profiles();
-            for p in self.engine.profiles() {
-                if !kept.iter().any(|n| Arc::ptr_eq(p, n)) {
-                    retire_profile_claims(p);
-                }
+    pub(crate) fn retire_claims(&self, kept: Option<&Self>) {
+        if self.built_from.plugins.is_empty() {
+            return;
+        }
+        for p in self.engine.profiles() {
+            if !kept.is_some_and(|k| k.engine.profiles().iter().any(|n| Arc::ptr_eq(p, n))) {
+                p.scorers.iter().for_each(|w| w.scorer.retire_claim());
+                p.picker.retire_claim();
             }
         }
     }

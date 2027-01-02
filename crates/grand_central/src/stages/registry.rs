@@ -74,27 +74,24 @@ mod claims {
     }
 
     impl ClaimHub {
-        fn next(&self) -> Option<Arc<Self>> {
-            self.state.lock().1.clone()
-        }
-
         fn root(mut h: Arc<Self>) -> Arc<Self> {
-            while let Some(next) = h.next() {
+            loop {
+                let Some(next) = h.state.lock().1.clone() else {
+                    return h;
+                };
                 h = next;
             }
-            h
         }
 
         fn with_root<R>(hub: &Arc<Self>, f: impl FnOnce(&mut Map) -> R) -> R {
             let mut cur = Arc::clone(hub);
             loop {
-                cur = {
-                    let mut g = cur.state.lock();
-                    match g.1.clone() {
-                        Some(next) => next,
-                        None => return f(&mut g.0),
-                    }
+                let mut g = cur.state.lock();
+                let Some(next) = g.1.clone() else {
+                    return f(&mut g.0);
                 };
+                drop(g);
+                cur = next;
             }
         }
 
@@ -102,7 +99,7 @@ mod claims {
             let mut cur = Arc::clone(hub);
             loop {
                 let g = cur.build.lock();
-                let Some(next) = cur.next() else {
+                let Some(next) = cur.state.lock().1.clone() else {
                     return f(&cur);
                 };
                 drop(g);
@@ -111,7 +108,7 @@ mod claims {
         }
 
         pub(crate) fn merge(from: &Arc<Self>, into: &Arc<Self>) {
-            loop {
+            while !Arc::ptr_eq(from, into) {
                 let (from, into) = (Self::root(Arc::clone(from)), Self::root(Arc::clone(into)));
                 if Arc::ptr_eq(&from, &into) {
                     return;
@@ -177,33 +174,30 @@ mod claims {
     }
 
     /// Routes plugin membership claims during one spec build into its lineage [`ClaimHub`].
-    pub(crate) struct ClaimTrack {
-        pub(crate) hub: Arc<ClaimHub>,
-        live: bool,
-    }
+    pub(crate) struct ClaimTrack(pub(crate) Arc<ClaimHub>, bool);
 
     impl ClaimTrack {
         #[cold]
         #[inline(never)]
         pub(crate) fn live() -> Arc<Self> {
-            Self::of(Arc::new(ClaimHub::default()), true)
+            Arc::new(Self(Arc::default(), true))
         }
 
-        pub(crate) fn of(hub: Arc<ClaimHub>, live: bool) -> Arc<Self> {
-            Arc::new(Self { hub, live })
+        pub(crate) fn copy(hub: &Arc<ClaimHub>) -> Arc<Self> {
+            Arc::new(Self(Arc::clone(hub), false))
         }
 
         pub(crate) fn claim(&self, plugin_id: usize) -> MembershipClaim {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            ClaimHub::with_root(&self.hub, |m| {
+            ClaimHub::with_root(&self.0, |m| {
                 let e = m.entry(plugin_id).or_default();
-                if self.live { &mut e.0 } else { &mut e.1 }.push(id);
+                if self.1 { &mut e.0 } else { &mut e.1 }.push(id);
             });
             MembershipClaim {
-                hub: Arc::clone(&self.hub),
+                hub: Arc::clone(&self.0),
                 plugin_id,
                 id,
-                live: self.live,
+                live: self.1,
                 retired: AtomicBool::new(false),
             }
         }

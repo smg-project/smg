@@ -242,6 +242,12 @@ pub struct InProcess {
     found: Mutex<found_share::FoundShare>,
 }
 
+impl Drop for InProcess {
+    fn drop(&mut self) {
+        self.document.load().spec.retire_claims(None);
+    }
+}
+
 /// `repr(u8)` keeps the tag out of the niche of [`EncodeLists::prepared_input`], which every match
 /// on a single or pair list would otherwise decode.
 #[derive(Clone, Copy, Debug, Default)]
