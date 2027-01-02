@@ -53,6 +53,7 @@ use crate::{
         error::{WorkerError, WorkerResult},
         metadata::WorkerKeyCheck,
     },
+    labels::MAMBA_STATE_CAP_LABELS,
     load::state::LoadKey,
     metrics::writers::{Metrics, WorkerHandles},
     model_card::ModelCard,
@@ -114,14 +115,18 @@ pub const CONTEXT_WINDOW_LABELS: [&str; 5] = [
     "max_seq_len",
 ];
 
-/// A hand-set running or context window drops the engine's figure under every other spelling of
-/// that family, which the reader may otherwise prefer.
+/// A hand-set running window, context window, or recurrent-state cap drops the engine's figure
+/// under every other spelling of that family, which the reader may otherwise prefer.
 pub fn merge_labels(
     current: &HashMap<String, String>,
     by_hand: &HashMap<String, String>,
 ) -> HashMap<String, String> {
     let mut labels = current.clone();
-    for family in [&WINDOW_LABELS[..], &CONTEXT_WINDOW_LABELS[..]] {
+    for family in [
+        &WINDOW_LABELS[..],
+        &CONTEXT_WINDOW_LABELS[..],
+        &MAMBA_STATE_CAP_LABELS[..],
+    ] {
         if family.iter().any(|key| by_hand.contains_key(*key)) {
             for key in family {
                 if !by_hand.contains_key(*key) {

@@ -425,3 +425,79 @@ def test_python_servicer_reads_resolved_kv_events_config_on_sealed_args(servicer
     assert servicer._kv_events_config is not None
     assert servicer._kv_events_config.endpoint == "tcp://*:24557"
     assert _info(servicer).server_args["kv_events_config"] == declared
+
+
+class _SealedMambaServerArgs(msgspec.Struct, dict=True):
+    """Server arguments sealed after resolution with raw uses_mamba_radix_cache left False."""
+
+    model_path: str = "org/hybrid-model"
+    uses_mamba_radix_cache: bool = False
+    mamba_max_states_per_path: int | None = None
+    hybrid_cache_checkpoints_level: int = 2
+    hybrid_cache_checkpoint_policy: str = "decode"
+
+
+def test_servicer_and_rust_facts_advertise_resolved_mamba_cache_fields_on_sealed_args(
+    servicer_mod, monkeypatch
+):
+    from smg_grpc_servicer.sglang.rust import server_facts
+
+    hybrid_args = _SealedMambaServerArgs(
+        uses_mamba_radix_cache=False,
+        mamba_max_states_per_path=1,
+        hybrid_cache_checkpoints_level=3,
+    )
+    capped_args = _SealedMambaServerArgs(
+        uses_mamba_radix_cache=True,
+        mamba_max_states_per_path=1,
+    )
+    missing_attr_args = _SealedMambaServerArgs(
+        uses_mamba_radix_cache=False,
+        mamba_max_states_per_path=1,
+    )
+    views = {
+        id(hybrid_args): SimpleNamespace(
+            uses_mamba_radix_cache=True,
+            mamba_max_states_per_path=None,
+            hybrid_cache_checkpoints_level=3,
+            hybrid_cache_checkpoint_policy="decode",
+        ),
+        id(capped_args): SimpleNamespace(
+            uses_mamba_radix_cache=False,
+            mamba_max_states_per_path=-1,
+            hybrid_cache_checkpoints_level=3,
+            hybrid_cache_checkpoint_policy="both",
+        ),
+        id(missing_attr_args): SimpleNamespace(uses_mamba_radix_cache=True),
+    }
+    arg_groups = ModuleType("sglang.srt.arg_groups")
+    arg_groups.__path__ = []
+    override_mod = ModuleType("sglang.srt.arg_groups.model_override_base")
+    override_mod.resolved_view = lambda sa: views.get(id(sa), sa)
+    monkeypatch.setitem(sys.modules, "sglang.srt.arg_groups", arg_groups)
+    monkeypatch.setitem(sys.modules, "sglang.srt.arg_groups.model_override_base", override_mod)
+
+    hybrid_grpc = _server_info(servicer_mod, hybrid_args).server_args
+    hybrid_rust = json.loads(server_facts(hybrid_args)["server_args_json"])
+    for advertised in (hybrid_grpc, hybrid_rust):
+        assert advertised["uses_mamba_radix_cache"] is True
+        assert "mamba_max_states_per_path" not in advertised
+        assert "mamba_path_state_cap" not in advertised
+        assert advertised["hybrid_cache_checkpoints_level"] == 3
+        assert advertised["hybrid_cache_checkpoint_policy"] == "decode"
+
+    capped_grpc = _server_info(servicer_mod, capped_args).server_args
+    capped_rust = json.loads(server_facts(capped_args)["server_args_json"])
+    for advertised in (capped_grpc, capped_rust):
+        assert advertised["uses_mamba_radix_cache"] is False
+        assert "mamba_path_state_cap" not in advertised
+        assert advertised["mamba_max_states_per_path"] == -1
+        assert advertised["hybrid_cache_checkpoints_level"] == 3
+        assert advertised["hybrid_cache_checkpoint_policy"] == "both"
+
+    missing_grpc = _server_info(servicer_mod, missing_attr_args).server_args
+    missing_rust = json.loads(server_facts(missing_attr_args)["server_args_json"])
+    for advertised in (missing_grpc, missing_rust):
+        assert advertised["uses_mamba_radix_cache"] is True
+        assert advertised["mamba_max_states_per_path"] == 1
+        assert "mamba_path_state_cap" not in advertised

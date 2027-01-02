@@ -20,7 +20,9 @@ use smg_worker::{
         metadata::check_worker_key,
     },
     jobs::{queue::QueueJob, WorkerJobAsker},
-    labels::{has_control_character, DECLARED_PROVIDER_LABEL, SHADOW_LABEL},
+    labels::{
+        has_control_character, validate_mamba_cache_labels, DECLARED_PROVIDER_LABEL, SHADOW_LABEL,
+    },
     registry::{WorkerId, WorkerOrigin},
     worker::JobStatus,
     workflow::{find_workers_by_url, WorkerRemovalRequest},
@@ -367,6 +369,7 @@ fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerService
             )));
         }
     }
+    validate_mamba_cache_labels(labels).map_err(bad_request)?;
     Ok(())
 }
 

@@ -122,6 +122,87 @@ async fn a_constrained_decoding_label_update_must_name_a_policy() {
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut always).await);
 }
 
+#[tokio::test]
+async fn malformed_mamba_cache_label_update_is_rejected() {
+    let discovered = labels_of(&[
+        ("uses_mamba_radix_cache", "true"),
+        ("mamba_path_state_cap", "1"),
+    ]);
+    let worker = grpc_decode_worker(None, discovered.clone(), discovered);
+    let app_ctx = make_app_context(std::slice::from_ref(&worker));
+
+    for (key, bad, control_char) in [
+        ("uses_mamba_radix_cache", "yes", false),
+        ("uses_mamba_radix_cache", "true\n", true),
+        ("mamba_path_state_cap", "0", false),
+        ("mamba_max_states_per_path", "-2", false),
+        ("hybrid_cache_checkpoints_level", "4", false),
+        ("hybrid_cache_checkpoint_policy", "unknown", false),
+    ] {
+        let mut ctx = make_context(
+            Arc::clone(&app_ctx),
+            Arc::clone(&worker),
+            HashMap::from([(key.to_string(), bad.to_string())]),
+        );
+        let err = UpdateWorkerPropertiesStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("malformed mamba label update must fail");
+        let text = err.to_string();
+        assert!(text.contains(key), "{key}={bad:?}: {text}");
+        if control_char {
+            assert!(
+                text.contains("control characters") && !text.contains(bad),
+                "{key}={bad:?}: {text}"
+            );
+        }
+        let kept = app_ctx
+            .worker_registry
+            .get_by_url("grpc://decode:8000")
+            .expect("worker remains registered");
+        assert_eq!(
+            kept.metadata()
+                .spec
+                .labels
+                .get("mamba_path_state_cap")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            kept.metadata()
+                .discovered_labels
+                .get("mamba_path_state_cap")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+
+    let mut valid = make_context(
+        Arc::clone(&app_ctx),
+        Arc::clone(&worker),
+        HashMap::from([("mamba_max_states_per_path".to_string(), "-1".to_string())]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut valid).await);
+    let updated = app_ctx
+        .worker_registry
+        .get_by_url("grpc://decode:8000")
+        .expect("worker remains registered");
+    assert!(!updated
+        .metadata()
+        .spec
+        .labels
+        .contains_key("mamba_path_state_cap"));
+    assert_eq!(
+        updated
+            .metadata()
+            .spec
+            .labels
+            .get("mamba_max_states_per_path")
+            .map(String::as_str),
+        Some("-1")
+    );
+}
+
 fn make_refresh_context(
     app_context: Arc<AppContext>,
     worker: Arc<dyn Worker>,

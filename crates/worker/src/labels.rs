@@ -49,6 +49,90 @@ pub fn shadow_set(worker: &dyn Worker) -> Option<&str> {
 /// kept. An absent label reads as unknown, never as a refusal.
 pub const SUPPORTS_VISION_LABEL: &str = "supports_vision";
 
+/// SGLang recurrent-state radix-cache labels.
+pub const USES_MAMBA_RADIX_CACHE_LABEL: &str = "uses_mamba_radix_cache";
+pub const MAMBA_PATH_STATE_CAP_LABEL: &str = "mamba_path_state_cap";
+pub const MAMBA_MAX_STATES_PER_PATH_LABEL: &str = "mamba_max_states_per_path";
+pub const HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL: &str = "hybrid_cache_checkpoints_level";
+pub const HYBRID_CACHE_CHECKPOINT_POLICY_LABEL: &str = "hybrid_cache_checkpoint_policy";
+
+/// Recurrent-state cap spellings in precedence order when both come from the same source.
+pub const MAMBA_STATE_CAP_LABELS: [&str; 2] =
+    [MAMBA_PATH_STATE_CAP_LABEL, MAMBA_MAX_STATES_PER_PATH_LABEL];
+
+const MAMBA_CACHE_LABELS: [&str; 5] = [
+    USES_MAMBA_RADIX_CACHE_LABEL,
+    MAMBA_PATH_STATE_CAP_LABEL,
+    MAMBA_MAX_STATES_PER_PATH_LABEL,
+    HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL,
+    HYBRID_CACHE_CHECKPOINT_POLICY_LABEL,
+];
+
+fn parse_mamba_cap(value: &str) -> Option<i64> {
+    value.parse::<i64>().ok().filter(|&n| n == -1 || n >= 1)
+}
+
+/// Whether groupless KV events follow SGLang's one-state-per-path leaf/branch rule.
+pub fn infers_mamba_state_labels<'a>(get: impl Fn(&str) -> Option<&'a str>) -> bool {
+    let policy = get(HYBRID_CACHE_CHECKPOINT_POLICY_LABEL);
+    if get(USES_MAMBA_RADIX_CACHE_LABEL) != Some("true")
+        || !matches!(policy, None | Some("decode") | Some("both"))
+    {
+        return false;
+    }
+    if let Some(cap) =
+        get(MAMBA_PATH_STATE_CAP_LABEL).or_else(|| get(MAMBA_MAX_STATES_PER_PATH_LABEL))
+    {
+        return parse_mamba_cap(cap) == Some(1);
+    }
+    get(HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL) == Some("2") && policy != Some("both")
+}
+
+/// Whether groupless KV events on `worker` follow SGLang's one-state-per-path leaf/branch rule.
+#[cfg(feature = "runtime")]
+pub fn infers_mamba_state(worker: &dyn Worker) -> bool {
+    let labels = &worker.metadata().spec.labels;
+    infers_mamba_state_labels(|k| labels.get(k).map(String::as_str))
+}
+
+/// Validates one explicit recurrent-state cache label; unrecognized keys are allowed.
+pub fn validate_mamba_cache_label(key: &str, value: &str) -> Result<(), &'static str> {
+    match key {
+        USES_MAMBA_RADIX_CACHE_LABEL if value != "true" && value != "false" => {
+            Err("uses_mamba_radix_cache must be \"true\" or \"false\"")
+        }
+        MAMBA_PATH_STATE_CAP_LABEL if parse_mamba_cap(value).is_none() => {
+            Err("mamba_path_state_cap must be -1 or a positive integer")
+        }
+        MAMBA_MAX_STATES_PER_PATH_LABEL if parse_mamba_cap(value).is_none() => {
+            Err("mamba_max_states_per_path must be -1 or a positive integer")
+        }
+        HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL if value != "2" && value != "3" => {
+            Err("hybrid_cache_checkpoints_level must be \"2\" or \"3\"")
+        }
+        HYBRID_CACHE_CHECKPOINT_POLICY_LABEL if !matches!(value, "both" | "prefill" | "decode") => {
+            Err("hybrid_cache_checkpoint_policy must be \"both\", \"prefill\", or \"decode\"")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validates explicit recurrent-state cache labels; absent labels are allowed.
+pub fn validate_mamba_cache_labels(labels: &HashMap<String, String>) -> Result<(), String> {
+    for key in MAMBA_CACHE_LABELS {
+        let Some(value) = labels.get(key) else {
+            continue;
+        };
+        if let Err(why) = validate_mamba_cache_label(key, value) {
+            if has_control_character(value) {
+                return Err(format!("label '{key}' must not contain control characters"));
+            }
+            return Err(format!("label {why}, not {value:?}"));
+        }
+    }
+    Ok(())
+}
+
 /// The value is comma-separated, for example `cache_salt,extra_key`; an absent label means none.
 pub const CACHE_PARTITION_FIELDS_LABEL: &str = "cache_partition_fields";
 
@@ -304,14 +388,18 @@ pub fn flat_labels<T: serde::Serialize>(value: &T) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     #[cfg(feature = "runtime")]
     use std::{collections::BTreeSet, sync::Arc};
 
     use serde::Serialize;
 
-    use super::flat_labels;
     #[cfg(feature = "runtime")]
-    use super::{accepts_media_refs, runs_gateway_pipeline};
+    use super::{accepts_media_refs, infers_mamba_state, runs_gateway_pipeline};
+    use super::{
+        flat_labels, infers_mamba_state_labels, validate_mamba_cache_label,
+        validate_mamba_cache_labels,
+    };
     #[cfg(feature = "runtime")]
     use crate::{
         identity::{basic::Worker, builder::BasicWorkerBuilder},
@@ -489,5 +577,276 @@ mod tests {
             labels,
             kept.map(|(key, value)| (key.to_string(), value.to_string()))
         );
+    }
+
+    #[test]
+    fn mamba_state_inference_follows_cap_level_and_policy_rules() {
+        let cases: &[(&[(&str, &str)], bool)] = &[
+            (&[], false),
+            (&[("mamba_path_state_cap", "1")], false),
+            (&[("hybrid_cache_checkpoints_level", "2")], false),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "false"),
+                    ("mamba_path_state_cap", "1"),
+                ],
+                false,
+            ),
+            (&[("uses_mamba_radix_cache", "true")], false),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_path_state_cap", "1"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_path_state_cap", "01"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_path_state_cap", "+1"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_max_states_per_path", "1"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_path_state_cap", "2"),
+                    ("mamba_max_states_per_path", "1"),
+                    ("hybrid_cache_checkpoints_level", "2"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_path_state_cap", "1"),
+                    ("mamba_max_states_per_path", "-1"),
+                    ("hybrid_cache_checkpoints_level", "3"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_path_state_cap", "-1"),
+                    ("hybrid_cache_checkpoints_level", "2"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_max_states_per_path", "-1"),
+                    ("hybrid_cache_checkpoints_level", "2"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("hybrid_cache_checkpoints_level", "2"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("hybrid_cache_checkpoints_level", "2"),
+                    ("hybrid_cache_checkpoint_policy", "decode"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("hybrid_cache_checkpoints_level", "2"),
+                    ("hybrid_cache_checkpoint_policy", "both"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("hybrid_cache_checkpoints_level", "3"),
+                    ("hybrid_cache_checkpoint_policy", "decode"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_path_state_cap", "1"),
+                    ("hybrid_cache_checkpoint_policy", "both"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_path_state_cap", "1"),
+                    ("hybrid_cache_checkpoint_policy", "prefill"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("hybrid_cache_checkpoints_level", "2"),
+                    ("hybrid_cache_checkpoint_policy", "prefill"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_path_state_cap", "1"),
+                    ("hybrid_cache_checkpoint_policy", "other"),
+                ],
+                false,
+            ),
+        ];
+        for &(pairs, expected) in cases {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(
+                infers_mamba_state_labels(|k| map.get(k).map(String::as_str)),
+                expected,
+                "labels={pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mamba_cache_label_validation_accepts_valid_and_rejects_malformed() {
+        assert_eq!(validate_mamba_cache_labels(&HashMap::new()), Ok(()));
+        assert_eq!(
+            validate_mamba_cache_label("unrelated_key", "anything"),
+            Ok(())
+        );
+
+        for (key, val) in [
+            ("uses_mamba_radix_cache", "true"),
+            ("uses_mamba_radix_cache", "false"),
+            ("mamba_path_state_cap", "-1"),
+            ("mamba_path_state_cap", "1"),
+            ("mamba_path_state_cap", "01"),
+            ("mamba_path_state_cap", "+1"),
+            ("mamba_path_state_cap", "4"),
+            ("mamba_max_states_per_path", "-1"),
+            ("mamba_max_states_per_path", "1"),
+            ("mamba_max_states_per_path", "01"),
+            ("mamba_max_states_per_path", "+1"),
+            ("hybrid_cache_checkpoints_level", "2"),
+            ("hybrid_cache_checkpoints_level", "3"),
+            ("hybrid_cache_checkpoint_policy", "both"),
+            ("hybrid_cache_checkpoint_policy", "prefill"),
+            ("hybrid_cache_checkpoint_policy", "decode"),
+        ] {
+            assert_eq!(
+                validate_mamba_cache_label(key, val),
+                Ok(()),
+                "{key}={val} should pass"
+            );
+            let map = HashMap::from([(key.to_string(), val.to_string())]);
+            assert_eq!(
+                validate_mamba_cache_labels(&map),
+                Ok(()),
+                "{key}={val} map should pass"
+            );
+        }
+
+        for (key, bad) in [
+            ("uses_mamba_radix_cache", "yes"),
+            ("uses_mamba_radix_cache", "TRUE"),
+            ("uses_mamba_radix_cache", ""),
+            ("mamba_path_state_cap", "0"),
+            ("mamba_path_state_cap", "-0"),
+            ("mamba_path_state_cap", "-2"),
+            ("mamba_path_state_cap", "two"),
+            ("mamba_path_state_cap", "1.0"),
+            ("mamba_max_states_per_path", "0"),
+            ("mamba_max_states_per_path", "-2"),
+            ("mamba_max_states_per_path", "one"),
+            ("hybrid_cache_checkpoints_level", "1"),
+            ("hybrid_cache_checkpoints_level", "4"),
+            ("hybrid_cache_checkpoints_level", "02"),
+            ("hybrid_cache_checkpoint_policy", "all"),
+            ("hybrid_cache_checkpoint_policy", ""),
+        ] {
+            assert!(
+                validate_mamba_cache_label(key, bad).is_err(),
+                "{key}={bad:?} must fail"
+            );
+            let map = HashMap::from([(key.to_string(), bad.to_string())]);
+            let err = validate_mamba_cache_labels(&map).expect_err("malformed map must fail");
+            assert!(err.contains(key), "{key}={bad:?}: {err}");
+        }
+
+        for (key, bad) in [
+            ("uses_mamba_radix_cache", "true\n"),
+            ("mamba_path_state_cap", "1\r"),
+            ("mamba_max_states_per_path", "1\0"),
+            ("hybrid_cache_checkpoints_level", "2\n"),
+            ("hybrid_cache_checkpoint_policy", "decode\t"),
+        ] {
+            let map = HashMap::from([(key.to_string(), bad.to_string())]);
+            let err = validate_mamba_cache_labels(&map).expect_err("control char must fail");
+            assert!(
+                err.contains(key) && err.contains("control characters") && !err.contains(bad),
+                "{key}={bad:?}: {err}"
+            );
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn noncanonical_one_state_cap_spellings_enable_worker_inference() {
+        for key in ["mamba_path_state_cap", "mamba_max_states_per_path"] {
+            for val in ["1", "01", "+1"] {
+                let labels = HashMap::from([
+                    ("uses_mamba_radix_cache".to_string(), "true".to_string()),
+                    (key.to_string(), val.to_string()),
+                ]);
+                assert_eq!(
+                    validate_mamba_cache_labels(&labels),
+                    Ok(()),
+                    "{key}={val} should validate"
+                );
+                let worker = <BasicWorkerBuilder>::new("grpc://worker:9000")
+                    .label("uses_mamba_radix_cache", "true")
+                    .label(key, val)
+                    .build();
+                assert!(
+                    infers_mamba_state(&worker),
+                    "{key}={val} accepted by validator must enable inference"
+                );
+            }
+            for val in ["2", "02", "+2", "-1"] {
+                let worker = <BasicWorkerBuilder>::new("grpc://worker:9000")
+                    .label("uses_mamba_radix_cache", "true")
+                    .label(key, val)
+                    .build();
+                assert!(
+                    !infers_mamba_state(&worker),
+                    "{key}={val} must keep inference disabled"
+                );
+            }
+        }
     }
 }

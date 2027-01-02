@@ -25,7 +25,7 @@ use crate::{
         running_window::first_count,
     },
     jobs::WorkerRegistrationMode,
-    labels::{has_control_character, SUPPORTS_VISION_LABEL},
+    labels::{has_control_character, validate_mamba_cache_labels, SUPPORTS_VISION_LABEL},
     model_card::ModelCard,
     model_type::ModelType,
     registry::WorkerOrigin,
@@ -70,6 +70,12 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         // Validated before merging: a malformed override fails instead of discarding a
         // valid discovered port.
         validate_bootstrap_port_label(&config.labels, &config.url, "create_worker")?;
+        validate_mamba_cache_labels(&config.labels).map_err(|message| {
+            WorkflowError::StepFailed {
+                step_id: StepId::new("create_worker"),
+                message: format!("Worker {}: {message}", Endpoint::redacted_str(&config.url)),
+            }
+        })?;
 
         // Labels from the spec take precedence over discovered labels.
         let mut labels = merge_labels(&context.data.discovered_labels, &config.labels);

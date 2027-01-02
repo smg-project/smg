@@ -44,12 +44,30 @@ def remember_cli_argv(server_args: Any, argv: Sequence[str]) -> None:
             server_args._smg_mamba_strategy_stated = True
 
 
+_RESOLVED_FIELDS = (
+    "prefill_decode_interval",
+    "mamba_radix_cache_strategy",
+    "hybrid_cache_checkpoints_level",
+    "hybrid_cache_checkpoint_policy",
+    "mamba_max_states_per_path",
+)
+
+
 def copy_resolved(target: dict[str, Any], server_args: Any) -> None:
     res = resolved_server_args(server_args)
-    for field in ("prefill_decode_interval", "mamba_radix_cache_strategy"):
-        val = getattr(res, field, None)
-        if val is not None and target.get(field) != val:
+    for field in _RESOLVED_FIELDS:
+        val = getattr(res, field, _MISSING)
+        if val is _MISSING:
+            continue
+        if val is None:
+            target.pop(field, None)
+        elif target.get(field) != val:
             target[field] = val
+    val = getattr(res, "uses_mamba_radix_cache", _MISSING)
+    if val is None:
+        target.pop("uses_mamba_radix_cache", None)
+    elif isinstance(val, bool) and target.get("uses_mamba_radix_cache") is not val:
+        target["uses_mamba_radix_cache"] = val
 
 
 def _choose(args: Any, field: str, value: Any, kept: Any, why: str, log: logging.Logger) -> bool:

@@ -63,6 +63,10 @@ pub(super) struct ServerInfo {
     /// A host that registers one worker per attention-DP rank gives each its share of
     /// `max_running_requests`.
     pub enable_dp_attention: Option<bool>,
+    pub uses_mamba_radix_cache: Option<bool>,
+    pub mamba_max_states_per_path: Option<i64>,
+    pub hybrid_cache_checkpoints_level: Option<u32>,
+    pub hybrid_cache_checkpoint_policy: Option<String>,
     pub weight_version: Option<String>,
 }
 

@@ -6,6 +6,7 @@ use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
     identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
+    labels::validate_mamba_cache_labels,
     workflow::{
         card_for_worker_labels, kv_transfer_value, report_for_rank, unnamed_grammar_start_warning,
         validate_bootstrap_port_label, validate_constrained_decoding_label, DP_WIDTH_LABELS,
@@ -107,6 +108,15 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                                 worker.url(),
                                 "update_worker_properties",
                             )?;
+                            validate_mamba_cache_labels(new_labels).map_err(|message| {
+                                WorkflowError::StepFailed {
+                                    step_id: StepId::new("update_worker_properties"),
+                                    message: format!(
+                                        "Worker {}: {message}",
+                                        worker.redacted_url()
+                                    ),
+                                }
+                            })?;
                             merge_labels(existing, new_labels)
                         }
                         None => existing.clone(),

@@ -1979,6 +1979,48 @@ fn a_set_of_shadow_workers_has_a_name() {
     assert!(err.to_string().contains("must name"), "{err}");
 }
 
+#[tokio::test]
+async fn malformed_mamba_cache_labels_are_rejected_by_admin_validation_and_patch() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let url = "http://local-mamba:8000";
+    register_worker(&registry, url, None);
+    let id = registry.reserve_id_for_url(url);
+    let service = make_service(registry);
+
+    for (key, bad) in [
+        ("uses_mamba_radix_cache", "yes"),
+        ("mamba_path_state_cap", "0"),
+        ("mamba_max_states_per_path", "-2"),
+        ("hybrid_cache_checkpoints_level", "4"),
+        ("hybrid_cache_checkpoint_policy", "unknown"),
+    ] {
+        let labels = HashMap::from([(key.to_string(), bad.to_string())]);
+        let err = validate_labels(&labels).expect_err("malformed mamba label must fail");
+        assert!(
+            matches!(err, WorkerServiceError::BadRequest { ref message } if message.contains(key)),
+            "{key}={bad:?}: {err}"
+        );
+        let patch: WorkerUpdateRequest =
+            serde_json::from_value(json!({"labels": {key: bad}})).expect("patch request");
+        let patch_err = service
+            .update_worker(id.as_str(), patch)
+            .await
+            .expect_err("malformed PATCH must fail before queueing");
+        assert!(
+            matches!(patch_err, WorkerServiceError::BadRequest { ref message } if message.contains(key)),
+            "PATCH {key}={bad:?}: {patch_err}"
+        );
+    }
+
+    let valid_patch: WorkerUpdateRequest =
+        serde_json::from_value(json!({"labels": {"mamba_max_states_per_path": "-1"}}))
+            .expect("valid patch request");
+    assert!(matches!(
+        service.update_worker(id.as_str(), valid_patch).await,
+        Err(WorkerServiceError::QueueNotInitialized)
+    ));
+}
+
 #[test]
 fn list_workers_by_origin_tells_local_from_discovered() {
     let registry = Arc::new(WorkerRegistry::new());

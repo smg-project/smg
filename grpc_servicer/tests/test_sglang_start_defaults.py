@@ -673,3 +673,43 @@ def test_native_server_args_pickle_preserves_refused_decision_with_sglang_instal
         published[0]["prefill_decode_interval"],
         published[0]["mamba_radix_cache_strategy"],
     ) == (0, "extra_buffer")
+
+
+def test_server_facts_advertises_resolved_mamba_cache_fields(monkeypatch):
+    hybrid = _setup_env(
+        monkeypatch,
+        uses_mamba_radix_cache=False,
+        mamba_max_states_per_path=1,
+        hybrid_cache_checkpoints_level=3,
+        resolved_overrides={
+            "uses_mamba_radix_cache": True,
+            "mamba_max_states_per_path": None,
+            "hybrid_cache_checkpoints_level": 3,
+            "hybrid_cache_checkpoint_policy": "decode",
+        },
+    )
+    assert getattr(hybrid, "uses_mamba_radix_cache") is False
+    assert getattr(hybrid, "mamba_max_states_per_path") == 1
+    hybrid_advertised = json.loads(rust.server_facts(hybrid)["server_args_json"])
+    assert hybrid_advertised["uses_mamba_radix_cache"] is True
+    assert "mamba_max_states_per_path" not in hybrid_advertised
+    assert "mamba_path_state_cap" not in hybrid_advertised
+    assert hybrid_advertised["hybrid_cache_checkpoints_level"] == 3
+    assert hybrid_advertised["hybrid_cache_checkpoint_policy"] == "decode"
+
+    plain = _setup_env(
+        monkeypatch,
+        uses_mamba_radix_cache=True,
+        mamba_max_states_per_path=1,
+        resolved_overrides={
+            "uses_mamba_radix_cache": False,
+            "hybrid_cache_checkpoint_policy": "both",
+            "mamba_max_states_per_path": -1,
+        },
+    )
+    assert getattr(plain, "uses_mamba_radix_cache") is True
+    plain_advertised = json.loads(rust.server_facts(plain)["server_args_json"])
+    assert plain_advertised["uses_mamba_radix_cache"] is False
+    assert "mamba_path_state_cap" not in plain_advertised
+    assert plain_advertised["hybrid_cache_checkpoint_policy"] == "both"
+    assert plain_advertised["mamba_max_states_per_path"] == -1

@@ -382,6 +382,95 @@ fn the_server_info_surfaces_pd_pairing_metadata() {
     );
 }
 
+#[test]
+fn the_server_info_surfaces_recurrent_state_cache_labels() {
+    use crate::labels::infers_mamba_state_labels;
+
+    let hybrid: ServerInfo = serde_json::from_value(serde_json::json!({
+        "model_path": "Qwen/Qwen4-35B-A3B-FP8",
+        "uses_mamba_radix_cache": true,
+        "mamba_max_states_per_path": null,
+        "hybrid_cache_checkpoints_level": 2,
+        "hybrid_cache_checkpoint_policy": "decode",
+        "mamba_path_state_cap": 1,
+    }))
+    .expect("deserialize hybrid ServerInfo");
+    let labels = flat_labels(&hybrid);
+    assert_eq!(
+        labels.get("uses_mamba_radix_cache").map(String::as_str),
+        Some("true")
+    );
+    assert!(
+        !labels.contains_key("mamba_path_state_cap"),
+        "HTTP /server_info follows resolved_dict() record fields and does not discover derived mamba_path_state_cap"
+    );
+    assert!(!labels.contains_key("mamba_max_states_per_path"));
+    assert_eq!(
+        labels
+            .get("hybrid_cache_checkpoints_level")
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        labels
+            .get("hybrid_cache_checkpoint_policy")
+            .map(String::as_str),
+        Some("decode")
+    );
+    assert!(infers_mamba_state_labels(|k| {
+        labels.get(k).map(String::as_str)
+    }));
+
+    let plain: ServerInfo = serde_json::from_value(serde_json::json!({
+        "model_path": "meta-llama/Llama-3.1-8B",
+        "uses_mamba_radix_cache": false,
+        "mamba_max_states_per_path": -1,
+        "hybrid_cache_checkpoints_level": 3,
+        "hybrid_cache_checkpoint_policy": "both",
+    }))
+    .expect("deserialize plain ServerInfo");
+    let plain_labels = flat_labels(&plain);
+    assert_eq!(
+        plain_labels
+            .get("uses_mamba_radix_cache")
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        plain_labels
+            .get("mamba_max_states_per_path")
+            .map(String::as_str),
+        Some("-1")
+    );
+    assert_eq!(
+        plain_labels
+            .get("hybrid_cache_checkpoints_level")
+            .map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        plain_labels
+            .get("hybrid_cache_checkpoint_policy")
+            .map(String::as_str),
+        Some("both")
+    );
+
+    let absent: ServerInfo = serde_json::from_value(serde_json::json!({
+        "model_path": "meta-llama/Llama-3.1-8B",
+    }))
+    .expect("deserialize absent ServerInfo");
+    let absent_labels = flat_labels(&absent);
+    for key in [
+        "uses_mamba_radix_cache",
+        "mamba_path_state_cap",
+        "mamba_max_states_per_path",
+        "hybrid_cache_checkpoints_level",
+        "hybrid_cache_checkpoint_policy",
+    ] {
+        assert!(!absent_labels.contains_key(key), "unexpected {key}");
+    }
+}
+
 #[tokio::test]
 async fn the_info_routes_read_uses_the_model_lists_identity() {
     use http::StatusCode;
