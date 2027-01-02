@@ -1244,37 +1244,56 @@ mod tests {
         let trailer_srv = tokio::spawn(async move {
             let (io, _) = listener.accept().await.expect("accept");
             let mut h2 = h2::server::handshake(io).await.expect("h2");
-            if let Some(Ok((_req, mut respond))) = h2.accept().await {
-                let reply = http::Response::builder()
+            if let Some(Ok((_req1, mut respond1))) = h2.accept().await {
+                let reply1 = http::Response::builder()
                     .status(http::StatusCode::NOT_FOUND)
                     .body(())
-                    .expect("reply");
-                if let Ok(mut send) = respond.send_response(reply, false) {
-                    send.reserve_capacity(16);
-                    let _ = send.send_data(Bytes::from(vec![b'x'; 16]), false);
+                    .expect("reply1");
+                if let Ok(mut send1) = respond1.send_response(reply1, false) {
+                    send1.reserve_capacity(16);
+                    send1
+                        .send_data(Bytes::from(vec![b'x'; 16]), false)
+                        .expect("send data");
                     let mut t = http::HeaderMap::new();
                     t.insert("grpc-status", HeaderValue::from_static("14"));
-                    let _ = send.send_trailers(t);
+                    send1.send_trailers(t).expect("send trailers");
+                }
+                if let Some(Ok((_req2, mut respond2))) = h2.accept().await {
+                    let reply2 = http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("reply2");
+                    let _ = respond2.send_response(reply2, true);
                 }
             }
             let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
         });
 
         let dial = smg_worker::worker::EngineDial::default();
+        let mk_req = || {
+            call_request(
+                "/vllm.grpc.engine.VllmEngine/Generate",
+                http::HeaderMap::new(),
+                tonic::body::Body::empty(),
+            )
+            .expect("req")
+        };
         let mut channel =
             Channel::unconnected_with(&url, crate::DEFAULT_CONNECT_TIMEOUT, &dial).expect("chan");
-        let req = call_request(
-            "/vllm.grpc.engine.VllmEngine/Generate",
-            http::HeaderMap::new(),
-            tonic::body::Body::empty(),
-        )
-        .expect("req");
         poll_fn(|cx| GrpcService::<tonic::body::Body>::poll_ready(&mut channel, cx))
             .await
-            .expect("ready");
-        let response = GrpcService::<tonic::body::Body>::call(&mut channel, req)
+            .expect("ready1");
+        let response = GrpcService::<tonic::body::Body>::call(&mut channel, mk_req())
             .await
             .expect("HTTP 404 head");
+        poll_fn(|cx| GrpcService::<tonic::body::Body>::poll_ready(&mut channel, cx))
+            .await
+            .expect("ready2");
+        let _ = GrpcService::<tonic::body::Body>::call(&mut channel, mk_req())
+            .await
+            .expect("barrier ensures stream 1 trailers are buffered");
         let err = response_stream::<_, vllm::GenerateResponse>(response, None)
             .await
             .expect_err("wire HTTP 404 without content-type and ready 14 trailer");
@@ -1313,14 +1332,6 @@ mod tests {
 
         let mut channel =
             Channel::unconnected_with(&url, crate::DEFAULT_CONNECT_TIMEOUT, &dial).expect("chan");
-        let mk_req = || {
-            call_request(
-                "/vllm.grpc.engine.VllmEngine/Generate",
-                http::HeaderMap::new(),
-                tonic::body::Body::empty(),
-            )
-            .expect("req")
-        };
         poll_fn(|cx| GrpcService::<tonic::body::Body>::poll_ready(&mut channel, cx))
             .await
             .expect("ready1");

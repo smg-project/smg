@@ -8494,8 +8494,9 @@ async fn local_request_timeout_retains_shm_through_deferred_decode_cleanup() {
         max_backoff_ms: 1,
         ..Default::default()
     };
-    let response = pipeline
-        .execute_completion(
+    let response = tokio::time::timeout(
+        CASE_CAP,
+        pipeline.execute_completion(
             request,
             None,
             MODEL.to_owned(),
@@ -8503,8 +8504,10 @@ async fn local_request_timeout_retains_shm_through_deferred_decode_cleanup() {
             None,
             None,
             Some(&retry),
-        )
-        .await;
+        ),
+    )
+    .await
+    .expect("local request timeout must bound execute_completion");
 
     assert_eq!(
         prefill_stub.generate_hits.load(Ordering::SeqCst),
