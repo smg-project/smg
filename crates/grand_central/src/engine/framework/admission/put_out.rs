@@ -259,9 +259,8 @@ pub(crate) struct Listed {
     named: Option<AtomicI32>,
 }
 
-const EVICTED_BIT: u8 = 0x80;
-const GUARDED_BIT: u8 = 0x40;
-
+const EVICTED: u8 = 0x80;
+const DONE: u8 = 0x40;
 const UNNAMED: i32 = i32::MIN;
 
 const UNASKED: u8 = 0;
@@ -298,7 +297,6 @@ impl Listed {
     }
 
     pub(crate) fn guard_added(&self) {
-        self.evicted.fetch_or(GUARDED_BIT, AcqRel);
         self.live_guards.fetch_add(1, SeqCst);
     }
 
@@ -400,22 +398,17 @@ impl Listed {
         (pools & FIRST != 0 && run(self.on.as_ref())) | run(dec.flatten().as_ref())
     }
 
-    fn arm_preempt_reopen(&self, level: usize, pools: u8) -> bool {
-        let word = EVICTED_BIT | ((pools & (FIRST | DECODES)) << 4) | (level as u8 & 0x0f);
-        self.evicted.fetch_or(word, SeqCst);
-        self.on_workers(pools, |s| s.set_preempt_reopen(level) && s.rejudged())
-    }
-
-    pub(crate) fn rearm_preempt_reopen(&self, allow_guarded: bool) {
+    pub(crate) fn rearm_preempt_reopen(&self, credits: Option<bool>) -> bool {
+        let (g, s) = (self.live_guards() == 0, self.sent_on(0));
+        let ok = credits.map_or_else(|| !g || s || !self.mark.unhanded(), |c| c || (!s && g));
         let w = self.evicted.load(Acquire);
-        if w & EVICTED_BIT != 0 && (allow_guarded || w & GUARDED_BIT == 0) {
-            let (pools, lvl) = ((w >> 4) & (FIRST | DECODES), usize::from(w & 0x0f));
-            self.on_workers(pools, |s| s.set_preempt_reopen(lvl));
-        }
+        (ok && w & (EVICTED | DONE) == EVICTED)
+            .then(|| self.on_workers((w >> 4) & 3, |s| s.set_preempt_reopen((w & 15).into())));
+        g && ok
     }
 
-    pub(crate) fn clear_preempt_reopen(&self) {
-        self.evicted.fetch_and(!EVICTED_BIT, SeqCst);
+    pub(crate) fn clear_preempt_reopen(&self, sent_only: bool) {
+        (!sent_only || self.sent_on(0)).then(|| self.evicted.fetch_or(DONE, SeqCst));
     }
 
     fn clear_holding(&self) {
@@ -883,7 +876,7 @@ pub(crate) enum PutOut {
     Reopened(Option<i32>),
     None,
     Deferred,
-    /// Only upkeep may walk an open pool, or an overlapping restate/guard drift deferred the look.
+    /// Only upkeep may walk the open pool to check a sized arrival.
     OffPath,
 }
 
@@ -919,13 +912,11 @@ impl Restated {
 }
 
 type Seen = [Option<(Weak<Since>, u32, [i64; 3], i64)>; 2];
-
 impl LoadLimits {
-    fn restate_drift(&self, l: &WorkerLoad, lv: usize, lacks: bool, next: u32) -> u8 {
+    fn restate_drift(&self, l: &WorkerLoad, lv: usize, lacks: bool, n: u32) -> u8 {
         let o = l.over.load(SeqCst);
-        let dead = l.load_panicked.load(SeqCst) || o & (super::NOT_READY | super::RETIRED) != 0;
-        let ok = !dead && !(lacks && has_room(o & self.queue_rules, lv));
-        u8::from(ok) * (1 + u8::from(next & 1 != 0))
+        let ok = !l.load_panicked.load(SeqCst) && o & (super::NOT_READY | super::RETIRED) == 0;
+        u8::from(ok && !(lacks && has_room(o & self.queue_rules, lv))) * (1 + u8::from(n & 1 != 0))
     }
 
     fn reopens(
@@ -1005,7 +996,7 @@ impl LoadLimits {
             // cancelling it removes the entire booking from `load.on`.
             let booking_free = counts_free || (frees_in_flight && !dispatched);
             let ends_free =
-                booking_free || frees_in_flight || (off.0 == 0 && rule.terms.in_flight != 0.0);
+                booking_free || (rule.terms.in_flight != 0.0 && (off_if > 0 || off.0 == 0));
             let drop = [
                 if counts_free { rest.0 } else { 0 },
                 if counts_free { rest.1 } else { 0 },
@@ -1195,7 +1186,7 @@ impl LoadLimits {
             }
         }
         (drift == 0 && !failed).then_some(()).ok_or(drift)?;
-        let cfg = ((lacking | untaken) & (FIRST | DECODES), lacking, level);
+        let cfg = ((lacking | untaken) & 3, lacking, level);
         let d = (!evict).then(|| self.check_seen(listed, &seen, cfg));
         let ok = d.unwrap_or(Some(0)) == Some(0);
         ok.then_some(seen).ok_or_else(|| d.flatten().unwrap_or(0))
@@ -1256,24 +1247,21 @@ impl LoadLimits {
             })
         };
         let first = (0..3).fold(untaken(), |f, _| if f.1 == 1 { untaken() } else { f });
-        let off_path = Cell::new(first.1 != 0);
-        let (free, unsure) = (RefCell::new(None), RefCell::new(None));
-        let (more, armed_pools, reopened) = (Cell::new(false), Cell::new(0_u8), Cell::new(false));
-        let serves = |listed: &Arc<Listed>| {
-            let ask = |ev| self.gives(listed, (lacking, first.0), level, arrival, (ev, None));
-            let res = ask(true);
-            let free_res = (res.is_ok() && free.borrow().is_none()).then(|| ask(false));
-            let drifted = matches!(res, Err(1..)) || matches!(free_res, Some(Err(1..)));
-            if matches!(free_res, Some(Ok(_))) {
-                *free.borrow_mut() = Some(Arc::clone(listed));
-            } else if drifted {
-                off_path.set(true);
-                let mut u = unsure.borrow_mut();
-                more.set(more.get() || u.is_some()); // extra drifted candidate may reopen free
-                u.get_or_insert_with(|| Arc::clone(listed));
+        let (free, unsure, armed) = (RefCell::new(None), RefCell::new(None), Cell::new(0_u8));
+        let (off, more, reopened) = (Cell::new(first.1 != 0), Cell::default(), Cell::default());
+        let serves = |l: &Arc<Listed>| {
+            let ask = |ev| self.gives(l, (lacking, first.0), level, arrival, (ev, None));
+            let (res, mut f) = (ask(true), free.borrow_mut());
+            let fr = (res.is_ok() && f.is_none()).then(|| ask(false));
+            matches!(fr, Some(Ok(_))).then(|| *f = Some(Arc::clone(l)));
+            if matches!(res, Err(1..)) || matches!(fr, Some(Err(1..))) {
+                off.set(true);
+                more.set(more.get() || unsure.borrow().is_some());
+                unsure.borrow_mut().get_or_insert_with(|| Arc::clone(l));
             }
-            u8::from(res.is_ok()) * (1 + u8::from(free.borrow().is_some()))
+            u8::from(res.is_ok()) * (1 + u8::from(f.is_some()))
         };
+        let sub = |n: u8| n != 0 && n != lacking && n & !lacking == 0;
         let deferred = Cell::new(false);
         let holds = |listed: &Listed| {
             #[cfg(test)]
@@ -1290,32 +1278,29 @@ impl LoadLimits {
                 return false;
             }
             let live = || {
-                let (after, unbook) = self.lacking_checked(level);
+                let (n, unbook) = self.lacking_checked(level);
                 unbook.then(|| deferred.set(true));
-                !unbook && after == lacking && !self.waiting_for_count()
+                !unbook && n == lacking && !self.waiting_for_count()
             };
-            let settle = |d: u8| {
-                let ok = live() && d != 0;
-                (ok && d == 2).then(|| off_path.set(true));
-                ok && d == 1
-            };
-            let reopen = |s: &Seen, ps: u8| {
+            let settle = |d| live() && ((d == 2).then(|| off.set(true)).is_none() && d == 1);
+            let reopen = |s: &Seen| {
                 if live() {
-                    let f = |any, p: usize| {
-                        let m = s[p].as_ref()?.0.upgrade()?;
-                        let d = m.set_preempt_reopen(level) && m.rejudged();
-                        let w = m.load.over.load(SeqCst) & self.queue_rules;
-                        (d || has_room(w, level)).then_some(any | d)
-                    };
                     let ok = (scan_open || !self.hold.entries.sizes_tickets())
-                        && (0..2).filter(|p| ps & (1 << p) != 0).try_fold(false, f) == Some(true);
-                    off_path.set(!ok);
+                        && s.iter().flatten().try_fold(false, |a, (w, ..)| {
+                            let m = w.upgrade()?;
+                            let d = m.set_preempt_reopen(level) && m.rejudged();
+                            let o = m.load.over.load(SeqCst) & self.queue_rules;
+                            (d || has_room(o, level)).then_some(a | d)
+                        }) == Some(true)
+                        && self.lacking_checked(level) == (0, false);
+                    off.set(!ok);
                     reopened.set(ok);
                 }
                 false
             };
             let guards = || (listed.sent_on(0), listed.live_guards());
-            let (mut hit, mut backup) = (free.take(), unsure.take());
+            let hit = [free.take(), unsure.take()];
+            let mut i = usize::from(hit[0].is_none());
             'attempt: for _ in 0..4 {
                 let (unt, sd) = untaken();
                 match (live(), sd) {
@@ -1325,55 +1310,51 @@ impl LoadLimits {
                 }
                 let pools = (lacking | unt) & (FIRST | DECODES);
                 let ask = |l: &Listed, e, x| self.gives(l, (lacking, unt), level, arrival, (e, x));
-                while let Some(l) = hit.take().or_else(|| backup.take()) {
-                    match ask(&l, false, None) {
-                        Ok(s) => return reopen(&s, pools),
-                        Err(d) if sd == 0 && settle(d) => {
-                            hit = Some(l);
-                            continue 'attempt;
-                        }
-                        Err(d) if (d == 0 || sd == 2) && live() => {}
+                while let Some(l) = hit.get(i).and_then(Option::as_deref) {
+                    match ask(l, false, None) {
+                        Ok(s) => return reopen(&s),
+                        Err(d) if sd == 0 && settle(d) => continue 'attempt,
+                        Err(d) if (d == 0 || sd == 2) && live() => i += 1,
                         _ => return false,
                     }
                 }
                 if sd == 2 {
-                    let ok = ask(listed, false, None).is_ok_and(|s| !reopen(&s, pools));
-                    (!ok && live()).then(|| off_path.set(true));
+                    let ok = ask(listed, false, None).is_ok_and(|s| !reopen(&s));
+                    (!ok && live()).then(|| off.set(true));
                     return false;
                 }
                 let gs = guards();
-                let seen = match ask(listed, true, None) {
-                    Ok(seen) => seen,
+                let (seen, fd) = match ask(listed, true, None) {
+                    Ok(seen) => match ask(listed, false, Some(&seen)) {
+                        Ok(s) => return reopen(&s),
+                        Err(d) => (seen, d),
+                    },
                     Err(d) if settle(d) => continue,
                     Err(_) => return false,
                 };
-                let f_drift = match ask(listed, false, Some(&seen)) {
-                    Ok(s) => return reopen(&s, pools),
-                    Err(d) => d,
-                };
                 let d = live().then(|| self.check_seen(listed, &seen, (pools, lacking, level)));
                 let Some(d) = d.flatten() else { return false };
-                let d = d.max(f_drift.max(u8::from(pools & FIRST != 0 && guards() != gs)));
+                let d = d.max(fd.max(u8::from(pools & FIRST != 0 && guards() != gs)));
                 if d != 1 {
                     let ok = d == 0 && !more.get();
-                    off_path.set(!ok);
-                    ok.then(|| armed_pools.set(pools));
-                    return ok;
+                    off.set(!ok);
+                    return ok.then(|| armed.set(pools)).is_some();
                 }
             }
-            live().then(|| off_path.set(true));
+            live().then(|| off.set(true));
             false
         };
         let Some(out) = list.put_out_with(floor, band, serves, holds, |out| {
-            reopened.set(out.arm_preempt_reopen(level, armed_pools.get()));
+            let (p, w) = (armed.get(), EVICTED | (armed.get() << 4) | level as u8);
+            let ok = out.evicted.fetch_or(w, SeqCst) & DONE == 0;
+            reopened.set(ok && out.on_workers(p, |s| s.set_preempt_reopen(level) && s.rejudged()));
         }) else {
-            if reopened.get() {
-                return PutOut::Reopened(None);
-            }
-            let retry = !deferred.get() && off_path.get() && !self.waiting_for_count();
-            match retry.then(|| self.lacking_checked(level)) {
-                Some((_, true)) => deferred.set(true),
-                Some((n, false)) if n != 0 && n & !lacking == 0 => return PutOut::OffPath,
+            let (op, ok) = (off.get(), !deferred.get() && !self.waiting_for_count());
+            let chk = !reopened.get() && ok && (op || lacking == FIRST | DECODES);
+            match (reopened.get(), chk.then(|| self.lacking_checked(level))) {
+                (true, _) => return PutOut::Reopened(None),
+                (_, Some((_, true))) => deferred.set(true),
+                (_, Some((n, false))) if sub(n) || (op && n == lacking) => return PutOut::OffPath,
                 _ => {}
             }
             return if deferred.get() {

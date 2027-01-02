@@ -449,7 +449,7 @@ impl Loaded<'_, '_> {
                 }
                 // The request's own workers are restated first: their loads then read its
                 // ended sends no more.
-                listed.rearm_preempt_reopen(true);
+                listed.rearm_preempt_reopen(Some(true));
                 let now = Instant::now();
                 let (reopened, faults) = admitted.restated_of(&went(), &self.object.clock, now);
                 self.object.note_upkeep(faults);
@@ -795,13 +795,13 @@ impl InProcess {
         };
         let listed = &listing.listed;
         if listing.owes {
-            listed.rearm_preempt_reopen(listing.room.reads_dispatch_credits());
+            listed.rearm_preempt_reopen(Some(listing.room.reads_dispatch_credits()));
             return self.hand_evicted_room(&listing.room, listed, went, true);
         }
         if !list.ended(listed) {
             return false;
         }
-        listed.rearm_preempt_reopen(listing.room.reads_dispatch_credits());
+        listed.rearm_preempt_reopen(Some(listing.room.reads_dispatch_credits()));
         self.hand_evicted_room(&listing.room, listed, went, listed.live_guards() == 0)
     }
 
@@ -834,7 +834,7 @@ impl InProcess {
                     Handoff::Owed => {
                         if !list.take_owed() {
                             *state = Handoff::Done;
-                            listed.clear_preempt_reopen();
+                            listed.clear_preempt_reopen(false);
                             break 'hand (false, None);
                         }
                     }
@@ -843,7 +843,7 @@ impl InProcess {
                 let order = (list.model(), listed.pools());
                 let Some(current) = Rooms::room(&*rooms, room.name(), order.0, order.1) else {
                     *state = Handoff::Done;
-                    listed.clear_preempt_reopen();
+                    listed.clear_preempt_reopen(false);
                     break 'hand (false, None);
                 };
                 let same_room = current.number() == room.number();
@@ -851,7 +851,7 @@ impl InProcess {
                 wakes = Some(pending);
                 if taken {
                     *state = Handoff::Done;
-                    listed.clear_preempt_reopen();
+                    listed.clear_preempt_reopen(false);
                     break 'hand (false, deferred);
                 }
                 if !owe_if_unhanded || !same_room {
@@ -902,10 +902,9 @@ impl LoadReleased for InProcess {
 
     fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target) {
         if listed.was_put_out() {
-            listed.rearm_preempt_reopen(true);
-            self.hand_evicted_room(room, listed, Some(went), listed.live_guards() == 0);
-            (listed.live_guards() == 0 && !room.reads_dispatch_credits())
-                .then(|| listed.clear_preempt_reopen());
+            let owe = listed.rearm_preempt_reopen(None);
+            self.hand_evicted_room(room, listed, Some(went), owe);
+            (owe && !room.reads_dispatch_credits()).then(|| listed.clear_preempt_reopen(true));
             return;
         }
         let (rooms, now) = (self.in_force(), Instant::now());

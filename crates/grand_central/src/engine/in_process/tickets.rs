@@ -952,6 +952,7 @@ struct Told {
     orders: Arc<Notify>,
     owed: OwedOrders,
     owed_all: bool,
+    open: (OwedOrders, u64),
     stale_rooms: StaleRooms,
     stale_all: bool,
     booked_turns: usize,
@@ -986,6 +987,20 @@ impl Told {
         {
             (self.stale_rooms, self.stale_all) = (StaleRooms::default(), true);
         }
+    }
+
+    fn open_head(&self, o: &Order) -> Option<Key> {
+        (self.open.1 != 0 || !self.open.0.is_empty()).then(|| o.first().copied())?
+    }
+
+    #[cold]
+    fn arm(&mut self, ts: &mut FxHashMap<u64, Ticket>, o: &Order, p: Key, u: (u64, bool)) -> bool {
+        let (mv, g) = (o.first() != Some(&p), u.0.wrapping_add(1));
+        if let Some(t) = ts.get(&p.1).filter(|_| mv || u.1) {
+            let h = self.open.1 == g || self.open.0.remove(&(t.admission.clone(), t.model.clone()));
+            (mv && h).then(|| File::arm_promoted(ts, o, Some(p), u.0));
+        }
+        mv
     }
 
     fn take_deferred(&mut self) -> Option<OwedOrders> {
@@ -1541,6 +1556,7 @@ impl File {
         let Some(order) = held.orders.get_mut(model) else {
             return;
         };
+        let (p, u) = (self.turned.open_head(order), (self.under, false));
         Self::wake_order(
             &mut self.tickets,
             &mut self.turned,
@@ -1549,6 +1565,7 @@ impl File {
             passes,
             now,
         );
+        let _ = p.is_some_and(|p| self.turned.arm(&mut self.tickets, order, p, u));
         if order.is_empty() {
             self.drop_empty(admission, model, Some(now));
         }
@@ -2934,6 +2951,7 @@ impl File {
             None
         };
         let under = locked.under;
+        let off = wake.off_path();
         let mut emptied = false;
         let mut to_refresh = Vec::new();
         let scan = (rooms, only.as_ref());
@@ -2952,8 +2970,10 @@ impl File {
                         Self::arm_promoted(tickets, order, prev, under);
                     }
                 });
+                let p = told.open_head(order);
                 let passes = room.entries().passes();
                 Self::wake_order(tickets, told, (order, waiting), &room, passes, now);
+                let _ = p.is_some_and(|p| told.arm(tickets, order, p, (under, off)));
                 if !stale_all {
                     if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
                         deferred.push(DeferredSeek(id, under, room));
@@ -3024,8 +3044,10 @@ impl File {
                 locked.wake(&adm, &model, &room, room.entries().passes(), under, now);
                 let id = locked.deferred_for(&adm, &model, &room, under, now);
                 deferred.extend(id.map(|id| DeferredSeek(id, under, room)));
+                off.then(|| locked.turned.open.0.remove(&(adm, model)));
             }
         }
+        off.then(|| locked.turned.open.1 = 0);
         deferred
     }
 
@@ -3880,26 +3902,30 @@ impl Tickets {
         scan_open: bool,
     ) {
         loop {
-            let (adm, model, part, pools, band) = seeker;
-            let outcome = room.put_out_checked(part, pools, band, scan_open);
-            let notify_upkeep = match outcome {
-                PutOut::Evicted(_) | PutOut::Reopened(_) => {
+            let (adm, m, part, pools, band) = seeker;
+            let notify_upkeep = match room.put_out_checked(part, pools, band, scan_open) {
+                o @ (PutOut::Evicted(_) | PutOut::Reopened(_)) => {
                     #[cfg(feature = "controller")]
                     if let Some((gateway, lease)) = put_out::take_named() {
                         if !self.file.lock().name_out(gateway, lease) {
                             self.tries.untold();
                         }
                     }
-                    if matches!(outcome, PutOut::Reopened(_)) {
+                    if matches!(o, PutOut::Reopened(_)) {
                         let mut file = self.file.lock();
                         if !scan_open && room.entries().sizes_tickets() {
-                            (file.under == lent).then(|| file.turned.defer_key(&adm, &model));
+                            if file.under == lent {
+                                file.turned.defer_key(&adm, &m);
+                                let r = &mut file.turned.open;
+                                (r.1 == 0 && r.0.insert((adm, m)) && r.0.len() > OWED_ORDERS_CAP)
+                                    .then(|| *r = (OwedOrders::default(), lent.wrapping_add(1)));
+                            }
                             return;
                         }
-                        let prev = file.head_of(&adm, &model);
-                        file.wake(&adm, &model, room, room.entries().passes(), lent, now);
-                        file.arm_promoted_for(&adm, &model, prev, lent);
-                        let next = file.deferred_for(&adm, &model, room, lent, now);
+                        let prev = file.head_of(&adm, &m);
+                        file.wake(&adm, &m, room, room.entries().passes(), lent, now);
+                        file.arm_promoted_for(&adm, &m, prev, lent);
+                        let next = file.deferred_for(&adm, &m, room, lent, now);
                         drop(file);
                         let Some(n) = next else { return };
                         let next = self.file.lock().claim_deferred_seek(n, lent, room, now);
@@ -4672,6 +4698,7 @@ impl Tickets {
     fn applied(locked: &mut FileLock<'_>, rooms: &impl Rooms, now: Instant) {
         let file = &mut **locked;
         (rooms.number() > file.under).then(|| file.turned.take_stale());
+        (rooms.number() > file.under).then(|| file.turned.open = Default::default());
         file.under = file.under.max(rooms.number());
         let mut moves: FxHashMap<(Arc<str>, Arc<str>), Vec<Move>> = FxHashMap::default();
         for (&id, ticket) in &mut file.tickets {

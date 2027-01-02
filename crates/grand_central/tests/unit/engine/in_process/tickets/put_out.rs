@@ -2155,3 +2155,185 @@ fn reopened_wake_canceling_promoted_ticket_synchronously_does_not_evict_for_it()
         "canceled promoted ticket t2 must not execute a second put_out_checked eviction"
     );
 }
+
+#[test]
+fn deferred_sized_reopened_wake_arms_promoted_head_to_seek() {
+    struct FirstFitReopenSpec<'a> {
+        pool: Pool,
+        tickets: &'a Tickets,
+        cancel_first: Cell<Option<u64>>,
+        calls: Cell<usize>,
+    }
+
+    struct FirstFitRoom<'a> {
+        spec: &'a FirstFitReopenSpec<'a>,
+        now: Instant,
+    }
+
+    impl Room for FirstFitRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.spec.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.spec.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.spec.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.spec.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.spec.pool.turn_stands(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.spec.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.spec.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.spec.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.spec.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.spec.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.spec.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.spec.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.spec.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.spec.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.pool.ended(band, end, waited);
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
+            let n = self.spec.calls.get() + 1;
+            self.spec.calls.set(n);
+            if n == 1 {
+                if let Some(id) = self.spec.cancel_first.take() {
+                    assert!(self.spec.tickets.give_up(id, self.spec, self.now));
+                }
+                self.spec.pool.free.set(1);
+                return PutOut::Reopened(Some(-100));
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.spec.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.spec.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.spec.pool.owing()
+        }
+    }
+
+    impl Rooms for FirstFitReopenSpec<'_> {
+        type Room<'a>
+            = FirstFitRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            (admission == ADMISSION && model == MODEL).then_some(FirstFitRoom {
+                spec: self,
+                now: Instant::now(),
+            })
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    let entries = || {
+        BandEntries::of([
+            BandTerms {
+                bands: (-10, -1),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::FirstFit,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -11),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::FirstFit,
+                limit_percent: 100,
+            },
+        ])
+        .putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ])
+    };
+
+    // Cases 0-1: wake_deferred_orders with t1 canceled vs kept.
+    // Cases 2-3: reported() or sweep() before upkeep with t1 canceled.
+    for case in 0..4 {
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let spec = FirstFitReopenSpec {
+            pool: Pool {
+                entries: entries(),
+                terms: Terms {
+                    queue_size: 8,
+                    ..TERMS
+                },
+                ..Pool::with_room(0)
+            },
+            tickets: &tickets,
+            cancel_first: Cell::new(None),
+            calls: Cell::new(0),
+        };
+        spec.pool.unbooking.set(true);
+        let t1 = held(tickets.admit(&asked(-5, 1), &spec.pool, &spec, now));
+        let t2 = held(tickets.admit(&asked(-5, 2), &spec.pool, &spec, now));
+        let t3 = held(tickets.admit(&asked(-5, 3), &spec.pool, &spec, now));
+        spec.pool.unbooking.set(false);
+        if case != 1 {
+            spec.cancel_first.set(Some(t1));
+        }
+        let room = FirstFitRoom { spec: &spec, now };
+        tickets.seek_deferred_on(t1, spec.number(), &room, now);
+        assert_eq!(spec.calls.get(), 1);
+        let expected_woken = if case == 1 { t1 } else { t2 };
+        let expected_promoted = if case == 1 { t2 } else { t3 };
+        assert_eq!(
+            stands(&tickets, expected_woken),
+            None,
+            "case={case}: first-fit request-path reopen must defer wake to upkeep"
+        );
+        match case {
+            0 | 1 => tickets.wake_deferred_orders(&spec, now),
+            2 => tickets.reported(&spec, now),
+            _ => tickets.sweep(&spec, now),
+        }
+        assert_eq!(
+            stands(&tickets, expected_woken),
+            Some(Wait::Now),
+            "case={case}: deferred wake must turn waiting head"
+        );
+        assert_eq!(
+            spec.calls.get(),
+            2,
+            "case={case}: promoted head behind deferred first-fit Reopened wake must seek a second victim"
+        );
+        assert_eq!(stands(&tickets, expected_promoted), None);
+    }
+}

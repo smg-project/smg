@@ -389,13 +389,10 @@ impl LoadLimits {
         fits(load, mark, beside) && (under(at, bound, beside) || covered)
     }
 
-    pub(super) fn clear_preempt_reopen(&self, load: &WorkerLoad, p: u16, over: u64) {
-        let w = over & self.queue_rules;
-        let n = usize::from(p != 0) * self.hold.entries.levels();
-        let done = (0..n)
-            .filter(|&l| p & (1 << l) != 0 && has_room(w, l))
-            .fold(0_u16, |b, l| b | (1 << l));
-        (done != 0).then(|| load.preempt_reopen.fetch_and(!done, SeqCst));
+    pub(super) fn clear_preempt_reopen(&self, load: &WorkerLoad, p: u16, o: u64) {
+        let (w, n) = (o & self.queue_rules, self.hold.entries.levels());
+        let d = (0..n * usize::from(p != 0)).fold(0, |b, l| b | u16::from(has_room(w, l)) << l);
+        (d & p != 0).then(|| load.preempt_reopen.fetch_and(!(d & p), SeqCst));
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
@@ -1140,8 +1137,7 @@ impl Since {
                         continue;
                     }
                     let bit = over_bit(at, level);
-                    let at_cap = preempt & (1 << level) != 0;
-                    let back = if at_cap { over } else { back };
+                    let back = [back, over][usize::from(preempt & (1 << level) != 0)];
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
@@ -1272,8 +1268,7 @@ impl Since {
     }
 
     pub(super) fn set_preempt_reopen(&self, l: usize) -> bool {
-        let _j = self.load.judging.lock();
-        let o = self.load.over.load(SeqCst);
+        let (_j, o) = (self.load.judging.lock(), self.load.over.load(SeqCst));
         let arm = o & (NOT_READY | RETIRED) == 0 && !has_room(o & self.load_limits.queue_rules, l);
         arm.then(|| self.load.preempt_reopen.fetch_or(1_u16 << l, SeqCst));
         arm

@@ -1184,6 +1184,127 @@ async fn candidate_in_flight_evicted_batch_with_retained_request_end_hands_room_
 }
 
 #[tokio::test]
+async fn past_guard_ahead_preserves_rearm_for_unsent_in_flight_victim() {
+    for drop_ahead_after_evict in [false, true] {
+        let spec = random_spec(
+            1,
+            json!({
+                "single": [{
+                    "limit": 2,
+                    "reopen_at_percent": 25,
+                    "metrics": [{ "name": "candidate.in_flight" }]
+                }]
+            }),
+            4,
+        );
+        let engine = counting_hosted(&putting_out(spec));
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let place = |priority: i32, ticket: Option<Ticket>| {
+            engine.place(&request(
+                priority,
+                0,
+                ticket,
+                WorkerLists::Single(members.lent()),
+            ))
+        };
+
+        let filler = placed_guard(
+            place(-100, None)
+                .map(Placement::kept)
+                .expect("filler places"),
+        );
+        let (victim, preempted) = engine.preemptible(|| place(-100, None).map(Placement::kept));
+        let victim = victim.expect("unsent victim places");
+        let preempted = preempted.expect("victim is listed");
+        let mut g_ahead = Some(victim.guard_ahead(None));
+        if !drop_ahead_after_evict {
+            drop(g_ahead.take());
+        }
+        engine.reported(&zero_load_snapshot(&list), Instant::now());
+        let Err(Unplaced::Held(ticket1)) = place(-5, None) else {
+            panic!("expected ticket1 to wait");
+        };
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        assert!(pin!(preempted.preempted()).poll(&mut noop_cx).is_ready());
+        if drop_ahead_after_evict {
+            drop(g_ahead.take());
+        }
+        let mut turn1 = pin!(engine.turn(ticket1));
+        drop(filler);
+        assert_eq!(turn1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+        let _g_hi1 = placed_guard(place(-5, Some(ticket1)).expect("ticket1 refills 2/2"));
+        let Err(Unplaced::Held(ticket2)) = place(-5, None) else {
+            panic!("expected ticket2 to wait at 2/2");
+        };
+        let mut turn2 = pin!(engine.turn(ticket2));
+        assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+        drop((victim, preempted));
+        assert_eq!(
+            turn2.as_mut().poll(&mut noop_cx),
+            Poll::Ready(Turn::Now),
+            "drop_ahead_after_evict={drop_ahead_after_evict}: dropping unsent victim after past guard_ahead must rearm and wake ticket2 at 1/2"
+        );
+    }
+
+    // Dropping an unsent guard_ahead while victim stays alive must not rearm for an ordinary drop.
+    let spec = random_spec(
+        1,
+        json!({
+            "single": [{
+                "limit": 3,
+                "reopen_at_percent": 25,
+                "metrics": [{ "name": "candidate.in_flight" }]
+            }]
+        }),
+        4,
+    );
+    let engine = counting_hosted(&putting_out(spec));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+    let f1 = placed_guard(place(-100, None).map(Placement::kept).expect("f1 places"));
+    let f2 = placed_guard(place(-100, None).map(Placement::kept).expect("f2 places"));
+    let (victim, preempted) = engine.preemptible(|| place(-100, None).map(Placement::kept));
+    let victim = victim.expect("victim places");
+    let preempted = preempted.expect("victim listed");
+    let g_ahead = victim.guard_ahead(None);
+    engine.reported(&zero_load_snapshot(&list), Instant::now());
+    let Err(Unplaced::Held(t1)) = place(-5, None) else {
+        panic!("expected t1 to wait");
+    };
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(pin!(preempted.preempted()).poll(&mut noop_cx).is_ready());
+    let mut turn1 = pin!(engine.turn(t1));
+    drop(f1);
+    assert_eq!(turn1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+    let _g_hi1 = placed_guard(place(-5, Some(t1)).expect("t1 refills 3/3"));
+    let Err(Unplaced::Held(t2)) = place(-5, None) else {
+        panic!("expected t2 to wait at 3/3");
+    };
+    let mut turn2 = pin!(engine.turn(t2));
+    drop(g_ahead);
+    drop(f2);
+    assert!(
+        turn2.as_mut().poll(&mut noop_cx).is_pending(),
+        "unsent guard_ahead drop must not rearm preempt_reopen for unrelated ordinary drop f2 at 2/3"
+    );
+    drop((victim, preempted));
+    assert_eq!(
+        turn2.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "dropping unsent victim itself must rearm and wake t2 at 1/3 above 25% mark"
+    );
+}
+
+#[tokio::test]
 async fn first_fit_reopen_on_request_path_defers_wake_to_upkeep_without_inline_book_scan() {
     let spec = queued(
         random_spec(
