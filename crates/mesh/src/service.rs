@@ -1,6 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
+    num::NonZeroU32,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -50,6 +51,8 @@ pub struct MeshServerHandler {
     mesh_kv: Arc<MeshKV>,
     dialer: Arc<Dialer>,
     peers_sought: Arc<AtomicBool>,
+    all_peers_sought: Arc<AtomicBool>,
+    configured_fleet_size: NonZeroU32,
     membership_tx: Arc<watch::Sender<u64>>,
 }
 
@@ -59,6 +62,12 @@ impl MeshServerHandler {
     /// live member. True from the start with no join peer.
     pub fn peers_sought(&self) -> bool {
         self.peers_sought.load(Ordering::Acquire)
+    }
+
+    /// Configured fleet size (above 1) while initial peer probing is still in flight.
+    pub fn bootstrap_fleet_size(&self) -> Option<NonZeroU32> {
+        (self.configured_fleet_size.get() > 1 && !self.all_peers_sought.load(Ordering::Acquire))
+            .then_some(self.configured_fleet_size)
     }
 
     /// Advances when a membership-table write changes an entry or initial peer discovery finishes;
@@ -214,6 +223,7 @@ impl MeshServerBuilder {
         let dialer = Dialer::new(self.mtls_manager.clone());
         let no_join_peer = self.init_peers.is_empty() && self.init_peer_names.is_empty();
         let peers_sought = Arc::new(AtomicBool::new(no_join_peer));
+        let all_peers_sought = Arc::new(AtomicBool::new(no_join_peer));
         let (membership_tx, _) = watch::channel(0u64);
         let membership_tx = Arc::new(membership_tx);
         (
@@ -229,6 +239,7 @@ impl MeshServerBuilder {
                 dialer: Arc::clone(&dialer),
                 mesh_kv: mesh_kv.clone(),
                 peers_sought: Arc::clone(&peers_sought),
+                all_peers_sought: Arc::clone(&all_peers_sought),
                 membership_tx: Arc::clone(&membership_tx),
             },
             MeshServerHandler {
@@ -239,10 +250,51 @@ impl MeshServerBuilder {
                 mesh_kv,
                 dialer,
                 peers_sought,
+                all_peers_sought,
+                configured_fleet_size: self.configured_fleet_size(),
                 membership_tx,
             },
         )
     }
+
+    fn configured_fleet_size(&self) -> NonZeroU32 {
+        let (bind, adv) = (norm_sock(self.bind_addr), norm_sock(self.advertise_addr));
+        let me = self.self_name.trim_end_matches('.').to_ascii_lowercase();
+        let all = self.init_peers.iter().map(ToString::to_string);
+        let peers: HashSet<String> = all
+            .chain(self.init_peer_names.iter().cloned())
+            .filter_map(|entry| peer_key(&entry, &me, bind, adv))
+            .collect();
+        NonZeroU32::MIN.saturating_add(u32::try_from(peers.len()).unwrap_or(u32::MAX))
+    }
+}
+
+fn peer_key(entry: &str, me: &str, bind: SocketAddr, adv: SocketAddr) -> Option<String> {
+    let unspec = bind.ip().is_unspecified();
+    if let Ok(a) = entry.parse::<SocketAddr>().map(norm_sock) {
+        let own =
+            a == adv || a == bind || (unspec && a.ip().is_loopback() && a.port() == bind.port());
+        return (!own).then(|| a.to_string());
+    }
+    let (h, p) = entry.rsplit_once(':')?;
+    let host = h.trim_end_matches('.').to_ascii_lowercase();
+    let port: u16 = p.parse().ok().filter(|&p| p != 0)?;
+    let same = port == adv.port() || port == bind.port();
+    let loop_ok = adv.ip().is_loopback() || bind.ip().is_loopback() || unspec;
+    let own =
+        !me.is_empty() && (host == me || host.strip_prefix(me).is_some_and(|r| r.starts_with('.')));
+    if host.is_empty() || (same && (own || (host == "localhost" && loop_ok))) {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+fn norm_sock(mut addr: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = &mut addr {
+        v6.set_flowinfo(0);
+    }
+    addr.set_ip(addr.ip().to_canonical());
+    addr
 }
 
 impl From<&MeshServerConfig> for MeshServerBuilder {
@@ -272,6 +324,7 @@ pub struct MeshServer {
     dialer: Arc<Dialer>,
     mesh_kv: Arc<MeshKV>,
     peers_sought: Arc<AtomicBool>,
+    all_peers_sought: Arc<AtomicBool>,
     membership_tx: Arc<watch::Sender<u64>>,
 }
 
@@ -297,6 +350,7 @@ impl MeshServer {
             Arc::clone(&self.peers_sought),
         )
         .with_init_peer_names(self.init_peer_names.clone())
+        .with_all_peers_sought(Arc::clone(&self.all_peers_sought))
         .with_mesh_kv(self.mesh_kv.clone())
         .with_membership_watch(Arc::clone(&self.membership_tx))
     }

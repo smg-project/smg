@@ -122,6 +122,7 @@ pub struct GossipController {
     look_up: Box<LookUp>,
     dialer: Arc<Dialer>,
     peers_sought: Arc<AtomicBool>,
+    all_peers_sought: Arc<AtomicBool>,
     sync_connections: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     current_stream_batch: Arc<RwLock<Arc<RoundBatch>>>,
     mesh_kv: Option<Arc<MeshKV>>,
@@ -150,6 +151,7 @@ impl GossipController {
             self_name: self_name.to_string(),
             self_addr,
             peers_sought,
+            all_peers_sought: Arc::new(AtomicBool::new(false)),
             init_peers,
             init_peer_names: Vec::new(),
             literals_sought,
@@ -171,6 +173,11 @@ impl GossipController {
     pub(crate) fn with_init_peer_names(mut self, names: Vec<String>) -> Self {
         self.names_unsought = AtomicUsize::new(names.len());
         self.init_peer_names = names;
+        self
+    }
+
+    pub(crate) fn with_all_peers_sought(mut self, all_peers_sought: Arc<AtomicBool>) -> Self {
+        self.all_peers_sought = all_peers_sought;
         self
     }
 
@@ -380,9 +387,10 @@ impl GossipController {
     fn end_seeking(&self) {
         let all_sought = self.literals_sought.load(Ordering::SeqCst)
             && self.names_unsought.load(Ordering::SeqCst) == 0;
-        if (all_sought || self.has_another_member())
-            && !self.peers_sought.swap(true, Ordering::AcqRel)
-        {
+        let first = (all_sought || self.has_another_member())
+            && !self.peers_sought.swap(true, Ordering::AcqRel);
+        let all = all_sought && !self.all_peers_sought.swap(true, Ordering::AcqRel);
+        if first || all {
             self.notify_membership_change();
         }
     }

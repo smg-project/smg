@@ -130,7 +130,7 @@ use crate::{
     server::{
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
-        gateway_count::{count_by_mesh, count_source, CountSource, GatewayCount},
+        gateway_count::{count_by_mesh, count_source, CountSource, GatewayCount, MeshSeek},
         health::{
             liveness_response, spawn_readiness_maintainer, start_probe_listener_with_handle,
             ProbeState,
@@ -2023,7 +2023,7 @@ pub(crate) async fn start_observability_guarded(
 
 struct MeshFeed {
     self_name: String,
-    sought: Box<dyn Fn() -> bool + Send>,
+    sought: Box<dyn Fn() -> MeshSeek + Send>,
     changes: watch::Receiver<u64>,
     members: MemberTable,
 }
@@ -2074,6 +2074,11 @@ async fn start_discovery(
     let mesh = mesh_cluster_state.zip(mesh_feed);
     let mesh = mesh.filter(|_| source == CountSource::Mesh);
     if let Some(((state, feed), tell)) = mesh.zip(tell.clone()) {
+        if let Some(bound) = &app_context.auto_bound {
+            if let Some(seed) = (feed.sought)().1 {
+                bound.set_gateways(seed);
+            }
+        }
         let count = GatewayCount::new("the mesh", tell);
         let handle = count_by_mesh(count, state, feed.self_name, feed.sought, feed.changes);
         let name = "The mesh's count of gateways";
@@ -2864,6 +2869,13 @@ async fn startup_with_inner(
     );
 
     let app_context = build_app_context(&config, extensions).await?;
+    if count_source == CountSource::Mesh {
+        if let (Some(b), Some(h)) = (&app_context.auto_bound, &mesh_handler) {
+            if let Some(seed) = h.bootstrap_fleet_size() {
+                b.set_gateways(seed);
+            }
+        }
+    }
     // Said behind the spec's taking: a start that refuses its spec ended
     // above, and says none of it.
     if let Some(line) = start_line_engine(&config.router_config) {
@@ -3058,7 +3070,10 @@ async fn startup_with_inner(
                 self_name: handler.self_name.clone(),
                 changes: handler.watch_membership(),
                 members: handler.member_table(),
-                sought: Box::new(move || handler.peers_sought()),
+                sought: Box::new(move || {
+                    let seed = handler.bootstrap_fleet_size();
+                    (handler.peers_sought(), seed)
+                }),
             }),
             mesh_port,
             count_source,

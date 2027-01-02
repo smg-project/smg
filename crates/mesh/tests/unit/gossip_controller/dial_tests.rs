@@ -1522,6 +1522,110 @@ fn a_node_has_sought_its_peers_once_its_join_peers_are_dialled_or_a_member_is_kn
     assert!(!joining.build().1.peers_sought(), "a join peer not dialled");
 }
 
+#[test]
+fn bootstrap_fleet_size_deduplicates_self_duplicates_and_peer_names() {
+    use std::{
+        net::{Ipv6Addr, SocketAddrV6},
+        num::NonZeroU32,
+    };
+
+    use crate::MeshServerBuilder;
+
+    let bind: SocketAddr = "0.0.0.0:39527".parse().unwrap();
+    let adv: SocketAddr = "10.0.0.1:39527".parse().unwrap();
+    let alone = MeshServerBuilder::new("gw-1".into(), bind, adv, Vec::new()).build();
+    assert_eq!(alone.1.bootstrap_fleet_size(), None);
+
+    let self_only = MeshServerBuilder::new(
+        "gw-1".into(),
+        bind,
+        adv,
+        vec![
+            adv,
+            "127.0.0.1:39527".parse().unwrap(),
+            "[::ffff:10.0.0.1]:39527".parse().unwrap(),
+        ],
+    )
+    .build();
+    assert_eq!(self_only.1.bootstrap_fleet_size(), None);
+
+    let v6_a = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 39528, 7, 0));
+    let v6_b = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 39528, 0, 0));
+    let mixed = MeshServerBuilder::new(
+        "gw-1".into(),
+        bind,
+        adv,
+        vec![
+            adv,
+            "10.0.0.2:39527".parse().unwrap(),
+            "10.0.0.2:39527".parse().unwrap(),
+            "[::ffff:10.0.0.2]:39527".parse().unwrap(),
+            v6_a,
+            v6_b,
+        ],
+    )
+    .with_init_peer_names(vec![
+        "gw-1:39527".into(),
+        "GW-1.mesh.local.:39527".into(),
+        "localhost:39527".into(),
+        "gw-10:39527".into(),
+        "GW-10.:39527".into(),
+        "10.0.0.2:39527".into(),
+    ])
+    .build();
+    assert_eq!(
+        mixed.1.bootstrap_fleet_size().map(NonZeroU32::get),
+        Some(4),
+        "self + 10.0.0.2 + [::1]:39528 + gw-10"
+    );
+}
+
+#[test]
+fn all_peers_sought_waits_for_every_join_peer_after_a_live_member_joins() {
+    let table = BTreeMap::from([("peer-a".to_string(), node("peer-a"))]);
+    let seeds = vec![
+        SocketAddr::from(([127, 0, 0, 1], 1)),
+        SocketAddr::from(([127, 0, 0, 1], 2)),
+    ];
+    let sought = Arc::new(AtomicBool::new(false));
+    let all_sought = Arc::new(AtomicBool::new(false));
+    let (membership_tx, membership_rx) = watch::channel(0u64);
+    let controller = GossipController::new(
+        Arc::new(RwLock::new(table)),
+        "127.0.0.1:9".parse().unwrap(),
+        "self",
+        seeds,
+        Dialer::new(None),
+        Arc::clone(&sought),
+    )
+    .with_all_peers_sought(Arc::clone(&all_sought))
+    .with_membership_watch(Arc::new(membership_tx));
+    let mut join = JoinState::new(2);
+    let refused = DialOutcome::Failed {
+        error: anyhow::anyhow!("refused"),
+        attempt: 1,
+        next_delay: Duration::from_secs(1),
+    };
+
+    let first = DialTarget {
+        key: PeerKey::Join(0),
+        node: at("dialed", 1),
+    };
+    controller.seek(&mut join, &first, &DialOutcome::Connected { live: true });
+    assert!(sought.load(Ordering::Acquire));
+    assert!(!all_sought.load(Ordering::Acquire));
+    let version_after_first = *membership_rx.borrow();
+    assert!(version_after_first > 0);
+
+    let second = DialTarget {
+        key: PeerKey::Join(1),
+        node: at("dialed", 2),
+    };
+    controller.seek(&mut join, &second, &refused);
+    assert!(all_sought.load(Ordering::Acquire));
+    assert!(*membership_rx.borrow() > version_after_first);
+}
+
 #[tokio::test]
 async fn repeated_failures_lengthen_the_wait_per_peer() {
     let mut retry_managers = HashMap::new();

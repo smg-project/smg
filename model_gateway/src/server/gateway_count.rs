@@ -11,6 +11,8 @@ use crate::mesh::discovery::MeshDiscoveryConfig;
 /// Slow safety read in case a membership notice is missed.
 const MESH_SAFETY_READ_PERIOD: Duration = Duration::from_secs(30);
 
+pub(crate) type MeshSeek = (bool, Option<NonZeroU32>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CountSource {
     Controller,
@@ -45,6 +47,7 @@ pub(crate) struct GatewayCount {
     by: &'static str,
     tell: Box<dyn Fn(NonZeroU32) + Send>,
     told: Cell<Option<NonZeroU32>>,
+    converged: Cell<bool>,
 }
 
 impl GatewayCount {
@@ -53,6 +56,7 @@ impl GatewayCount {
             by,
             tell: Box::new(tell),
             told: Cell::new(None),
+            converged: Cell::new(false),
         }
     }
 
@@ -71,7 +75,7 @@ impl GatewayCount {
 
     /// Only the first count waits for a confirmed peer or a completed search.
     /// Later rounds count this gateway even while discoveries are pending.
-    fn mesh_count(&self, state: &ClusterState, self_name: &str, sought: bool) {
+    fn mesh_count(&self, state: &ClusterState, self_name: &str, (sought, seed): MeshSeek) {
         let state = state.read();
         let own = state.get(self_name).map(|node| node.address.as_str());
         let mut addresses = HashSet::new();
@@ -94,7 +98,12 @@ impl GatewayCount {
         }
         let others = u32::try_from(addresses.len()).unwrap_or(u32::MAX);
         drop(state);
-        self.counted(NonZeroU32::MIN.saturating_add(others));
+        let live = NonZeroU32::MIN.saturating_add(others);
+        let floor = seed.filter(|&n| !self.converged.get() && live < n);
+        if floor.is_none() {
+            self.converged.set(true);
+        }
+        self.counted(floor.unwrap_or(live));
     }
 }
 
@@ -102,7 +111,7 @@ pub(crate) fn count_by_mesh(
     count: GatewayCount,
     state: ClusterState,
     self_name: String,
-    sought: impl Fn() -> bool + Send + 'static,
+    sought: impl Fn() -> MeshSeek + Send + 'static,
     mut changes: watch::Receiver<u64>,
 ) -> task::JoinHandle<()> {
     #[expect(

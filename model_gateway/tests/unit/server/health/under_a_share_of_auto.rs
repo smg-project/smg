@@ -230,7 +230,7 @@ async fn a_mesh_only_start_tells_its_engine_1_once_it_has_sought_its_peers() {
     let (membership_tx, changes) = watch::channel(0u64);
     let named = Some(MeshFeed {
         self_name: "g1".to_owned(),
-        sought: Box::new(move || flag.load(Ordering::Relaxed)),
+        sought: Box::new(move || (flag.load(Ordering::Relaxed), None)),
         changes,
         members: MemberTable::new(Arc::clone(&state), "g1"),
     });
@@ -285,7 +285,7 @@ async fn a_mesh_count_updates_auto_bound_in_classic_mode() {
     let (_tx, changes) = watch::channel(0u64);
     let named = Some(MeshFeed {
         self_name: "g0".to_owned(),
-        sought: Box::new(|| true),
+        sought: Box::new(|| (true, None)),
         changes,
         members: MemberTable::new(Arc::clone(&state), "g0"),
     });
@@ -329,7 +329,7 @@ async fn a_start_whose_count_is_not_the_meshs_runs_no_mesh_count() {
         let (_tx, changes) = watch::channel(0u64);
         let named = Some(MeshFeed {
             self_name: "g0".to_owned(),
-            sought: Box::new(|| true),
+            sought: Box::new(|| (true, None)),
             changes,
             members: MemberTable::new(Arc::clone(&state), "g0"),
         });
@@ -415,4 +415,194 @@ fn the_watch_for_the_count_alone_is_handed_no_state_of_a_mesh() {
     assert_eq!(handed(Some(&own), None), of("own", true));
     assert_eq!(handed(Some(&empty), None), Some((None, true)));
     assert_eq!(handed(None, None), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mesh_startup_seeds_auto_bound_until_gossip_converges() {
+    use smg_mesh::MeshServerBuilder;
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let mut config = discovering(&[]);
+    config.grand_central = false;
+    config.health_check.disable_health_check = true;
+    let context = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("a context"),
+    );
+    let bucket = context.rate_limiter.as_ref().expect("rate limiter");
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .status(WorkerStatus::Ready)
+                .label("max_running_requests", "5120")
+                .build(),
+        ))
+        .expect("register");
+    for _ in 0..8 {
+        if bucket.available_tokens() == 4608.0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 4608.0);
+
+    let self_addr: SocketAddr = "10.0.0.1:39527".parse().expect("self addr");
+    let peers: Vec<SocketAddr> = [
+        "10.0.0.1:39527",
+        "10.0.0.2:39527",
+        "10.0.0.2:39527",
+        "10.0.0.3:39527",
+        "10.0.0.4:39527",
+    ]
+    .into_iter()
+    .map(|addr| addr.parse().expect("peer addr"))
+    .collect();
+    let (_server, handler) =
+        MeshServerBuilder::new("g1".to_owned(), self_addr, self_addr, peers).build();
+    let handler = Arc::new(handler);
+    let state = handler.state.clone();
+    let (notify, changes) = watch::channel(0u64);
+    let sought_handler = Arc::clone(&handler);
+    let named = Some(MeshFeed {
+        self_name: handler.self_name.clone(),
+        sought: Box::new(move || {
+            let seed = sought_handler.bootstrap_fleet_size();
+            (sought_handler.peers_sought(), seed)
+        }),
+        changes,
+        members: handler.member_table(),
+    });
+    let _tasks = start_discovery(
+        None,
+        None,
+        &context,
+        Some(Arc::clone(&state)),
+        named,
+        Some(39527),
+        CountSource::Mesh,
+    )
+    .await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 1152.0, "seeded before any peer");
+
+    let alive = |name: &str, addr: &str| {
+        (
+            name.to_owned(),
+            NodeState {
+                name: name.to_owned(),
+                address: addr.to_owned(),
+                status: NodeStatus::Alive as i32,
+                ..Default::default()
+            },
+        )
+    };
+    state.write().extend([alive("g2", "10.0.0.2:39527")]);
+    notify.send_modify(|v| *v += 1);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 1152.0, "2 of 4 live");
+
+    state.write().extend([alive("g3", "10.0.0.3:39527")]);
+    notify.send_modify(|v| *v += 1);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 1152.0, "3 of 4 live");
+
+    state.write().extend([alive("g4", "10.0.0.4:39527")]);
+    notify.send_modify(|v| *v += 1);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 1152.0, "converged at 4");
+
+    if let Some(gone) = state.write().get_mut("g4") {
+        gone.status = NodeStatus::Down as i32;
+    }
+    notify.send_modify(|v| *v += 1);
+    for _ in 0..8 {
+        if bucket.available_tokens() == 1536.0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 1536.0, "post-convergence leave");
+}
+
+#[tokio::test(start_paused = true)]
+async fn mesh_startup_seed_drops_when_dead_peer_finishes_first_probe() {
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let mut config = discovering(&[]);
+    config.grand_central = false;
+    config.health_check.disable_health_check = true;
+    let context = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("a context"),
+    );
+    let bucket = context.rate_limiter.as_ref().expect("rate limiter");
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .status(WorkerStatus::Ready)
+                .label("max_running_requests", "5120")
+                .build(),
+        ))
+        .expect("register");
+    for _ in 0..8 {
+        if bucket.available_tokens() == 4608.0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let state = mesh_of(&[
+        ("g1", "10.0.0.1:39527"),
+        ("g2", "10.0.0.2:39527"),
+        ("g3", "10.0.0.3:39527"),
+    ]);
+    let all_sought = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&all_sought);
+    let (notify, changes) = watch::channel(0u64);
+    let named = Some(MeshFeed {
+        self_name: "g1".to_owned(),
+        sought: Box::new(move || {
+            let seed = (!flag.load(Ordering::Acquire)).then(|| NonZeroU32::new(4).unwrap());
+            (true, seed)
+        }),
+        changes,
+        members: MemberTable::new(Arc::clone(&state), "g1"),
+    });
+    let _tasks = start_discovery(
+        None,
+        None,
+        &context,
+        Some(Arc::clone(&state)),
+        named,
+        Some(39527),
+        CountSource::Mesh,
+    )
+    .await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 1152.0);
+
+    all_sought.store(true, Ordering::Release);
+    notify.send_modify(|v| *v += 1);
+    for _ in 0..8 {
+        if bucket.available_tokens() == 1536.0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 1536.0);
 }
