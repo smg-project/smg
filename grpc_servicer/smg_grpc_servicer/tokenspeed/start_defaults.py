@@ -9,7 +9,7 @@ import os
 import sys
 import threading
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import Any
@@ -30,22 +30,10 @@ _WHY = "two decode steps per prefill chunk shorten pauses (may raise TTFT for lo
 
 
 @dataclasses.dataclass(slots=True)
-class _Unresolved:
-    items: dict[str, tuple[Any, Any]] = dataclasses.field(default_factory=dict)
-    parent: _Unresolved | None = None
-
-    def root(self) -> _Unresolved:
-        cur = self
-        while cur.parent is not None:
-            cur = cur.parent
-        return cur
-
-
-@dataclasses.dataclass(slots=True)
 class _Entry:
     stated: frozenset[str] | None = None
     decided: bool = False
-    unresolved: _Unresolved | None = None
+    dirty: set[str] = dataclasses.field(default_factory=set)
 
 
 @dataclasses.dataclass(slots=True)
@@ -88,6 +76,11 @@ class StartDefaultsState:
                 return entry[1]
             self._entries[key] = (args, state := _Entry())
             return state
+
+    def _peek(self, args: Any) -> _Entry | None:
+        with _STATE_LOCK:
+            entry = self._entries.get(id(args))
+            return None if entry is None or entry[0] is not args else entry[1]
 
 
 def _drop_weak(key: int, ref: weakref.ref[Any]) -> None:
@@ -282,13 +275,10 @@ def _same_value(a: Any, b: Any) -> bool:
     return a is b or (type(a) is type(b) and bool(a == b))
 
 
-def _restore_attr(
-    args: Any, attr: str, old: Any, new: Any, *, force: bool, match_new: bool = False
-) -> None:
+def _restore_attr(args: Any, attr: str, old: Any, *, force: bool) -> None:
     if not force:
         try:
-            cur = getattr(args, attr)
-            if not _same_value(cur, new) if match_new else _same_value(cur, old):
+            if _same_value(getattr(args, attr), old):
                 return
         except Exception:
             pass
@@ -296,56 +286,38 @@ def _restore_attr(
 
 
 def _restore_written(
-    args: Any,
-    entries: Sequence[_Write],
-    cause: BaseException | None,
-    failed: dict[str, tuple[Any, Any]],
-    *,
-    match_new: bool = False,
+    args: Any, entries: Sequence[_Write], cause: BaseException, failed: set[str]
 ) -> None:
     first_err: BaseException | None = None
     for item in reversed(entries):
         try:
-            _restore_attr(args, item.attr, item.old, item.new, force=item.done, match_new=match_new)
-            failed.pop(item.attr, None)
+            _restore_attr(args, item.attr, item.old, force=item.done)
         except BaseException as err:
-            failed.setdefault(item.attr, (item.old, item.new))
+            failed.add(item.attr)
             if first_err is None:
                 first_err = err
     if first_err is not None:
-        if cause is None:
-            raise first_err
         raise first_err from cause
 
 
-def _share_unresolved(
-    entries: Sequence[_Entry],
-    seen_roots: set[int],
-    failed: dict[str, tuple[Any, Any]],
-) -> None:
-    # Unify all participants under one root in place so a repair through any entry clears the
-    # record for every other owner, including existing ones outside the current call.
-    roots: list[_Unresolved] = []
-    root_ids: set[int] = set()
-    for entry in entries:
-        if entry.unresolved is not None and id(r := entry.unresolved.root()) not in root_ids:
-            root_ids.add(id(r))
-            roots.append(r)
-            if id(r) not in seen_roots:
-                for attr, pair in r.items.items():
-                    failed.setdefault(attr, pair)
-    shared = roots[0] if roots else _Unresolved()
-    for other in roots[1:]:
-        other.items.clear()
-        other.parent = shared
-    shared.items.clear()
-    shared.items.update(failed)
-    for entry in entries:
-        entry.unresolved = shared
+def _collect_dirty(args: Any, items: Iterable[_Entry | StartDefaultsState]) -> set[str]:
+    dirty: set[str] = set()
+    for item in items:
+        entry = item._peek(args) if isinstance(item, StartDefaultsState) else item
+        if entry is not None and entry.dirty:
+            dirty |= entry.dirty
+    return dirty
+
+
+def _dirty_args_error(attrs: set[str]) -> RuntimeError:
+    names = ", ".join(sorted(attrs))
+    return RuntimeError(
+        f"Start-default rollback left arguments dirty ({names}); pass fresh ServerArgs"
+    )
 
 
 def _apply_min_decoding(
-    args: Any, stated: Any, written: list[_Write], log: Any, failed: dict[str, tuple[Any, Any]]
+    args: Any, stated: Any, written: list[_Write], log: Any, failed: set[str]
 ) -> None:
     cur_min = getattr(args, _MIN_ATTR, False)
     # The threshold also gates --prefill-decode-min-interval; keep an explicit one unconditional.
@@ -448,39 +420,25 @@ def apply_start_defaults(
                             pending[id(owner)] = owner
                 if state is not None:
                     pending[id(state)] = state
+                with _STATE_LOCK:
+                    if dirty := _collect_dirty(args, pending.values()):
+                        raise _dirty_args_error(dirty)
             return {}
         entries = _tracked_entries(args, state)
         with _STATE_LOCK:
+            # Failed rollbacks taint args permanently; reject before decided so dirty args fail closed.
+            if dirty := _collect_dirty(args, entries):
+                for entry in entries:
+                    entry.dirty |= dirty
+                raise _dirty_args_error(dirty)
             if any(entry.decided for entry in entries):
                 for entry in entries:
                     entry.decided = True
                 return {}
             stated = next((entry.stated for entry in entries if entry.stated is not None), None)
-            entry_roots: list[_Unresolved] = []
-            seen_roots: set[int] = set()
-            unresolved: dict[str, tuple[Any, Any]] = {}
-            for entry in entries:
-                if (
-                    entry.unresolved is not None
-                    and id(r := entry.unresolved.root()) not in seen_roots
-                ):
-                    seen_roots.add(id(r))
-                    entry_roots.append(r)
-                    for attr, pair in r.items.items():
-                        unresolved.setdefault(attr, pair)
         _ACTIVE.pending[arg_id] = (pending := {})
-        failed: dict[str, tuple[Any, Any]] = {}
+        failed: set[str] = set()
         try:
-            if unresolved:
-                failed.update(unresolved)
-                todo = [
-                    _Write(attr, old_v, new_v)
-                    for attr, (old_v, new_v) in reversed(list(unresolved.items()))
-                ]
-                _restore_written(args, todo, None, failed, match_new=True)
-                with _STATE_LOCK:
-                    for root in entry_roots:
-                        root.root().items.clear()
             cur, applied = getattr(args, "prefill_decode_interval", False), {}
             if enabled and _should_default_interval(args, cur, stated):
                 val, kept = DEFAULT_PREFILL_DECODE_INTERVAL, 0 if cur is None else cur
@@ -513,8 +471,17 @@ def apply_start_defaults(
                         _restore_written(args, written, error, failed)
                         if not (validating and isinstance(error, ValueError)):
                             raise
+                        with _STATE_LOCK:
+                            if pending_dirty := _collect_dirty(args, pending.values()):
+                                raise _dirty_args_error(pending_dirty) from error
                         log.info("Skipping start default %s %s: %s", _FLAG, val, error)
                     else:
+                        with _STATE_LOCK:
+                            pending_dirty = _collect_dirty(args, pending.values())
+                        if pending_dirty:
+                            err = _dirty_args_error(pending_dirty)
+                            _restore_written(args, written, err, failed)
+                            raise err
                         applied.update((item.attr, item.new) for item in written)
                         flags = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in applied.items())
                         md = applied.get(_MIN_ATTR)
@@ -522,18 +489,20 @@ def apply_start_defaults(
                         ov = f"{_FLAG} {kept}" + ("" if md is None else f" or {_MIN_FLAG} 0")
                         opt = f"pass {ov} to override or {START_DEFAULTS_ENV}=off to opt out"
                         log.info("Start default: %s (%s; %s)", flags, why, opt)
+            with _STATE_LOCK:
+                if pending_dirty := _collect_dirty(args, pending.values()):
+                    raise _dirty_args_error(pending_dirty)
         finally:
             _ACTIVE.pending.pop(arg_id, None)
-            if failed:
-                with _STATE_LOCK:
-                    all_entries = [
-                        *entries,
-                        *(
+            with _STATE_LOCK:
+                if all_dirty := failed | _collect_dirty(args, pending.values()):
+                    for entry in entries:
+                        entry.dirty |= all_dirty
+                    for item in pending.values():
+                        entry = (
                             item._for_args(args) if isinstance(item, StartDefaultsState) else item
-                            for item in pending.values()
-                        ),
-                    ]
-                    _share_unresolved(all_entries, seen_roots, failed)
+                        )
+                        entry.dirty |= all_dirty
         with _STATE_LOCK:
             for entry in entries:
                 entry.decided = True

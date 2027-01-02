@@ -2761,10 +2761,18 @@ def test_validation_rollback_error_restores_others_propagates_and_does_not_cache
     args.reject_none = False
     args.prefill_interval_min_decoding = None
     args.reject_validation = False
-    assert start_defaults.apply_start_defaults(args) == _DEFAULT_APPLIED
-    assert args.prefill_decode_interval == 2
-    assert args.max_consecutive_prefill_rounds == 4
-    assert args.prefill_interval_min_decoding == 48
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(args)
+    assert args.prefill_interval_min_decoding is None
+
+    fresh = _IntOnlyInitiallyNoneMin()
+    fresh.reject_none = False
+    fresh.reject_validation = False
+    start_defaults.remember_cli_argv(fresh, ["--model", "org/m"])
+    assert start_defaults.apply_start_defaults(fresh) == _DEFAULT_APPLIED
+    assert fresh.prefill_decode_interval == 2
+    assert fresh.max_consecutive_prefill_rounds == 4
+    assert fresh.prefill_interval_min_decoding == 48
 
     # Companion read-only rollback that fails to restore an earlier field also rolls back interval.
     class _IntOnlyNoneCapReadOnlyMin:
@@ -2896,6 +2904,31 @@ def test_restore_attr_force_and_readback_error_fallback_paths():
     assert raising._min == 0
     assert raising.prefill_interval_min_decoding == 0
 
+    class _BoolFalseMutatingMinSetter:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+        max_consecutive_prefill_rounds = 0
+
+        def __init__(self) -> None:
+            self._min: int | bool = 0
+
+        @property
+        def prefill_interval_min_decoding(self) -> int | bool:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value != 0:
+                self._min = False
+                raise TypeError("bool stored before failing")
+            self._min = value
+
+    bool_mut = _BoolFalseMutatingMinSetter()
+    start_defaults.remember_cli_argv(bool_mut, ["--model", "org/m"])
+    assert start_defaults.apply_start_defaults(bool_mut) == {"prefill_decode_interval": 2}
+    assert type(bool_mut._min) is int
+    assert bool_mut._min == 0
+
 
 def test_incomplete_rollback_tracks_unresolved_and_repairs_or_rejects_retry():
     from smg_grpc_servicer.tokenspeed import start_defaults
@@ -2932,30 +2965,37 @@ def test_incomplete_rollback_tracks_unresolved_and_repairs_or_rejects_retry():
     assert dirty.max_consecutive_prefill_rounds == 0
     assert dirty.prefill_interval_min_decoding == 48
 
-    # Unchanged retry must reject dirty args rather than adopting the leftover threshold without cap.
-    with pytest.raises(RuntimeError, match="restore failed"):
+    # Unchanged and opt-out retries fail closed rather than adopting the leftover threshold.
+    with pytest.raises(RuntimeError, match="dirty"):
         start_defaults.apply_start_defaults(dirty)
     assert dirty.prefill_decode_interval == 0
     assert dirty.max_consecutive_prefill_rounds == 0
     assert dirty.prefill_interval_min_decoding == 48
 
-    # Opt-out retry also refuses to cache the dirty min-without-cap state while repair fails.
-    with pytest.raises(RuntimeError, match="restore failed"):
+    with pytest.raises(RuntimeError, match="dirty"):
         start_defaults.apply_start_defaults(
             dirty, environ={start_defaults.START_DEFAULTS_ENV: "off"}
         )
     assert dirty.prefill_interval_min_decoding == 48
 
-    # Once the setter recovers, retry repairs the leftover field and applies all three defaults.
+    # Even after setters recover, the tainted instance stays rejected; fresh args succeed.
     dirty.fail_restore = False
     dirty.fail_write = False
-    assert start_defaults.apply_start_defaults(dirty) == _DEFAULT_APPLIED
-    assert dirty.prefill_decode_interval == 2
-    assert dirty.max_consecutive_prefill_rounds == 4
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(dirty)
     assert dirty.prefill_interval_min_decoding == 48
-    assert start_defaults.apply_start_defaults(dirty) == {}
 
-    # Non-weakrefable slotted args also track unresolved restorations via StartDefaultsState.
+    fresh = _MutatingFailingRestoreSetter()
+    fresh.fail_restore = False
+    fresh.fail_write = False
+    start_defaults.remember_cli_argv(fresh, ["--model", "org/m"])
+    assert start_defaults.apply_start_defaults(fresh) == _DEFAULT_APPLIED
+    assert fresh.prefill_decode_interval == 2
+    assert fresh.max_consecutive_prefill_rounds == 4
+    assert fresh.prefill_interval_min_decoding == 48
+    assert start_defaults.apply_start_defaults(fresh) == {}
+
+    # Non-weakrefable slotted args also track dirty state via StartDefaultsState and launch_context.
     class _SlottedMutatingFailingRestoreSetter:
         __slots__ = (
             "disaggregation_mode",
@@ -2997,17 +3037,24 @@ def test_incomplete_rollback_tracks_unresolved_and_repairs_or_rejects_retry():
     assert slotted.max_consecutive_prefill_rounds is None
     assert slotted.prefill_interval_min_decoding == 48
 
-    with pytest.raises(RuntimeError, match="slotted restore failed"):
+    with pytest.raises(RuntimeError, match="dirty"):
         start_defaults.apply_start_defaults(slotted, state=state)
     assert slotted.prefill_decode_interval is None
     assert slotted.prefill_interval_min_decoding == 48
 
     slotted.fail_restore = False
     slotted.fail_write = False
-    assert start_defaults.apply_start_defaults(slotted, state=state) == _DEFAULT_APPLIED
-    assert slotted.prefill_decode_interval == 2
-    assert slotted.max_consecutive_prefill_rounds == 4
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(slotted, state=state)
     assert slotted.prefill_interval_min_decoding == 48
+
+    fresh_slotted = _SlottedMutatingFailingRestoreSetter()
+    fresh_slotted.fail_restore = False
+    fresh_slotted.fail_write = False
+    assert start_defaults.apply_start_defaults(fresh_slotted, state=state) == _DEFAULT_APPLIED
+    assert fresh_slotted.prefill_decode_interval == 2
+    assert fresh_slotted.max_consecutive_prefill_rounds == 4
+    assert fresh_slotted.prefill_interval_min_decoding == 48
 
 
 def test_unresolved_rollback_preserves_caller_corrected_settings():
@@ -3035,61 +3082,44 @@ def test_unresolved_rollback_preserves_caller_corrected_settings():
             if value != 0 and self.fail_write:
                 raise RuntimeError("write failed")
 
-    # Defaults off: correcting 0/0/48 to 3/2/32 must not be overwritten back to 3/2/0.
-    off_args = _MutatingFailingRestoreSetter()
-    start_defaults.remember_cli_argv(off_args, ["--model", "org/m"])
-    with pytest.raises(RuntimeError, match="restore failed"):
-        start_defaults.apply_start_defaults(off_args)
-    assert off_args.prefill_interval_min_decoding == 48
+    # Retrying tainted args with manual edits fails closed without overwriting 3/2/32.
+    for env in ({start_defaults.START_DEFAULTS_ENV: "off"}, None):
+        args = _MutatingFailingRestoreSetter()
+        start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+        with pytest.raises(RuntimeError, match="restore failed"):
+            start_defaults.apply_start_defaults(args)
+        assert args.prefill_interval_min_decoding == 48
 
-    off_args.fail_write = False
-    off_args.fail_restore = False
-    off_args.prefill_decode_interval = 3
-    off_args.max_consecutive_prefill_rounds = 2
-    off_args.prefill_interval_min_decoding = 32
+        args.fail_write = False
+        args.fail_restore = False
+        args.prefill_decode_interval = 3
+        args.max_consecutive_prefill_rounds = 2
+        args.prefill_interval_min_decoding = 32
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(args, environ=env)
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (3, 2, 32)
+
+    fresh = _MutatingFailingRestoreSetter()
+    fresh.fail_write = False
+    fresh.fail_restore = False
+    fresh.prefill_decode_interval = 3
+    fresh.max_consecutive_prefill_rounds = 2
+    fresh.prefill_interval_min_decoding = 32
     assert (
         start_defaults.apply_start_defaults(
-            off_args, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+            fresh, environ={start_defaults.START_DEFAULTS_ENV: "off"}
         )
         == {}
     )
     assert (
-        off_args.prefill_decode_interval,
-        off_args.max_consecutive_prefill_rounds,
-        off_args.prefill_interval_min_decoding,
+        fresh.prefill_decode_interval,
+        fresh.max_consecutive_prefill_rounds,
+        fresh.prefill_interval_min_decoding,
     ) == (3, 2, 32)
-
-    # Defaults on (even with fail_restore still True): corrected 3/2/32 skips restore completely.
-    on_args = _MutatingFailingRestoreSetter()
-    start_defaults.remember_cli_argv(on_args, ["--model", "org/m"])
-    with pytest.raises(RuntimeError, match="restore failed"):
-        start_defaults.apply_start_defaults(on_args)
-    on_args.fail_write = False
-    on_args.prefill_decode_interval = 3
-    on_args.max_consecutive_prefill_rounds = 2
-    on_args.prefill_interval_min_decoding = 32
-    assert start_defaults.apply_start_defaults(on_args) == {}
-    assert (
-        on_args.prefill_decode_interval,
-        on_args.max_consecutive_prefill_rounds,
-        on_args.prefill_interval_min_decoding,
-    ) == (3, 2, 32)
-
-    # When the failed write value 48 still remains and repair works, defaults-off restores 0.
-    repair_args = _MutatingFailingRestoreSetter()
-    start_defaults.remember_cli_argv(repair_args, ["--model", "org/m"])
-    with pytest.raises(RuntimeError, match="restore failed"):
-        start_defaults.apply_start_defaults(repair_args)
-    repair_args.fail_restore = False
-    assert (
-        start_defaults.apply_start_defaults(
-            repair_args, environ={start_defaults.START_DEFAULTS_ENV: "off"}
-        )
-        == {}
-    )
-    assert repair_args.prefill_decode_interval == 0
-    assert repair_args.max_consecutive_prefill_rounds == 0
-    assert repair_args.prefill_interval_min_decoding == 0
 
 
 def test_unresolved_rollback_shared_across_reentrant_and_multi_state_owners():
@@ -3106,9 +3136,14 @@ def test_unresolved_rollback_shared_across_reentrant_and_multi_state_owners():
             "fail_min_restore",
             "fail_validate",
             "reenter_state",
+            "reenter_ctx_state",
         )
 
-        def __init__(self, reenter_state: start_defaults.StartDefaultsState | None = None) -> None:
+        def __init__(
+            self,
+            reenter_state: start_defaults.StartDefaultsState | None = None,
+            reenter_ctx_state: start_defaults.StartDefaultsState | None = None,
+        ) -> None:
             self.disaggregation_mode = "null"
             self.prefill_decode_interval = 0
             self._cap = 0
@@ -3118,6 +3153,7 @@ def test_unresolved_rollback_shared_across_reentrant_and_multi_state_owners():
             self.fail_min_restore = False
             self.fail_validate = False
             self.reenter_state = reenter_state
+            self.reenter_ctx_state = reenter_ctx_state
 
         @property
         def max_consecutive_prefill_rounds(self) -> int:
@@ -3142,15 +3178,19 @@ def test_unresolved_rollback_shared_across_reentrant_and_multi_state_owners():
                 raise RuntimeError("min write failed")
 
         def validate_prefill_delay(self) -> None:
+            if self.reenter_ctx_state is not None:
+                with start_defaults.launch_context(self, state=self.reenter_ctx_state):
+                    start_defaults.apply_start_defaults(self)
             if self.reenter_state is not None:
                 start_defaults.apply_start_defaults(self, state=self.reenter_state)
             if self.fail_validate:
                 raise ValueError("validation failed")
 
-    # Re-entrant pending state B during validator shares the recovery record with state A.
+    # Re-entrant pending states (direct and launch_context owner) share dirty taint with state A.
     state_a = start_defaults.StartDefaultsState()
     state_b = start_defaults.StartDefaultsState()
-    reentrant = _SlottedCapRestoreFail(reenter_state=state_b)
+    state_c = start_defaults.StartDefaultsState()
+    reentrant = _SlottedCapRestoreFail(reenter_state=state_b, reenter_ctx_state=state_c)
     reentrant.fail_cap_restore = True
     reentrant.fail_validate = True
     with (
@@ -3163,56 +3203,23 @@ def test_unresolved_rollback_shared_across_reentrant_and_multi_state_owners():
         reentrant.max_consecutive_prefill_rounds,
         reentrant.prefill_interval_min_decoding,
     ) == (0, 4, 0)
-    with pytest.raises(RuntimeError, match="cap restore failed"):
-        start_defaults.apply_start_defaults(
-            reentrant, state=state_b, environ={start_defaults.START_DEFAULTS_ENV: "off"}
-        )
 
     reentrant.reenter_state = None
+    reentrant.reenter_ctx_state = None
     reentrant.fail_cap_restore = False
     reentrant.fail_validate = False
-    with start_defaults.launch_context(reentrant, ["--model", "org/m"], state=state_a):
-        assert start_defaults.apply_start_defaults(reentrant, state=state_a) == _DEFAULT_APPLIED
-    assert (
-        reentrant.prefill_decode_interval,
-        reentrant.max_consecutive_prefill_rounds,
-        reentrant.prefill_interval_min_decoding,
-    ) == (2, 4, 48)
-    assert start_defaults.apply_start_defaults(reentrant, state=state_b) == {}
-    assert (
-        reentrant.prefill_decode_interval,
-        reentrant.max_consecutive_prefill_rounds,
-        reentrant.prefill_interval_min_decoding,
-    ) == (2, 4, 48)
+    for owner in (state_a, state_b, state_c):
+        for env in (None, {start_defaults.START_DEFAULTS_ENV: "off"}):
+            with pytest.raises(RuntimeError, match="dirty"):
+                start_defaults.apply_start_defaults(reentrant, state=owner, environ=env)
+        assert (
+            reentrant.prefill_decode_interval,
+            reentrant.max_consecutive_prefill_rounds,
+            reentrant.prefill_interval_min_decoding,
+        ) == (0, 4, 0)
 
-    # Repeated failing retry through state B must not disconnect existing launch-context owner A.
-    owner_a = start_defaults.StartDefaultsState()
-    owner_b = start_defaults.StartDefaultsState()
-    repeated = _SlottedCapRestoreFail()
-    repeated.fail_cap_restore = True
-    repeated.fail_validate = True
-    with (
-        start_defaults.launch_context(repeated, ["--model", "org/m"], state=owner_a),
-        pytest.raises(RuntimeError, match="cap restore failed"),
-    ):
-        start_defaults.apply_start_defaults(repeated, state=owner_b)
-    with pytest.raises(RuntimeError, match="cap restore failed"):
-        start_defaults.apply_start_defaults(repeated, state=owner_b)
-    repeated.fail_cap_restore = False
-    repeated.fail_validate = False
-    with start_defaults.launch_context(repeated, ["--model", "org/m"], state=owner_b):
-        assert start_defaults.apply_start_defaults(repeated, state=owner_b) == _DEFAULT_APPLIED
-    with start_defaults.launch_context(repeated, ["--model", "org/m"], state=owner_a):
-        assert start_defaults.apply_start_defaults(repeated) == {}
-    assert (
-        repeated.prefill_decode_interval,
-        repeated.max_consecutive_prefill_rounds,
-        repeated.prefill_interval_min_decoding,
-    ) == (2, 4, 48)
-
-    # Direct two-state sharing on min failure: repair through s1 clears s2's recovery record too.
-    s1 = start_defaults.StartDefaultsState()
-    s2 = start_defaults.StartDefaultsState()
+    # Direct two-state sharing and transitive taint to a clean third owner joining either one.
+    s1, s2, s3 = (start_defaults.StartDefaultsState() for _ in range(3))
     pair = _SlottedCapRestoreFail()
     pair.fail_min_write = True
     pair.fail_min_restore = True
@@ -3228,60 +3235,19 @@ def test_unresolved_rollback_shared_across_reentrant_and_multi_state_owners():
     ) == (0, 0, 48)
     pair.fail_min_write = False
     pair.fail_min_restore = False
-    with start_defaults.launch_context(pair, ["--model", "org/m"], state=s1):
-        assert start_defaults.apply_start_defaults(pair, state=s1) == _DEFAULT_APPLIED
-    with start_defaults.launch_context(pair, ["--model", "org/m"], state=s2):
-        assert start_defaults.apply_start_defaults(pair, state=s2) == {}
+    with (
+        start_defaults.launch_context(pair, ["--model", "org/m"], state=s1),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(pair, state=s3)
+    for owner in (s1, s2, s3):
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(pair, state=owner)
     assert (
         pair.prefill_decode_interval,
         pair.max_consecutive_prefill_rounds,
         pair.prefill_interval_min_decoding,
-    ) == (2, 4, 48)
-
-    # Two independent failure clusters meeting in one call merge into a single shared record.
-    a1, a2 = start_defaults.StartDefaultsState(), start_defaults.StartDefaultsState()
-    b1, b2 = start_defaults.StartDefaultsState(), start_defaults.StartDefaultsState()
-    merged = _SlottedCapRestoreFail()
-    merged.fail_cap_restore = True
-    merged.fail_validate = True
-    with (
-        start_defaults.launch_context(merged, ["--model", "org/m"], state=a1),
-        pytest.raises(RuntimeError, match="cap restore failed"),
-    ):
-        start_defaults.apply_start_defaults(merged, state=a2)
-    merged.fail_validate = False
-    merged.fail_min_write = True
-    merged.fail_min_restore = True
-    with (
-        start_defaults.launch_context(merged, ["--model", "org/m"], state=b1),
-        pytest.raises(RuntimeError, match="min restore failed"),
-    ):
-        start_defaults.apply_start_defaults(merged, state=b2)
-    merged.fail_min_write = False
-    merged.fail_min_restore = False
-    with (
-        start_defaults.launch_context(merged, ["--model", "org/m"], state=a1),
-        pytest.raises(RuntimeError, match="cap restore failed"),
-    ):
-        start_defaults.apply_start_defaults(merged, state=b1)
-    assert (
-        merged.prefill_decode_interval,
-        merged.max_consecutive_prefill_rounds,
-        merged.prefill_interval_min_decoding,
-    ) == (0, 4, 0)
-    with pytest.raises(RuntimeError, match="cap restore failed"):
-        start_defaults.apply_start_defaults(
-            merged, state=b2, environ={start_defaults.START_DEFAULTS_ENV: "off"}
-        )
-    merged.fail_cap_restore = False
-    with start_defaults.launch_context(merged, ["--model", "org/m"], state=a2):
-        assert start_defaults.apply_start_defaults(merged, state=a2) == _DEFAULT_APPLIED
-    assert start_defaults.apply_start_defaults(merged, state=b2) == {}
-    assert (
-        merged.prefill_decode_interval,
-        merged.max_consecutive_prefill_rounds,
-        merged.prefill_interval_min_decoding,
-    ) == (2, 4, 48)
+    ) == (0, 0, 48)
 
 
 def test_non_validation_value_errors_propagate_and_do_not_cache(monkeypatch, caplog):
@@ -3322,7 +3288,7 @@ def test_non_validation_value_errors_propagate_and_do_not_cache(monkeypatch, cap
     assert args.prefill_interval_min_decoding == 64
     assert not any("Skipping start default" in r.message for r in caplog.records)
 
-    with pytest.raises(ValueError, match="restore rejected"):
+    with pytest.raises(RuntimeError, match="dirty"):
         start_defaults.apply_start_defaults(args)
     assert args.prefill_decode_interval == 0
     assert args.max_consecutive_prefill_rounds == 0
@@ -3330,14 +3296,21 @@ def test_non_validation_value_errors_propagate_and_do_not_cache(monkeypatch, cap
 
     args.fail_restore = False
     args.fail_write = False
-    assert start_defaults.apply_start_defaults(args) == {
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(args)
+
+    fresh = _CompanionRollbackValueError()
+    fresh.fail_restore = False
+    fresh.fail_write = False
+    start_defaults.remember_cli_argv(fresh, ["--model", "org/m"])
+    assert start_defaults.apply_start_defaults(fresh) == {
         "prefill_decode_interval": 2,
         "max_consecutive_prefill_rounds": 4,
         "prefill_interval_min_decoding": 64,
     }
-    assert args.prefill_decode_interval == 2
-    assert args.max_consecutive_prefill_rounds == 4
-    assert args.prefill_interval_min_decoding == 64
+    assert fresh.prefill_decode_interval == 2
+    assert fresh.max_consecutive_prefill_rounds == 4
+    assert fresh.prefill_interval_min_decoding == 64
 
 
 def test_scheduler_import_value_error_propagates_and_does_not_cache(monkeypatch, caplog):
@@ -3483,3 +3456,478 @@ def test_python_servicer_parity_with_min_decoding(
     assert args.prefill_decode_interval == want_pdi
     assert args.max_consecutive_prefill_rounds == want_consec
     assert args.prefill_interval_min_decoding == want_min
+
+
+def test_dirty_rollback_rejects_explicit_retry_without_erasing_cap():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _BothCompanionRestoreFail:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+
+        def __init__(self) -> None:
+            self._cap = 0
+            self._min = 0
+            self.fail_restore = True
+            self.fail_validate = True
+
+        @property
+        def max_consecutive_prefill_rounds(self) -> int:
+            return self._cap
+
+        @max_consecutive_prefill_rounds.setter
+        def max_consecutive_prefill_rounds(self, value: int) -> None:
+            if value == 0 and self.fail_restore:
+                raise RuntimeError("cap restore failed")
+            self._cap = value
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail_restore:
+                raise RuntimeError("min restore failed")
+            self._min = value
+
+        def validate_prefill_delay(self) -> None:
+            if self.fail_validate:
+                raise ValueError("rejected")
+
+    explicit_argv = [
+        "--model",
+        "org/m",
+        "--prefill-decode-interval",
+        "3",
+        "--max-consecutive-prefill-rounds",
+        "4",
+        "--prefill-interval-min-decoding",
+        "32",
+    ]
+    for env in (None, {start_defaults.START_DEFAULTS_ENV: "off"}):
+        args = _BothCompanionRestoreFail()
+        start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+        with pytest.raises(RuntimeError, match="restore failed"):
+            start_defaults.apply_start_defaults(args)
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (0, 4, 48)
+
+        args.fail_restore = False
+        args.fail_validate = False
+        args.prefill_decode_interval = 3
+        args.max_consecutive_prefill_rounds = 4
+        args.prefill_interval_min_decoding = 32
+        start_defaults.remember_cli_argv(args, explicit_argv)
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(args, environ=env)
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (3, 4, 32)
+
+    fresh = _BothCompanionRestoreFail()
+    fresh.fail_restore = False
+    fresh.fail_validate = False
+    fresh.prefill_decode_interval = 3
+    fresh.max_consecutive_prefill_rounds = 4
+    fresh.prefill_interval_min_decoding = 32
+    start_defaults.remember_cli_argv(fresh, explicit_argv)
+    assert start_defaults.apply_start_defaults(fresh) == {}
+    assert (
+        fresh.prefill_decode_interval,
+        fresh.max_consecutive_prefill_rounds,
+        fresh.prefill_interval_min_decoding,
+    ) == (3, 4, 32)
+
+
+def test_dirty_rollback_rejects_partial_write_retry():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _PartialWriteFailingRestore:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+        max_consecutive_prefill_rounds = 0
+
+        def __init__(self) -> None:
+            self._min = 0
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0:
+                raise RuntimeError("restore failed")
+            self._min = 32
+            raise RuntimeError("rejected 48 after storing 32")
+
+    args = _PartialWriteFailingRestore()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with pytest.raises(RuntimeError, match="restore failed"):
+        start_defaults.apply_start_defaults(args)
+    assert (
+        args.prefill_decode_interval,
+        args.max_consecutive_prefill_rounds,
+        args.prefill_interval_min_decoding,
+    ) == (0, 0, 32)
+
+    for env in (None, {start_defaults.START_DEFAULTS_ENV: "off"}):
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(args, environ=env)
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (0, 0, 32)
+
+
+def test_dirty_rollback_conflicting_owners_reject_independent_of_order(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _SlottedConflictingRestoreFail:
+        __slots__ = (
+            "disaggregation_mode",
+            "prefill_decode_interval",
+            "_cap",
+            "_min",
+            "fail_cap_restore",
+            "fail_min_write",
+            "fail_min_restore",
+            "fail_validate",
+        )
+
+        def __init__(self) -> None:
+            self.disaggregation_mode = "null"
+            self.prefill_decode_interval = 0
+            self._cap = 0
+            self._min = 0
+            self.fail_cap_restore = False
+            self.fail_min_write = False
+            self.fail_min_restore = False
+            self.fail_validate = False
+
+        @property
+        def max_consecutive_prefill_rounds(self) -> int:
+            return self._cap
+
+        @max_consecutive_prefill_rounds.setter
+        def max_consecutive_prefill_rounds(self, value: int) -> None:
+            if value == 0 and self.fail_cap_restore:
+                raise RuntimeError("cap restore failed")
+            self._cap = value
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail_min_restore:
+                raise RuntimeError("min restore failed")
+            self._min = value
+            if value != 0 and self.fail_min_write:
+                raise RuntimeError("min write failed")
+
+        def validate_prefill_delay(self) -> None:
+            if self.fail_validate:
+                raise ValueError("validation failed")
+
+    messages: list[str] = []
+    for reverse_order in (False, True):
+        args = _SlottedConflictingRestoreFail()
+        s_old, s_new = start_defaults.StartDefaultsState(), start_defaults.StartDefaultsState()
+        args.fail_min_write = True
+        args.fail_min_restore = True
+        monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: (9, 0))
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=s_old),
+            pytest.raises(RuntimeError, match="min restore failed"),
+        ):
+            start_defaults.apply_start_defaults(args, state=s_old)
+        assert args.prefill_interval_min_decoding == 48
+
+        args.fail_min_restore = False
+        args.prefill_interval_min_decoding = 0
+        args.fail_min_restore = True
+        monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: (10, 0))
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=s_new),
+            pytest.raises(RuntimeError, match="min restore failed"),
+        ):
+            start_defaults.apply_start_defaults(args, state=s_new)
+        assert args.prefill_interval_min_decoding == 64
+
+        first, second = (s_new, s_old) if reverse_order else (s_old, s_new)
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=first),
+            pytest.raises(RuntimeError, match="dirty") as exc,
+        ):
+            start_defaults.apply_start_defaults(args, state=second)
+        messages.append(str(exc.value))
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (0, 0, 64)
+    assert messages[0] == messages[1]
+
+    # Different dirty fields across two owners produce the same sorted error regardless of order.
+    diff_msgs: list[str] = []
+    for reverse_order in (False, True):
+        args = _SlottedConflictingRestoreFail()
+        s_cap, s_min = start_defaults.StartDefaultsState(), start_defaults.StartDefaultsState()
+        args.fail_cap_restore = True
+        args.fail_validate = True
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=s_cap),
+            pytest.raises(RuntimeError, match="cap restore failed"),
+        ):
+            start_defaults.apply_start_defaults(args, state=s_cap)
+        args.fail_cap_restore = False
+        args.fail_validate = False
+        args.max_consecutive_prefill_rounds = 0
+        args.fail_min_write = True
+        args.fail_min_restore = True
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=s_min),
+            pytest.raises(RuntimeError, match="min restore failed"),
+        ):
+            start_defaults.apply_start_defaults(args, state=s_min)
+        first, second = (s_min, s_cap) if reverse_order else (s_cap, s_min)
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=first),
+            pytest.raises(RuntimeError, match="dirty") as exc,
+        ):
+            start_defaults.apply_start_defaults(args, state=second)
+        diff_msgs.append(str(exc.value))
+    assert diff_msgs[0] == diff_msgs[1]
+    assert "max_consecutive_prefill_rounds, prefill_interval_min_decoding" in diff_msgs[0]
+
+    # Joining a decided clean owner with a dirty owner fails closed in both orders and taints both.
+    for reverse_order in (False, True):
+        args = _SlottedConflictingRestoreFail()
+        s_clean, s_dirty = start_defaults.StartDefaultsState(), start_defaults.StartDefaultsState()
+        with start_defaults.launch_context(args, ["--model", "org/m"], state=s_clean):
+            assert start_defaults.apply_start_defaults(args, state=s_clean) == {
+                "prefill_decode_interval": 2,
+                "max_consecutive_prefill_rounds": 4,
+                "prefill_interval_min_decoding": 64,
+            }
+        args.prefill_decode_interval = 0
+        args.max_consecutive_prefill_rounds = 0
+        args.prefill_interval_min_decoding = 0
+        args.fail_cap_restore = True
+        args.fail_validate = True
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=s_dirty),
+            pytest.raises(RuntimeError, match="cap restore failed"),
+        ):
+            start_defaults.apply_start_defaults(args, state=s_dirty)
+        first, second = (s_dirty, s_clean) if reverse_order else (s_clean, s_dirty)
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=first),
+            pytest.raises(RuntimeError, match="dirty"),
+        ):
+            start_defaults.apply_start_defaults(args, state=second)
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(args, state=s_clean)
+
+
+def test_dirty_reentrant_participant_on_fresh_call_fails_closed(caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _SlottedReentrantDirty:
+        __slots__ = (
+            "disaggregation_mode",
+            "_pdi",
+            "_cap",
+            "_min",
+            "fail_cap_restore",
+            "fail_min_write",
+            "fail_min_restore",
+            "fail_validate",
+            "reenter_state",
+            "reenter_raised",
+            "swallow_reenter",
+            "wrap_value_error",
+            "reenter_in_pdi_getter",
+        )
+
+        def __init__(self) -> None:
+            self.disaggregation_mode = "null"
+            self._pdi = 0
+            self._cap = 0
+            self._min = 0
+            self.fail_cap_restore = False
+            self.fail_min_write = False
+            self.fail_min_restore = False
+            self.fail_validate = False
+            self.reenter_state: start_defaults.StartDefaultsState | None = None
+            self.reenter_raised = False
+            self.swallow_reenter = False
+            self.wrap_value_error = False
+            self.reenter_in_pdi_getter = False
+
+        @property
+        def prefill_decode_interval(self) -> int:
+            if self.reenter_in_pdi_getter and self.reenter_state is not None:
+                try:
+                    start_defaults.apply_start_defaults(self, state=self.reenter_state)
+                except RuntimeError:
+                    self.reenter_raised = True
+                    if not self.swallow_reenter:
+                        raise
+            return self._pdi
+
+        @prefill_decode_interval.setter
+        def prefill_decode_interval(self, value: int) -> None:
+            self._pdi = value
+
+        @property
+        def max_consecutive_prefill_rounds(self) -> int:
+            return self._cap
+
+        @max_consecutive_prefill_rounds.setter
+        def max_consecutive_prefill_rounds(self, value: int) -> None:
+            if value == 0 and self.fail_cap_restore:
+                raise RuntimeError("cap restore failed")
+            self._cap = value
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail_min_restore:
+                raise RuntimeError("min restore failed")
+            self._min = value
+            if value != 0 and self.fail_min_write:
+                raise RuntimeError("min write failed")
+
+        def validate_prefill_delay(self) -> None:
+            if not self.reenter_in_pdi_getter and self.reenter_state is not None:
+                try:
+                    start_defaults.apply_start_defaults(self, state=self.reenter_state)
+                except RuntimeError:
+                    self.reenter_raised = True
+                    if self.wrap_value_error:
+                        raise ValueError("wrapped") from None
+                    if not self.swallow_reenter:
+                        raise
+            if self.fail_validate:
+                raise ValueError("validation failed")
+
+    # 1. Cap leftover: fresh call re-entering dirty p2 rolls back, rejects, and taints fresh.
+    for swallow, wrap in ((False, False), (True, False), (True, True)):
+        p1, p2, fresh = (start_defaults.StartDefaultsState() for _ in range(3))
+        args = _SlottedReentrantDirty()
+        args.fail_cap_restore = True
+        args.fail_validate = True
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=p1),
+            pytest.raises(RuntimeError, match="cap restore failed"),
+        ):
+            start_defaults.apply_start_defaults(args, state=p2)
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (0, 4, 0)
+
+        args.fail_cap_restore = False
+        args.fail_validate = False
+        args.reenter_state = p2
+        args.swallow_reenter = swallow
+        args.wrap_value_error = wrap
+        caplog.clear()
+        with (
+            caplog.at_level(logging.INFO),
+            start_defaults.launch_context(args, ["--model", "org/m"], state=fresh),
+            pytest.raises(RuntimeError, match="dirty") as exc,
+        ):
+            start_defaults.apply_start_defaults(args, state=fresh)
+        assert args.reenter_raised
+        if wrap:
+            assert isinstance(exc.value.__cause__, ValueError)
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (0, 4, 0)
+        assert not any("Start default:" in r.message for r in caplog.records)
+        assert not any("Skipping start default" in r.message for r in caplog.records)
+
+        args.reenter_state = None
+        for owner in (p1, p2, fresh):
+            with (
+                start_defaults.launch_context(args, ["--model", "org/m"], state=owner),
+                pytest.raises(RuntimeError, match="dirty"),
+            ):
+                start_defaults.apply_start_defaults(args, state=owner)
+            assert (
+                args.prefill_decode_interval,
+                args.max_consecutive_prefill_rounds,
+                args.prefill_interval_min_decoding,
+            ) == (0, 4, 0)
+
+    # 2. Threshold leftover: fresh call re-entering dirty p2 rolls back pdi instead of caching 2/0/48.
+    p1, p2, fresh = (start_defaults.StartDefaultsState() for _ in range(3))
+    min_args = _SlottedReentrantDirty()
+    min_args.fail_min_write = True
+    min_args.fail_min_restore = True
+    with (
+        start_defaults.launch_context(min_args, ["--model", "org/m"], state=p1),
+        pytest.raises(RuntimeError, match="min restore failed"),
+    ):
+        start_defaults.apply_start_defaults(min_args, state=p2)
+    assert (
+        min_args.prefill_decode_interval,
+        min_args.max_consecutive_prefill_rounds,
+        min_args.prefill_interval_min_decoding,
+    ) == (0, 0, 48)
+    min_args.fail_min_write = False
+    min_args.fail_min_restore = False
+    min_args.reenter_state = p2
+    with (
+        start_defaults.launch_context(min_args, ["--model", "org/m"], state=fresh),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(min_args, state=fresh)
+    assert (
+        min_args.prefill_decode_interval,
+        min_args.max_consecutive_prefill_rounds,
+        min_args.prefill_interval_min_decoding,
+    ) == (0, 0, 48)
+
+    # 3. Getter re-entering dirty p2 even with defaults off fails closed and taints fresh.
+    p1, p2, fresh = (start_defaults.StartDefaultsState() for _ in range(3))
+    off_args = _SlottedReentrantDirty()
+    off_args.fail_cap_restore = True
+    off_args.fail_validate = True
+    with (
+        start_defaults.launch_context(off_args, ["--model", "org/m"], state=p1),
+        pytest.raises(RuntimeError, match="cap restore failed"),
+    ):
+        start_defaults.apply_start_defaults(off_args, state=p2)
+    off_args.fail_cap_restore = False
+    off_args.fail_validate = False
+    off_args.reenter_state = p2
+    off_args.swallow_reenter = True
+    off_args.reenter_in_pdi_getter = True
+    with (
+        start_defaults.launch_context(off_args, ["--model", "org/m"], state=fresh),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(
+            off_args, state=fresh, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+        )
+    off_args.reenter_in_pdi_getter = False
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(off_args, state=fresh)
