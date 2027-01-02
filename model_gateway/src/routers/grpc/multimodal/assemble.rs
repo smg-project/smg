@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::Instant,
 };
 
@@ -71,7 +72,18 @@ async fn assemble_multimodal_data_impl(
         )),
         BackendClient::Grpc(GrpcClient::Trtllm(_)) => {
             let batch = into_single_batch(intermediate, "TRT-LLM")?;
-            Ok(MultimodalData::Trtllm(assemble_trtllm(batch)?))
+            let needs_reencode = matches!(
+                &batch.media,
+                MediaBatch::Images(images) if images.iter().any(|frame| frame.is_resized())
+            );
+            let data = if needs_reencode {
+                on_pool_unrecorded(move || assemble_trtllm(batch))
+                    .await
+                    .context("TRT-LLM multimodal assembly task failed")??
+            } else {
+                assemble_trtllm(batch)?
+            };
+            Ok(MultimodalData::Trtllm(data))
         }
         BackendClient::Grpc(GrpcClient::TokenSpeed(_)) => {
             let options = intermediate
@@ -649,6 +661,7 @@ pub(super) struct VllmAssembly {
     pub device_normalizes: bool,
     pub shm_enabled: bool,
     pub shm_min_bytes: usize,
+    pub mm_hash_salt: Option<Cow<'static, str>>,
 }
 
 impl VllmAssembly {
@@ -658,6 +671,7 @@ impl VllmAssembly {
             device_normalizes: mm_vllm_device_normalizes(workers),
             shm_enabled: resolve_mm_shm_enabled(workers, false),
             shm_min_bytes: resolve_mm_shm_min_bytes(workers),
+            mm_hash_salt: None,
         }
     }
 
@@ -672,16 +686,18 @@ impl VllmAssembly {
 }
 
 pub(super) fn assemble_vllm_batches_with(
-    intermediate: MultimodalIntermediate,
+    mut intermediate: MultimodalIntermediate,
     assembly: &VllmAssembly,
 ) -> Result<VllmMultimodalData> {
+    let batch_salt = intermediate.take_mm_hash_salt();
+    let salt = assembly.mm_hash_salt.as_deref().or(batch_salt.as_deref());
     let mut batches = intermediate.into_batches().into_iter();
     let first = batches
         .next()
         .context("multimodal intermediate is missing its first batch")?;
-    let mut data = assemble_vllm(first, assembly)?;
+    let mut data = assemble_vllm_with_salt(first, assembly, salt)?;
     data.extra_batches = batches
-        .map(|batch| assemble_vllm(batch, assembly))
+        .map(|batch| assemble_vllm_with_salt(batch, assembly, salt))
         .collect::<Result<Vec<_>>>()?;
     Ok(data)
 }
@@ -767,9 +783,28 @@ impl std::fmt::Display for FloatsForDeviceNormalization {
 
 impl std::error::Error for FloatsForDeviceNormalization {}
 
+fn partition_vllm_mm_hash(base: &str, salt: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"smg.vllm.mm_hash.v1\0");
+    hasher.update(&(salt.len() as u64).to_le_bytes());
+    hasher.update(salt.as_bytes());
+    hasher.update(&(base.len() as u64).to_le_bytes());
+    hasher.update(base.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+#[cfg(test)]
 fn assemble_vllm(
     intermediate: PrecomputedMultimodalIntermediate,
     assembly: &VllmAssembly,
+) -> Result<VllmMultimodalData> {
+    assemble_vllm_with_salt(intermediate, assembly, assembly.mm_hash_salt.as_deref())
+}
+
+fn assemble_vllm_with_salt(
+    intermediate: PrecomputedMultimodalIntermediate,
+    assembly: &VllmAssembly,
+    mm_hash_salt: Option<&str>,
 ) -> Result<VllmMultimodalData> {
     let dtype = if intermediate.media.modality() == Modality::Audio {
         assembly.encoder_dtype.as_ref()
@@ -779,18 +814,22 @@ fn assemble_vllm(
     let (pixel_values, pixel_values_shape, pixel_values_dtype) =
         serialize_encoder_input_owned(intermediate.preprocessed.encoder_input, dtype)?;
     let model_specific_tensors = serialize_model_specific(intermediate.preprocessed.model_specific);
+    let partition = |hash: &str| match mm_hash_salt {
+        Some(salt) => partition_vllm_mm_hash(hash, salt),
+        None => hash.to_string(),
+    };
     let (modality, mm_hashes) = match &intermediate.media {
         MediaBatch::Images(images) => (
             common::Modality::Image,
-            images.iter().map(|frame| frame.hash.clone()).collect(),
+            images.iter().map(|frame| partition(&frame.hash)).collect(),
         ),
         MediaBatch::Videos(videos) => (
             common::Modality::Video,
-            videos.iter().map(|video| video.hash.clone()).collect(),
+            videos.iter().map(|video| partition(&video.hash)).collect(),
         ),
         MediaBatch::Audios(audios) => (
             common::Modality::Audio,
-            audios.iter().map(|audio| audio.hash.clone()).collect(),
+            audios.iter().map(|audio| partition(&audio.hash)).collect(),
         ),
     };
     let mm_placeholders = placeholders_for_bindings(&intermediate.bindings, false)?;
@@ -845,7 +884,24 @@ fn assemble_trtllm(
     let MediaBatch::Images(images) = &intermediate.media else {
         anyhow::bail!("TRT-LLM assembly requires an image batch");
     };
-    let image_data = images.iter().map(|f| f.raw_bytes.clone()).collect();
+    let mut encoded_by_frame: HashMap<*const llm_multimodal::ImageFrame, bytes::Bytes> =
+        HashMap::new();
+    let mut image_data = Vec::with_capacity(images.len());
+    for frame in images {
+        let key = Arc::as_ptr(frame);
+        let bytes = if let Some(cached) = encoded_by_frame.get(&key) {
+            cached.clone()
+        } else {
+            let encoded = frame
+                .resized_wire_bytes()
+                .context("Failed to encode resized image for TRT-LLM")?;
+            if frame.is_resized() {
+                encoded_by_frame.insert(key, encoded.clone());
+            }
+            encoded
+        };
+        image_data.push(bytes);
+    }
     Ok(TrtllmMultimodalData { image_data })
 }
 

@@ -365,7 +365,7 @@ async fn fill_computes_lost_and_unknown_before_without_overflow() {
     let counts = relay.record_start(5, 0);
     assert_eq!(counts.unknown_before_start, u64::MAX);
 
-    shared.restart_rank(0, Some(0));
+    shared.restart_rank(&live, 0, Some(0));
     let slice = relay.fill(10..=15).await;
     assert_eq!(slice.recovered, 0);
     assert_eq!(slice.lost, 6);
@@ -400,7 +400,7 @@ async fn fill_computes_lost_and_unknown_before_without_overflow() {
     assert_eq!(partial.lost, 4);
     assert_eq!(partial.unknown_before, 2);
 
-    shared2.restart_rank(0, Some(0));
+    shared2.restart_rank(&live, 0, Some(0));
     let (near_max, ()) = tokio::join!(relay2.fill((u64::MAX - 2)..=(u64::MAX - 1)), async {
         answer_replay(&mut router, u64::MAX - 2, &[(u64::MAX - 1, &payload)]).await;
     });
@@ -409,7 +409,7 @@ async fn fill_computes_lost_and_unknown_before_without_overflow() {
     assert_eq!(near_max.unknown_before, 1);
     assert_eq!(shared2.rank(0).cursor, Some(u64::MAX - 1));
 
-    shared2.restart_rank(0, Some(0));
+    shared2.restart_rank(&live, 0, Some(0));
     let (at_zero, ()) = tokio::join!(relay2.fill(0..=1), async {
         answer_replay(&mut router, 0, &[(0, &payload)]).await;
     });

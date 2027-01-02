@@ -1011,10 +1011,20 @@ pub(crate) fn validate_stop_sequence_len(
     Ok(())
 }
 
-/// Validates stop sequences (max 4, non-empty strings, each at most
-/// `MAX_STOP_SEQUENCE_BYTES` bytes)
-/// Used by both ChatCompletionRequest and ResponsesRequest
+pub(crate) const DEFAULT_STOP_LIMIT: usize = 4;
+
+/// Validates stop sequences against the default four-sequence limit and
+/// `MAX_STOP_SEQUENCE_BYTES` per sequence.
+/// Used by `ResponsesRequest` and `CompletionRequest`; Chat applies its profile's limit.
 pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationError> {
+    validate_stop_limit(stop, DEFAULT_STOP_LIMIT)
+}
+
+/// Validates stop sequences against a profile-specific count cap.
+pub(crate) fn validate_stop_limit(
+    stop: &StringOrArray,
+    limit: usize,
+) -> Result<(), validator::ValidationError> {
     match stop {
         StringOrArray::String(s) => {
             if s.is_empty() {
@@ -1025,11 +1035,11 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
             validate_stop_sequence_len("stop", s)?;
         }
         StringOrArray::Array(arr) => {
-            if arr.len() > 4 {
+            if arr.len() > limit {
                 return Err(invalid(
                     "array_above_max_length",
                     format!(
-                        "Invalid 'stop': array too long. Expected an array with maximum length 4, but got an array with length {} instead.",
+                        "Invalid 'stop': array too long. Expected an array with maximum length {limit}, but got an array with length {} instead.",
                         arr.len()
                     ),
                 ));

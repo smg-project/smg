@@ -236,7 +236,7 @@ async fn asked(router: &Router, demanding: bool) -> Result<String, placement::Si
     let placed =
         own.select_single_uncounted(workers, policies, MODEL, pool, inputs, stated, answer);
     let placed = placed.expect("the gateway started its engine");
-    placed.map(|placed| GatewayWorker::placed(&placed, None).url().to_owned())
+    placed.map(|placed| GatewayWorker::placed(&placed, None, None).url().to_owned())
 }
 
 fn selection_rows(recorder: &PrometheusRecorder) -> usize {

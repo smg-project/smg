@@ -445,7 +445,7 @@ impl VllmEngine for MockScheduler {
                 num_used_tokens: s.num_used_tokens,
                 max_total_num_tokens: s.max_total_num_tokens,
                 token_usage: s.token_usage,
-                active_token_usage: fields.active_token_usage.flatten(),
+                active_token_usage: super::vllm_active_token_usage(&s, fields.active_token_usage),
                 gen_throughput: s.gen_throughput,
                 prefill_throughput: s.prefill_throughput,
                 cache_hit_rate: s.cache_hit_rate,

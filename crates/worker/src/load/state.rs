@@ -89,6 +89,9 @@ pub(super) struct ReadBaselines {
 
 /// A placeholder's rank, when it was observed, and whether its servicer states that rank alone.
 pub(super) type PlaceholderObserve = (i32, Instant, bool);
+/// Whether a pushed rank fed an excluded-complete poll's window (`None`: not excluded-complete),
+/// and the window the queued push stated.
+pub(super) type PollWindow = (Option<bool>, Option<StatedWindow>);
 
 #[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum LoadOutcome {
@@ -134,6 +137,31 @@ impl LoadOutcome {
     pub(super) fn replayed(mut self) -> Self {
         if let Self::Report(sample, _) = &mut self {
             sample.replayed = true;
+        }
+        self
+    }
+
+    pub(super) fn with_poll_context(mut self, keep: bool, (complete, queued): PollWindow) -> Self {
+        if let Self::Report(s, _) = &mut self {
+            s.keep_demoted = keep;
+            if let Some(pushed) = complete {
+                let mut acc = WindowAccumulator::default();
+                let ranks = s.load.current_ranks();
+                ranks.for_each(|r| acc.push(r.max_running_requests));
+                let w = acc.finish();
+                s.window_incomplete = matches!(w, StatedWindow::Incomplete);
+                if let StatedWindow::Known(n) = w {
+                    s.running_window = NonZeroU32::new(n);
+                    s.retained_window = s.running_window;
+                    s.retained_window_pushed = pushed;
+                }
+            }
+            if s.window_transient || s.running_window.is_none() {
+                s.retained_window_pushed = !matches!(queued, None | Some(StatedWindow::Incomplete));
+                if let Some(StatedWindow::Known(n)) = queued {
+                    s.retained_window = NonZeroU32::new(n);
+                }
+            }
         }
         self
     }
@@ -316,6 +344,7 @@ pub(super) struct Reading {
     placeholder_waiting: bool,
     prefill_pending: bool,
     replayed: bool,
+    keep_demoted: bool,
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
@@ -439,6 +468,7 @@ impl Reading {
             placeholder_waiting,
             prefill_pending,
             replayed: false,
+            keep_demoted: false,
             decode_slot: None,
             decode_mean: None,
             unmeasured_decode: false,
@@ -1047,12 +1077,20 @@ pub struct ScoredLoad<'a> {
     pub baseline_slot: Option<NonZeroU32>,
 }
 
+const SAMPLED_SUBPAGE: usize = 8;
+const SAMPLED_SUBPAGES: usize = LOCAL_BASELINE_PAGE / SAMPLED_SUBPAGE;
+
+const _: () = assert!(LOCAL_BASELINE_PAGE.is_multiple_of(SAMPLED_SUBPAGE));
+
+type SampledSubpage = Arc<[Option<Instant>; SAMPLED_SUBPAGE]>;
+type SampledPage = Arc<[Option<SampledSubpage>; SAMPLED_SUBPAGES]>;
+
 /// Vacant positions link to the next vacant position in `local_pages` (zero ends the list)
 /// and hold `None` in `sampled_pages`.
 #[derive(Clone, Default)]
 struct LocalBaselines {
-    local_pages: Arc<Vec<Arc<[u32; LOCAL_BASELINE_PAGE]>>>,
-    sampled_pages: Arc<Vec<Arc<[Option<Instant>; LOCAL_BASELINE_PAGE]>>>,
+    local_pages: Arc<[Arc<[u32; LOCAL_BASELINE_PAGE]>]>,
+    sampled_pages: Arc<[SampledPage]>,
     used: u32,
     free: Option<NonZeroU32>,
 }
@@ -1063,20 +1101,72 @@ fn baseline_pos(slot: NonZeroU32) -> (usize, usize) {
     (i / LOCAL_BASELINE_PAGE, i % LOCAL_BASELINE_PAGE)
 }
 
-fn write_cell<T: Copy + PartialEq>(
-    pages: &mut Arc<Vec<Arc<[T; LOCAL_BASELINE_PAGE]>>>,
+fn mutate_page<P: Clone>(
+    pages: &mut Arc<[P]>,
+    page: usize,
+    mut make_page: impl FnMut() -> P,
+    edit: impl FnOnce(&mut P),
+) {
+    if let Some(slot) = Arc::get_mut(pages).and_then(|slice| slice.get_mut(page)) {
+        edit(slot);
+        return;
+    }
+    let old_len = pages.len();
+    let new_len = old_len.max(page + 1);
+    let mut updated = pages.get(page).cloned().unwrap_or_else(&mut make_page);
+    edit(&mut updated);
+    let mut slot = Some(updated);
+    *pages = Arc::from_iter((0..new_len).map(|i| {
+        if i == page {
+            slot.take().unwrap_or_else(&mut make_page)
+        } else {
+            pages.get(i).cloned().unwrap_or_else(&mut make_page)
+        }
+    }));
+}
+
+fn write_local_cell(
+    pages: &mut Arc<[Arc<[u32; LOCAL_BASELINE_PAGE]>]>,
     (page, offset): (usize, usize),
-    blank: T,
-    value: T,
+    value: u32,
 ) {
     if pages.get(page).is_some_and(|p| p[offset] == value) {
         return;
     }
-    let pages = Arc::make_mut(pages);
-    if page == pages.len() {
-        pages.push(Arc::new([blank; LOCAL_BASELINE_PAGE]));
+    mutate_page(
+        pages,
+        page,
+        || Arc::new([0; LOCAL_BASELINE_PAGE]),
+        |leaf| {
+            Arc::make_mut(leaf)[offset] = value;
+        },
+    );
+}
+
+fn write_sampled_cell(
+    pages: &mut Arc<[SampledPage]>,
+    (page, offset): (usize, usize),
+    value: Option<Instant>,
+) {
+    let sub = offset / SAMPLED_SUBPAGE;
+    let sub_off = offset % SAMPLED_SUBPAGE;
+    let current = pages
+        .get(page)
+        .and_then(|p| p[sub].as_deref())
+        .and_then(|leaf| leaf[sub_off]);
+    if current == value {
+        return;
     }
-    Arc::make_mut(&mut pages[page])[offset] = value;
+    mutate_page(
+        pages,
+        page,
+        || Arc::new([const { None }; SAMPLED_SUBPAGES]),
+        |mid| {
+            let leaf =
+                Arc::make_mut(mid)[sub].get_or_insert_with(|| Arc::new([None; SAMPLED_SUBPAGE]));
+            Arc::make_mut(leaf)[sub_off] = value;
+        },
+    );
 }
 
 impl LocalBaselines {
@@ -1094,28 +1184,33 @@ impl LocalBaselines {
     fn update(&mut self, slot: Option<NonZeroU32>, b: LocalBaseline) -> Option<NonZeroU32> {
         let slot = slot.or_else(|| self.alloc())?;
         let pos = baseline_pos(slot);
-        write_cell(&mut self.local_pages, pos, 0, b.local_at_sample);
-        write_cell(&mut self.sampled_pages, pos, None, Some(b.sampled_at));
+        write_local_cell(&mut self.local_pages, pos, b.local_at_sample);
+        write_sampled_cell(&mut self.sampled_pages, pos, Some(b.sampled_at));
         Some(slot)
     }
 
     fn remove(&mut self, entry: &LoadEntry) {
-        let Some(slot) = entry.sample.as_ref().and_then(|s| s.baseline_slot) else {
-            return;
-        };
+        if let Some(slot) = entry.sample.as_ref().and_then(|s| s.baseline_slot) {
+            self.free_slot(slot);
+        }
+    }
+
+    fn free_slot(&mut self, slot: NonZeroU32) {
         let pos = baseline_pos(slot);
         let next = self.free.map_or(0, NonZeroU32::get);
-        write_cell(&mut self.sampled_pages, pos, None, None);
-        write_cell(&mut self.local_pages, pos, 0, next);
+        write_sampled_cell(&mut self.sampled_pages, pos, None);
+        write_local_cell(&mut self.local_pages, pos, next);
         self.free = Some(slot);
     }
 
     #[inline]
     fn get(&self, slot: NonZeroU32) -> Option<LocalBaseline> {
         let (page, offset) = baseline_pos(slot);
+        let sub = offset / SAMPLED_SUBPAGE;
+        let sub_off = offset % SAMPLED_SUBPAGE;
         Some(LocalBaseline {
             local_at_sample: self.local_pages.get(page)?[offset],
-            sampled_at: self.sampled_pages.get(page)?[offset]?,
+            sampled_at: self.sampled_pages.get(page)?[sub].as_deref()?[sub_off]?,
         })
     }
 }
@@ -2261,7 +2356,7 @@ impl<G: Generation> LoadState<G> {
     /// Only the current registration may change a URL's load, and only while Ready unless it
     /// withdraws its own sample, checked under the writer lock; mirror scored changes to the
     /// engine gauges once the watch lock is released. Returns the rank rows of exact push replays
-    /// it left unpublished.
+    /// or withdrawn placeholder-only replays it left unpublished.
     pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
         if outcomes.is_empty() {
             return 0;
@@ -2346,11 +2441,23 @@ impl<G: Generation> LoadState<G> {
                     } else {
                         None
                     };
-                    let earlier = snapshot
+                    let entry = snapshot
                         .entries
                         .get(url)
-                        .filter(|old| old.came_from(&worker))
-                        .and_then(|old| old.sample.as_ref());
+                        .filter(|old| old.came_from(&worker));
+                    let earlier = entry.and_then(|old| old.sample.as_ref());
+                    if report.keep_demoted && entry.is_some() {
+                        use SampleState as S;
+                        match earlier.map(|s| s.state) {
+                            None => {
+                                skipped += report.load.loads.len();
+                                continue;
+                            }
+                            Some(S::AdmissionOnly) => report.state = S::AdmissionOnly,
+                            Some(S::KeptForScoring) => _ = report.retain(Some(now)),
+                            _ => {}
+                        }
+                    }
                     if report.replayed
                         && earlier.is_some_and(|old| same_published_push(old, &report))
                     {
@@ -2369,11 +2476,27 @@ impl<G: Generation> LoadState<G> {
                             None => continue,
                         }
                     }
-                    if !report.window_transient {
-                        worker.record_running_window(&report.load);
-                    }
-                    if let Some(old) = earlier {
+                    let no_complete = !report.window_transient && report.complete_at.is_none();
+                    let mut pre = no_complete.then_some(report.running_window).flatten();
+                    let inherit = report.window_transient || report.running_window.is_none();
+                    if inherit && report.retained_window_pushed {
+                        report.retained_window_pushed = false;
+                        pre = report.retained_window.take();
+                        report.inherit_window(pre.map(|w| (w, true)));
+                    } else if let Some(old) = earlier {
                         report.inherit_window(old.retained_window_origin());
+                    }
+                    if let Some(w) = pre.filter(|_| worker.metadata().running_window.is_none()) {
+                        worker.record_running_window(&WorkerLoadResponse {
+                            dp_rank_count: 1,
+                            loads: vec![SchedulerLoadSnapshot {
+                                max_running_requests: i32::try_from(w.get()).unwrap_or(i32::MAX),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        });
+                    } else if !report.window_transient {
+                        worker.record_running_window(&report.load);
                     }
                     let prev_slot = earlier.and_then(|old| old.baseline_slot);
                     let resolved = earlier.map_or(read.baseline, |old| {
@@ -2818,12 +2941,12 @@ fn same_overlap(old: Option<&[OverlapRank]>, new: Option<&[OverlapRank]>) -> boo
     }
 }
 
-/// Whether a replayed push repeats the live report: rows pair one-to-one by
+/// Whether a replayed push repeats the live or kept-demoted report: rows pair one-to-one by
 /// `dp_rank` in any order, so a rank listed twice on file never matches.
 fn same_published_push(old: &Reading, new: &Reading) -> bool {
     let (ol, nl) = (&old.load, &new.load);
-    old.state == SampleState::Live
-        && new.state == SampleState::Live
+    old.state == new.state
+        && (new.state == SampleState::Live || new.keep_demoted)
         && old.window_transient == new.window_transient
         && old.sampled_at == new.sampled_at
         && same_overlap(old.overlap.as_deref(), new.overlap.as_deref())
@@ -5753,6 +5876,118 @@ mod tests {
                 .local_baseline(feed_slot)
                 .map(|b| b.local_at_sample),
             Some((LOCAL_BASELINE_PAGE % 7) as u32)
+        );
+    }
+
+    #[test]
+    fn local_baselines_subpages_share_untouched_siblings_and_reuse_freed_slots() {
+        let mut baselines = LocalBaselines::default();
+        let t0 = tick();
+        let mut slots = Vec::with_capacity(LOCAL_BASELINE_PAGE + 1);
+        for i in 0..=LOCAL_BASELINE_PAGE {
+            let slot = baselines
+                .update(
+                    None,
+                    LocalBaseline {
+                        local_at_sample: i as u32,
+                        sampled_at: t0,
+                    },
+                )
+                .expect("slot allocated");
+            slots.push(slot);
+        }
+        let s_sub0 = slots[0];
+        let s_sub1 = slots[SAMPLED_SUBPAGE];
+        let s_page1 = slots[LOCAL_BASELINE_PAGE];
+
+        let snap0 = baselines.clone();
+        let t1 = tick();
+        let updated = LocalBaseline {
+            local_at_sample: 99,
+            sampled_at: t1,
+        };
+        assert_eq!(baselines.update(Some(s_sub0), updated), Some(s_sub0));
+        assert_eq!(baselines.get(s_sub0), Some(updated));
+        assert_eq!(
+            snap0.get(s_sub0),
+            Some(LocalBaseline {
+                local_at_sample: 0,
+                sampled_at: t0,
+            })
+        );
+        assert_eq!(baselines.get(s_sub1), snap0.get(s_sub1));
+        assert_eq!(baselines.get(s_page1), snap0.get(s_page1));
+        assert!(
+            Arc::ptr_eq(
+                snap0.sampled_pages[0][1].as_ref().expect("sibling subpage"),
+                baselines.sampled_pages[0][1]
+                    .as_ref()
+                    .expect("sibling subpage"),
+            ),
+            "updating subpage 0 must keep sibling subpage 1 shared"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                snap0.sampled_pages[0][0].as_ref().expect("touched subpage"),
+                baselines.sampled_pages[0][0]
+                    .as_ref()
+                    .expect("touched subpage"),
+            ),
+            "updating subpage 0 must copy-on-write its own subpage"
+        );
+        assert!(Arc::ptr_eq(
+            &snap0.local_pages[1],
+            &baselines.local_pages[1]
+        ));
+        assert!(Arc::ptr_eq(
+            &snap0.sampled_pages[1],
+            &baselines.sampled_pages[1]
+        ));
+
+        let snap1 = baselines.clone();
+        assert_eq!(baselines.update(Some(s_sub0), updated), Some(s_sub0));
+        assert!(Arc::ptr_eq(&snap1.local_pages, &baselines.local_pages));
+        assert!(Arc::ptr_eq(&snap1.sampled_pages, &baselines.sampled_pages));
+
+        baselines.free_slot(s_sub1);
+        baselines.free_slot(s_sub0);
+        assert_eq!(baselines.get(s_sub0), None);
+        assert_eq!(baselines.get(s_sub1), None);
+        assert_eq!(snap1.get(s_sub0), Some(updated));
+        let t2 = tick();
+        let reused_first = baselines
+            .update(
+                None,
+                LocalBaseline {
+                    local_at_sample: 7,
+                    sampled_at: t2,
+                },
+            )
+            .expect("first LIFO reuse");
+        let reused_second = baselines
+            .update(
+                None,
+                LocalBaseline {
+                    local_at_sample: 8,
+                    sampled_at: t2,
+                },
+            )
+            .expect("second LIFO reuse");
+        assert_eq!(reused_first, s_sub0);
+        assert_eq!(reused_second, s_sub1);
+        assert_eq!(
+            baselines.get(s_sub0),
+            Some(LocalBaseline {
+                local_at_sample: 7,
+                sampled_at: t2,
+            })
+        );
+        assert_eq!(
+            baselines.get(s_sub1),
+            Some(LocalBaseline {
+                local_at_sample: 8,
+                sampled_at: t2,
+            })
         );
     }
 

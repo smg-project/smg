@@ -13,7 +13,7 @@ use super::{
         default_true, deserialize_null_as_empty_vec, deserialize_null_as_false,
         deserialize_null_as_true, empty_tool_name, invalid, invalid_at, is_false, is_true,
         json_type_name, on_field, push_custom_error, push_range_error, schema_validation_error,
-        validate_json_schema_shape, validate_logit_bias, validate_stop, CachePartition,
+        validate_json_schema_shape, validate_logit_bias, validate_stop_limit, CachePartition,
         ChatLogProbs, ContentPart, Function, FunctionCall, FunctionCallResponse, FunctionChoice,
         GenerationRequest, ResponseFormat, StreamOptions, StringOrArray, Tool, ToolCall,
         ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
@@ -1299,7 +1299,7 @@ pub struct ChatCompletionRequest {
     /// The service tier to use for this request
     pub service_tier: Option<String>,
 
-    /// Up to 4 sequences where the API will stop generating further tokens
+    /// Sequences where the API will stop generating further tokens (up to 4; up to 16 for DeepSeek models)
     pub stop: Option<StringOrArray>,
 
     /// If set, partial message deltas will be sent
@@ -3755,13 +3755,13 @@ fn is_valid_chat_logit_bias(bias: &HashMap<String, f32>) -> bool {
 }
 
 #[inline(never)]
-fn is_valid_chat_stop(stop: &StringOrArray) -> bool {
+fn is_valid_chat_stop(stop: &StringOrArray, limit: usize) -> bool {
     match stop {
         StringOrArray::String(s) => {
             !s.is_empty() && s.len() <= crate::common::MAX_STOP_SEQUENCE_BYTES
         }
         StringOrArray::Array(arr) => {
-            arr.len() <= 4
+            arr.len() <= limit
                 && arr
                     .iter()
                     .all(|s| !s.is_empty() && s.len() <= crate::common::MAX_STOP_SEQUENCE_BYTES)
@@ -3794,7 +3794,7 @@ pub(crate) fn is_valid_temperature(value: f32) -> bool {
 }
 
 #[inline]
-fn is_valid_chat_fields(req: &ChatCompletionRequest) -> bool {
+fn is_valid_chat_fields(req: &ChatCompletionRequest, provider: ProviderProfile) -> bool {
     if req.messages.is_empty() {
         return false;
     }
@@ -3830,7 +3830,7 @@ fn is_valid_chat_fields(req: &ChatCompletionRequest) -> bool {
         }
     }
     if let Some(stop) = &req.stop {
-        if !is_valid_chat_stop(stop) {
+        if !is_valid_chat_stop(stop, provider.chat_stop_limit_for_ingress(&req.model)) {
             return false;
         }
     }
@@ -3943,7 +3943,7 @@ impl ChatCompletionRequest {
     #[inline(never)]
     fn collect_validation_errors(&self, provider: ProviderProfile) -> Result<(), ValidationErrors> {
         let mut errors = None;
-        self.validate_fields(&mut errors);
+        self.validate_fields(&mut errors, provider);
         if let Some(errors) = errors {
             return Err(errors);
         }
@@ -3976,7 +3976,7 @@ impl ChatCompletionRequest {
     }
 
     #[inline]
-    fn validate_fields(&self, e: &mut Option<ValidationErrors>) {
+    fn validate_fields(&self, e: &mut Option<ValidationErrors>, provider: ProviderProfile) {
         check_custom(e, "messages", self.messages.as_slice(), validate_messages);
         check_range(
             e,
@@ -4006,7 +4006,11 @@ impl ChatCompletionRequest {
             Some(2.0),
         );
         if let Some(stop) = &self.stop {
-            check_custom(e, "stop", stop, validate_stop);
+            if let Err(err) =
+                validate_stop_limit(stop, provider.chat_stop_limit_for_ingress(&self.model))
+            {
+                push_custom_error(e, "stop", stop, err);
+            }
         }
         check_range(e, "temperature", self.temperature, Some(0.0), Some(2.0));
         check_range(e, "top_logprobs", self.top_logprobs, Some(0), Some(20));
@@ -4031,14 +4035,13 @@ impl ChatCompletionRequest {
         &self,
         provider: impl FnOnce() -> ProviderProfile,
     ) -> Result<(), ValidationErrors> {
-        if is_valid_chat_fields(self) {
-            let provider = provider();
-            if is_valid_chat_cross_parameters(self, provider, None) {
-                return Ok(());
-            }
-            return self.collect_validation_errors(provider);
+        let provider = provider();
+        if is_valid_chat_fields(self, provider)
+            && is_valid_chat_cross_parameters(self, provider, None)
+        {
+            return Ok(());
         }
-        self.collect_validation_errors(provider())
+        self.collect_validation_errors(provider)
     }
 
     /// Normalize and validate using one [`ProviderProfile::for_model`] lookup:
@@ -4075,7 +4078,7 @@ impl ChatCompletionRequest {
                 self.fill_default_tool_choice(tools.is_empty());
             }
         }
-        if is_valid_chat_fields(self)
+        if is_valid_chat_fields(self, provider)
             && is_valid_chat_cross_parameters(self, provider, generic_has_root)
         {
             return Ok(());

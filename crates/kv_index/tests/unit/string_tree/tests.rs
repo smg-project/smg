@@ -8950,6 +8950,8 @@ fn a_restore_keeps_the_count_of_a_node_beside_a_replaced_child() {
     assert_eq!(counts, restored.get_used_size_per_tenant());
 }
 
+#[path = "interleaving_tests.rs"]
+mod interleaving_tests;
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
 #[path = "root_orphan_tests.rs"]

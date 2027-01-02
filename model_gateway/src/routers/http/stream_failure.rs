@@ -123,6 +123,7 @@ pub(crate) struct RelaySource {
     backend: &'static str,
     pub(crate) times: Option<AnswerTimes>,
     pub(crate) mirror: Option<LiveMirror>,
+    pub(crate) live: Option<super::super::common::copies::LiveGuard>,
     /// The request's ID where its answer writes a log line, which then needs the answer's usage.
     pub(crate) logged_id: Option<String>,
 }
@@ -163,6 +164,7 @@ impl RelaySource {
             backend,
             times: None,
             mirror: None,
+            live: None,
             logged_id: None,
         }
     }

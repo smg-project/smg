@@ -28,12 +28,12 @@ use super::{
 };
 use crate::{
     common_proto::KvEventBatch,
+    connection::transport::TransportProfile,
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
     metrics::writers::Metrics,
     registry::{Generation, WorkerRegistry},
     runtime::WorkerRuntime,
-    worker::ConnectionMode,
     UNKNOWN_MODEL_ID,
 };
 
@@ -556,9 +556,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// The slot a worker's stream is filed under: its engine's address for
     /// gRPC workers (sharing one stream across ranks), or its own URL for ZMQ.
     fn slot_key(worker: &Arc<dyn Worker>) -> &str {
-        match worker.connection_mode() {
-            ConnectionMode::Grpc => worker.base_url(),
-            _ => worker.url(),
+        if TransportProfile::of(*worker.connection_mode()).shares_kv_slot_across_ranks() {
+            worker.base_url()
+        } else {
+            worker.url()
         }
     }
 
@@ -719,9 +720,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
     }
 
     fn supports_kind(worker: &Arc<dyn Worker>, kind: SubscriptionKind) -> bool {
-        let mode = *worker.connection_mode();
-        mode != ConnectionMode::Http
-            && !(mode == ConnectionMode::Zmq && kind == SubscriptionKind::Events)
+        let profile = TransportProfile::of(*worker.connection_mode());
+        match kind {
+            SubscriptionKind::Events => profile.supports_kv_events(),
+            SubscriptionKind::Loads => profile.supports_pushed_loads(),
+        }
     }
 
     async fn apply_worker_stream(
@@ -2583,7 +2586,7 @@ mod tests {
             MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS,
         },
         test_support::{BasicWorkerBuilder, WorkerRegistry},
-        worker::{HealthCheckConfig, RuntimeType, WorkerType},
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
     };
 
     type RemoveGate = (oneshot::Sender<()>, sync_mpsc::Receiver<()>);

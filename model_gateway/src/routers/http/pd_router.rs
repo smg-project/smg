@@ -2847,6 +2847,8 @@ impl PDRouter {
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<(Placed, Placed), Box<PairFailure>> {
         debug!("Selecting PD pair: model_id={:?}", model_id);
+        let _pool_hold =
+            placement::arm_pair_hold(inputs.hold, &self.policy_registry, model_id, PdWire::Http);
         let pairs = self.pd_pairs(model_id);
         let pair = placement::select_pair(
             &self.worker_registry,

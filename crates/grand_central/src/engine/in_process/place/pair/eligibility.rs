@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::engine::{
     decision::PairSide,
     framework::ShedOver,
@@ -125,25 +127,26 @@ pub(in crate::engine::in_process::place) fn meeting<'m>(
     Ok(stated)
 }
 
-/// A cached rule must depend only on worker construction: its sorted whole-list result cut by
-/// `among` must agree with [`taken_ahead`] on that subset.
-pub(super) fn cut_by(
+/// A cached rule must depend only on worker construction: its sorted result over the places it
+/// was asked of (the whole list, or the stated places of a `decode_places_kept` request) cut by
+/// `among`, a subset of those places, must agree with [`taken_ahead`] on that subset.
+pub(super) fn cut_by<'a>(
     request: &PlaceRequest<'_>,
     list: LentList<'_>,
-    taken: Option<&[u32]>,
+    taken: Option<&'a [u32]>,
     among: Option<&[u32]>,
-) -> Option<Vec<u32>> {
+) -> Option<Cow<'a, [u32]>> {
     let cut = match (taken, among) {
         (None, _) => None,
-        (Some(taken), None) => Some(taken.to_vec()),
+        (Some(taken), None) => Some(Cow::Borrowed(taken)),
         (Some(taken), Some(among)) => {
             let takes = |place: &u32| taken.binary_search(place).is_ok();
             let kept: Vec<u32> = among.iter().copied().filter(takes).collect();
-            (kept.len() != among.len()).then_some(kept)
+            (kept.len() != among.len()).then_some(Cow::Owned(kept))
         }
     };
     debug_assert!(
-        cut == taken_ahead(request, list, among),
+        cut.as_deref() == taken_ahead(request, list, among).as_deref(),
         "a cell's word cut by a demand is the rule's among the workers that meet it"
     );
     cut

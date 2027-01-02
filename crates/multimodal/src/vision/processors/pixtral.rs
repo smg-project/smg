@@ -11,12 +11,16 @@ use std::{
 use image::DynamicImage;
 use ndarray::Array4;
 
+#[cfg(target_arch = "x86_64")]
+use crate::buffer_pool::PooledFrame;
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 use crate::pixel_convert::F32Formula;
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 use crate::vision::rgb_runs::avx2::{deinterleave16, kernel_or_plain};
+#[cfg(target_arch = "x86_64")]
+use crate::vision::transforms::resize_bicubic_torch_aa_into_fresh_band;
 use crate::{
-    buffer_pool,
+    buffer_pool::{self, FrameBytes},
     encoder_inputs::{
         f16c_kernel_runs, f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput,
         ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
@@ -534,7 +538,7 @@ impl PixtralProcessor {
     #[inline(never)]
     fn append_wire_images_direct(
         &self,
-        first: Cow<'_, [u8]>,
+        first: FrameBytes<'_>,
         rest: &[&DynamicImage],
         norm: &PixelNorm,
         dtype: EncoderDtype,
@@ -554,7 +558,7 @@ impl PixtralProcessor {
     #[inline(never)]
     fn append_wire_images_striped<W: StripWriter>(
         &self,
-        first: Cow<'_, [u8]>,
+        first: FrameBytes<'_>,
         rest: &[&DynamicImage],
         writer: &W,
         wire: &mut Vec<u8>,
@@ -586,7 +590,7 @@ impl PixtralProcessor {
     #[inline(never)]
     fn write_wire_images_planes(
         &self,
-        first: Cow<'_, [u8]>,
+        first: FrameBytes<'_>,
         rest: &[&DynamicImage],
         formula: PlanesFormula<'_>,
         image_bytes: usize,
@@ -614,7 +618,7 @@ impl PixtralProcessor {
     #[inline(never)]
     fn write_wire_images_striped<W: StripWriter>(
         &self,
-        (first, rest): (Cow<'_, [u8]>, &[&DynamicImage]),
+        (first, rest): (FrameBytes<'_>, &[&DynamicImage]),
         writer: &W,
         plane: usize,
         image_bytes: usize,
@@ -741,18 +745,70 @@ impl PixtralProcessor {
         )
     }
 
-    /// One image's RGB bytes at its size behind its resize. An image already
-    /// at its target size passes through, as the reference's resize does.
-    fn resized<'a>(&self, image: &'a DynamicImage) -> Result<Cow<'a, [u8]>, TransformError> {
+    fn resized_unpooled<'a>(
+        image: &'a DynamicImage,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<FrameBytes<'a>, TransformError> {
         let (width, height, rgb) = rgb_bytes(image);
-        let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32)?;
-        if (width, height) == (target_w as usize, target_h as usize) {
-            return Ok(rgb);
-        }
-        Ok(Cow::Owned(
+        Ok(FrameBytes::Unpooled(Cow::Owned(
             resize_bicubic_torch_aa_rgb(&rgb, width as u32, height as u32, target_w, target_h)?
                 .into_raw(),
-        ))
+        )))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn pooled_rgb_len(target_w: usize, target_h: usize) -> Option<usize> {
+        target_w
+            .checked_mul(target_h)
+            .and_then(|pixels| pixels.checked_mul(3))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn resized_pooled_or_unpooled<'a>(
+        image: &'a DynamicImage,
+        target_w: u32,
+        target_h: u32,
+        take: impl FnOnce(usize) -> Result<Vec<u8>, std::collections::TryReserveError>,
+    ) -> Result<FrameBytes<'a>, TransformError> {
+        if let Some(out_len) = Self::pooled_rgb_len(target_w as usize, target_h as usize) {
+            if let Ok(mut buf) = take(out_len) {
+                buf.truncate(out_len);
+                let mut frame = PooledFrame(buf);
+                resize_bicubic_torch_aa_into_fresh_band(image, target_w, target_h, &mut frame.0);
+                return Ok(FrameBytes::Pooled(frame));
+            }
+        }
+        Self::resized_unpooled(image, target_w, target_h)
+    }
+
+    /// One image's RGB bytes at its size behind its resize. An image already
+    /// at its target size passes through, as the reference's resize does.
+    fn resized<'a>(&self, image: &'a DynamicImage) -> Result<FrameBytes<'a>, TransformError> {
+        let (width, height) = (image.width(), image.height());
+        let (target_h, target_w) = self.get_resize_output_size(height, width)?;
+        if width == 0 || height == 0 || target_w == 0 || target_h == 0 {
+            return Err(TransformError::ShapeError(format!(
+                "torch bicubic RGB resize {width}x{height} -> {target_w}x{target_h} must be non-empty"
+            )));
+        }
+        if (width, height) == (target_w, target_h) {
+            return Ok(FrameBytes::Unpooled(rgb_bytes(image).2));
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self::resized_pooled_or_unpooled(
+                image,
+                target_w,
+                target_h,
+                buffer_pool::try_take_kept_at_least,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self::resized_unpooled(image, target_w, target_h)
+        }
     }
 }
 
@@ -3190,5 +3246,390 @@ mod tests {
             exact.get_resize_output_size(u32::MAX - 3, 28).unwrap(),
             (u32::MAX - 3, 28)
         );
+    }
+
+    #[test]
+    fn pooled_resize_reuses_seeded_buffers_across_sizes_errors_and_parallel_road() {
+        use crate::{
+            buffer_pool::{allocation_capacity, with_pool, BufferPool},
+            test_support::lcg_bytes,
+            vision::{execution::on_caller, transforms::resize_bicubic_torch_aa},
+        };
+        static MAIN_POOL: BufferPool = BufferPool::new();
+        static SHORT_POOL: BufferPool = BufferPool::new();
+        static ERR_POOL: BufferPool = BufferPool::new();
+        static ZERO_POOL: BufferPool = BufferPool::new();
+        static NOOP_POOL: BufferPool = BufferPool::new();
+
+        for pool in [&MAIN_POOL, &SHORT_POOL, &ERR_POOL, &ZERO_POOL, &NOOP_POOL] {
+            let _ = pool.trim_if_quiet() + pool.trim_if_quiet();
+        }
+
+        let proc = PixtralProcessor::new();
+
+        let img_a = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 11)).expect("img_a"),
+        );
+        let img_b = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 29)).expect("img_b"),
+        );
+        let out_bytes = 528 * 512 * 3;
+        let cap = allocation_capacity(out_bytes);
+        let ref_a = resize_bicubic_torch_aa(&img_a, 528, 512)
+            .into_rgb8()
+            .into_raw();
+        let ref_b = resize_bicubic_torch_aa(&img_b, 528, 512)
+            .into_rgb8()
+            .into_raw();
+        assert_ne!(ref_a, ref_b);
+
+        let seeded = vec![0xA5_u8; cap];
+        #[cfg(target_arch = "x86_64")]
+        let ptr = seeded.as_ptr();
+        MAIN_POOL.recycle(seeded);
+        assert_eq!(MAIN_POOL.trim_if_quiet(), 0);
+        let live_a = with_pool(&MAIN_POOL, || on_caller(|| proc.resized(&img_a))).expect("res_a");
+        assert_eq!(live_a.len(), out_bytes);
+        assert_eq!(&*live_a, ref_a.as_slice());
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(MAIN_POOL.held(), 0, "resize must take seeded buffer");
+            assert_eq!(live_a.as_ptr(), ptr, "live frame must be seeded buffer");
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(MAIN_POOL.held(), cap);
+        with_pool(&MAIN_POOL, || drop(live_a));
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(MAIN_POOL.trim_if_quiet(), 0, "guard must return buffer");
+            assert_eq!(MAIN_POOL.held(), cap, "guard must return buffer once");
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(MAIN_POOL.trim_if_quiet(), cap);
+
+        let live_b = with_pool(&MAIN_POOL, || on_caller(|| proc.resized(&img_b))).expect("res_b");
+        assert_eq!(live_b.len(), out_bytes);
+        assert_eq!(&*live_b, ref_b.as_slice());
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(MAIN_POOL.held(), 0);
+            assert_eq!(
+                live_b.as_ptr(),
+                ptr,
+                "second image must reuse seeded buffer"
+            );
+        }
+        with_pool(&MAIN_POOL, || drop(live_b));
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(MAIN_POOL.held(), cap);
+
+        let short_a = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(100, 112, lcg_bytes(100 * 112 * 3, 37)).expect("short_a"),
+        );
+        let short_bytes = 112 * 112 * 3;
+        let short_cap = allocation_capacity(256 * 1024);
+        let short_ref = resize_bicubic_torch_aa(&short_a, 112, 112)
+            .into_rgb8()
+            .into_raw();
+        let short_seed = vec![0xA5_u8; short_cap];
+        #[cfg(target_arch = "x86_64")]
+        let short_ptr = short_seed.as_ptr();
+        SHORT_POOL.recycle(short_seed);
+        assert_eq!(SHORT_POOL.trim_if_quiet(), 0);
+        let live_s =
+            with_pool(&SHORT_POOL, || on_caller(|| proc.resized(&short_a))).expect("short");
+        assert_eq!(live_s.len(), short_bytes);
+        assert_eq!(&*live_s, short_ref.as_slice());
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(SHORT_POOL.held(), 0, "short frame must take_kept 256 KiB");
+            assert_eq!(live_s.as_ptr(), short_ptr);
+        }
+        with_pool(&SHORT_POOL, || drop(live_s));
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(SHORT_POOL.trim_if_quiet(), 0);
+            assert_eq!(SHORT_POOL.held(), short_cap);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(SHORT_POOL.trim_if_quiet(), short_cap);
+
+        let zero = DynamicImage::new_rgb8(0, 0);
+        let err_seed = vec![0xA5_u8; cap];
+        #[cfg(target_arch = "x86_64")]
+        let err_ptr = err_seed.as_ptr();
+        ERR_POOL.recycle(err_seed);
+        assert_eq!(ERR_POOL.trim_if_quiet(), 0);
+        assert!(with_pool(&ERR_POOL, || {
+            on_caller(|| proc.preprocess(&[&img_a, &zero]))
+        })
+        .is_err());
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(ERR_POOL.trim_if_quiet(), 0, "error must return taken frame");
+            assert_eq!(ERR_POOL.held(), cap, "error must return frame once");
+            let back = ERR_POOL.take(out_bytes);
+            assert_eq!(back.as_ptr(), err_ptr);
+            ERR_POOL.recycle(back);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(ERR_POOL.trim_if_quiet(), cap);
+
+        // Error while `first` is still live inside `write_same_size_wire` must recycle `first`.
+        let plane = 528 * 512;
+        for (dtype, total) in [
+            (EncoderDtype::Uint8, out_bytes),
+            (EncoderDtype::BFloat16, usize::MAX),
+        ] {
+            let _ = ERR_POOL.trim_if_quiet() + ERR_POOL.trim_if_quiet();
+            let live_seed = vec![0xA5_u8; cap];
+            #[cfg(target_arch = "x86_64")]
+            let live_ptr = live_seed.as_ptr();
+            ERR_POOL.recycle(live_seed);
+            assert_eq!(ERR_POOL.trim_if_quiet(), 0);
+            assert!(with_pool(&ERR_POOL, || {
+                on_caller(|| {
+                    proc.write_same_size_wire(
+                        &[&img_a],
+                        (512, 528),
+                        (plane, out_bytes, total),
+                        dtype,
+                        None,
+                    )
+                })
+            })
+            .is_err());
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert_eq!(
+                    ERR_POOL.trim_if_quiet(),
+                    0,
+                    "live-frame error ({dtype}) must return taken frame"
+                );
+                assert_eq!(
+                    ERR_POOL.held(),
+                    cap,
+                    "live-frame error ({dtype}) must return taken frame once"
+                );
+                let back = ERR_POOL.take(out_bytes);
+                assert_eq!(back.as_ptr(), live_ptr);
+                ERR_POOL.recycle(back);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                // Non-x86 `resized` does not pool; valid `total` pops `live_seed` for `wire` and
+                // drops it on error, whereas `usize::MAX` fails `try_take` before popping.
+                let expected = if total == usize::MAX { cap } else { 0 };
+                assert_eq!(ERR_POOL.held(), expected);
+                assert_eq!(ERR_POOL.trim_if_quiet(), expected);
+            }
+        }
+
+        // Zero-sized inputs must fail with ShapeError before taking from the pool.
+        for (w, h) in [(0u32, 0u32), (0, 16), (16, 0)] {
+            let bad = DynamicImage::new_rgb8(w, h);
+            let err_r = with_pool(&ZERO_POOL, || on_caller(|| proc.resized(&bad)));
+            assert!(
+                matches!(err_r, Err(TransformError::ShapeError(ref msg)) if msg.contains("must be non-empty")),
+                "{w}x{h} resized must return ShapeError before taking"
+            );
+            assert_eq!(ZERO_POOL.held(), 0);
+            let err_p = with_pool(&ZERO_POOL, || on_caller(|| proc.preprocess(&[&bad])));
+            assert!(matches!(err_p, Err(TransformError::ShapeError(_))));
+            assert_eq!(ZERO_POOL.held(), 0);
+            let err_w = with_pool(&ZERO_POOL, || {
+                on_caller(|| proc.preprocess_wire(&[&bad], EncoderDtype::BFloat16))
+            });
+            assert!(matches!(err_w, Some(Err(TransformError::ShapeError(_)))));
+            assert_eq!(ZERO_POOL.held(), 0);
+        }
+
+        let mut rgb_exact = Vec::with_capacity(allocation_capacity(512 * 512 * 3));
+        rgb_exact.extend_from_slice(&lcg_bytes(512 * 512 * 3, 43));
+        let exact_rgb =
+            DynamicImage::ImageRgb8(RgbImage::from_raw(512, 512, rgb_exact).expect("exact_rgb"));
+        let exact_rgba = DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(512, 512, lcg_bytes(512 * 512 * 4, 47)).expect("exact_rgba"),
+        );
+        for img in [&exact_rgb, &exact_rgba] {
+            let _ = with_pool(&NOOP_POOL, || on_caller(|| proc.preprocess(&[img]))).expect("f32");
+            assert_eq!(NOOP_POOL.held(), 0);
+            let wire = with_pool(&NOOP_POOL, || {
+                on_caller(|| proc.preprocess_wire(&[img], EncoderDtype::BFloat16))
+            })
+            .expect("wire")
+            .expect("wire ok");
+            assert_eq!(NOOP_POOL.held(), 0);
+            drop(wire);
+        }
+
+        let hd = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(1920, 1080, lcg_bytes(1920 * 1080 * 3, 59)).expect("hd"),
+        );
+        let par = proc.resized(&hd).expect("hd par");
+        assert_eq!(
+            &*par,
+            resize_bicubic_torch_aa(&hd, 1024, 576)
+                .into_rgb8()
+                .into_raw()
+                .as_slice()
+        );
+    }
+
+    #[test]
+    fn unpooled_fallback_matches_reference_and_recovers_on_refused_pool_take() {
+        use crate::{buffer_pool::FrameBytes, test_support::lcg_bytes};
+
+        for (w, h, tw, th, seed) in [
+            (513_u32, 512_u32, 528_u32, 512_u32, 73_u32),
+            (96, 64, 48, 32, 79),
+        ] {
+            let img = DynamicImage::ImageRgb8(
+                RgbImage::from_raw(w, h, lcg_bytes(w as usize * h as usize * 3, seed))
+                    .expect("img"),
+            );
+            let (_, _, rgb) = rgb_bytes(&img);
+            let want = resize_bicubic_torch_aa_rgb(&rgb, w, h, tw, th)
+                .expect("reference")
+                .into_raw();
+            let got = PixtralProcessor::resized_unpooled(&img, tw, th).expect("unpooled");
+            assert!(matches!(got, FrameBytes::Unpooled(_)));
+            assert_eq!(&*got, want.as_slice(), "{w}x{h}->{tw}x{th} unpooled bytes");
+        }
+
+        // Reachable ShapeError text on the unpooled road equals `resize_bicubic_torch_aa_rgb`.
+        for (w, h, tw, th) in [
+            (0_u32, 16_u32, 16_u32, 16_u32),
+            (16, 0, 16, 16),
+            (1, 1, 0, 16),
+        ] {
+            let img = DynamicImage::ImageRgb8(RgbImage::new(w, h));
+            let (_, _, rgb) = rgb_bytes(&img);
+            let want_err = resize_bicubic_torch_aa_rgb(&rgb, w, h, tw, th)
+                .expect_err("reference error")
+                .to_string();
+            let got_err = PixtralProcessor::resized_unpooled(&img, tw, th)
+                .err()
+                .expect("unpooled error")
+                .to_string();
+            assert_eq!(got_err, want_err, "{w}x{h}->{tw}x{th} error text");
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::{
+                buffer_pool::{with_pool, BufferPool, SMALLEST},
+                vision::execution::on_caller,
+            };
+
+            let proc = PixtralProcessor::new();
+            static REFUSED_POOL: BufferPool = BufferPool::new();
+            static TRUNC_POOL: BufferPool = BufferPool::new();
+
+            let short = DynamicImage::ImageRgb8(
+                RgbImage::from_raw(100, 112, lcg_bytes(100 * 112 * 3, 83)).expect("short"),
+            );
+            let (_, _, short_rgb) = rgb_bytes(&short);
+            let short_want = resize_bicubic_torch_aa_rgb(&short_rgb, 100, 112, 112, 112)
+                .expect("short ref")
+                .into_raw();
+
+            // Refused pool take falls back to the unpooled road and leaves pool holdings intact.
+            let seed = vec![0xA5_u8; SMALLEST];
+            REFUSED_POOL.recycle(seed);
+            let held_before = REFUSED_POOL.held();
+            let err = buffer_pool::try_take_kept_at_least(usize::MAX).unwrap_err();
+            let fallback = with_pool(&REFUSED_POOL, || {
+                on_caller(|| {
+                    PixtralProcessor::resized_pooled_or_unpooled(&short, 112, 112, |_| Err(err))
+                })
+            })
+            .expect("refused take fallback");
+            assert!(matches!(fallback, FrameBytes::Unpooled(_)));
+            assert_eq!(&*fallback, short_want.as_slice());
+            assert_eq!(REFUSED_POOL.held(), held_before);
+
+            // Warm buffer longer than `out_len` is truncated to `out_len` before resize writes it.
+            let long_seed = vec![0xA5_u8; SMALLEST];
+            let long_ptr = long_seed.as_ptr();
+            TRUNC_POOL.recycle(long_seed);
+            with_pool(&TRUNC_POOL, || {
+                let got = on_caller(|| proc.resized(&short)).expect("truncated warm take");
+                assert!(matches!(got, FrameBytes::Pooled(_)));
+                assert_eq!(got.len(), 112 * 112 * 3);
+                assert_eq!(got.as_ptr(), long_ptr);
+                assert_eq!(&*got, short_want.as_slice());
+                drop(got);
+            });
+            assert_eq!(TRUNC_POOL.held(), SMALLEST);
+        }
+    }
+
+    #[test]
+    fn resized_matches_reference_when_both_sides_grow() {
+        use crate::test_support::lcg_bytes;
+
+        let proc = PixtralProcessor::new();
+        let img = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(37, 29, lcg_bytes(37 * 29 * 3, 103)).expect("img"),
+        );
+        let (th, tw) = proc.get_resize_output_size(29, 37).expect("target size");
+        let (_, _, rgb) = rgb_bytes(&img);
+        let want = resize_bicubic_torch_aa_rgb(&rgb, 37, 29, tw, th)
+            .expect("reference")
+            .into_raw();
+        let got = proc.resized(&img).expect("resized");
+        assert_eq!(&*got, want.as_slice(), "37x29->{tw}x{th} bytes");
+    }
+
+    #[cfg(all(
+        target_pointer_width = "32",
+        not(target_arch = "x86_64"),
+        not(debug_assertions)
+    ))]
+    #[test]
+    fn non_x86_32bit_release_resize_returns_shape_error_on_wrapped_rgb_len() {
+        let cfg = PreProcessorConfig {
+            size: Some(HashMap::from([("longest_edge".to_string(), 37_838_u32)])),
+            patch_size: Some(PatchSize {
+                height: Some(37_838),
+                width: Some(37_838),
+            }),
+            ..Default::default()
+        };
+        let proc = PixtralProcessor::from_preprocessor_config(&cfg);
+        assert!(proc.validate().is_ok());
+        let tiny = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
+        assert!(matches!(
+            proc.resized(&tiny),
+            Err(TransformError::ShapeError(_))
+        ));
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+    #[test]
+    fn pooled_rgb_len_rejects_overflow_without_allocating() {
+        // First multiplication overflows usize (wrapping_mul would produce 0).
+        assert_eq!(
+            PixtralProcessor::pooled_rgb_len(1_usize << 33, 1_usize << 31),
+            None
+        );
+        // Second multiplication (* 3) overflows usize.
+        assert_eq!(
+            PixtralProcessor::pooled_rgb_len(3_655_983_347, 1_681_877_106),
+            None
+        );
+        assert_eq!(
+            PixtralProcessor::pooled_rgb_len(2_479_700_525, 2_479_700_525),
+            None
+        );
+        // Exact boundary for u32 dimensions: fits vs +1 overflows.
+        let max_w = u32::MAX as usize;
+        let max_h = (u32::MAX / 3) as usize;
+        assert_eq!(
+            PixtralProcessor::pooled_rgb_len(max_w, max_h),
+            Some(max_w * max_h * 3)
+        );
+        assert_eq!(PixtralProcessor::pooled_rgb_len(max_w, max_h + 1), None);
     }
 }
