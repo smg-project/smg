@@ -98,11 +98,167 @@ pub(crate) fn states_failure(answer: &[u8]) -> bool {
     if !marks.into_iter().any(marked) {
         return false;
     }
-    let mut de = serde_json::Deserializer::from_slice(answer);
+    let mut de = Scan {
+        rest: answer,
+        ..Default::default()
+    };
     Shape::Top
         .deserialize(&mut de)
-        .and_then(|failed| de.end().map(|()| failed))
+        .and_then(|failed| or_fail(de.ws().is_none().then_some(failed)))
         .unwrap_or(true)
+}
+
+const RAW_SENTINEL: &str = "$serde_json::private::RawValue";
+const BUF: usize = RAW_SENTINEL.len();
+const _: () = assert!("error".len() <= BUF && "object".len() <= BUF && "type".len() <= BUF);
+const _: () = assert!("abort".len() <= BUF && "failed".len() <= BUF && "choices".len() <= BUF);
+const _: () = assert!("meta_info".len() <= BUF && "finish_reason".len() <= BUF);
+type Res<T> = Result<T, de::value::Error>;
+fn or_fail<T>(opt: Option<T>) -> Res<T> {
+    opt.ok_or_else(|| de::Error::custom(""))
+}
+fn hex(rest: &mut &[u8]) -> Option<u16> {
+    *rest = rest.strip_prefix(b"\\u")?;
+    let digits = rest.split_off(..4).filter(|w| w[0].is_ascii_hexdigit())?;
+    u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+/// Validates a JSON string in place; strings past `BUF` visit `"*"`, so every matched literal fits.
+fn scan_str<'b>(rest: &mut &[u8], buf: &'b mut [u8; BUF]) -> Option<&'b str> {
+    let (mut s, mut len, mut out) = (rest.strip_prefix(b"\"")?, 0, [0; 4]);
+    loop {
+        let at = s.iter().position(|&b| b < 32 || b == b'"' || b == b'\\')?;
+        let piece = if at > 0 {
+            std::str::from_utf8(s.split_off(..at)?).ok()?
+        } else if let Some(after) = s.strip_prefix(b"\"") {
+            *rest = after;
+            return std::str::from_utf8(buf.get(..len).unwrap_or(b"*")).ok();
+        } else if let Some(i) = memchr::memchr(*s.strip_prefix(b"\\")?.first()?, b"\"\\/bfnrt") {
+            s = &s[2..];
+            &"\"\\/\x08\x0c\n\r\t"[i..=i]
+        } else {
+            let hi = hex(&mut s)?;
+            let pair = [hi, if hi >> 10 == 0x36 { hex(&mut s)? } else { 0 }];
+            char::decode_utf16(pair).next()?.ok()?.encode_utf8(&mut out)
+        };
+        let dst = buf.get_mut(len..len + piece.len()).unwrap_or(&mut []);
+        dst.copy_from_slice(&piece.as_bytes()[..dst.len()]);
+        len = (len + piece.len()).min(BUF + 1);
+    }
+}
+/// Streaming JSON reader; `depth` mirrors serde_json's limit of 128, `first` omits a leading comma.
+#[derive(Default)]
+struct Scan<'a> {
+    rest: &'a [u8],
+    depth: u8,
+    first: bool,
+    skip: Vec<u8>,
+}
+impl<'a> Scan<'a> {
+    fn ws(&mut self) -> Option<u8> {
+        let s = self.rest;
+        self.rest = &s[s.iter().take_while(|b| b" \n\t\r".contains(b)).count()..];
+        self.rest.first().copied()
+    }
+    fn take<T: Deserialize<'a>>(&mut self) -> Res<()> {
+        let mut it = serde_json::Deserializer::from_slice(self.rest).into_iter::<T>();
+        or_fail(it.next().and_then(Result::ok)).map(|_| self.rest = &self.rest[it.byte_offset()..])
+    }
+    fn nest<T>(&mut self, open: u8, end: u8, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let rest = or_fail((self.depth < 127 && self.ws() == Some(open)).then(|| &self.rest[1..]))?;
+        let prev = (self.depth, std::mem::replace(&mut self.first, true));
+        (self.rest, self.depth) = (rest, self.depth + 1);
+        let out = f(self)?;
+        (self.depth, self.first) = prev;
+        or_fail((self.ws() == Some(end)).then(|| self.rest = &self.rest[1..])).map(|()| out)
+    }
+    fn next<T: DeserializeSeed<'a>>(&mut self, end: u8, key: bool, s: T) -> Res<Option<T::Value>> {
+        let (peek, first) = (or_fail(self.ws())?, std::mem::take(&mut self.first));
+        if peek == end {
+            return Ok(None);
+        }
+        let raw = self.rest;
+        self.rest = or_fail(first.then_some(raw).or_else(|| raw.strip_prefix(b",")))?;
+        or_fail(self.ws().filter(|&b| b != end && (!key || b == b'"')))?;
+        s.deserialize(self).map(Some)
+    }
+}
+impl<'de> Deserializer<'de> for &mut Scan<'de> {
+    type Error = de::value::Error;
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
+        match or_fail(self.ws())? {
+            b'"' => v.visit_str(or_fail(scan_str(&mut self.rest, &mut [0; BUF]))?),
+            b'[' => self.deserialize_seq(v),
+            b'{' => self.deserialize_map(v),
+            b'n' => self.take::<Value>().and_then(|()| v.visit_unit()),
+            _ => self.take::<Value>().and_then(|()| v.visit_bool(true)),
+        }
+    }
+    fn deserialize_seq<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
+        self.nest(b'[', b']', |sub| v.visit_seq(sub))
+    }
+    fn deserialize_map<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
+        self.nest(b'{', b'}', |sub| v.visit_map(sub))
+    }
+    fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
+        match self.ws() {
+            Some(b'n') => self.take::<Value>().and_then(|()| v.visit_none()),
+            _ => v.visit_some(self),
+        }
+    }
+    /// Skips a value as serde_json's `ignore_value` does, with frames past the 64 in `buf` in the
+    /// reused `self.skip` (empty while `depth <= 64`); `after` means a `,` or the closer comes next.
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Res<V::Value> {
+        let (mut buf, mut depth) = ([0u8; 64], 0usize);
+        self.skip.clear();
+        loop {
+            let mut after = true;
+            if let Some(b @ (b'[' | b'{')) = self.ws() {
+                let ov = &mut self.skip;
+                buf.get_mut(depth).map_or_else(|| ov.push(b), |s| *s = b);
+                (depth, self.rest, after) = (depth + 1, &self.rest[1..], false);
+            } else {
+                self.take::<IgnoredAny>()?;
+            }
+            while let Some(i) = depth.checked_sub(1) {
+                let top = self.skip.last().copied().unwrap_or_else(|| buf[i]);
+                if !matches!((top, or_fail(self.ws())?), (b'[', b']') | (b'{', b'}')) {
+                    let s = self.rest;
+                    self.rest = or_fail((!after).then_some(s).or_else(|| s.strip_prefix(b",")))?;
+                    if top == b'{' {
+                        or_fail((self.ws() == Some(b'"')).then_some(()))?;
+                        self.take::<IgnoredAny>()?;
+                        or_fail((self.ws() == Some(b':')).then(|| self.rest = &self.rest[1..]))?;
+                    }
+                    break;
+                }
+                (self.rest, depth, after) = (&self.rest[1..], i, true);
+                self.skip.truncate(i.saturating_sub(buf.len()));
+            }
+            if depth == 0 {
+                return v.visit_unit();
+            }
+        }
+    }
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct newtype_struct tuple tuple_struct struct enum identifier
+    }
+}
+impl<'a> SeqAccess<'a> for Scan<'a> {
+    type Error = de::value::Error;
+    fn next_element_seed<T: DeserializeSeed<'a>>(&mut self, seed: T) -> Res<Option<T::Value>> {
+        self.next(b']', false, seed)
+    }
+}
+impl<'a> MapAccess<'a> for Scan<'a> {
+    type Error = de::value::Error;
+    fn next_key_seed<K: DeserializeSeed<'a>>(&mut self, seed: K) -> Res<Option<K::Value>> {
+        self.next(b'}', true, seed)
+    }
+    fn next_value_seed<V: DeserializeSeed<'a>>(&mut self, seed: V) -> Res<V::Value> {
+        or_fail((self.ws() == Some(b':')).then(|| self.rest = &self.rest[1..]))?;
+        seed.deserialize(self)
+    }
 }
 
 /// Streamed JSON structure shapes for `states_failure`; `bool` means "states a failure".
@@ -234,7 +390,7 @@ impl<'de> Deserialize<'de> for Key {
                     "finish_reason" => Key::FinishReason,
                     "meta_info" => Key::MetaInfo,
                     "choices" => Key::Choices,
-                    "$serde_json::private::RawValue" => Key::RawSentinel,
+                    RAW_SENTINEL => Key::RawSentinel,
                     _ => Key::Other,
                 })
             }
