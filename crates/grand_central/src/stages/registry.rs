@@ -291,7 +291,7 @@ pub struct StageRegistry {
     filters: Vec<(&'static str, FilterBuild)>,
     scorers: Vec<(&'static str, ScorerBuild)>,
     pickers: Vec<(&'static str, PickerBuild)>,
-    plugins: Vec<(&'static str, PluginHolder)>,
+    plugins: Vec<(&'static str, PluginHolder, [u64; 4])>,
     #[cfg(feature = "controller")]
     loaded: Vec<(&'static str, Arc<dyn std::any::Any + Send + Sync>)>,
     states_tenants: bool,
@@ -330,6 +330,11 @@ pub trait Callers: Send + Sync {
     /// rule it out.
     fn tenant(&self, _id: &str) -> Option<&'static str> {
         None
+    }
+
+    /// Whether the host warns of unreachable priority queues itself against the callers it serves.
+    fn warns_of_unreached_queues(&self) -> bool {
+        false
     }
 }
 
@@ -837,6 +842,7 @@ impl StageRegistry {
         self.free(name)?;
         #[cfg(feature = "controller")]
         self.loaded.push((name, Arc::<P>::clone(plugin)));
+        let exposed = plugin.exposed_headers().bits();
         let plugin = Arc::clone(plugin);
         let hold = move || -> Box<dyn PluginHold> {
             let asked = Arc::clone(&plugin);
@@ -847,7 +853,7 @@ impl StageRegistry {
                 serves,
             ))
         };
-        self.plugins.push((name, Box::new(hold)));
+        self.plugins.push((name, Box::new(hold), exposed));
         Ok(self.added())
     }
 
@@ -868,7 +874,7 @@ impl StageRegistry {
 
     /// The plugins' names, in the order the host handed them over.
     pub fn plugins(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.plugins.iter().map(|(name, _)| *name)
+        self.plugins.iter().map(|(name, _, _)| *name)
     }
 
     #[cfg(feature = "controller")]
@@ -879,8 +885,18 @@ impl StageRegistry {
     }
 
     pub(crate) fn plugin_hold(&self, name: &str) -> Option<Box<dyn PluginHold>> {
-        let (_, hold) = self.plugins.iter().find(|(held, _)| *held == name)?;
+        let (_, hold, _) = self.plugins.iter().find(|(held, _, _)| *held == name)?;
         Some(hold())
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn plugin_exposes_header(&self, name: &str, position: u8) -> bool {
+        self.plugins
+            .iter()
+            .find(|(held, _, _)| *held == name)
+            .is_some_and(|(_, _, bits)| {
+                bits[usize::from(position >> 6)] & (1 << (position & 63)) != 0
+            })
     }
 
     fn free(&self, name: &'static str) -> Result<(), StageRegistryError> {

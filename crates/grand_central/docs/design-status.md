@@ -161,6 +161,7 @@ The record writer and its tests are 3,354 more.
   Under `least_load`, `power_of_two`, `cache_aware` and `prefix_hash` a single request that states a route's rule is held to its rule's workers ahead of its first decision too, by its scorers' word (`Scorer::orders_by_its_rows`, section 5.6).
   A figure such a scorer takes over the rows it is handed then counts no worker the rule refuses, as classic's candidates hold none.
   Under `power_of_two` a first attempt that states no demand and no budget is drawn among its rule's workers, over 16 workers or more with no data-parallel ranks (section 5.6).
+  Under `power_of_two` with `resident_tokens:<n>`, `resident-work` derives mean context from running requests alone and adds queued token demand when requests wait, deciding one recorded `power_of_two` row apart from classic (`resident-tokens-the-mean-context-counts-the-queued-requests-with-the-running`).
   A pair and an encode request that state a route's rule are held so too under `least_load`, `cache_aware` and `prefix_hash`.
   `bucket` holds a pair by the balance it reads over a prefill's rows.
   Cases of the crate hold that, and no sheet's line.

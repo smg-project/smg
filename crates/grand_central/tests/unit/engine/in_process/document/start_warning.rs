@@ -495,6 +495,296 @@ fn the_values_above_every_cap_are_warned_of_at_the_start() {
 }
 
 #[test]
+fn a_scheduler_queue_above_every_reachable_priority_is_warned_of_at_the_start() {
+    let warned = |said: &str| {
+        said.lines()
+            .filter(|line| line.contains("sits above the highest priority reachable"))
+            .count()
+    };
+    let checked = |more: &str, queues: &str| {
+        let written = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{"p":{{"pick":"random"}}}},
+                "admissions":{{"sla":{{
+                    "load_limits":{{"single":[{{"limit":10,"metrics":[{{"name":"sent.requests"}}]}}]}},
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":5}},"queues":[{queues}]}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"sla"}}]{more}}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&written).expect("well-formed document");
+        let host = StageRegistry::builtin()
+            .stating_tenants()
+            .holding_requests();
+        AppliedSpec::validate_in(&document, &host, &[]).expect("document validates")
+    };
+    let three_bands = r#"{"priority":100,"size":10,"timeout_ms":1000},
+        {"priority":0,"size":10,"timeout_ms":1000},
+        {"priority":-100,"size":10,"timeout_ms":1000}"#;
+
+    let capped = checked(r#","tenants":{"*":{"max_priority":0}}"#, three_bands);
+    let at_door = logged(|| InProcess::warn_of_start(&capped));
+    assert_eq!(warned(&at_door), 1, "warn_of_start: {at_door}");
+    for expected in [
+        "WARN",
+        "generation=1",
+        "highest=0",
+        "admissions=sla",
+        "lower the priority of the queue that takes band 0",
+    ] {
+        assert!(at_door.contains(expected), "{expected}: {at_door}");
+    }
+    let at_start = logged(|| _ = InProcess::new(capped));
+    assert_eq!(warned(&at_start), 1, "InProcess::new: {at_start}");
+
+    let low_table = checked(
+        r#","view":{"priority":{"values":{"default":0,"bulk":-100}}}"#,
+        three_bands,
+    );
+    let said = logged(|| InProcess::warn_of_start(&low_table));
+    assert_eq!(warned(&said), 1, "low view.priority table: {said}");
+
+    let reachable_open = checked("", three_bands);
+    assert_eq!(
+        warned(&logged(|| InProcess::warn_of_start(&reachable_open))),
+        0
+    );
+
+    let reachable_vip = checked(
+        r#","tenants":{"*":{"max_priority":0},"vip":{"max_priority":100}}"#,
+        three_bands,
+    );
+    assert_eq!(
+        warned(&logged(|| InProcess::warn_of_start(&reachable_vip))),
+        0
+    );
+
+    let two_bands = r#"{"priority":100,"size":10,"timeout_ms":1000},
+        {"priority":-100,"size":10,"timeout_ms":1000}"#;
+    let zero_reaches_top = checked(r#","tenants":{"*":{"max_priority":0}}"#, two_bands);
+    assert_eq!(
+        warned(&logged(|| InProcess::warn_of_start(&zero_reaches_top))),
+        0
+    );
+
+    use crate::stages::registry::Callers;
+    struct HostWarns(bool);
+    impl Callers for HostWarns {
+        fn warns_of_unreached_queues(&self) -> bool {
+            self.0
+        }
+    }
+    let written = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":2,
+            "tenants":{{"*":{{"max_priority":0}}}},
+            "profiles":{{"p":{{"pick":"random"}}}},
+            "admissions":{{"sla":{{
+                "load_limits":{{"single":[{{"limit":10,"metrics":[{{"name":"sent.requests"}}]}}]}},
+                "scheduler":{{"retry_after_s":{{"min":1,"max":5}},"queues":[{three_bands}]}}}}}},
+            "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"sla"}}]}}"#
+    );
+    let doc: PolicySpec = serde_json::from_str(&written).expect("well-formed document");
+    let host_quiet = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests()
+        .resolving_callers(HostWarns(true));
+    let quiet = AppliedSpec::validate_in(&doc, &host_quiet, &[]).expect("validates");
+    assert_eq!(warned(&logged(|| InProcess::warn_of_start(&quiet))), 0);
+    let host_delegates = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests()
+        .resolving_callers(HostWarns(false));
+    let loud = AppliedSpec::validate_in(&doc, &host_delegates, &[]).expect("validates");
+    assert_eq!(warned(&logged(|| InProcess::warn_of_start(&loud))), 1);
+}
+
+#[test]
+fn an_unreferenced_priority_header_in_view_headers_is_warned_of_at_the_start() {
+    use crate::{
+        document::spec::Needs,
+        engine::{
+            framework::{Scorer, TieBand},
+            view::{Candidate, RequestFacts},
+        },
+        stages::Lifecycle,
+    };
+
+    #[derive(Debug)]
+    struct CustomScorer {
+        name: &'static str,
+        reads_headers: bool,
+    }
+
+    impl Lifecycle for CustomScorer {}
+
+    impl Scorer for CustomScorer {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn needs(&self) -> Needs {
+            if self.reads_headers {
+                Needs::NONE.with_headers()
+            } else {
+                Needs::NONE.with_loads()
+            }
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let warned = |said: &str| {
+        said.lines()
+            .filter(|line| line.contains("has no effect on priority"))
+            .count()
+    };
+    let check = |json: &str, catalog: &StageRegistry| {
+        let document: PolicySpec = serde_json::from_str(json).expect("well-formed document");
+        AppliedSpec::validate_in(&document, catalog, &[]).expect("document validates")
+    };
+    let stock = StageRegistry::builtin();
+
+    let bare = check(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-smg-priority"]},
+            "profiles":{"p":{"pick":"random"}}}"#,
+        &stock,
+    );
+    let said = logged(|| InProcess::warn_of_start(&bare));
+    assert_eq!(warned(&said), 1, "bare: {said}");
+    for expected in [
+        "WARN",
+        "generation=1",
+        "path=view.headers[0]",
+        "header=x-smg-priority",
+    ] {
+        assert!(said.contains(expected), "{expected}: {said}");
+    }
+
+    let second = check(
+        r#"{"apiVersion":"smg.policy/v1","generation":2,
+            "view":{"headers":["x-session-id","x-smg-priority"]},
+            "profiles":{"p":{"pick":"random"}}}"#,
+        &stock,
+    );
+    let said = logged(|| InProcess::warn_of_start(&second));
+    assert_eq!(warned(&said), 1, "index 1: {said}");
+    assert!(said.contains("path=view.headers[1]"), "{said}");
+
+    let explicit_stock = check(
+        r#"{"apiVersion":"smg.policy/v1","generation":3,
+            "view":{"headers":["x-smg-priority"],
+                    "priority":{"header":"x-smg-priority",
+                                "values":{"system":200,"interactive":100,"default":0,"bulk":-100},
+                                "default":0}},
+            "profiles":{"p":{"pick":"random"}}}"#,
+        &stock,
+    );
+    let said = logged(|| InProcess::warn_of_start(&explicit_stock));
+    assert_eq!(warned(&said), 1, "explicit stock table: {said}");
+
+    let custom_priority = check(
+        r#"{"apiVersion":"smg.policy/v1","generation":4,
+            "view":{"headers":["x-tier"],
+                    "priority":{"header":"x-tier","values":{"high":100,"low":-100},"default":0}},
+            "profiles":{"p":{"pick":"random"}}}"#,
+        &stock,
+    );
+    let said = logged(|| InProcess::warn_of_start(&custom_priority));
+    assert_eq!(warned(&said), 1, "custom priority header: {said}");
+    assert!(said.contains("header=x-tier"), "{said}");
+
+    let holding = StageRegistry::builtin().holding_requests();
+    let queued = check(
+        r#"{"apiVersion":"smg.policy/v1","generation":5,
+            "view":{"headers":["x-smg-priority"]},
+            "profiles":{"p":{"pick":"random"}},
+            "admissions":{"sla":{
+                "load_limits":{"single":[{"limit":10,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"priority":100,"size":10,"timeout_ms":1000},
+                              {"priority":0,"size":10,"timeout_ms":1000}]}}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"sla"}]}"#,
+        &holding,
+    );
+    assert_eq!(warned(&logged(|| _ = InProcess::new(queued))), 1);
+
+    for (label, json) in [
+        (
+            "match.header",
+            r#"{"apiVersion":"smg.policy/v1","generation":6,
+                "view":{"headers":["x-smg-priority"]},
+                "profiles":{"p":{"pick":"random"}},
+                "bindings":[{"match":{"model":"*","header":{"name":"x-smg-priority","values":["fast"]}},"profile":"p"}]}"#,
+        ),
+        (
+            "canary.header",
+            r#"{"apiVersion":"smg.policy/v1","generation":7,
+                "view":{"headers":["x-smg-priority"]},
+                "profiles":{"p":{"pick":"random"},"c":{"pick":"random"}},
+                "bindings":[{"match":{"model":"*"},"profile":"p","canary":{"profile":"c","header":{"name":"x-smg-priority","values":["fast"]}}}]}"#,
+        ),
+        (
+            "routing_key",
+            r#"{"apiVersion":"smg.policy/v1","generation":8,
+                "view":{"headers":["x-smg-priority"],"routing_key":{"sources":[{"header":"x-smg-priority"}]}},
+                "profiles":{"p":{"pick":"random"}}}"#,
+        ),
+        (
+            "absent",
+            r#"{"apiVersion":"smg.policy/v1","generation":9,
+                "profiles":{"p":{"pick":"random"}}}"#,
+        ),
+    ] {
+        let spec = check(json, &stock);
+        let said = logged(|| InProcess::warn_of_start(&spec));
+        assert_eq!(warned(&said), 0, "{label}: {said}");
+    }
+
+    let mut with_stages = StageRegistry::builtin();
+    with_stages
+        .scorer("pack", || {
+            Box::new(CustomScorer {
+                name: "pack",
+                reads_headers: false,
+            })
+        })
+        .expect("free scorer name");
+    with_stages
+        .scorer("header-reader", || {
+            Box::new(CustomScorer {
+                name: "header-reader",
+                reads_headers: true,
+            })
+        })
+        .expect("free scorer name");
+    let non_reader = check(
+        r#"{"apiVersion":"smg.policy/v1","generation":10,
+            "view":{"headers":["x-smg-priority"]},
+            "profiles":{"p":{"score":["pack"],"pick":"best"}}}"#,
+        &with_stages,
+    );
+    let said = logged(|| InProcess::warn_of_start(&non_reader));
+    assert_eq!(warned(&said), 1, "load-only custom stage: {said}");
+
+    let reader = check(
+        r#"{"apiVersion":"smg.policy/v1","generation":11,
+            "view":{"headers":["x-smg-priority"]},
+            "profiles":{"p":{"score":["header-reader"],"pick":"best"}}}"#,
+        &with_stages,
+    );
+    let said = logged(|| InProcess::warn_of_start(&reader));
+    assert_eq!(warned(&said), 0, "header-reading custom stage: {said}");
+}
+
+#[test]
 fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
     fn bucket_rows(said: &str) -> Vec<&str> {
         said.lines()

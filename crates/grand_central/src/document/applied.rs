@@ -12,6 +12,7 @@ use crate::document::spec::KeySourceSpec;
 use crate::document::spec::{
     index_matching, selector, BindingSpec, CopySpec, IndexSpec, NamedPlugin, Override,
     PeerReadSpec, ProfileNames, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
+    FILTERS, PICKERS, SCORERS,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{
@@ -19,6 +20,8 @@ use crate::engine::{
     sticky_sessions::SessionTable,
     Refusals,
 };
+#[cfg(feature = "in-process")]
+use crate::stages::registry::Callers;
 #[cfg(feature = "in-process")]
 use crate::sync_barrier::SyncBox;
 use crate::{
@@ -141,6 +144,10 @@ pub struct AppliedSpec {
     unordering_scorers: Box<[UnorderingScorer]>,
     #[cfg(feature = "in-process")]
     unreached_preemptible: Box<[Box<str>]>,
+    #[cfg(feature = "in-process")]
+    unreferenced_priority_header: Option<u8>,
+    #[cfg(feature = "in-process")]
+    host_warns_unreached_queues: bool,
     #[cfg(feature = "in-process")]
     held_under: u64,
     #[cfg(feature = "in-process")]
@@ -301,6 +308,10 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             unreached_preemptible: document.unreached_preemptible(),
             #[cfg(feature = "in-process")]
+            unreferenced_priority_header: None,
+            #[cfg(feature = "in-process")]
+            host_warns_unreached_queues: false,
+            #[cfg(feature = "in-process")]
             held_under: 0,
             #[cfg(feature = "in-process")]
             held_base: 0,
@@ -354,6 +365,11 @@ impl AppliedSpec {
         }
         self.named = named.into_boxed_slice();
         self.unordering_scorers = unordering_scorers(document, &self.engine, &self.named);
+        self.unreferenced_priority_header =
+            unreferenced_priority_header(document, &self.engine, catalog);
+        self.host_warns_unreached_queues = catalog
+            .callers()
+            .is_some_and(Callers::warns_of_unreached_queues);
         self
     }
 
@@ -388,6 +404,10 @@ impl AppliedSpec {
             unordering_scorers: Box::default(),
             #[cfg(feature = "in-process")]
             unreached_preemptible: Box::default(),
+            #[cfg(feature = "in-process")]
+            unreferenced_priority_header: None,
+            #[cfg(feature = "in-process")]
+            host_warns_unreached_queues: false,
             #[cfg(feature = "in-process")]
             held_under: 0,
             #[cfg(feature = "in-process")]
@@ -729,6 +749,18 @@ impl AppliedSpec {
         &self.unreached_preemptible
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn unreferenced_priority_header(&self) -> Option<(u8, &str)> {
+        let index = self.unreferenced_priority_header?;
+        let (header, _) = self.view_headers.get(usize::from(index))?;
+        Some((index, header))
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn host_warns_unreached_queues(&self) -> bool {
+        self.host_warns_unreached_queues
+    }
+
     /// Zero when unheld; build and read each list's value under this number.
     #[cfg(feature = "in-process")]
     pub(crate) const fn held_under(&self) -> u64 {
@@ -1017,6 +1049,60 @@ fn unordering_scorers(
         (a.binding, a.phase, a.profile, a.scorer) == (b.binding, b.phase, b.profile, b.scorer)
     });
     places.into_boxed_slice()
+}
+
+#[cfg(feature = "in-process")]
+fn unreferenced_priority_header(
+    document: &PolicySpec,
+    engine: &Engine,
+    catalog: &StageRegistry,
+) -> Option<u8> {
+    if document.is_for_copies() || document.view.headers.is_empty() {
+        return None;
+    }
+    let header = document.view.priority.header.as_str();
+    let index = document.view.headers.iter().position(|h| h == header)?;
+    let position = u8::try_from(index).ok()?;
+    let key_reads = document.view.routing_key.as_ref().is_some_and(|block| {
+        block
+            .sources
+            .iter()
+            .any(|source| source.header.as_deref() == Some(header))
+    });
+    let binding_reads = document.bindings.iter().any(|binding| {
+        binding
+            .matcher
+            .header
+            .as_ref()
+            .is_some_and(|h| h.name == header)
+            || binding
+                .canary
+                .as_ref()
+                .and_then(|canary| canary.header.as_ref())
+                .is_some_and(|h| h.name == header)
+    });
+    let plugin_reads = document
+        .plugins
+        .keys()
+        .any(|name| catalog.plugin_exposes_header(name, position));
+    let added_reads = engine.profiles().iter().any(|profile| {
+        let custom = |name: &str, built_in: &[&str]| {
+            !built_in.contains(&name) && !document.plugins.contains_key(name)
+        };
+        profile
+            .filters
+            .iter()
+            .any(|stage| custom(stage.name(), &FILTERS) && stage.needs().headers)
+            || profile
+                .scorers
+                .iter()
+                .any(|stage| custom(stage.scorer.name(), SCORERS) && stage.scorer.needs().headers)
+            || (custom(profile.picker.name(), &PICKERS) && profile.picker.needs().headers)
+    });
+    if key_reads || binding_reads || plugin_reads || added_reads {
+        return None;
+    }
+    Some(position)
 }
 
 #[cfg(test)]

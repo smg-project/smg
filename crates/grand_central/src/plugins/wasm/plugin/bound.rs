@@ -32,7 +32,7 @@ use crate::{
         framework::{self, DecisionScope, TieBand},
         view::{Candidate, Phase, PoolFacts, RequestFacts},
     },
-    plugins::shared::{BoundPlugin, Budget, Fallback, HalfOpen, Loaded},
+    plugins::shared::{BoundPlugin, Budget, Fallback, HalfOpen, HeaderSet, Loaded},
     tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
     Draw,
 };
@@ -184,6 +184,10 @@ impl Loaded for Plugin {
     fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<PluginBinding>> {
         let binder = self.binder();
         Box::new(move || binder.bind())
+    }
+
+    fn exposed_headers(&self) -> HeaderSet {
+        self.exposure.headers
     }
 }
 

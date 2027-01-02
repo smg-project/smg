@@ -31,6 +31,10 @@ impl HeaderSet {
     pub const fn contains(&self, position: u8) -> bool {
         self.0[(position >> 6) as usize] & (1 << (position & 63)) != 0
     }
+
+    pub(crate) const fn bits(self) -> [u64; 4] {
+        self.0
+    }
 }
 
 /// What of a request a plugin sees; by default the tenant and session key fingerprints and no

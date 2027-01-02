@@ -280,21 +280,42 @@ impl ResidentWork {
         credit_tokens: u64,
         credit_requests: u64,
     ) -> f32 {
-        let reported = u64::from(r.running) + u64::from(r.queued);
-        let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
+        let known = u64::from(r.running) + credit_requests;
+        let seen = known + u64::from(r.queued);
+        let requests = seen.max(u64::from(in_flight));
+        let unresident = requests - known;
         let resident = r.resident_tokens as f32;
-        let unaccounted_work = if unaccounted > 0 {
-            let mean_context = if reported > 0 {
-                resident / reported as f32
-            } else {
-                mean_prefill_tokens
-            };
-            unaccounted as f32 * mean_context
+        let unresident_work = if unresident > 0 {
+            Self::unresident_work_of(mean_prefill_tokens, resident, r, unresident)
         } else {
             0.0
         };
-        let requests = reported + credit_requests + unaccounted;
-        resident + credit_tokens as f32 + unaccounted_work + request_tokens * requests as f32
+        resident + credit_tokens as f32 + unresident_work + request_tokens * requests as f32
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unresident_work_of(
+        mean_prefill_tokens: f32,
+        resident: f32,
+        r: &LoadRow,
+        unresident: u64,
+    ) -> f32 {
+        let mean_context = if r.running > 0 {
+            resident / r.running as f32
+        } else {
+            mean_prefill_tokens
+        };
+        let queued = u64::from(r.queued);
+        let unaccounted = unresident - queued;
+        let unaccounted_work = unaccounted as f32 * mean_context;
+        let queued_work = if queued > 0 {
+            let queued_floor = queued as f32 * mean_context.max(mean_prefill_tokens);
+            (r.waiting_uncached_tokens as f32).max(queued_floor)
+        } else {
+            0.0
+        };
+        unaccounted_work + queued_work
     }
 }
 

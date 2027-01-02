@@ -207,6 +207,49 @@ fn a_host_denied_priority_header_is_refused_where_a_document_reads_it() {
     );
 }
 
+#[test]
+fn a_priority_header_in_view_headers_is_accepted_whether_view_priority_is_stock_or_custom() {
+    assert!(spec_with_view(r#"{"headers":["x-smg-priority"]}"#)
+        .validate()
+        .is_ok());
+    assert!(
+        spec_with_view(r#"{"headers":["x-session-id","x-smg-priority"]}"#)
+            .validate()
+            .is_ok()
+    );
+
+    let with_stock_priority = spec_with_view(
+        r#"{"headers":["x-smg-priority"],"priority":{"header":"x-smg-priority","values":{"system":200,"interactive":100,"default":0,"bulk":-100},"default":0}}"#,
+    );
+    assert!(with_stock_priority.validate().is_ok());
+
+    let with_custom_priority = spec_with_view(
+        r#"{"headers":["x-smg-priority"],"priority":{"values":{"high":100,"low":-100}}}"#,
+    );
+    assert_eq!(
+        with_custom_priority.validate().is_ok(),
+        cfg!(feature = "in-process")
+    );
+
+    #[cfg(feature = "in-process")]
+    {
+        let queued_with_header: PolicySpec = serde_json::from_str(
+            r#"{"apiVersion":"smg.policy/v1",
+                "view":{"headers":["x-smg-priority"]},
+                "profiles":{"p":{"pick":"random"}},
+                "admissions":{"sla":{
+                    "load_limits":{"single":[{"limit":10,"metrics":[{"name":"sent.requests"}]}]},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
+                        "queues":[{"priority":100,"size":10,"timeout_ms":1000},
+                                  {"priority":0,"size":10,"timeout_ms":1000}]}}},
+                "bindings":[{"match":{"model":"*"},"profile":"p","admission":"sla"}]}"#,
+        )
+        .expect("well-formed json");
+        let holding = StageRegistry::builtin().holding_requests();
+        assert!(queued_with_header.validate_in(&holding, &[]).is_ok());
+    }
+}
+
 #[cfg(not(feature = "in-process"))]
 #[test]
 fn a_build_without_the_placing_engine_refuses_the_priority_words() {

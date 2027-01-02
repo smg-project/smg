@@ -2622,7 +2622,10 @@ pub(crate) fn policy_spec_checked(
         stages_of_the_count(config, extensions.policy_stages),
     )?;
     if let Some((_, spec)) = &policy {
+        use crate::routers::common::place_request::Callers;
+
         smg_grand_central::engine::InProcess::warn_of_start(spec);
+        Callers::from_config(&config.router_config).read_spec(spec);
     }
     Ok(())
 }

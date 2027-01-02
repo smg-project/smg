@@ -511,6 +511,8 @@ While the binding steers, an unbounded ring can [keep a session on its overloade
 
 - The scorer uses the counts of requests in flight when no compared report counts resident tokens.
 
+- Queued requests add queued token work above resident running tokens: `load.waiting_uncached_tokens` or at least the worker's mean running context (floor 1024) per queued request.
+
 - `request_tokens` is required.
   It is a whole number, zero included: the token cost added for each request.
 

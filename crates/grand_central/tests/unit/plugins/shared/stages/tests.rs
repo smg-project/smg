@@ -4,6 +4,8 @@ use std::sync::{
 };
 
 use super::{BoundPlugin, Fallback, Loaded, PluginFilter, PluginPicker, PluginScorer, Stage};
+#[cfg(feature = "in-process")]
+use crate::plugins::shared::config::HeaderSet;
 use crate::{
     document::spec::{Needs, PolicySpec},
     engine::{
@@ -1056,6 +1058,80 @@ impl Loaded for Loads {
         let plugin = Arc::clone(&self.0);
         Box::new(move || Arc::clone(&plugin))
     }
+}
+
+#[cfg(feature = "in-process")]
+struct LoadsExposed(Arc<Told>, HeaderSet);
+
+#[cfg(feature = "in-process")]
+impl Loaded for LoadsExposed {
+    type Bound = Told;
+
+    fn name(&self) -> &'static str {
+        "told"
+    }
+
+    fn observes(&self) -> EventSet {
+        self.0.observes
+    }
+
+    fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<Told>> {
+        let plugin = Arc::clone(&self.0);
+        Box::new(move || Arc::clone(&plugin))
+    }
+
+    fn exposed_headers(&self) -> HeaderSet {
+        self.1
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_plugin_suppresses_the_priority_header_warning_only_when_it_exposes_that_header_position() {
+    use crate::{
+        document::AppliedSpec,
+        engine::{framework::admission::edges::tests::logged, InProcess},
+    };
+
+    let warned = |said: &str| {
+        said.lines()
+            .filter(|line| line.contains("has no effect on priority"))
+            .count()
+    };
+    let run = |headers: &str, exposed: HeaderSet| {
+        let mut catalog = StageRegistry::builtin();
+        let loaded = Arc::new(LoadsExposed(Told::listing(EventSet::NONE), exposed));
+        catalog.plugin(&loaded).expect("a free name");
+        let written = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "view":{{"headers":[{headers}]}},
+                "plugins":{{"told":{{}}}},
+                "profiles":{{"p":{{"score":["told"],"pick":"best"}}}}}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&written).expect("well-formed document");
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+        logged(|| InProcess::warn_of_start(&spec))
+    };
+
+    let default_exposure = run(r#""x-smg-priority""#, HeaderSet::NONE);
+    assert_eq!(
+        warned(&default_exposure),
+        1,
+        "default plugin exposure must still warn: {default_exposure}"
+    );
+    let wrong_position = run(r#""x-session-id","x-smg-priority""#, HeaderSet::of([0]));
+    assert_eq!(
+        warned(&wrong_position),
+        1,
+        "exposing index 0 must still warn for index 1: {wrong_position}"
+    );
+    assert!(wrong_position.contains("path=view.headers[1]"));
+    let matching_position = run(r#""x-session-id","x-smg-priority""#, HeaderSet::of([1]));
+    assert_eq!(
+        warned(&matching_position),
+        0,
+        "exposing index 1 suppresses the warning: {matching_position}"
+    );
 }
 
 #[cfg(feature = "controller")]

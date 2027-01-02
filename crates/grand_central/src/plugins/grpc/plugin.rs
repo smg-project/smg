@@ -34,7 +34,7 @@ use crate::{
     },
     plugins::shared::{
         check_plugin_name,
-        config::{EventSet, Exposure, Failure, FrameBudget},
+        config::{EventSet, Exposure, Failure, FrameBudget, HeaderSet},
         intern_plugin, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Shown, Stage,
     },
     service::proto,
@@ -435,6 +435,10 @@ impl Loaded for Plugin {
             StageKind::Picker => PICK,
         };
         self.served & bit != 0
+    }
+
+    fn exposed_headers(&self) -> HeaderSet {
+        self.inner.exposure.headers
     }
 }
 

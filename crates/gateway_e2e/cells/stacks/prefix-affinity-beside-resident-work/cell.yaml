@@ -22,9 +22,9 @@ script:
       report_read: { worker: c, running: 1, waiting: 0 }
   - send: { as: first, prompt_tokens: 512 }
 
-  # `a` holds it: 1 + 0.6 against `b`'s 0.5 + 1. A send no report shows
-  # yet adds its prompt to `a`'s tokens: four of them leave `a` ahead.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_resident_tokens: 40000 } }
+  # `a` holds it: queued demand doubles 20,000 to 40,000, so 1 + 0.61 against
+  # `b`'s 0.5 + 1. Four unsighted sends of 512 tokens leave `a` ahead.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_resident_tokens: 20000 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_resident_tokens: 0 } }
   - until:
       report_read: { worker: a, running: 1, waiting: 1 }
@@ -32,7 +32,7 @@ script:
       report_read: { worker: b, running: 1, waiting: 1 }
   - send: { as: repeats, count: 4, prompt_tokens: 512 }
 
-  # 1 + 0.3 against 0.5 + 1: `b` takes the next, then holds the prompt too.
+  # `a` rises to 210,000 (1 + 0 against 0.5 + 1): `b` takes the next and holds it too.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 2, num_resident_tokens: 70000 } }
   - until:
       report_read: { worker: a, running: 1, waiting: 2 }

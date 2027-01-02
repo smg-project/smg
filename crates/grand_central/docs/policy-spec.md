@@ -1085,6 +1085,7 @@ A named cap binds only requests of that tenant, so also set a `"*"` cap at or be
 
 At startup the engine lists in one warning any entries in `view.priority.values` whose numbers stand above every cap in the spec.
 No request can claim those numbers.
+Startup and `--check-policy-spec` also warn when a scheduler queue sits above the highest priority reachable under `view.priority` and `tenants`.
 
 A spec can name its own header and values, and a tenant can have a priority of its own.
 
@@ -1130,6 +1131,9 @@ For `auth:team-a`, `rush` is cut to 0, an unmarked gateway request gets -10 and 
 
 - The priority header follows the name rules of `view.headers` and can stand outside that list.
   Its table holds at most 64 values, each nonempty and unique after trimming and ignoring ASCII case.
+
+- Listing the priority header in `view.headers` with no reader has no effect on priority.
+  Startup and `--check-policy-spec` warn when no match, canary, routing key, header-reading custom stage, or exposing plugin reads it.
 
 - With `--policy-spec`, the scheduler's flags set no cap on placement.
   The same rule holds for [edits to the file](run-in-the-gateway.md#edit-the-file-while-the-gateway-runs) and for specs pushed by a controller.

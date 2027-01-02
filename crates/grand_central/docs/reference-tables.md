@@ -41,7 +41,7 @@ Every scorer has a `weight`: a number above zero, 1 by default.
 | `warmup-slice` | Young workers and workers with a thin cache, for a share of the cache misses. | `secs`, `share`, `blocks`, `thin_ratio`, `divert_every`, `miss_share` |
 | `bucket` | At prefill, the worker whose range of prompt sizes includes the prompt; the stage gives each worker a range. | `abs_threshold`, `rel_threshold`, `adjust_interval_s` |
 | `consistent-hash` | The owner of the request's key on a hash ring, then the next workers on the ring. | `prefix_tokens`, `bounded_load.factor`, `bounded_load.abs_margin`, `session_key_keeps_overloaded_owner` |
-| `resident-work` | The least resident work: the context tokens of a worker's running requests, plus `request_tokens` for each of its requests. | `request_tokens`, required |
+| `resident-work` | The least resident work: the context tokens of running requests, queued token work when requests wait, plus `request_tokens` for each request. | `request_tokens`, required |
 | `least-cost` | The workers within `margin` of the lowest weighted sum of the fields that `terms` names. | `terms`, `margin`, `unreported` |
 <!-- scorers: end -->
 
