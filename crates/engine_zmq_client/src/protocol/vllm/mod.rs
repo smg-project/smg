@@ -26,7 +26,7 @@ use crate::{
         vllm::{
             output::{
                 decode_engine_core_outputs, decode_packed_engine_core_outputs, DpControlMessage,
-                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
+                EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
             },
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
             stats::SchedulerStats,
@@ -151,6 +151,15 @@ fn transfer_flag(request: &EngineCoreRequest, key: &str) -> bool {
         .and_then(|params| params.get(key))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
+}
+
+fn count_preemptions(outputs: &[EngineCoreOutput]) -> u64 {
+    outputs
+        .iter()
+        .filter_map(|output| output.events.as_deref())
+        .flatten()
+        .filter(|event| event.r#type == EngineCoreEventType::Preempted)
+        .count() as u64
 }
 
 impl EngineProtocol for VllmProtocol {
@@ -279,6 +288,7 @@ impl EngineProtocol for VllmProtocol {
         match decoded {
             EngineCoreOutputs::RequestBatch(batch) => Ok(EngineBatch {
                 engine_index: batch.engine_index,
+                preemptions: count_preemptions(&batch.outputs),
                 outputs: batch
                     .outputs
                     .into_iter()
@@ -294,6 +304,7 @@ impl EngineProtocol for VllmProtocol {
                 load: batch.scheduler_stats.map(EngineLoad::from),
                 kv_transfer: batch.kv_transfer,
                 cache_hits: batch.cache_hits,
+                eager_step: batch.eager_step,
                 wave: None,
                 utility: None,
             }),

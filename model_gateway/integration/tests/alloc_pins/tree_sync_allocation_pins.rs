@@ -5,12 +5,9 @@
 
 use std::sync::Arc;
 
-use smg::{
-    mesh::{
-        adapters::tree_sync::{AgedRepairEntry, PeerList, TreeRepairPage},
-        TreeDelta, TreeSyncAdapter,
-    },
-    policies::{TreeHandle, TreeKind},
+use smg::mesh::{
+    adapters::tree_sync::{AgedRepairEntry, PeerList, TreeHandle, TreeKind, TreeRepairPage},
+    TreeDelta, TreeSyncAdapter,
 };
 use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
 

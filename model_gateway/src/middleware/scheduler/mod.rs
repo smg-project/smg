@@ -12,6 +12,7 @@ pub mod slots;
 pub mod state;
 
 pub use admission::priority_admission_middleware;
+pub(crate) use admission::PriorityAdmissionLayer;
 pub use class::{Class, UnknownClassName, PRIORITY_HEADER};
 pub use config::{
     ClassConfig, ClassRuntimeConfig, PrioritySchedulerYaml, SchedulerSettings,
