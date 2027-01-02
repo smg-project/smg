@@ -1757,6 +1757,48 @@ async fn a_stalled_restart_probe_during_initial_sweep_times_out_and_sets_all_pee
 }
 
 #[tokio::test]
+async fn a_stalled_join_retry_after_the_initial_sweep_still_times_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let stalled_addr = listener.local_addr().expect("bound");
+    let (b, _, _) = serving_member("B", vec![stalled_addr]).await;
+    let no_retries = HashMap::new();
+    let join = round_peer(&b, 0, &mut JoinState::new(1), &no_retries).expect("B's join peer");
+    assert!(matches!(join.key, PeerKey::Join(_)));
+    b.literals_sought.store(true, Ordering::SeqCst);
+
+    let (headers_tx, headers_rx) = oneshot::channel();
+    let (cancelled_tx, cancelled_rx) = oneshot::channel();
+    tokio::select! {
+        ended = serve_headers_then_stall(listener, headers_tx, cancelled_tx) => {
+            panic!("stalled peer stopped unexpectedly: {ended:?}");
+        }
+        () = async {
+            let err = tokio::time::timeout(
+                super::PING_TIMEOUT + Duration::from_secs(2),
+                b.connect_to_peer(&join),
+            )
+            .await
+            .expect("stalled join retry timed out within PING_TIMEOUT")
+            .expect_err("stalled join retry must return Err");
+            assert!(
+                err.to_string().contains("no answer within"),
+                "expected deadline timeout error, got: {err}"
+            );
+            tokio::time::timeout(Duration::from_secs(2), headers_rx)
+                .await
+                .expect("stalled peer sent headers before timeout")
+                .expect("headers signal");
+            tokio::time::timeout(Duration::from_secs(2), cancelled_rx)
+                .await
+                .expect("stalled join stream cancelled within slack")
+                .expect("cancel signal");
+        } => {}
+    }
+}
+
+#[tokio::test]
 async fn unconfirmed_discovery_does_not_retire_join_peer_in_round_targets_or_introduce() {
     use crate::{is_discovered, membership::DISCOVERED};
 
