@@ -167,9 +167,9 @@ fn a_held_demands_turn_at_rest_is_its_decisions_at_every_size() {
 }
 
 #[test]
-fn a_held_call_is_lent_the_places_of_the_one_kind_that_meets_its_demand() {
+fn a_held_call_is_lent_the_places_of_the_kinds_that_meet_its_demand() {
     let engine = hosted(preset("round_robin"));
-    for (windows, lent_them) in [(1, true), (2, false)] {
+    for windows in [1, 2, 3] {
         let stated = |at: usize, facts: &mut FixedFacts| {
             facts.demands.runtime = if at == 0 { HELD + 1 } else { HELD };
             facts.demands.window = 4_096 * (at % windows) as u32;
@@ -188,13 +188,14 @@ fn a_held_call_is_lent_the_places_of_the_one_kind_that_meets_its_demand() {
         let (first, second) = (hold(), hold());
         assert_eq!(first[..], [1, 2, 3], "{windows} kinds");
         assert_eq!(second[..], [1, 2, 3], "{windows} kinds");
-        assert_eq!(
+        assert!(
             matches!(first, HeldPlaces::Lent(_)),
-            lent_them,
-            "{windows} kinds"
+            "{windows} kinds must lend cached places"
         );
-        let same = ptr::eq(&*first, &*second);
-        assert_eq!(same, lent_them, "{windows} kinds: the list's own places");
+        assert!(
+            ptr::eq(&*first, &*second),
+            "{windows} kinds: the list's own places"
+        );
     }
     assert_eq!(engine.faults(), 0);
 }

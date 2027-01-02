@@ -19,8 +19,9 @@ use smg_worker::{
         circuit_breaker::{CircuitBreakerConfig, CircuitState},
         resilience::ResolvedResilience,
     },
+    identity::{error::WorkerResult, metadata::WorkerMetadata},
     inference_pool::InferencePoolKey,
-    runtime::{StallReason, WorkerLoadObserver},
+    runtime::{RoutingState, StallReason, WorkerLoadObserver, WorkerRuntime},
     worker::EngineConnectError,
 };
 
@@ -4687,7 +4688,7 @@ fn grpc_igw_mixed_transport_live_workers_follows_one_across_transports() {
 }
 
 #[test]
-fn grpc_copy_over_narrow_window_uses_published_subset_without_scanning_narrow_worker() {
+fn grpc_copy_over_narrow_window_drops_without_reading_narrow_worker() {
     use smg_worker::test_support::{count_worker_reads, counting_url_and_metadata_reads};
 
     use crate::routers::common::copies::tests::free_of;
@@ -4857,7 +4858,7 @@ fn grpc_copy_over_narrow_window_uses_published_subset_without_scanning_narrow_wo
                 worker_reads.load(Ordering::SeqCst),
             ),
             (0, 0, 0),
-            "oversized copy must use the empty published subset without scanning the 8K worker"
+            "oversized copy must drop from published window facts without reading the 8K worker"
         );
     });
     assert_eq!(
@@ -4867,10 +4868,142 @@ fn grpc_copy_over_narrow_window_uses_published_subset_without_scanning_narrow_wo
     );
 }
 
-#[test]
-fn grpc_copy_cold_window_tier_after_refresh_does_not_scan_retained_workers() {
-    use smg_worker::test_support::{count_worker_reads, counting_url_and_metadata_reads};
+#[derive(Debug)]
+struct RefreshableCountingWorker {
+    inner: Arc<dyn Worker>,
+    url_reads: Arc<AtomicUsize>,
+    meta_reads: Arc<AtomicUsize>,
+    worker_reads: Arc<AtomicUsize>,
+    ctx_reads: Arc<AtomicUsize>,
+}
 
+#[async_trait::async_trait]
+impl Worker for RefreshableCountingWorker {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn url(&self) -> &str {
+        self.url_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+    fn worker_type(&self) -> &WorkerType {
+        self.inner.worker_type()
+    }
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+    fn status(&self) -> openai_protocol::worker::WorkerStatus {
+        self.inner.status()
+    }
+    fn set_status(&self, status: openai_protocol::worker::WorkerStatus) {
+        self.inner.set_status(status);
+    }
+    fn is_overloaded(&self) -> bool {
+        self.inner.is_overloaded()
+    }
+    fn set_overloaded(&self, overloaded: bool) -> bool {
+        self.inner.set_overloaded(overloaded)
+    }
+    fn stall_reason(&self) -> Option<StallReason> {
+        self.inner.stall_reason()
+    }
+    fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        self.inner.set_stall(reason)
+    }
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        self.inner.runtime_state()
+    }
+    fn routing_state(&self) -> RoutingState {
+        self.worker_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.routing_state()
+    }
+    fn published_available(&self) -> bool {
+        self.worker_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.published_available()
+    }
+    fn load(&self) -> usize {
+        self.worker_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.load()
+    }
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+    fn routing_key_inflight(&self, key: &str) -> usize {
+        self.inner.routing_key_inflight(key)
+    }
+    fn increment_routing_key_load(&self, key: &str) {
+        self.inner.increment_routing_key_load(key);
+    }
+    fn decrement_routing_key_load(&self, key: &str) {
+        self.inner.decrement_routing_key_load(key);
+    }
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+    fn metadata(&self) -> &WorkerMetadata {
+        self.meta_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.metadata()
+    }
+    fn supports_model(&self, model_id: &str) -> bool {
+        self.inner.supports_model(model_id)
+    }
+    fn canonical_model_id(&self, model_id: &str) -> Option<String> {
+        self.inner.canonical_model_id(model_id)
+    }
+    fn models(&self) -> Vec<ModelCard> {
+        self.inner.models()
+    }
+    fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+        self.inner.any_model(pred)
+    }
+    fn context_length(&self, model_id: &str) -> Option<u32> {
+        self.ctx_reads.fetch_add(1, Ordering::SeqCst);
+        self.worker_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.context_length(model_id)
+    }
+    fn set_models(&self, models: Vec<ModelCard>) {
+        self.inner.set_models(models);
+    }
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.inner.check_health_async().await
+    }
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+}
+
+#[test]
+fn grpc_copy_after_refresh_does_not_read_retained_workers() {
     use crate::routers::common::copies::tests::free_of;
 
     for (policy_name, doc_val) in [
@@ -4907,17 +5040,17 @@ fn grpc_copy_cold_window_tier_after_refresh_does_not_scan_retained_workers() {
         ),
     ] {
         let page = page_of(async {
-            let (live, s8, s32_a, s32_b) = (
+            let (live, s8, s16, s32) = (
                 GatedScheduler::default(),
                 GatedScheduler::default(),
                 GatedScheduler::default(),
                 GatedScheduler::default(),
             );
-            let (lp, p8, p32a, p32b) = (
+            let (lp, p8, p16, p32) = (
                 spawn_stub(live.clone()).await,
                 spawn_stub(s8.clone()).await,
-                spawn_stub(s32_a.clone()).await,
-                spawn_stub(s32_b.clone()).await,
+                spawn_stub(s16.clone()).await,
+                spawn_stub(s32.clone()).await,
             );
             let registry = Arc::new(WorkerRegistry::new());
             let mk = |port: u16, ctx_len: u32, shadow: bool| {
@@ -4936,28 +5069,24 @@ fn grpc_copy_cold_window_tier_after_refresh_does_not_scan_retained_workers() {
                 Arc::new(b.build()) as Arc<dyn Worker>
             };
             let mk_counted = |port: u16, ctx_len: u32| {
-                let (u, m, r) = (
-                    Arc::new(AtomicUsize::new(0)),
-                    Arc::new(AtomicUsize::new(0)),
-                    Arc::new(AtomicUsize::new(0)),
-                );
-                let w = count_worker_reads(
-                    counting_url_and_metadata_reads(
-                        mk(port, ctx_len, true),
-                        Arc::clone(&u),
-                        Arc::clone(&m),
-                    ),
-                    Arc::clone(&r),
-                );
-                (w, (u, m, r))
+                let c: [Arc<AtomicUsize>; 4] =
+                    std::array::from_fn(|_| Arc::new(AtomicUsize::new(0)));
+                let w: Arc<dyn Worker> = Arc::new(RefreshableCountingWorker {
+                    inner: mk(port, ctx_len, true),
+                    url_reads: Arc::clone(&c[0]),
+                    meta_reads: Arc::clone(&c[1]),
+                    worker_reads: Arc::clone(&c[2]),
+                    ctx_reads: Arc::clone(&c[3]),
+                });
+                (w, c)
             };
             let (w8, c8) = mk_counted(p8, 8_192);
-            let (w32_a, c32_a) = mk_counted(p32a, 32_768);
-            let (w32_b, c32_b) = mk_counted(p32b, 32_768);
+            let (w16, c16) = mk_counted(p16, 16_384);
+            let (w32, c32) = mk_counted(p32, 32_768);
             registry.register_or_replace(mk(lp, 65_536, false));
             registry.register_or_replace(Arc::clone(&w8));
-            registry.register_or_replace(w32_a);
-            registry.register_or_replace(w32_b);
+            registry.register_or_replace(w16);
+            registry.register_or_replace(w32);
 
             let doc: PolicySpec = serde_json::from_value(doc_val).expect("shadow spec");
             let stages = StageRegistry::builtin().sending_copies();
@@ -4992,70 +5121,45 @@ fn grpc_copy_cold_window_tier_after_refresh_does_not_scan_retained_workers() {
                 comps,
                 copies,
                 live_port: lp,
-                trial_port: p32a,
+                trial_port: p32,
             };
-            let reset = |c: &(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)| {
-                c.0.store(0, Ordering::SeqCst);
-                c.1.store(0, Ordering::SeqCst);
-                c.2.store(0, Ordering::SeqCst);
+            let reset = |c: &[Arc<AtomicUsize>; 4]| {
+                for slot in c {
+                    slot.store(0, Ordering::SeqCst);
+                }
             };
-            let reads = |c: &(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)| {
+            let reads = |c: &[Arc<AtomicUsize>; 4]| {
                 (
-                    c.0.load(Ordering::SeqCst),
-                    c.1.load(Ordering::SeqCst),
-                    c.2.load(Ordering::SeqCst),
+                    c[0].load(Ordering::SeqCst),
+                    c[1].load(Ordering::SeqCst),
+                    c[2].load(Ordering::SeqCst),
+                    c[3].load(Ordering::SeqCst),
                 )
             };
-            let total_started = || {
-                s8.started.load(Ordering::SeqCst)
-                    + s32_a.started.load(Ordering::SeqCst)
-                    + s32_b.started.load(Ordering::SeqCst)
-            };
-            let ids_4k = vec![1_u32; 4_000];
+            let ids_9k = vec![1_u32; 9_000];
             let ids_12k = vec![1_u32; 12_000];
 
-            // Warm with 4K (12K tier stays cold), refresh cards, warm again with 4K, and assert
-            // cold 12K copies reuse shared snapshot facts and ring without rescanning workers.
+            // Measure the first copy on each generation with no warm-up, verify repeated 12K copies
+            // over three distinct windows (8K/16K/32K -> 10K/16K/32K), and verify 9K eligibility
+            // flips on the refreshed worker after its window rises from 8K to 10K.
             for phase in ["initial", "after_refresh"] {
                 if phase == "after_refresh" {
                     assert!(registry.refresh_models(
                         &w8,
                         vec![ModelCard::new(MODEL).with_context_length(10_000)],
                     ));
-                }
-                let before = total_started();
-                assert_eq!(
-                    generate_as(
-                        &h,
-                        MODEL,
-                        json!({ "model": MODEL, "input_ids": ids_4k }),
-                        None,
-                        None,
-                    )
-                    .await,
-                    http::StatusCode::OK
-                );
-                until("4K warm-up copy settled", || {
-                    total_started() == before + 1 && free_of(h.copies, "trial") == (1024, 64 << 20)
-                })
-                .await;
-                if policy_name == "consistent-hash" {
-                    let set_snap = registry
-                        .shadow_sets(MODEL)
-                        .and_then(|s| s.get("trial").cloned())
-                        .expect("trial snapshot");
-                    assert!(
-                        set_snap.hash_ring_is_filled(),
-                        "{phase}: shared shadow snapshot must hold the hash ring"
-                    );
+                    assert_eq!(w8.context_length(MODEL), Some(10_000));
+                } else {
+                    assert_eq!(w8.context_length(MODEL), Some(8_192));
                 }
 
+                // Reset counters immediately after publication/refresh with no warm-up request.
                 reset(&c8);
-                reset(&c32_a);
-                reset(&c32_b);
-                let (a0, b0) = (
-                    s32_a.started.load(Ordering::SeqCst),
-                    s32_b.started.load(Ordering::SeqCst),
+                reset(&c16);
+                reset(&c32);
+                let (w16_0, w32_0) = (
+                    s16.started.load(Ordering::SeqCst),
+                    s32.started.load(Ordering::SeqCst),
                 );
                 let s8_0 = s8.started.load(Ordering::SeqCst);
                 assert_eq!(
@@ -5069,37 +5173,157 @@ fn grpc_copy_cold_window_tier_after_refresh_does_not_scan_retained_workers() {
                     .await,
                     http::StatusCode::OK
                 );
-                until("cold 12K copy settled", || {
-                    s32_a.started.load(Ordering::SeqCst) + s32_b.started.load(Ordering::SeqCst)
-                        == a0 + b0 + 1
+                until("first 12K copy settled", || {
+                    s16.started.load(Ordering::SeqCst) + s32.started.load(Ordering::SeqCst)
+                        == w16_0 + w32_0 + 1
                         && free_of(h.copies, "trial") == (1024, 64 << 20)
                 })
                 .await;
                 assert_eq!(s8.started.load(Ordering::SeqCst), s8_0);
-                let unselected_reads = if s32_a.started.load(Ordering::SeqCst) == a0 {
-                    reads(&c32_a)
-                } else {
-                    assert_eq!(s32_b.started.load(Ordering::SeqCst), b0);
-                    reads(&c32_b)
-                };
+                assert_eq!(
+                    (reads(&c8).3, reads(&c16).3, reads(&c32).3),
+                    (0, 0, 0),
+                    "{policy_name}/{phase}: first copy after publication must not call context_length"
+                );
+                if policy_name == "consistent-hash" {
+                    let set_snap = registry
+                        .shadow_sets(MODEL)
+                        .and_then(|s| s.get("trial").cloned())
+                        .expect("trial snapshot");
+                    assert!(
+                        set_snap.hash_ring_is_filled(),
+                        "{phase}: shared shadow snapshot must hold the hash ring"
+                    );
+                }
+
+                // Repeated 12K copies across 3 distinct windows must keep both eligible kinds active
+                // without scanning the narrow worker or rebuilding facts/ring on retained workers.
+                reset(&c8);
+                reset(&c16);
+                reset(&c32);
+                let (w16_1, w32_1) = (
+                    s16.started.load(Ordering::SeqCst),
+                    s32.started.load(Ordering::SeqCst),
+                );
+                for _ in 0..4 {
+                    assert_eq!(
+                        generate_as(
+                            &h,
+                            MODEL,
+                            json!({ "model": MODEL, "input_ids": ids_12k }),
+                            None,
+                            None,
+                        )
+                        .await,
+                        http::StatusCode::OK
+                    );
+                }
+                until("repeated 12K copies settled", || {
+                    s16.started.load(Ordering::SeqCst) + s32.started.load(Ordering::SeqCst)
+                        == w16_1 + w32_1 + 4
+                        && free_of(h.copies, "trial") == (1024, 64 << 20)
+                })
+                .await;
+                assert_eq!(s8.started.load(Ordering::SeqCst), s8_0);
                 if policy_name == "round-robin" {
+                    assert_eq!(s16.started.load(Ordering::SeqCst) - w16_1, 2);
+                    assert_eq!(s32.started.load(Ordering::SeqCst) - w32_1, 2);
                     assert_eq!(
                         reads(&c8),
-                        (0, 0, 0),
-                        "{policy_name}/{phase}: cold 12K copy must not read excluded narrow worker"
+                        (0, 0, 0, 0),
+                        "{policy_name}/{phase}: repeated 12K copies must not read narrow worker"
                     );
                 } else {
                     assert_eq!(
-                        (reads(&c8).0, reads(&c8).1),
-                        (0, 0),
-                        "{policy_name}/{phase}: cold 12K copy must not rebuild facts/ring on narrow"
+                        (reads(&c8).0, reads(&c8).1, reads(&c8).3),
+                        (0, 0, 0),
+                        "{policy_name}/{phase}: repeated 12K copies must not rebuild facts/ring on narrow"
                     );
                 }
                 assert_eq!(
-                    (unselected_reads.0, unselected_reads.1),
+                    (reads(&c16).3, reads(&c32).3),
                     (0, 0),
-                    "{policy_name}/{phase}: cold 12K copy must not rebuild facts/ring on retained unselected 32K"
+                    "{policy_name}/{phase}: repeated 12K copies must not read context_length"
                 );
+                if s16.started.load(Ordering::SeqCst) == w16_1 {
+                    assert_eq!(
+                        (reads(&c16).0, reads(&c16).1),
+                        (0, 0),
+                        "{policy_name}/{phase}: unselected 16K must not rebuild facts/ring"
+                    );
+                } else if s32.started.load(Ordering::SeqCst) == w32_1 {
+                    assert_eq!(
+                        (reads(&c32).0, reads(&c32).1),
+                        (0, 0),
+                        "{policy_name}/{phase}: unselected 32K must not rebuild facts/ring"
+                    );
+                }
+
+                // 9K is ineligible under 8K before refresh, and becomes eligible under 10K after.
+                if phase == "initial" {
+                    let total_0 = s8.started.load(Ordering::SeqCst)
+                        + s16.started.load(Ordering::SeqCst)
+                        + s32.started.load(Ordering::SeqCst);
+                    for i in 0..4 {
+                        assert_eq!(
+                            generate_as(
+                                &h,
+                                MODEL,
+                                json!({ "model": MODEL, "input_ids": ids_9k, "rid": format!("pre-9k-{i}") }),
+                                None,
+                                None,
+                            )
+                            .await,
+                            http::StatusCode::OK
+                        );
+                    }
+                    until("pre-refresh 9K copies settled", || {
+                        s8.started.load(Ordering::SeqCst)
+                            + s16.started.load(Ordering::SeqCst)
+                            + s32.started.load(Ordering::SeqCst)
+                            == total_0 + 4
+                            && free_of(h.copies, "trial") == (1024, 64 << 20)
+                    })
+                    .await;
+                    assert_eq!(
+                        s8.started.load(Ordering::SeqCst),
+                        s8_0,
+                        "{policy_name}: 8K worker must remain ineligible for 9K before refresh"
+                    );
+                } else {
+                    let limit = if policy_name == "round-robin" { 3 } else { 64 };
+                    for i in 0..limit {
+                        let before_all = s8.started.load(Ordering::SeqCst)
+                            + s16.started.load(Ordering::SeqCst)
+                            + s32.started.load(Ordering::SeqCst);
+                        assert_eq!(
+                            generate_as(
+                                &h,
+                                MODEL,
+                                json!({ "model": MODEL, "input_ids": ids_9k, "rid": format!("post-9k-{i}") }),
+                                None,
+                                None,
+                            )
+                            .await,
+                            http::StatusCode::OK
+                        );
+                        until("post-refresh 9K copy settled", || {
+                            s8.started.load(Ordering::SeqCst)
+                                + s16.started.load(Ordering::SeqCst)
+                                + s32.started.load(Ordering::SeqCst)
+                                == before_all + 1
+                                && free_of(h.copies, "trial") == (1024, 64 << 20)
+                        })
+                        .await;
+                        if s8.started.load(Ordering::SeqCst) > s8_0 {
+                            break;
+                        }
+                    }
+                    assert!(
+                        s8.started.load(Ordering::SeqCst) > s8_0,
+                        "{policy_name}: 9K prompt must become eligible on w8 after 10K refresh"
+                    );
+                }
             }
         });
         assert!(dropped(&page).is_empty(), "{policy_name}: {page}");

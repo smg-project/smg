@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use super::HeldPlaces;
 use crate::engine::demands::{DemandFacts, Demands, UnmetDemand};
 
@@ -5,6 +7,7 @@ use crate::engine::demands::{DemandFacts, Demands, UnmetDemand};
 const MOST: usize = u64::BITS as usize;
 
 pub(super) type Stated = (bool, DemandFacts);
+type MultiKind = (u64, Box<[u32]>, u64);
 
 #[derive(Debug)]
 pub(super) struct Kinds {
@@ -13,6 +16,7 @@ pub(super) struct Kinds {
     places: Box<[u32]>,
     ends: Box<[u32]>,
     keys: Box<[u64]>,
+    multi: Box<[OnceLock<MultiKind>]>,
 }
 
 impl Kinds {
@@ -71,10 +75,14 @@ impl Kinds {
             places: places.into(),
             ends: next.into(),
             keys: Box::default(),
+            multi: Box::default(),
         };
         let keys = (0..kinds.stated.len()).map(|kind| key_of(kinds.places_of(kind)));
         let keys: Box<[u64]> = keys.collect();
         kinds.keys = keys;
+        if kinds.stated.len() > 2 {
+            kinds.multi = (0..kinds.stated.len()).map(|_| OnceLock::new()).collect();
+        }
         Some(kinds)
     }
 
@@ -86,13 +94,17 @@ impl Kinds {
         demands: Demands,
         among: Option<&[u32]>,
         kept: &mut Vec<u32>,
+        key_of: impl FnOnce(&[u32]) -> u64,
     ) -> Option<UnmetDemand> {
         let Some(among) = among else {
             let (meet, unmet) = self.judged(demands);
             if meet.is_power_of_two() {
                 kept.extend_from_slice(self.places_of(meet.trailing_zeros() as usize));
             } else if meet != 0 {
-                self.keep_several(meet, kept);
+                match unmet.and_then(|_| self.several_lent(meet, key_of)) {
+                    Some(p) => kept.extend_from_slice(p),
+                    None => self.keep_several(meet, kept),
+                }
             }
             return unmet;
         };
@@ -124,6 +136,7 @@ impl Kinds {
     pub(super) fn held_to(
         &self,
         demands: Demands,
+        key_of: impl FnOnce(&[u32]) -> u64,
     ) -> (Option<UnmetDemand>, Option<HeldPlaces<'_>>) {
         let (meet, unmet) = self.judged(demands);
         if meet == 0 {
@@ -134,9 +147,32 @@ impl Kinds {
             debug_assert!(!alone.is_empty(), "each kind holds a row");
             return (unmet, Some(HeldPlaces::Lent(alone)));
         }
+        if let Some(lent) = unmet.and_then(|_| self.several_lent(meet, key_of)) {
+            return (unmet, Some(HeldPlaces::Lent(lent)));
+        }
         let mut kept = Vec::with_capacity(self.of_row.len());
         self.keep_several(meet, &mut kept);
         (unmet, Some(HeldPlaces::Own(kept)))
+    }
+
+    fn several_lent(&self, meet: u64, key_of: impl FnOnce(&[u32]) -> u64) -> Option<&[u32]> {
+        let (mut built, mut key_of) = (None, Some(key_of));
+        for slot in &self.multi {
+            let e = slot.get().or_else(|| {
+                let v = built.take().unwrap_or_else(|| {
+                    let mut kept = Vec::new();
+                    self.keep_several(meet, &mut kept);
+                    let k = key_of.take().map_or(0, |f| f(&kept));
+                    (meet, kept.into_boxed_slice(), k)
+                });
+                built = slot.set(v).err();
+                slot.get()
+            })?;
+            if e.0 == meet {
+                return Some(&e.1);
+            }
+        }
+        None
     }
 
     #[inline(always)]
@@ -159,14 +195,15 @@ impl Kinds {
         kept.extend(met.map(|(place, _)| place));
     }
 
-    /// Returns the key only for all rows of exactly one kind in list order; other slices must match
-    /// in full even when their lengths agree.
+    /// Returns the key only for all rows of exactly one kind in list order, or a lent multi-kind
+    /// slice; other slices must match in full even when their lengths agree.
     #[inline]
     pub(super) fn key_at(&self, places: &[u32]) -> Option<u64> {
         let kind = usize::from(*self.of_row.get(*places.first()? as usize)?);
         let own = self.places_of(kind);
         if !std::ptr::eq(own, places) && own != places {
-            return None;
+            let mut hit = self.multi.iter().map_while(OnceLock::get);
+            return hit.find(|e| std::ptr::eq(&*e.1, places)).map(|e| e.2);
         }
         self.keys.get(kind).copied()
     }

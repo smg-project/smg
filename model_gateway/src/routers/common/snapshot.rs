@@ -74,7 +74,6 @@ struct SnapshotInner {
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
     body_facts: OnceLock<Option<BodyFacts>>,
-    model: Option<Box<str>>,
     /// Whether the registry published this fleet with an active model alias; `false` on per-model
     /// generations.
     aliased: bool,
@@ -107,7 +106,6 @@ impl ModelWorkerSnapshot {
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
-            model: None,
             aliased: false,
             transcription_family: None,
             served_models: None,
@@ -177,13 +175,9 @@ impl ModelWorkerSnapshot {
         self.0.transcription_family
     }
 
-    fn for_model(mut self, model: &str, family: Option<u8>) -> Self {
-        (self.0.model, self.0.transcription_family) = (Some(model.into()), family);
+    fn with_family(mut self, family: Option<u8>) -> Self {
+        self.0.transcription_family = family;
         self
-    }
-
-    pub(crate) fn model(&self) -> Option<&str> {
-        self.0.model.as_deref()
     }
 
     /// Filled once a generation for each `(hinted, detailed)` by its first caller, so `offer`
@@ -291,15 +285,12 @@ impl ModelWorkerSnapshot {
             .get_or_init(|| {
                 let workers = Arc::clone(self.pool(pool));
                 let mut facts = stated_facts(&workers);
-                if let (RoutingPool::GrpcPipelineRegular, Some(m)) =
-                    (pool, self.0.model.as_deref())
-                {
-                    use smg_worker::identity::basic::ConnectionMode;
-                    for (w, f) in workers.iter().zip(&mut facts) {
-                        if *w.connection_mode() == ConnectionMode::Grpc {
-                            f.demands.window = w.context_length(m).unwrap_or(0);
-                        }
-                    }
+                let rw = self.0.routing.grpc_regular_windows();
+                if let Some((_, ws)) = rw.filter(|_| pool == RoutingPool::GrpcPipelineRegular) {
+                    facts
+                        .iter_mut()
+                        .zip(ws)
+                        .for_each(|(f, &w)| f.demands.window = w);
                 }
                 let summary = self.0.routing.pool_summary(pool).cloned();
                 let index = self.0.routing.pool_member_index(pool).cloned();
@@ -333,7 +324,8 @@ impl Generation for ModelWorkerSnapshot {
     }
 
     fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
-        Some(Self::new(Arc::clone(members)).for_model(model_id, family_for_members(members)))
+        let r = Arc::new(RoutingSnapshot::of_model(model_id, Arc::clone(members)));
+        Some(Self::from_routing(r).with_family(family_for_members(members)))
     }
 
     fn of_fleet(
@@ -363,12 +355,14 @@ impl Generation for ModelWorkerSnapshot {
         self.0.routing.members()
     }
 
-    fn again_model(&self, model_id: &str) -> Option<Self> {
-        Some(self.again().for_model(model_id, self.0.transcription_family))
+    fn again_model(&self, _model_id: &str) -> Option<Self> {
+        Some(self.again().with_family(self.0.transcription_family))
     }
 
     fn refreshed_model(&self, model_id: &str) -> Option<Self> {
-        Some(Self::new(Arc::clone(self.members())).for_model(model_id, self.0.transcription_family))
+        let m = Arc::clone(self.members());
+        let r = Arc::new(RoutingSnapshot::of_model(model_id, m));
+        Some(Self::from_routing(r).with_family(self.0.transcription_family))
     }
 }
 

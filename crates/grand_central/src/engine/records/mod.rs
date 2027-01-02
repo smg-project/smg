@@ -1193,7 +1193,9 @@ impl PoolRecords {
         let Some(kinds) = &self.kinds else {
             return self.judged_by_row(demands, among, kept);
         };
-        let unmet = kinds.meeting(demands, among, kept);
+        let unmet = kinds.meeting(demands, among, kept, |p| {
+            RoundRobin::set_key(&self.fixed, p)
+        });
         debug_assert!(
             self.rows_keep(demands, among, kept, unmet),
             "a list's kinds keep the places its rows keep, and answer as they do"
@@ -1211,7 +1213,7 @@ impl PoolRecords {
             let places = (!kept.is_empty()).then_some(HeldPlaces::Own(kept));
             return (unmet, places);
         };
-        let (unmet, places) = kinds.held_to(demands);
+        let (unmet, places) = kinds.held_to(demands, |p| RoundRobin::set_key(&self.fixed, p));
         debug_assert!(
             self.rows_keep(demands, None, places.as_deref().unwrap_or_default(), unmet),
             "a list's kinds lend the places its rows keep, and answer as they do"

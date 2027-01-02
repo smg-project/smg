@@ -494,6 +494,7 @@ pub struct RoutingSnapshot {
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     several_models: bool,
+    grpc_regular_windows: Option<(Box<str>, Box<[u32]>)>,
     // Filled only by `of_fleet`; `None` on per-model generations.
     provider_index: Option<Box<FleetProviderIndex>>,
 }
@@ -646,6 +647,7 @@ impl Generation for RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
+            grpc_regular_windows: None,
             provider_index: None,
         }
     }
@@ -660,6 +662,28 @@ impl Generation for RoutingSnapshot {
 }
 
 impl RoutingSnapshot {
+    /// Per-model snapshot publishing gRPC regular context windows for `model_id`.
+    pub fn of_model(model_id: &str, members: Workers) -> Self {
+        let mut snap = Self::of(members);
+        let pool = &snap.pools[RoutingPool::GrpcPipelineRegular.index()];
+        let win = |w: &Arc<dyn Worker>| match *w.connection_mode() {
+            ConnectionMode::Grpc => w.context_length(model_id).unwrap_or(0),
+            _ => 0,
+        };
+        let mut ws: Vec<u32> = pool.iter().map(win).collect();
+        if ws.iter().all(|&w| w == 0) {
+            ws.clear();
+        }
+        snap.grpc_regular_windows = Some((model_id.into(), ws.into_boxed_slice()));
+        snap
+    }
+
+    pub fn grpc_regular_windows(&self) -> Option<(&str, &[u32])> {
+        self.grpc_regular_windows
+            .as_ref()
+            .map(|(m, w)| (&**m, &**w))
+    }
+
     /// Fleet snapshot with the model/provider eligibility index populated.
     pub fn of_fleet(members: Workers) -> Self {
         let mut snap = Self::of(members);
@@ -824,9 +848,11 @@ impl RoutingSnapshot {
     /// Whether `worker` is one of the first `count` HTTP or gRPC regular workers of this model in
     /// the order that a hash of their addresses gives. The ranks of one address are one worker.
     pub fn is_among_the_first(&self, worker: &dyn Worker, count: u32) -> bool {
-        let (t, m) = (*worker.worker_type(), *worker.connection_mode());
-        let reg =
-            t == WorkerType::Regular && (m == ConnectionMode::Http || m == ConnectionMode::Grpc);
+        let reg = *worker.worker_type() == WorkerType::Regular
+            && matches!(
+                *worker.connection_mode(),
+                ConnectionMode::Http | ConnectionMode::Grpc
+            );
         reg && self
             .regular_places
             .get(worker.base_url())
@@ -1149,6 +1175,50 @@ mod tests {
             "gRPC worker must stay rank 0 beside a lower-hashed ZMQ worker under live_workers: 1"
         );
         assert!(!grpc_zmq.is_among_the_first(zmq.as_ref(), 10));
+    }
+
+    #[test]
+    fn of_model_publishes_grpc_regular_windows_at_publish_time() {
+        let mk_grpc = |url: &str, win: Option<u32>| -> Arc<dyn Worker> {
+            let mut card = ModelCard::new("llama-3");
+            if let Some(w) = win {
+                card = card.with_context_length(w);
+            }
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(card)
+                    .status(WorkerStatus::Ready)
+                    .build(),
+            )
+        };
+        let zmq: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:5555")
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("llama-3").with_context_length(4_096))
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let workers: Workers = Arc::from([
+            mk_grpc("grpc://w8:50051", Some(8_192)),
+            mk_grpc("grpc://w16:50051", Some(16_384)),
+            mk_grpc("grpc://w32:50051", Some(32_768)),
+            zmq,
+        ]);
+        let fleet = RoutingSnapshot::of(Arc::clone(&workers));
+        assert!(fleet.grpc_regular_windows().is_none());
+
+        let model_snap = RoutingSnapshot::of_model("llama-3", workers);
+        assert_eq!(
+            model_snap.grpc_regular_windows(),
+            Some(("llama-3", &[8_192, 16_384, 32_768, 0][..]))
+        );
+
+        let unbounded =
+            RoutingSnapshot::of_model("llama-3", Arc::from([mk_grpc("grpc://u:50051", None)]));
+        assert_eq!(unbounded.grpc_regular_windows(), Some(("llama-3", &[][..])));
     }
 
     #[test]

@@ -1354,6 +1354,199 @@ fn heterogeneous_grpc_windows_attach_no_per_tier_routing_summaries() {
 }
 
 #[test]
+fn first_grpc_lent_after_refresh_reads_no_worker_context_length() {
+    use std::any::Any;
+
+    use async_trait::async_trait;
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{error::WorkerResult, metadata::WorkerMetadata},
+        runtime::{RoutingState, StallReason, WorkerRuntime},
+    };
+
+    #[derive(Debug)]
+    struct CtxCounted {
+        inner: Arc<dyn Worker>,
+        ctx_reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Worker for CtxCounted {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn is_overloaded(&self) -> bool {
+            self.inner.is_overloaded()
+        }
+        fn set_overloaded(&self, overloaded: bool) -> bool {
+            self.inner.set_overloaded(overloaded)
+        }
+        fn stall_reason(&self) -> Option<StallReason> {
+            self.inner.stall_reason()
+        }
+        fn set_stall(&self, reason: Option<StallReason>) -> bool {
+            self.inner.set_stall(reason)
+        }
+        fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+            self.inner.runtime_state()
+        }
+        fn routing_state(&self) -> RoutingState {
+            self.inner.routing_state()
+        }
+        fn published_available(&self) -> bool {
+            self.inner.published_available()
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn supports_model(&self, model_id: &str) -> bool {
+            self.inner.supports_model(model_id)
+        }
+        fn canonical_model_id(&self, model_id: &str) -> Option<String> {
+            self.inner.canonical_model_id(model_id)
+        }
+        fn models(&self) -> Vec<ModelCard> {
+            self.inner.models()
+        }
+        fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+            self.inner.any_model(pred)
+        }
+        fn context_length(&self, model_id: &str) -> Option<u32> {
+            self.ctx_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.context_length(model_id)
+        }
+        fn set_models(&self, models: Vec<ModelCard>) {
+            self.inner.set_models(models);
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let registry = WorkerRegistry::new();
+    let ctx_reads = Arc::new(AtomicUsize::new(0));
+    let mk = |url: &str, window: u32| -> Arc<dyn Worker> {
+        Arc::new(CtxCounted {
+            inner: worker_with_a_window(url, "llama-3", window),
+            ctx_reads: Arc::clone(&ctx_reads),
+        })
+    };
+    let w8 = mk("grpc://w8:8000", 8_192);
+    let w16 = mk("grpc://w16:8000", 16_384);
+    let w32 = mk("grpc://w32:8000", 32_768);
+    registry.register(Arc::clone(&w8)).expect("register w8");
+    registry.register(w16).expect("register w16");
+    registry.register(w32).expect("register w32");
+
+    // Measure the first lent() after publication with no warm-up and mirroring disabled.
+    ctx_reads.store(0, Ordering::SeqCst);
+    let snap = registry.get_routing_snapshot("llama-3");
+    let mut initial: Vec<u32> = snap
+        .lent(RoutingPool::GrpcPipelineRegular)
+        .facts
+        .expect("facts")
+        .iter()
+        .map(|f| f.demands.window)
+        .collect();
+    assert_eq!(
+        ctx_reads.load(Ordering::SeqCst),
+        0,
+        "first regular gRPC placement must not read worker context_length"
+    );
+    initial.sort_unstable();
+    assert_eq!(initial, [8_192, 16_384, 32_768]);
+
+    assert!(registry.refresh_models(
+        &w8,
+        vec![ModelCard::new("llama-3").with_context_length(10_000)],
+    ));
+    // Measure the first lent() after refresh with no warm-up.
+    ctx_reads.store(0, Ordering::SeqCst);
+    let refreshed = registry.get_routing_snapshot("llama-3");
+    let mut after: Vec<u32> = refreshed
+        .lent(RoutingPool::GrpcPipelineRegular)
+        .facts
+        .expect("refreshed facts")
+        .iter()
+        .map(|f| f.demands.window)
+        .collect();
+    assert_eq!(
+        ctx_reads.load(Ordering::SeqCst),
+        0,
+        "first regular gRPC placement after refresh must not read worker context_length"
+    );
+    after.sort_unstable();
+    assert_eq!(after, [10_000, 16_384, 32_768]);
+}
+
+#[test]
 fn snapshot_keeps_cache_line_alignment() {
     assert!(align_of::<ModelWorkerSnapshot>() >= 128);
 }

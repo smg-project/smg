@@ -188,11 +188,12 @@ impl http_body::Body for MirrorBody {
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let this = self.get_mut();
         let p = Pin::new(&mut this.0).poll_frame(cx);
-        let failed = this.2.as_ref().is_some_and(BodyFailure::mirror_failed);
+        let ok = !this.2.as_ref().is_some_and(BodyFailure::mirror_failed);
         match &p {
-            Poll::Ready(None) => LiveMirror::end(&mut this.1, !failed),
             Poll::Ready(Some(Ok(_))) if !this.0.is_end_stream() => {}
-            Poll::Ready(Some(r)) => LiveMirror::end(&mut this.1, r.is_ok() && !failed),
+            Poll::Ready(r) => {
+                LiveMirror::end(&mut this.1, ok && r.as_ref().is_none_or(Result::is_ok));
+            }
             Poll::Pending => {}
         }
         p
@@ -244,6 +245,7 @@ pub(crate) struct Copies {
     pub(crate) to_named_sets: bool,
 }
 
+#[derive(Default)]
 pub(crate) struct RequestCopy {
     pub(crate) model: String,
     /// The bytes held for a second body, which names the model for a client that did not, or 0.
@@ -449,8 +451,7 @@ impl Copies {
     ) -> Option<LiveMirror> {
         let workers = ctx.state.workers.as_ref()?;
         let routing = ctx.state.routing_snapshot.as_ref()?;
-        let (worker, live) = (workers.single()?, policies.engine()?);
-        let model = ctx.input.model_id.as_str();
+        let (worker, live, model) = (workers.single()?, policies.engine()?, &*ctx.input.model_id);
         let wire = WireConstraint::of(workers, false, placement::PipelinePin::Any, false, false);
         let (headers, rid) = (ctx.input.headers.as_ref(), ctx.input.request_type.rid());
         let (mut ask, s) = (PlacementInputs::default(), Stated::nothing());
@@ -478,8 +479,8 @@ impl Copies {
             (Some(_), _) => "inference_pool",
             (None, _) if !eligible => "unjudged",
             (None, context::ExecutionPlan::Single(ProtoRequest::Generate(req))) => {
-                let head = headers.into_iter().flatten();
-                let head: usize = head.map(|(k, v)| k.as_str().len() + v.len()).sum();
+                let h = headers.into_iter().flatten();
+                let head: usize = h.map(|(k, v)| k.as_str().len() + v.len()).sum();
                 let text = routing.routing_text.as_deref();
                 let rk = policies.derive_rid_key(rid);
                 let id_b = req.request_id().len() + 1 + uuid::fmt::Hyphenated::LENGTH;
@@ -499,18 +500,13 @@ impl Copies {
                 let make = || {
                     (*ok).then(|| RequestCopy {
                         model: model.to_owned(),
-                        edit: 0,
-                        route: "",
                         headers: headers.cloned().unwrap_or_default(),
-                        body: Bytes::new(),
                         grpc: Some(Box::new(GrpcCopy(req.clone(), wire, false, rctx, timeout))),
                         routing: Arc::clone(&derivs),
                         rid: rid.map(str::to_owned),
                         stated: Stated::of_limit(rctx.output_tokens()),
-                        is_stream: false,
-                        hides_first_token: false,
                         samples: 1,
-                        logged_id: None,
+                        ..Default::default()
                     })
                 };
                 self.send(sets, copied.binding, cap, policies, &mut slot, make);
@@ -722,8 +718,9 @@ impl RequestCopy {
             (true, false) => copies.workers.get_canonical_routing_snapshot(&self.model),
             _ => copies.list(pair.set, &self.model).ok_or("no_worker")?,
         };
+        let same = list.routing().grpc_regular_windows();
         let win = g
-            .filter(|_| list.model() == Some(&*self.model))
+            .filter(|_| same.is_some_and(|(m, _)| m == self.model))
             .map(|g| g.3);
         // A worker of several models would choose one for a request that names none.
         if self.grpc.is_none() && self.edit > 0 {
