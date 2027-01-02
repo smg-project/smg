@@ -2490,3 +2490,263 @@ fn evicted_transcription_reset_records_worker_error_alongside_breaker_charge() {
         });
     }
 }
+
+#[tokio::test]
+async fn deferred_transcription_commit_holds_live_guard_until_watcher_settles() {
+    use std::{
+        io::Error,
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use axum::http;
+    use futures_util::Stream;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    use crate::{config::RouterConfig, routers::common::copies::Copies};
+
+    struct RelayBody {
+        inner: ReceiverStream<Result<Bytes, Error>>,
+        done: Arc<AtomicBool>,
+    }
+    impl Stream for RelayBody {
+        type Item = Result<Bytes, Error>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.inner).poll_next(cx)
+        }
+    }
+    impl Drop for RelayBody {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Release);
+        }
+    }
+
+    let shadow_spec = |generation: u64, live: &str, trial: &str| -> PolicySpec {
+        serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": generation,
+            "view": { "labels": ["lane=a", "lane=b"] },
+            "tenants": { "*": { "max_priority": 100 } },
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "admissions": {
+                "gate": {
+                    "load_limits": {
+                        "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 1 },
+                        "queues": [
+                            { "priority": 0, "size": 4, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+                            { "size": 4, "timeout_ms": 30_000, "can_preempt": true }
+                        ]
+                    }
+                }
+            },
+            "bindings": [{
+                "labels": [format!("lane={live}")],
+                "profile": "p",
+                "admission": "gate",
+                "shadow": { "labels": [format!("lane={trial}")], "percent": 100 }
+            }]
+        }))
+        .expect("valid shadow preemption spec")
+    };
+
+    for evict_victim in [false, true] {
+        let spec1 = shadow_spec(1, "a", "b");
+        let spec2 = shadow_spec(2, "b", "a");
+        let registry = Arc::new(WorkerRegistry::new());
+        let slot_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:29")
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new("m")])
+                .label("lane", "a")
+                .build(),
+        );
+        let trial_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:30")
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new("m")])
+                .label("lane", "b")
+                .build(),
+        );
+        registry
+            .register(Arc::clone(&slot_worker))
+            .expect("register slot worker");
+        registry
+            .register(Arc::clone(&trial_worker))
+            .expect("register trial worker");
+
+        let relay_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:31")
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new("m")])
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 2,
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        relay_worker.record_outcome(500);
+        assert_eq!(relay_worker.circuit_breaker_state(), CircuitState::Closed);
+
+        let policies = engine_registry();
+        policies.set_engine(engine_under(&registry, &spec1));
+        let config = RouterConfig::default();
+        let copy_stages = config.stage_table(None);
+        let copy_specs = Box::new(move |own: &PolicySpec| {
+            Ok(config
+                .hosted_policy(own, &copy_stages)
+                .expect("copy spec validates"))
+        });
+        let copied1 = spec1.for_copies().expect("spec1 has shadow");
+        let copies = Copies::of(copied1, copy_specs, Arc::clone(&registry), None, None);
+        let copies: &'static Copies = policies.copies.get_or_init(|| Box::leak(Box::new(copies)));
+        tokio::task::yield_now().await;
+
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Error>>(1);
+        let relay_done = Arc::new(AtomicBool::new(false));
+        let upstream = reqwest::Response::from(
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(reqwest::Body::wrap_stream(RelayBody {
+                    inner: ReceiverStream::new(rx),
+                    done: Arc::clone(&relay_done),
+                }))
+                .expect("200 response"),
+        );
+
+        let relay_worker_inner = Arc::clone(&relay_worker);
+        let policies_inner = policies.clone();
+        let registry_inner = Arc::clone(&registry);
+        let _ = placement::watched(&policies, async move {
+            let outcome =
+                Router::begin_route_for(&registry_inner, "/v1/audio/transcriptions", "m", true);
+            let live_guard = copies.enter_live();
+            let hold = placement::RequestHold::default();
+            let placed = placement::select_single(
+                &registry_inner,
+                &policies_inner,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                PlacementInputs {
+                    hold: Some(&hold),
+                    ..PlacementInputs::default()
+                },
+                || placement::Stated::nothing().of_caller(0, 0),
+            )
+            .expect("victim placed");
+            let wait = placement::take_preemptible();
+            let guard = placed.guard_keeping_end(None);
+            let end = placement::RequestEnd::of(&guard);
+            let response = relay_transcription_stream(
+                upstream,
+                StatusCode::OK,
+                &relay_worker_inner,
+                end,
+                (guard, Some(live_guard)),
+                outcome,
+                Charges::default(),
+                Instant::now(),
+            );
+            let work = std::pin::pin!(async move { Ok(Some(response)) });
+            let mut watched_attempt = std::pin::pin!(placement::watch_attempt(
+                &policies_inner,
+                "m",
+                RoutingPool::HttpRegular,
+                wait,
+                work,
+            ));
+            let mut noop = Context::from_waker(Waker::noop());
+            assert!(watched_attempt.as_mut().poll(&mut noop).is_pending());
+
+            let _high_turn = if evict_victim {
+                let high_hold = placement::RequestHold::default();
+                let _ = placement::select_single(
+                    &registry_inner,
+                    &policies_inner,
+                    "m",
+                    RoutingPool::HttpRegular,
+                    None,
+                    PlacementInputs {
+                        hold: Some(&high_hold),
+                        ..PlacementInputs::default()
+                    },
+                    || placement::Stated::nothing().of_caller(0, 100),
+                );
+                placement::turn(high_hold, &policies_inner)
+            } else {
+                None
+            };
+
+            tx.send(Ok(Bytes::from_static(b"ok")))
+                .await
+                .expect("send body");
+            drop(tx);
+            until("transcription relay finishes stream", || {
+                relay_done.load(Ordering::Acquire)
+            })
+            .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                Arc::strong_count(&relay_worker_inner),
+                3,
+                "deferred 200 callback must remain parked until watcher settles"
+            );
+
+            copies
+                .swap(spec2.for_copies(), || Ok(()))
+                .await
+                .expect("shadow swap succeeds while callback is deferred");
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !copies.is_active(),
+                "evict_victim={evict_victim}: shadow copies must stay paused while deferred transcription callback is pending"
+            );
+
+            let polled = watched_attempt.as_mut().poll(&mut noop);
+            if evict_victim {
+                let Poll::Ready(Err(turning)) = polled else {
+                    panic!("eviction must win when watcher polls after high-priority arrival");
+                };
+                drop((turning, placed));
+            } else {
+                let Poll::Ready(Ok(Ok(Some(committed)))) = polled else {
+                    panic!("watcher must commit transcription stream when not evicted");
+                };
+                drop((committed, placed));
+            }
+
+            until(
+                "shadow copies resume after watcher settles deferred transcription callback",
+                || copies.is_active(),
+            )
+            .await;
+            Response::new(Body::empty())
+        })
+        .await;
+
+        until("transcription relay drops worker reference", || {
+            Arc::strong_count(&relay_worker) == 1
+        })
+        .await;
+
+        relay_worker.record_outcome(500);
+        let expected = if evict_victim {
+            CircuitState::Open
+        } else {
+            CircuitState::Closed
+        };
+        assert_eq!(
+            relay_worker.circuit_breaker_state(),
+            expected,
+            "evict_victim={evict_victim}: deferred 200 must reset streak on commit and never on eviction"
+        );
+    }
+}

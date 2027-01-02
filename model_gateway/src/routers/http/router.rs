@@ -3393,7 +3393,6 @@ fn relay_transcription_stream(
         reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
     )]
     tokio::spawn(placement::scope_relay_outcome(async move {
-        let _live = live_guard;
         let mut stream = stream;
         let mut stream_failed = false;
         let mut client_disconnected = false;
@@ -3447,6 +3446,7 @@ fn relay_transcription_stream(
             let code = stream_header_status.as_u16();
             let failed = worker_for_stream.is_breaker_failure(code);
             let record = move || {
+                let _live = live_guard;
                 charges.record_outcome(worker_for_stream.as_ref(), code);
                 worker_error(stream_header_status);
             };
