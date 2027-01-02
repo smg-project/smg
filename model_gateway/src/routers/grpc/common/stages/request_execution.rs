@@ -2703,10 +2703,19 @@ pub(crate) fn retire_pd_side(
             (Ok(mut stream), Retirement::HandoffCapped(_)) => {
                 let late = tokio::time::timeout(DEFERRED_ABORT_MAX_WAIT, stream.next()).await;
                 drop(stream.defer_abort_within(Duration::ZERO));
-                let Ok(Some(Err(error))) = late else {
-                    return;
-                };
-                Err(error)
+                match late {
+                    Ok(Some(Err(error))) => Err(error),
+                    Err(_) => {
+                        warn!(
+                            side = side.name(),
+                            worker = worker.redacted_url(),
+                            cause = retirement.cause(),
+                            "Deferred abort for capped PD side timed out waiting for the first item"
+                        );
+                        return;
+                    }
+                    Ok(Some(Ok(_)) | None) => return,
+                }
             }
             (result, _) => result,
         };

@@ -392,7 +392,8 @@ pub fn decode_side_reprieve(
         || w.runtime_state().is_some_and(|r| r.engine_stalled());
     let ago = act.as_deref().and_then(EngineActivity::decode_activity_ago);
     let cap = decode_side_reprieve_cap(bound).filter(|_| !bad);
-    match cap.zip(reprieve(ago, win)) {
+    let ago_at_cap = cap.and_then(|c| ago.map(|a| a.saturating_sub(waited.saturating_sub(c))));
+    match cap.zip(reprieve(ago_at_cap, win)) {
         None => DecodeSideReprieve::Silent,
         Some((cap, _)) if waited >= cap => DecodeSideReprieve::Capped,
         Some((cap, left)) => DecodeSideReprieve::WithinBound(left.min(cap.saturating_sub(waited))),
@@ -6291,6 +6292,18 @@ mod tests {
             decode_side_reprieve(&w, bound, Duration::from_secs(6)),
             DecodeSideReprieve::Silent,
             "aging past window without fresh steps yields Silent"
+        );
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert_eq!(
+            decode_side_reprieve(&w, bound, Duration::from_millis(30_500)),
+            DecodeSideReprieve::Capped,
+            "late-polled cap round judges activity as of the cap instant (2.7 s < 3 s)"
+        );
+        assert_eq!(
+            decode_side_reprieve(&w, bound, Duration::from_millis(30_100)),
+            DecodeSideReprieve::Silent,
+            "activity already past the 3 s window at the cap instant stays Silent"
         );
     }
 

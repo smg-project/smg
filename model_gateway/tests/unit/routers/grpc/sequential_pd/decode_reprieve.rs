@@ -1,8 +1,24 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    io,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use axum::http::StatusCode;
+use futures::stream::{pending, Pending};
 use metrics_exporter_prometheus::PrometheusBuilder;
-use smg_grpc_client::common_proto as common;
+use smg_grpc_client::{
+    common_proto as common,
+    vllm_proto::{
+        self as vllm,
+        vllm_engine_server::{VllmEngine, VllmEngineServer},
+    },
+    Channel, NoopTraceInjector, VllmEngineClient,
+};
 use smg_worker::{
     health::{
         circuit_breaker::{CircuitBreakerConfig, CircuitState},
@@ -11,19 +27,36 @@ use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType, NIXL_CONNECTOR},
     load::monitor::{LoadConsumer, WorkerMonitor},
 };
-use tokio::{runtime::Builder as RuntimeBuilder, sync::oneshot};
+use tokio::{
+    io::{duplex, DuplexStream},
+    runtime::Builder as RuntimeBuilder,
+    sync::{mpsc, oneshot, Notify},
+    task::JoinSet,
+};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tonic::{
+    transport::Server, Request as TonicRequest, Response as TonicResponse, Status as TonicStatus,
+};
+use tracing::{
+    field::{Field, Visit},
+    Event, Level, Subscriber,
+};
+use tracing_subscriber::{layer::Context, Layer};
 
 use super::*;
-use crate::routers::{
-    common::{
-        attempt_ledger::FailedSide, placement::tests::heard_pair, retry::is_retryable_response,
-        snapshot::ModelWorkerSnapshot,
-    },
-    grpc::{
-        backend_client::BasicWorkerBuilder,
-        common::stages::request_execution::tests::{bears_untold_end, failure, never_answers},
-        proto_wrapper::FanoutStream,
-        regular::streaming::tests::eof::{chunk, complete, gated_stream, staged_stream},
+use crate::{
+    observability::logging::test_support::test_subscriber,
+    routers::{
+        common::{
+            attempt_ledger::FailedSide, placement::tests::heard_pair, retry::is_retryable_response,
+            snapshot::ModelWorkerSnapshot,
+        },
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            common::stages::request_execution::tests::{bears_untold_end, failure, never_answers},
+            proto_wrapper::FanoutStream,
+            regular::streaming::tests::eof::{chunk, complete, gated_stream, staged_stream},
+        },
     },
 };
 
@@ -59,9 +92,19 @@ fn push_step(
     silence_ms: Option<u32>,
     reports_steps: bool,
 ) {
+    push_step_with_waiting(monitor, worker, 32, silence_ms, reports_steps);
+}
+
+fn push_step_with_waiting(
+    monitor: &Arc<TestMonitor>,
+    worker: &Arc<dyn Worker>,
+    waiting_requests: u32,
+    silence_ms: Option<u32>,
+    reports_steps: bool,
+) {
     let record = common::EngineLoad {
         running_requests: 160,
-        waiting_requests: 32,
+        waiting_requests,
         dp_rank_count: Some(1),
         engine_silence_ms: silence_ms,
         engine_reports_steps: Some(reports_steps),
@@ -1475,24 +1518,185 @@ async fn late_poll_near_cap_clamps_extension_and_keeps_first_response_capped() {
 
     let now = Instant::now();
     let at_cap_dispatched = now - Duration::from_millis(30_500);
+    let late_cap_workers = vllm_pd_pair(1);
+    let late_cap_decode = Arc::clone(late_cap_workers.decode_worker().unwrap());
+    late_cap_decode
+        .engine_activity()
+        .unwrap()
+        .note_decode_output_at(liveness::now_ms().saturating_sub(3_200));
     let mut at_cap = DecodeBound {
         dispatched: at_cap_dispatched,
         deadline: at_cap_dispatched + Duration::from_secs(30),
         bound: Duration::from_secs(3),
         capped: false,
     };
-    decode
-        .engine_activity()
-        .unwrap()
-        .note_decode_output_at(liveness::now_ms().saturating_sub(100));
     let mut voided = Duration::ZERO;
     assert_eq!(
-        at_cap.next(&mut voided, &decode, "chatcmpl-late-poll-at-cap"),
+        at_cap.next(&mut voided, &late_cap_decode, "chatcmpl-late-poll-at-cap"),
         None,
         "late poll at or past the 30 s cap must not extend past the cap"
     );
-    assert!(at_cap.capped);
+    assert!(
+        at_cap.capped,
+        "late cap poll with output 2.7 s before cap (3.2 s before now) must judge Capped"
+    );
+
+    let stale_cap_workers = vllm_pd_pair(1);
+    let stale_cap_decode = Arc::clone(stale_cap_workers.decode_worker().unwrap());
+    stale_cap_decode
+        .engine_activity()
+        .unwrap()
+        .note_decode_output_at(liveness::now_ms().saturating_sub(3_800));
+    let mut stale_at_cap = DecodeBound {
+        dispatched: at_cap_dispatched,
+        deadline: at_cap_dispatched + Duration::from_secs(30),
+        bound: Duration::from_secs(3),
+        capped: false,
+    };
+    let mut stale_voided = Duration::ZERO;
+    assert_eq!(
+        stale_at_cap.next(
+            &mut stale_voided,
+            &stale_cap_decode,
+            "chatcmpl-stale-poll-at-cap",
+        ),
+        None
+    );
+    assert!(
+        !stale_at_cap.capped,
+        "output already 3.3 s old at cap must stay Silent even on a late poll"
+    );
     server.abort();
+}
+
+#[derive(Clone)]
+struct ArmedVllmStub {
+    aborts: Arc<AtomicUsize>,
+    abort_seen: Arc<Notify>,
+}
+
+fn unused_rpc<T>() -> Result<TonicResponse<T>, TonicStatus> {
+    Err(TonicStatus::unimplemented("unused in decode reprieve test"))
+}
+
+#[tonic::async_trait]
+impl VllmEngine for ArmedVllmStub {
+    type GenerateStream = Pending<Result<vllm::GenerateResponse, TonicStatus>>;
+    type GetTokenizerStream = Pending<Result<common::GetTokenizerChunk, TonicStatus>>;
+    type SubscribeKvEventsStream = Pending<Result<common::KvEventBatch, TonicStatus>>;
+
+    async fn generate(
+        &self,
+        _request: TonicRequest<vllm::GenerateRequest>,
+    ) -> Result<TonicResponse<Self::GenerateStream>, TonicStatus> {
+        Ok(TonicResponse::new(pending()))
+    }
+
+    async fn abort(
+        &self,
+        _request: TonicRequest<vllm::AbortRequest>,
+    ) -> Result<TonicResponse<vllm::AbortResponse>, TonicStatus> {
+        self.aborts.fetch_add(1, Ordering::SeqCst);
+        self.abort_seen.notify_one();
+        Ok(TonicResponse::new(vllm::AbortResponse::default()))
+    }
+
+    async fn embed(
+        &self,
+        _request: TonicRequest<vllm::EmbedRequest>,
+    ) -> Result<TonicResponse<vllm::EmbedResponse>, TonicStatus> {
+        unused_rpc()
+    }
+
+    async fn health_check(
+        &self,
+        _request: TonicRequest<vllm::HealthCheckRequest>,
+    ) -> Result<TonicResponse<vllm::HealthCheckResponse>, TonicStatus> {
+        unused_rpc()
+    }
+
+    async fn flush_cache(
+        &self,
+        _request: TonicRequest<common::FlushCacheRequest>,
+    ) -> Result<TonicResponse<common::FlushCacheResponse>, TonicStatus> {
+        unused_rpc()
+    }
+
+    async fn start_profile(
+        &self,
+        _request: TonicRequest<common::StartProfileRequest>,
+    ) -> Result<TonicResponse<common::ProfileResponse>, TonicStatus> {
+        unused_rpc()
+    }
+
+    async fn stop_profile(
+        &self,
+        _request: TonicRequest<common::StopProfileRequest>,
+    ) -> Result<TonicResponse<common::ProfileResponse>, TonicStatus> {
+        unused_rpc()
+    }
+
+    async fn get_model_info(
+        &self,
+        _request: TonicRequest<vllm::GetModelInfoRequest>,
+    ) -> Result<TonicResponse<vllm::GetModelInfoResponse>, TonicStatus> {
+        unused_rpc()
+    }
+
+    async fn get_server_info(
+        &self,
+        _request: TonicRequest<vllm::GetServerInfoRequest>,
+    ) -> Result<TonicResponse<vllm::GetServerInfoResponse>, TonicStatus> {
+        unused_rpc()
+    }
+
+    async fn get_loads(
+        &self,
+        _request: TonicRequest<vllm::GetLoadsRequest>,
+    ) -> Result<TonicResponse<vllm::GetLoadsResponse>, TonicStatus> {
+        unused_rpc()
+    }
+
+    async fn get_tokenizer(
+        &self,
+        _request: TonicRequest<common::GetTokenizerRequest>,
+    ) -> Result<TonicResponse<Self::GetTokenizerStream>, TonicStatus> {
+        unused_rpc()
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _request: TonicRequest<common::SubscribeKvEventsRequest>,
+    ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, TonicStatus> {
+        unused_rpc()
+    }
+}
+
+struct GraceWarnCount(Arc<AtomicUsize>);
+
+impl<S: Subscriber> Layer<S> for GraceWarnCount {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        if *event.metadata().level() != Level::WARN {
+            return;
+        }
+        struct MsgMatch(bool);
+        impl Visit for MsgMatch {
+            fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+                if field.name() == "message"
+                    && format!("{value:?}").contains(
+                        "Deferred abort for capped PD side timed out waiting for the first item",
+                    )
+                {
+                    self.0 = true;
+                }
+            }
+        }
+        let mut visit = MsgMatch(false);
+        event.record(&mut visit);
+        if visit.0 {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 #[test]
@@ -1518,13 +1722,19 @@ fn late_first_response_failure_after_stepping_cap_charges_breaker_once() {
             let mut bound = bound_now(&prefill);
             let stepping = async {
                 loop {
-                    push_step(&monitor, &decode, Some(37), true);
+                    push_step_with_waiting(&monitor, &decode, 0, Some(37), true);
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             };
             let mut stream = raw_stream
+                .tracked(Arc::clone(&decode), 0, true)
                 .defer_abort_until_first_item()
                 .tracked_decode_side(Arc::clone(&decode), None);
+            assert_eq!(
+                decode.runtime_state().unwrap().tracked_load(),
+                1,
+                "ticketed streaming decode layer must register in tracked_load before the wait"
+            );
             let status = tokio::select! {
                 res = first_decode_response_within(
                     &mut stream,
@@ -1537,10 +1747,11 @@ fn late_first_response_failure_after_stepping_cap_charges_breaker_once() {
                 ) => res.expect_err("first response must cap at 30 s"),
                 () = stepping => unreachable!(),
             };
+            assert!(bound.capped);
             assert_eq!(
                 decode.runtime_state().unwrap().tracked_load(),
                 0,
-                "capped retired stream must drop TrackedStream progress ticket at once"
+                "capped retired stream must drop TrackedStream progress ticket at retirement"
             );
             drop(stream);
             let response = sequential_decode_failure(
@@ -1552,14 +1763,19 @@ fn late_first_response_failure_after_stepping_cap_charges_breaker_once() {
             assert_decode_silent_504(&response);
             assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
 
-            assert!(gate_tx.send(()).is_ok());
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
+            assert!(
+                gate_tx.send(()).is_ok(),
+                "retire task must still be waiting inside the 30 s grace window at 29 s"
+            );
             for _ in 0..4 {
                 tokio::task::yield_now().await;
             }
             assert_eq!(
                 decode.circuit_breaker_state(),
                 CircuitState::Open,
-                "late INTERNAL on capped first-response stream must charge the breaker"
+                "late INTERNAL arriving inside the 30 s grace must charge the breaker"
             );
             server.abort();
         });
@@ -1570,4 +1786,221 @@ fn late_first_response_failure_after_stepping_cap_charges_breaker_once() {
         1.0,
         "capped first-response plus late INTERNAL must count one worker error, not two:\n{rendered}"
     );
+}
+
+#[test]
+fn capped_silent_first_response_aborts_once_after_single_grace_with_warning() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let grace_warns = Arc::new(AtomicUsize::new(0));
+    let aborts = Arc::new(AtomicUsize::new(0));
+    metrics::with_local_recorder(&recorder, || {
+        let _subscriber = test_subscriber(GraceWarnCount(Arc::clone(&grace_warns)));
+        let rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let abort_seen = Arc::new(Notify::new());
+            let stub = ArmedVllmStub {
+                aborts: Arc::clone(&aborts),
+                abort_seen: Arc::clone(&abort_seen),
+            };
+            let (tx, rx) = mpsc::unbounded_channel::<io::Result<DuplexStream>>();
+            let mut server_tasks = JoinSet::new();
+            server_tasks.spawn(async move {
+                let _ = Server::builder()
+                    .add_service(VllmEngineServer::new(stub))
+                    .serve_with_incoming(UnboundedReceiverStream::new(rx))
+                    .await;
+            });
+            let (client_io, server_io) = duplex(64 * 1024);
+            tx.send(Ok(server_io)).expect("send duplex io");
+            let channel = Channel::connect_io(client_io)
+                .await
+                .expect("connect duplex channel");
+            let client = VllmEngineClient::from_channel(channel, Arc::new(NoopTraceInjector));
+            let armed = client
+                .generate(vllm::GenerateRequest {
+                    request_id: "chatcmpl-armed-capped-silent".to_string(),
+                    ..Default::default()
+                })
+                .await
+                .expect("armed generate stream");
+
+            let workers = vllm_pd_pair(1);
+            let prefill = Arc::clone(workers.prefill_worker().unwrap());
+            let decode = Arc::clone(workers.decode_worker().unwrap());
+            let monitor = monitor_for(&decode);
+            let ledger = AttemptLedger::default();
+            let mut bound = bound_now(&prefill);
+            let stepping = async {
+                loop {
+                    push_step_with_waiting(&monitor, &decode, 0, Some(37), true);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            };
+            let mut stream = ProtoStream::Vllm(armed)
+                .tracked(Arc::clone(&decode), 0, true)
+                .defer_abort_until_first_item()
+                .tracked_decode_side(Arc::clone(&decode), None);
+            assert_eq!(decode.runtime_state().unwrap().tracked_load(), 1);
+            let status = tokio::select! {
+                res = first_decode_response_within(
+                    &mut stream,
+                    Some(&mut bound),
+                    Some(&decode),
+                    metrics_labels::CONNECTION_GRPC,
+                    "chatcmpl-armed-capped-silent",
+                    256,
+                    ledger.charges().clone(),
+                ) => res.expect_err("first response must cap at 30 s"),
+                () = stepping => unreachable!(),
+            };
+            assert!(bound.capped);
+            assert_eq!(decode.runtime_state().unwrap().tracked_load(), 0);
+            drop(stream);
+            let response = sequential_decode_failure(
+                &status,
+                &workers,
+                &ledger,
+                metrics_labels::CONNECTION_GRPC,
+            );
+            assert_decode_silent_504(&response);
+            assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
+
+            let cap_at = tokio::time::Instant::now();
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            assert_eq!(
+                aborts.load(Ordering::SeqCst),
+                0,
+                "armed stream must not abort before the 30 s retirement grace expires"
+            );
+            assert_eq!(grace_warns.load(Ordering::SeqCst), 0);
+
+            tokio::time::timeout(Duration::from_secs(2), abort_seen.notified())
+                .await
+                .expect("armed nonresponding stream must abort after one 30 s retirement window");
+            let abort_after = cap_at.elapsed();
+            assert!(
+                abort_after >= Duration::from_secs(30) && abort_after < Duration::from_secs(32),
+                "abort must fire after one 30 s retirement window, not two: {abort_after:?}"
+            );
+            assert_eq!(aborts.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                grace_warns.load(Ordering::SeqCst),
+                1,
+                "silent capped retirement must emit an explicit grace-expiry warning"
+            );
+            assert_eq!(
+                decode.circuit_breaker_state(),
+                CircuitState::Closed,
+                "silent grace expiry must not charge the breaker"
+            );
+
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            assert_eq!(
+                aborts.load(Ordering::SeqCst),
+                1,
+                "armed stream must abort exactly once"
+            );
+            assert_eq!(grace_warns.load(Ordering::SeqCst), 1);
+            assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
+            server_tasks.abort_all();
+        });
+    });
+    let rendered = handle.render();
+    assert_eq!(
+        decode_worker_errors(&rendered),
+        1.0,
+        "silent grace expiry must not increment decode worker errors again:\n{rendered}"
+    );
+}
+
+#[test]
+fn capped_first_response_late_chunk_and_clean_eof_leave_breaker_closed() {
+    for (name, rest) in [
+        ("late_chunk", vec![chunk(0, "late")]),
+        ("clean_eof", vec![]),
+    ] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let grace_warns = Arc::new(AtomicUsize::new(0));
+        metrics::with_local_recorder(&recorder, || {
+            let _subscriber = test_subscriber(GraceWarnCount(Arc::clone(&grace_warns)));
+            let rt = RuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                let (gate_tx, gate_rx) = oneshot::channel();
+                let (raw_stream, server) = gated_stream(vec![], gate_rx, rest, "0").await;
+
+                tokio::time::pause();
+                let workers = vllm_pd_pair(1);
+                let prefill = Arc::clone(workers.prefill_worker().unwrap());
+                let decode = Arc::clone(workers.decode_worker().unwrap());
+                let monitor = monitor_for(&decode);
+                let ledger = AttemptLedger::default();
+                let mut bound = bound_now(&prefill);
+                let stepping = async {
+                    loop {
+                        push_step_with_waiting(&monitor, &decode, 0, Some(37), true);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                };
+                let mut stream = raw_stream
+                    .tracked(Arc::clone(&decode), 0, true)
+                    .defer_abort_until_first_item()
+                    .tracked_decode_side(Arc::clone(&decode), None);
+                assert_eq!(decode.runtime_state().unwrap().tracked_load(), 1);
+                let status = tokio::select! {
+                    res = first_decode_response_within(
+                        &mut stream,
+                        Some(&mut bound),
+                        Some(&decode),
+                        metrics_labels::CONNECTION_GRPC,
+                        name,
+                        256,
+                        ledger.charges().clone(),
+                    ) => res.expect_err("first response must cap at 30 s"),
+                    () = stepping => unreachable!(),
+                };
+                assert!(bound.capped);
+                assert_eq!(decode.runtime_state().unwrap().tracked_load(), 0);
+                drop(stream);
+                let response = sequential_decode_failure(
+                    &status,
+                    &workers,
+                    &ledger,
+                    metrics_labels::CONNECTION_GRPC,
+                );
+                assert_decode_silent_504(&response);
+
+                tokio::time::sleep(Duration::from_secs(29)).await;
+                assert!(gate_tx.send(()).is_ok());
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    decode.circuit_breaker_state(),
+                    CircuitState::Closed,
+                    "{name}: non-error retired outcome must leave breaker Closed"
+                );
+                assert_eq!(
+                    grace_warns.load(Ordering::SeqCst),
+                    0,
+                    "{name}: resolved stream must not log grace-expiry warning"
+                );
+                server.abort();
+            });
+        });
+        let rendered = handle.render();
+        assert_eq!(
+            decode_worker_errors(&rendered),
+            1.0,
+            "{name}: non-error retired outcome must keep decode worker errors at 1.0:\n{rendered}"
+        );
+    }
 }
