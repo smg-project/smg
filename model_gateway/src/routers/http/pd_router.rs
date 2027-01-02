@@ -728,17 +728,41 @@ impl PDRouter {
         );
     }
 
-    fn early_chat_refusal(&self, model_id: &str, stream: bool, response: Response) -> Response {
+    fn early_refusal(
+        &self,
+        function: &'static str,
+        endpoint: &'static str,
+        model_id: &str,
+        stream: bool,
+        response: Response,
+    ) -> Response {
         let label = self.worker_registry.metric_model_label(model_id);
-        Self::record_request(label, metrics_labels::ENDPOINT_CHAT, stream);
-        Self::record_error(label, metrics_labels::ENDPOINT_CHAT, &response);
+        Self::record_request(label, endpoint, stream);
+        Self::record_error(label, endpoint, &response);
         placement::report_role_refusal(
             &self.worker_registry,
-            Self::refusal_site("PDRouter::route_chat", true),
+            Self::refusal_site(function, true),
             None,
             model_id,
             response,
         )
+    }
+
+    /// Prefers a missing prefill/decode pool 503 over a model-specific validation refusal.
+    fn missing_pd_pool_refusal(&self, model_id: &str, refusal: Response) -> Response {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        for (pool, role) in [
+            (RoutingPool::HttpPrefill, WorkerRole::Prefill),
+            (RoutingPool::HttpDecode, WorkerRole::Decode),
+        ] {
+            if snapshot.pool(pool).is_empty() {
+                return Self::handle_server_selection_error(Self::pair_failure(PairFailure {
+                    role,
+                    verdict: PlacementFailure::NoCandidates,
+                }));
+            }
+        }
+        refusal
     }
 
     fn unsupported_pool(caller: &TenantRequestMeta) -> Option<Response> {
@@ -3591,27 +3615,24 @@ impl RouterTrait for PDRouter {
     ) -> Response {
         let model = ResolvedModel::new(&self.worker_registry, model_id);
         if let Some(refusal) = Self::unsupported_pool(tenant_meta) {
-            return self.early_chat_refusal(model.id(), body.stream, refusal);
+            return self.early_refusal(
+                "PDRouter::route_chat",
+                metrics_labels::ENDPOINT_CHAT,
+                model.id(),
+                body.stream,
+                refusal,
+            );
         }
         let mut body = Arc::unwrap_or_clone(body);
-        if let Err(mut refusal) = model.prepare_chat(&mut body) {
-            let snapshot = self
-                .worker_registry
-                .get_canonical_routing_snapshot(model.id());
-            for (pool, role) in [
-                (RoutingPool::HttpPrefill, WorkerRole::Prefill),
-                (RoutingPool::HttpDecode, WorkerRole::Decode),
-            ] {
-                if snapshot.pool(pool).is_empty() {
-                    refusal =
-                        Self::handle_server_selection_error(Self::pair_failure(PairFailure {
-                            role,
-                            verdict: PlacementFailure::NoCandidates,
-                        }));
-                    break;
-                }
-            }
-            return self.early_chat_refusal(model.id(), body.stream, refusal);
+        if let Err(refusal) = model.prepare_chat(&mut body) {
+            let refusal = self.missing_pd_pool_refusal(model.id(), refusal);
+            return self.early_refusal(
+                "PDRouter::route_chat",
+                metrics_labels::ENDPOINT_CHAT,
+                model.id(),
+                body.stream,
+                refusal,
+            );
         }
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
             .await
@@ -3630,14 +3651,24 @@ impl RouterTrait for PDRouter {
         if let Some(refused) = super::refuse_max_tokens_zero(body.max_tokens) {
             return refused;
         }
-        self.route_pd(
-            headers,
-            Some(tenant_meta),
-            tenant_meta,
-            Arc::unwrap_or_clone(body),
-            &ResolvedModel::new(&self.worker_registry, model_id),
-        )
-        .await
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let mut body = Arc::unwrap_or_clone(body);
+        if let Err(refusal) = model.prepare_messages(
+            &self.worker_registry,
+            &mut body,
+            header_utils::messages_betas(headers),
+        ) {
+            let refusal = self.missing_pd_pool_refusal(model.id(), refusal);
+            return self.early_refusal(
+                "PDRouter::route_messages",
+                metrics_labels::ENDPOINT_MESSAGES,
+                model.id(),
+                body.is_stream(),
+                refusal,
+            );
+        }
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
+            .await
     }
 
     async fn route_messages_count_tokens(
@@ -3650,8 +3681,19 @@ impl RouterTrait for PDRouter {
         if let Some(refusal) = Self::unsupported_pool(tenant_meta) {
             return refusal;
         }
-        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
-        let model_id = canonical_model.as_deref().unwrap_or(model_id);
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        if let Err(refusal) = model.prepare_messages_count_tokens(&self.worker_registry, &mut body)
+        {
+            let snapshot = self.worker_registry.get_routing_snapshot(model.id());
+            if snapshot.pool(RoutingPool::HttpPrefill).is_empty() {
+                return error::service_unavailable(
+                    "no_prefill_servers",
+                    "No available prefill servers to count tokens",
+                );
+            }
+            return refusal;
+        }
+        let model_id = model.id();
         // The request is never borrowed here: a borrowed local keeps its slot in the task across
         // the awaits that follow, a second copy per count.
         let hinted = header_utils::parse_routing_tokens_hint(headers);
@@ -3757,7 +3799,7 @@ impl RouterTrait for PDRouter {
                 response,
             );
         }
-        let body = match Self::count_tokens_wire(body, canonical_model.as_deref()) {
+        let body = match Self::count_tokens_wire(body, model.canonical.as_deref()) {
             Ok(bytes) => bytes,
             Err(e) => return Self::handle_serialization_error(e),
         };

@@ -99,17 +99,26 @@ pub(super) fn matches_model(segment: &str) -> bool {
         .any(|model| segment.eq_ignore_ascii_case(model))
 }
 
-/// The effort names the vendor's API reads as aliases of its levels:
-/// `minimal` means `low`; `medium` and `xhigh` mean `high` (its documentation);
-/// `ultra` means `max` (its list of accepted values names it, and its prompt
-/// is `max`'s, measured 2026-12-15).
-fn vendor_alias(effort: &str) -> Option<&'static str> {
+/// Canonical DeepSeek effort level (`minimal->low`, `medium|xhigh->high`, `ultra->max`).
+pub(super) fn canonical_effort(effort: &str) -> Option<&'static str> {
     match effort {
-        "minimal" => Some("low"),
-        "medium" | "xhigh" => Some("high"),
-        "ultra" => Some("max"),
+        "none" => Some("none"),
+        "minimal" | "low" => Some("low"),
+        "medium" | "high" | "xhigh" => Some("high"),
+        "max" | "ultra" => Some("max"),
         _ => None,
     }
+}
+
+pub(super) fn invalid_effort() -> validator::ValidationError {
+    invalid(
+        "reasoning_effort_not_allowed",
+        "DeepSeek reasoning effort must be none, low, high or max (minimal is accepted as low, medium and xhigh as high, ultra as max)",
+    )
+}
+
+fn vendor_alias(effort: &str) -> Option<&'static str> {
+    canonical_effort(effort).filter(|&level| level != effort)
 }
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
@@ -274,15 +283,8 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
     .into_iter()
     .flatten()
     {
-        if ![
-            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-        ]
-        .contains(&effort)
-        {
-            return Err(invalid(
-                "reasoning_effort_not_allowed",
-                "DeepSeek reasoning effort must be none, low, high or max (minimal is accepted as low, medium and xhigh as high, ultra as max)",
-            ));
+        if canonical_effort(effort).is_none() {
+            return Err(invalid_effort());
         }
     }
     Ok(())

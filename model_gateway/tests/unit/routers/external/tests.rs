@@ -139,6 +139,10 @@ fn gateway_and_placed_external_workers_forward_effective_provider_overrides() {
             adapter.provider_for_model("spec-model"),
             Some(&ProviderType::OpenAI)
         );
+        assert_eq!(
+            adapter.canonical_model_id("spec-alias").as_deref(),
+            Some("spec-model")
+        );
     }
 
     worker.set_models(vec![]);
@@ -1347,4 +1351,155 @@ async fn external_openai_chat_enforces_resolved_stop_limit() {
             StatusCode::NOT_IMPLEMENTED
         );
     }
+}
+
+#[cfg(feature = "provider-anthropic")]
+#[tokio::test]
+async fn external_anthropic_messages_controls_respect_provider_profile() {
+    use axum::{routing::post, Json, Router as AxumRouter};
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{WorkerSpec, WorkerStatus},
+    };
+    use smg_external_router::known::ANTHROPIC;
+    use smg_worker::test_support::no_health_check;
+
+    use crate::{app_context::AppContextBuilder, config::RouterConfig};
+
+    const ALIAS: &str = "card-alias/deepseek-v4-pro";
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let cap_srv = Arc::clone(&captured);
+    let reply = json!({"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"glm-5.2","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}});
+    let app = AxumRouter::new().route(
+        "/v1/messages",
+        post(move |Json(b): Json<Value>| {
+            let (cap, reply) = (Arc::clone(&cap_srv), reply.clone());
+            async move {
+                cap.lock().unwrap().push(b);
+                Json(reply)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    #[expect(clippy::disallowed_methods, reason = "test stub aborted at end")]
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Arc::new(
+        crate::server::worker_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
+    );
+    let cfg = RouterConfig {
+        enable_igw: true,
+        ..RouterConfig::default()
+    };
+    let ctx = AppContextBuilder::from_config(cfg, 5, None, None)
+        .await
+        .unwrap()
+        .build()
+        .unwrap();
+    let add = |u: String, provider: &str, cards| {
+        let ws: WorkerSpec = serde_json::from_value(
+            json!({"url": u, "runtime_type": "external", "provider": provider}),
+        )
+        .unwrap();
+        let w = Arc::new(
+            BasicWorkerBuilder::from_spec(ws)
+                .http_client(Arc::clone(&client))
+                .health_config(no_health_check())
+                .models(cards)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        ctx.worker_registry.register(w).unwrap();
+    };
+    add(
+        "http://127.0.0.1:1".into(),
+        "openai",
+        vec![ModelCard::new("deepseek-v4-pro").with_alias(ALIAS)],
+    );
+    add(
+        url,
+        "anthropic",
+        vec![
+            ModelCard::new("glm-5.2").with_alias(ALIAS),
+            ModelCard::new("deepseek-v4-pro"),
+        ],
+    );
+
+    let adapter = ExternalRouterAdapter::mount(ANTHROPIC, &ctx).await.unwrap();
+    let tenant = RouteRequestMeta::new(TenantKey::from("t-ext"));
+    let req = |model, mut extra: Value| -> Arc<CreateMessageRequest> {
+        extra["model"] = json!(model);
+        extra["max_tokens"] = json!(64);
+        extra["messages"] = json!([{"role": "user", "content": "hi"}]);
+        Arc::new(serde_json::from_value(extra).unwrap())
+    };
+    let send = |h, m, extra| adapter.route_messages(h, &tenant, req(m, extra), m);
+
+    for bad in [
+        json!({"thinking": {"type": "enabled"}}),
+        json!({"thinking": {"type": "enabled", "budget_tokens": 0}}),
+        json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}),
+        json!({"top_k": 0}),
+    ] {
+        assert_eq!(
+            send(None, ALIAS, bad).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(captured.lock().unwrap().is_empty());
+
+    #[cfg(feature = "provider-openai")]
+    {
+        let oai = ExternalRouterAdapter::mount(smg_external_router::known::OPENAI, &ctx)
+            .await
+            .unwrap();
+        let r = oai
+            .route_messages(None, &tenant, req(ALIAS, json!({"top_k": 0})), ALIAS)
+            .await;
+        assert_eq!(r.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    let mut beta = HeaderMap::new();
+    beta.insert(
+        "anthropic-beta",
+        "interleaved-thinking-2025-05-14".parse().unwrap(),
+    );
+    let glm_ok = json!({"thinking": {"type": "enabled", "budget_tokens": 2048}, "top_k": 40});
+    assert_eq!(
+        send(Some(&beta), ALIAS, glm_ok).await.status(),
+        StatusCode::OK
+    );
+
+    let ds_bad = json!({"output_config": {"effort": "extreme"}});
+    assert_eq!(
+        send(None, "deepseek-v4-pro", ds_bad).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let ds_ok = json!({"thinking": {"type": "enabled", "budget_tokens": 0}, "top_k": 0, "output_config": {"effort": "ultra"}});
+    assert_eq!(
+        send(None, "deepseek-v4-pro", ds_ok).await.status(),
+        StatusCode::OK
+    );
+
+    server.abort();
+    let seen = captured.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        (&seen[0]["thinking"]["budget_tokens"], &seen[0]["top_k"]),
+        (&json!(2048), &json!(40))
+    );
+    assert_eq!(
+        (
+            &seen[1]["thinking"]["budget_tokens"],
+            seen[1].get("top_k"),
+            &seen[1]["output_config"]["effort"]
+        ),
+        (&json!(0), None, &json!("max"))
+    );
 }

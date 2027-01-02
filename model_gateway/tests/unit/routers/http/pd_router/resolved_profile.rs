@@ -499,3 +499,247 @@ async fn a_direct_k3_outside_the_http_pool_cannot_refuse_medium() {
         .iter()
         .all(|log| log.lock().expect("requests").is_empty()));
 }
+
+#[tokio::test]
+async fn http_regular_and_pd_apply_deepseek_messages_controls_and_role_precedence() {
+    use openai_protocol::messages::{
+        validate_with_betas, CountMessageTokensRequest, CreateMessageRequest, MessagesBetas,
+    };
+
+    const DS_STARTUP: &str = "served-beside-an-alias-of-deepseek";
+    const DS_CARD: &str = "fast";
+    const DS_LIVE: &str = "deepseek-v4-pro";
+    const GLM_ALIAS: &str = "card-alias/deepseek-v4-pro";
+    const GLM_LIVE: &str = "glm-5.2";
+    ProviderProfile::register_model_aliases([(DS_STARTUP, DS_LIVE)]);
+
+    async fn extract_msg(
+        model: &str,
+        mut body: Value,
+        betas: MessagesBetas,
+    ) -> CreateMessageRequest {
+        body["model"] = json!(model);
+        body["messages"] = json!([{"role": "user", "content": "hi"}]);
+        if body.get("max_tokens").is_none() {
+            body["max_tokens"] = json!(64);
+        }
+        let req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let ValidatedJson(msg) = ValidatedJson::<CreateMessageRequest>::from_request(req, &())
+            .await
+            .expect("ingress");
+        validate_with_betas(&msg, betas).expect("beta ingress");
+        msg
+    }
+    async fn extract_count(model: &str, mut body: Value) -> CountMessageTokensRequest {
+        body["model"] = json!(model);
+        body["messages"] = json!([{"role": "user", "content": "hi"}]);
+        let req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        ValidatedJson::<CountMessageTokensRequest>::from_request(req, &())
+            .await
+            .expect("count ingress")
+            .0
+    }
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let plain = MessagesBetas::default();
+
+    // Startup alias passes ValidatedJson with budget_tokens: 0, omitted count budget, and top_k: 0.
+    let (single, pair, recorded) = http_workers(DS_LIVE, DS_STARTUP).await;
+    for router in [&single as &dyn RouterTrait, &pair] {
+        let bad = extract_msg(
+            DS_STARTUP,
+            json!({"output_config": {"effort": "extreme"}}),
+            plain,
+        )
+        .await;
+        assert_eq!(
+            router
+                .route_messages(None, &tenant, Arc::new(bad), DS_STARTUP)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let ok = extract_msg(DS_STARTUP, json!({"thinking": {"type": "enabled", "budget_tokens": 0}, "top_k": 0, "output_config": {"effort": "ultra"}}), plain).await;
+        assert_eq!(
+            router
+                .route_messages(None, &tenant, Arc::new(ok), DS_STARTUP)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let cnt = extract_count(
+            DS_STARTUP,
+            json!({"thinking": {"type": "enabled"}, "output_config": {"effort": "minimal"}}),
+        )
+        .await;
+        assert_eq!(
+            router
+                .route_messages_count_tokens(None, &tenant, cnt, DS_STARTUP)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    for (idx, log) in recorded.iter().enumerate() {
+        let calls = log.lock().unwrap();
+        let msg = &calls.iter().find(|(p, _)| p == "/v1/messages").unwrap().1;
+        assert_eq!(
+            (
+                &msg["model"],
+                &msg["thinking"]["budget_tokens"],
+                msg.get("top_k"),
+                &msg["output_config"]["effort"]
+            ),
+            (&json!(DS_LIVE), &json!(0), None, &json!("max"))
+        );
+        if idx < 2 {
+            let cnt = &calls
+                .iter()
+                .find(|(p, _)| p == "/v1/messages/count_tokens")
+                .unwrap()
+                .1;
+            assert_eq!(
+                (
+                    &cnt["model"],
+                    cnt["thinking"].get("budget_tokens"),
+                    &cnt["output_config"]["effort"]
+                ),
+                (&json!(DS_LIVE), None, &json!("low"))
+            );
+        }
+    }
+
+    // Unregistered worker-card alias keeps strict ingress bounds while dispatch clears top_k and maps effort.
+    let bad_card_body = json!({"model": DS_CARD, "max_tokens": 32, "top_k": 0, "messages": [{"role": "user", "content": "hi"}]});
+    let bad_card_req = Request::builder()
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(bad_card_body.to_string()))
+        .unwrap();
+    assert!(
+        ValidatedJson::<CreateMessageRequest>::from_request(bad_card_req, &())
+            .await
+            .is_err()
+    );
+    let (single_c, pair_c, rec_c) = http_workers(DS_LIVE, DS_CARD).await;
+    for router in [&single_c as &dyn RouterTrait, &pair_c] {
+        let bad = extract_msg(
+            DS_CARD,
+            json!({"output_config": {"effort": "extreme"}}),
+            plain,
+        )
+        .await;
+        assert_eq!(
+            router
+                .route_messages(None, &tenant, Arc::new(bad), DS_CARD)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let ok = extract_msg(DS_CARD, json!({"max_tokens": 4096, "thinking": {"type": "enabled", "budget_tokens": 2048}, "top_k": 40, "output_config": {"effort": "ultra"}}), plain).await;
+        assert_eq!(
+            router
+                .route_messages(None, &tenant, Arc::new(ok), DS_CARD)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    for log in &rec_c {
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            (
+                &calls[0].1["model"],
+                &calls[0].1["thinking"]["budget_tokens"],
+                calls[0].1.get("top_k"),
+                &calls[0].1["output_config"]["effort"]
+            ),
+            (&json!(DS_LIVE), &json!(2048), None, &json!("max"))
+        );
+    }
+
+    // GLM shadowing enforces strict Anthropic budget/top_k and honors interleaved-thinking beta.
+    let (single_g, pair_g, rec_g) = http_workers(GLM_LIVE, GLM_ALIAS).await;
+    let mut beta_headers = HeaderMap::new();
+    beta_headers.insert(
+        "anthropic-beta",
+        "interleaved-thinking-2025-05-14".parse().unwrap(),
+    );
+    let interleaved = MessagesBetas::from_header_values(["interleaved-thinking-2025-05-14"]);
+    for router in [&single_g as &dyn RouterTrait, &pair_g] {
+        for bad in [
+            json!({"thinking": {"type": "enabled"}}),
+            json!({"top_k": 0}),
+            json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}),
+        ] {
+            let req = extract_msg(GLM_ALIAS, bad, plain).await;
+            assert_eq!(
+                router
+                    .route_messages(None, &tenant, Arc::new(req), GLM_ALIAS)
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let ok = extract_msg(
+            GLM_ALIAS,
+            json!({"thinking": {"type": "enabled", "budget_tokens": 2048}, "top_k": 40}),
+            interleaved,
+        )
+        .await;
+        assert_eq!(
+            router
+                .route_messages(Some(&beta_headers), &tenant, Arc::new(ok), GLM_ALIAS)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    for log in &rec_g {
+        let calls = log.lock().unwrap();
+        assert_eq!(
+            (
+                calls.len(),
+                &calls[0].1["thinking"]["budget_tokens"],
+                &calls[0].1["top_k"]
+            ),
+            (1, &json!(2048), &json!(40))
+        );
+    }
+
+    // PD missing-role 503 precedence over 400 on /v1/messages and /v1/messages/count_tokens.
+    let (p_url, _) = spawn_recording_stub(r#"{"id":"m"}"#).await;
+    for (role, is_count) in [(WorkerType::Prefill, false), (WorkerType::Decode, true)] {
+        let app = app_context_placed_by(
+            placing("round_robin"),
+            RouterConfig::default(),
+            Arc::new(WorkerRegistry::new()),
+        );
+        let w = worker_with_model_aliases(&p_url, GLM_LIVE, &[GLM_ALIAS], role);
+        w.set_status(WorkerStatus::Ready);
+        app.worker_registry.register(w).unwrap();
+        let pd = PDRouter::new(&app).await.unwrap();
+        let resp = if is_count {
+            let cnt = extract_count(GLM_ALIAS, json!({"thinking": {"type": "enabled"}})).await;
+            pd.route_messages_count_tokens(None, &tenant, cnt, GLM_ALIAS)
+                .await
+        } else {
+            let msg = extract_msg(GLM_ALIAS, json!({"top_k": 0}), plain).await;
+            pd.route_messages(None, &tenant, Arc::new(msg), GLM_ALIAS)
+                .await
+        };
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        if is_count {
+            assert_eq!(
+                error::extract_error_code_from_response(&resp),
+                "no_prefill_servers"
+            );
+        }
+    }
+}

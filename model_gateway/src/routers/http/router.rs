@@ -30,6 +30,7 @@ use openai_protocol::{
     embedding::EmbeddingRequest,
     generate::GenerateRequest,
     messages::{CountMessageTokensRequest, CreateMessageRequest},
+    profile::ProviderProfile,
     realtime_session::{
         RealtimeClientSecretCreateRequest, RealtimeSessionCreateRequest,
         RealtimeTranscriptionSessionCreateRequest,
@@ -88,8 +89,9 @@ use crate::{
             },
             body_policy::{
                 decide_body_path, BodyPath, BodyPathInputs, BODY_PATH_BUFFERED, BODY_PATH_STREAMED,
-                REASON_CONTENT_ENCODING, REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION,
-                REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
+                REASON_CONTENT_ENCODING, REASON_MESSAGES_PROFILE, REASON_MODEL_AMBIGUOUS,
+                REASON_MODEL_SELECTION, REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT,
+                REASON_WORKER_MUTATES_BODY,
             },
             cache_namespace::CacheNamespace,
             copies::{exceeds_collected, Copies, LiveGuard, RequestCopy},
@@ -3443,8 +3445,28 @@ pub(super) fn convert_reqwest_error(e: reqwest::Error) -> Response {
 
 use async_trait::async_trait;
 
+/// Whether a directly served model needs buffered Messages preparation under either its
+/// configured ingress profile or its effective dispatch profile.
+fn direct_model_mutates_messages(model_id: &str) -> bool {
+    let configured = ProviderProfile::for_model(model_id);
+    configured.mutates_messages()
+        || configured
+            .effective_dispatch_profile(model_id, None)
+            .mutates_messages()
+}
+
+/// Whether the single served model of an unambiguous, unaliased worker mutates Messages bodies.
+fn single_worker_mutates_messages(worker: &dyn Worker) -> bool {
+    let mut card_mutates = None;
+    let _ = worker.any_model(&mut |card| {
+        card_mutates = Some(direct_model_mutates_messages(&card.id));
+        true
+    });
+    card_mutates.unwrap_or_else(|| direct_model_mutates_messages(worker.model_id()))
+}
+
 fn kept_body_facts(workers: &[Arc<dyn Worker>]) -> Option<BodyFacts> {
-    let mut facts = BodyFacts { mutates: false };
+    let mut mutates = false;
     for worker in workers {
         // The type of the object itself: `Worker::as_any` is a worker's own
         // answer, and one that wraps a built-in worker may give that one.
@@ -3452,9 +3474,9 @@ fn kept_body_facts(workers: &[Arc<dyn Worker>]) -> Option<BodyFacts> {
         if !object.is::<BasicWorker>() {
             return None;
         }
-        facts.mutates |= worker.mutates_request();
+        mutates |= worker.mutates_request();
     }
-    Some(facts)
+    Some(BodyFacts { mutates })
 }
 
 impl Router {
@@ -3541,10 +3563,28 @@ impl Router {
             return Err(req);
         }
         // A streamed request reaches no handler or extractor, so the Messages version check is made
-        // here.
+        // here, and a Messages profile that mutates bodies goes back to the buffered path.
         if route == "/v1/messages" {
             if let Err(refused) = MessagesHeaders::check_version(req.headers()) {
                 return Ok(refused);
+            }
+            let (fleet, held_back) = self.worker_registry.fleet_and_held_back_body_edit();
+            let reason = if held_back {
+                Some(REASON_WORKER_MUTATES_BODY)
+            } else if self.model_ambiguous(&fleet) {
+                Some(REASON_MODEL_AMBIGUOUS)
+            } else if fleet
+                .pool(RoutingPool::HttpRegular)
+                .first()
+                .is_some_and(|w| single_worker_mutates_messages(w.as_ref()))
+            {
+                Some(REASON_MESSAGES_PROFILE)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
+                return Err(req);
             }
         }
         let model_id = UNKNOWN_MODEL_ID;
@@ -3665,8 +3705,15 @@ impl Router {
             return Err(req);
         }
         let worker = placed.worker();
-        if worker.mutates_request() {
-            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
+        let buffer_reason = if worker.mutates_request() {
+            Some(REASON_WORKER_MUTATES_BODY)
+        } else if route == "/v1/messages" && single_worker_mutates_messages(worker.as_ref()) {
+            Some(REASON_MESSAGES_PROFILE)
+        } else {
+            None
+        };
+        if let Some(reason) = buffer_reason {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
             if self.can_carry_placement(own, &placed) {
                 HandedBack::carry(&mut req, served, Out::Placed(placed, live_guard), paid);
             } else {
@@ -3985,6 +4032,33 @@ where
     response
 }
 
+impl Router {
+    /// Returns `validation` when a selection candidate exists, else reports the pool refusal and
+    /// records route metrics for either outcome.
+    fn early_refusal(
+        &self,
+        route: &'static str,
+        served: &str,
+        stream: bool,
+        tenant_meta: &TenantRequestMeta,
+        validation: Response,
+    ) -> Response {
+        let scope = scope_of_meta(Some(tenant_meta));
+        let response = if self.has_selection_candidates(served, scope) {
+            validation
+        } else {
+            self.report_refusal(
+                "Router::route_typed_request",
+                served,
+                placement_response(served, scope, PlacementFailure::NoCandidates),
+            )
+        };
+        self.begin_route(route, served, stream)
+            .answered_typed(&response, Instant::now());
+        response
+    }
+}
+
 #[async_trait]
 impl RouterTrait for Router {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -4029,20 +4103,13 @@ impl RouterTrait for Router {
         let mut body = Arc::unwrap_or_clone(body);
         if let Err(validation) = model.prepare_chat(&mut body) {
             // A valid buffered request must reach carried_handback, even if its pool emptied.
-            let served = model.id();
-            let scope = scope_of_meta(Some(tenant_meta));
-            let response = if self.has_selection_candidates(served, scope) {
-                validation
-            } else {
-                self.report_refusal(
-                    "Router::route_typed_request",
-                    served,
-                    placement_response(served, scope, PlacementFailure::NoCandidates),
-                )
-            };
-            self.begin_route("/v1/chat/completions", served, body.stream)
-                .answered_typed(&response, Instant::now());
-            return response;
+            return self.early_refusal(
+                "/v1/chat/completions",
+                model.id(),
+                body.stream,
+                tenant_meta,
+                validation,
+            );
         }
         self.route_resolved_request(
             headers,
@@ -4065,12 +4132,28 @@ impl RouterTrait for Router {
         if let Some(refused) = super::refuse_max_tokens_zero(body.max_tokens) {
             return refused;
         }
-        self.route_typed_request(
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let mut body = Arc::unwrap_or_clone(body);
+        if let Err(validation) = model.prepare_messages(
+            &self.worker_registry,
+            &mut body,
+            header_utils::messages_betas(headers),
+        ) {
+            return self.early_refusal(
+                "/v1/messages",
+                model.id(),
+                body.is_stream(),
+                tenant_meta,
+                validation,
+            );
+        }
+        self.route_resolved_request(
             headers,
             Some(tenant_meta),
-            Arc::unwrap_or_clone(body),
+            Some(tenant_meta),
+            body,
             "/v1/messages",
-            model_id,
+            model,
         )
         .await
     }
@@ -4079,11 +4162,17 @@ impl RouterTrait for Router {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CountMessageTokensRequest,
+        mut body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
         let route = "/v1/messages/count_tokens";
-        self.route_typed_request_of(headers, None, Some(tenant_meta), body, route, model_id)
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        if let Err(validation) =
+            model.prepare_messages_count_tokens(&self.worker_registry, &mut body)
+        {
+            return self.early_refusal(route, model.id(), false, tenant_meta, validation);
+        }
+        self.route_resolved_request(headers, None, Some(tenant_meta), body, route, model)
             .await
     }
 
@@ -4445,7 +4534,7 @@ mod tests {
     };
 
     use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
-    use openai_protocol::{model_card::ModelCard, profile::ProviderProfile, rerank::RerankResult};
+    use openai_protocol::{model_card::ModelCard, rerank::RerankResult};
     use serde_json::{json, Value};
     use smg_worker::{
         connection::engine::EngineConnection,
@@ -9708,7 +9797,8 @@ mod tests {
         )
     }
 
-    fn sized_post(path: &str, body: &'static str) -> Request<Body> {
+    fn sized_post(path: &str, body: impl Into<Bytes>) -> Request<Body> {
+        let body = body.into();
         Request::builder()
             .method(Method::POST)
             .uri(path)
@@ -9734,6 +9824,256 @@ mod tests {
         assert_eq!(
             posted(app, sized_post("/other", "plain")).await,
             (StatusCode::OK, Bytes::from_static(b"plain"))
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_controls_precede_http_admission() {
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let cap = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::any(move |req: Request<Body>| {
+            let cap = Arc::clone(&cap);
+            async move {
+                if let Ok(json) = serde_json::from_slice::<Value>(
+                    &to_bytes(req.into_body(), usize::MAX).await.unwrap_or_default(),
+                ) {
+                    cap.lock().unwrap().push(json);
+                }
+                (
+                    [(CONTENT_TYPE, "application/json")],
+                    r#"{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"m","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+                )
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only stub upstream aborted at test end"
+        )]
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        for (name, initial_cards, req_model, is_deepseek) in [
+            (
+                "direct",
+                Some(vec![ModelCard::new("deepseek-v4-pro")]),
+                "deepseek-v4-pro",
+                true,
+            ),
+            ("lazy", None, "deepseek-v4-pro", true),
+            (
+                "glm-alias",
+                Some(vec![
+                    ModelCard::new("glm-5.2").with_alias("card-alias/deepseek-v4-pro")
+                ]),
+                "card-alias/deepseek-v4-pro",
+                false,
+            ),
+        ] {
+            seen.lock().unwrap().clear();
+            let mut builder = BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(no_health_check());
+            if let Some(cards) = initial_cards {
+                builder = builder.models(cards);
+            }
+            let router = without_engine(streaming_router(
+                least_load_policy(),
+                1024 * 1024,
+                vec![builder.build()],
+            ));
+            if name == "lazy" {
+                let w = router.worker_registry.get_all()[0].clone();
+                assert!(!single_worker_mutates_messages(w.as_ref()));
+                assert!(router
+                    .worker_registry
+                    .refresh_models(&w, vec![ModelCard::new("deepseek-v4-pro")]));
+                assert!(single_worker_mutates_messages(w.as_ref()));
+            }
+            holds::holding_rpm_on(&router, 1).await;
+
+            let mut stream_req = sized_post(
+                "/v1/messages",
+                json!({"model": req_model, "max_tokens": 32, "thinking": {"type": "enabled"}, "top_k": 0, "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+            );
+            stream_req
+                .headers_mut()
+                .insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            stream_req
+                .extensions_mut()
+                .insert(TenantRequestMeta::new(TenantKey::new("t-pre")));
+            assert!(
+                router
+                    .route_streaming_request(stream_req, "/v1/messages", false)
+                    .await
+                    .is_err(),
+                "{name}"
+            );
+
+            let tenant = TenantRequestMeta::new(TenantKey::new("t-pre"));
+            let route_model = if name == "lazy" {
+                UNKNOWN_MODEL_ID
+            } else {
+                req_model
+            };
+            let bad: CreateMessageRequest = serde_json::from_value(if is_deepseek {
+                json!({"model": req_model, "max_tokens": 32, "output_config": {"effort": "extreme"}, "messages": [{"role": "user", "content": "hi"}]})
+            } else {
+                json!({"model": req_model, "max_tokens": 32, "thinking": {"type": "enabled"}, "messages": [{"role": "user", "content": "hi"}]})
+            }).unwrap();
+            assert_eq!(
+                router
+                    .route_messages(None, &tenant, Arc::new(bad), route_model)
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST,
+                "{name}"
+            );
+            assert!(seen.lock().unwrap().is_empty(), "{name}");
+
+            let ok: CreateMessageRequest = serde_json::from_value(if is_deepseek {
+                json!({"model": req_model, "max_tokens": 32, "thinking": {"type": "enabled", "budget_tokens": 0}, "top_k": 0, "output_config": {"effort": "ultra"}, "messages": [{"role": "user", "content": "hi"}]})
+            } else {
+                json!({"model": req_model, "max_tokens": 2048, "thinking": {"type": "enabled", "budget_tokens": 1024}, "top_k": 40, "messages": [{"role": "user", "content": "hi"}]})
+            }).unwrap();
+            assert_eq!(
+                router
+                    .route_messages(None, &tenant, Arc::new(ok), route_model)
+                    .await
+                    .status(),
+                StatusCode::OK,
+                "{name}"
+            );
+            let forwarded = seen.lock().unwrap().pop().expect("upstream request");
+            if is_deepseek {
+                assert_eq!(
+                    (
+                        &forwarded["thinking"]["budget_tokens"],
+                        forwarded.get("top_k"),
+                        &forwarded["output_config"]["effort"]
+                    ),
+                    (&json!(0), None, &json!("max")),
+                    "{name}"
+                );
+            } else {
+                assert_eq!(
+                    (&forwarded["thinking"]["budget_tokens"], &forwarded["top_k"]),
+                    (&json!(1024), &json!(40)),
+                    "{name}"
+                );
+            }
+        }
+        // Directly served DeepSeek shadowing a non-DeepSeek startup alias still buffers and
+        // enforces DeepSeek effort/top_k controls.
+        const SHADOW_DS: &str = "toggle-projection/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([(SHADOW_DS, "toggle-projection/MiniMax-M3")]);
+        seen.lock().unwrap().clear();
+        let shadowed = streaming_router(
+            least_load_policy(),
+            1024 * 1024,
+            vec![BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new(SHADOW_DS)])
+                .build()],
+        );
+        let mut shadow_stream = sized_post(
+            "/v1/messages",
+            json!({"model": SHADOW_DS, "max_tokens": 32, "output_config": {"effort": "extreme"}, "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+        );
+        shadow_stream
+            .headers_mut()
+            .insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        assert!(shadowed
+            .route_streaming_request(shadow_stream, "/v1/messages", false)
+            .await
+            .is_err());
+        let shadow_tenant = TenantRequestMeta::new(TenantKey::new("t-pre"));
+        let shadow_bad: CreateMessageRequest = serde_json::from_value(json!({
+            "model": SHADOW_DS, "max_tokens": 32, "output_config": {"effort": "extreme"},
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .unwrap();
+        assert_eq!(
+            shadowed
+                .route_messages(None, &shadow_tenant, Arc::new(shadow_bad), SHADOW_DS)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        let shadow_ok: CreateMessageRequest = serde_json::from_value(json!({
+            "model": SHADOW_DS, "max_tokens": 32, "top_k": 40,
+            "output_config": {"effort": "ultra"},
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .unwrap();
+        assert_eq!(
+            shadowed
+                .route_messages(None, &shadow_tenant, Arc::new(shadow_ok), SHADOW_DS)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let forwarded = seen.lock().unwrap().pop().expect("shadow upstream");
+        assert_eq!(
+            (
+                forwarded.get("top_k"),
+                &forwarded["output_config"]["effort"]
+            ),
+            (None, &json!("max"))
+        );
+
+        let plain_glm = streaming_router(
+            least_load_policy(),
+            1024 * 1024,
+            vec![BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new("glm-5.2")])
+                .build()],
+        );
+        let mut glm_req = sized_post(
+            "/v1/messages",
+            json!({"model": "glm-5.2", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+        );
+        glm_req
+            .headers_mut()
+            .insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        assert_eq!(
+            plain_glm
+                .route_streaming_request(glm_req, "/v1/messages", false)
+                .await
+                .expect("single-model non-DeepSeek worker streams")
+                .status(),
+            StatusCode::OK
+        );
+        server.abort();
+
+        let empty = Router::new(&create_test_app_context()).await.unwrap();
+        let count_bad: CountMessageTokensRequest = serde_json::from_value(json!({
+            "model": "deepseek-v4-pro", "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"effort": "extreme"},
+        }))
+        .unwrap();
+        assert_eq!(
+            empty
+                .route_messages_count_tokens(
+                    None,
+                    &TenantRequestMeta::new(TenantKey::new("t-empty")),
+                    count_bad,
+                    "deepseek-v4-pro"
+                )
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
         );
     }
 

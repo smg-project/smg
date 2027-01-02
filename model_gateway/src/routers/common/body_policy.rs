@@ -20,6 +20,7 @@ pub(crate) const REASON_MODEL_AMBIGUOUS: &str = "model_ambiguous";
 pub(crate) const REASON_WORKER_MUTATES_BODY: &str = "worker_mutates_body";
 pub(crate) const REASON_WASM_REQUEST_HOOK: &str = "wasm_request_hook";
 pub(crate) const REASON_TENANT_RATE_LIMIT: &str = "tenant_rate_limit";
+pub(crate) const REASON_MESSAGES_PROFILE: &str = "messages_profile";
 pub(crate) const REASON_MESSAGE_THREAD: &str = "message_thread";
 pub(crate) const REASON_NO_CONTENT_LENGTH: &str = "no_content_length";
 pub(crate) const REASON_NO_AVAILABLE_WORKER: &str = "no_available_worker";

@@ -6,6 +6,13 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- Messages `ThinkingConfig::Enabled.budget_tokens` is now `Option<u32>` so ingress-identifiable
+  DeepSeek targets accept omitted, `null`, or any `u32` thinking budget verbatim while
+  non-DeepSeek targets and cross-provider aliases preserve strict Anthropic bounds (`>= 1024`,
+  `< max_tokens` unless `interleaved-thinking`, and presence on `count_tokens`). Resolved
+  DeepSeek targets also ignore and clear `top_k` and validate/normalize DeepSeek's 8-level
+  `output_config.effort` contract (`ProviderProfile::{mutates_messages, normalize_messages_effort,
+  prepare_resolved_messages, prepare_resolved_messages_count_tokens}`).
 - Chat requests for a Kimi K3.1 model such as `moonshotai/Kimi-K3.1-Pro` now accept
   `thinking.effort: "medium"` on every route. Kimi K3 still takes `low`, `high` or `max`.
   Between two configured K3-family names the target determines the version. A K2 name

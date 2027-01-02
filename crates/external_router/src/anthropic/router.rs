@@ -1,17 +1,17 @@
-use std::{any::Any, collections::HashMap, fmt};
+use std::{any::Any, collections::HashMap, fmt, time::Instant};
 
 use async_trait::async_trait;
 use axum::{http::HeaderMap, response::Response};
-use openai_protocol::messages::CreateMessageRequest;
+use openai_protocol::{messages::CreateMessageRequest, profile::ProviderProfile};
 use tracing::{error, info};
 
 use super::{
     context::{RequestContext, RouterContext},
-    mcp, non_streaming, streaming,
+    mcp, non_streaming, streaming, worker,
 };
 use crate::{
-    error::bad_gateway, header_utils, known, mcp_utils, tenant::TenantRequestMeta,
-    worker::SelectWorkerRequest, ExternalContext, ExternalRouter,
+    error::bad_gateway, header_utils, known, mcp_utils, metrics::metrics_labels,
+    tenant::TenantRequestMeta, worker::SelectWorkerRequest, ExternalContext, ExternalRouter,
 };
 
 /// Router for Anthropic-specific APIs.
@@ -53,8 +53,43 @@ impl ExternalRouter for AnthropicRouter {
         body: CreateMessageRequest,
         model_id: &str,
     ) -> Response {
-        let request = body;
+        let mut request = body;
         let headers_owned = headers.cloned();
+        let start = Instant::now();
+        let is_streaming = request.stream.unwrap_or(false);
+
+        let selected_worker = match self
+            .router_ctx
+            .workers
+            .select(&SelectWorkerRequest {
+                model_id,
+                headers,
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(w) => w,
+            Err(resp) => return resp,
+        };
+
+        let served = selected_worker.canonical_model_id(model_id);
+        let canonical = served.as_deref().filter(|id| *id != model_id);
+        let provider = ProviderProfile::for_resolved_model(model_id, canonical)
+            .effective_dispatch_profile(model_id, canonical);
+        let betas = header_utils::messages_betas(headers);
+        if let Err(err) =
+            provider.prepare_resolved_messages(&mut request, model_id, canonical, betas)
+        {
+            worker::record_router_request(model_id, is_streaming);
+            worker::record_failure_metrics(
+                model_id,
+                start,
+                metrics_labels::ERROR_VALIDATION,
+                metrics_labels::REASON_INVALID_REQUEST,
+            );
+            return openai_protocol::validated::validation_error_response(&err);
+        }
 
         let mcp_servers = if header_utils::is_smg_mcp_enabled(headers) && request.has_mcp_toolset()
         {
@@ -96,28 +131,12 @@ impl ExternalRouter for AnthropicRouter {
             None
         };
 
-        let is_streaming = request.stream.unwrap_or(false);
         info!(
             model = %model_id,
             streaming = %is_streaming,
             mcp = %mcp_servers.is_some(),
             "Processing Messages API request"
         );
-
-        let selected_worker = match self
-            .router_ctx
-            .workers
-            .select(&SelectWorkerRequest {
-                model_id,
-                headers,
-                router: Some(known::ANTHROPIC),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(w) => w,
-            Err(resp) => return resp,
-        };
 
         let req_ctx = RequestContext {
             request,
@@ -139,3 +158,7 @@ impl ExternalRouter for AnthropicRouter {
         "anthropic"
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/anthropic/router/tests.rs"]
+mod tests;
