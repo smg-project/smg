@@ -13,7 +13,7 @@ A WebAssembly Component Model storage hook for Shepherd Model Gateway that demon
 |-----------|----------|
 | `StoreResponse` | Requires `tenant_id` in context (rejects otherwise); adds `TENANT_ID` and optionally `STORED_BY` extra columns |
 | `CreateConversation` | Adds `TENANT_ID` and `CREATED_BY` extra columns if available in context |
-| `CreateItem` / `LinkItem` | Adds `TENANT_ID` extra column if available |
+| `CreateItem` / `LinkItem` / `LinkItems` | Adds `TENANT_ID` extra column if available |
 | All others | Continues without extra columns |
 
 ## After Hook Behavior

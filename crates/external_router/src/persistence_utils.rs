@@ -399,7 +399,6 @@ async fn link_items_to_conversation(
     }
 
     let response_id_opt = Some(response_id.to_string());
-    let mut stamps = AddedAtSequence::new();
     let mut links = Vec::with_capacity(total);
 
     for (is_input, item) in input_items
@@ -410,7 +409,12 @@ async fn link_items_to_conversation(
         let new_item =
             item_to_new_conversation_item(item, response_id_opt.clone(), is_input, tenant);
         let created = create_checked_item(item_storage, new_item, tenant, true).await?;
-        links.push((created.id, stamps.next_added_at()));
+        links.push((created.id, DateTime::<Utc>::MIN_UTC));
+    }
+
+    let mut stamps = AddedAtSequence::new();
+    for (_, added_at) in &mut links {
+        *added_at = stamps.next_added_at();
     }
 
     item_storage

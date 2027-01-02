@@ -8,7 +8,8 @@ use tokio_postgres::{error::SqlState, types::ToSql, IsolationLevel, NoTls, Row, 
 
 use crate::{
     common::{
-        bound_count, build_response_select_base, extra_column_defs, resolve_extra_column_values,
+        bound_count, build_response_select_base, extra_column_defs, last_stamp_per_item,
+        resolve_extra_column_values,
     },
     config::PostgresConfig,
     context::current_extra_columns,
@@ -795,6 +796,44 @@ impl ConversationItemStorage for PostgresConversationItemStorage {
         Ok(())
     }
 
+    async fn link_items(
+        &self,
+        conversation_id: &ConversationId,
+        items: &[(ConversationItemId, DateTime<Utc>)],
+    ) -> ConversationItemResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+
+        let deduped = last_stamp_per_item(items.iter().map(|(id, ts)| (id.0.as_str(), *ts)));
+        let (item_ids, added_ats): (Vec<&str>, Vec<DateTime<Utc>>) = deduped.into_iter().unzip();
+
+        let sl = &self.store.schema.conversation_item_links;
+        let table = sl.qualified_table(self.store.schema.owner.as_deref());
+
+        let mut col_names: Vec<&str> = vec![
+            sl.col("conversation_id"),
+            sl.col("item_id"),
+            sl.col("added_at"),
+        ];
+        let mut params: Vec<&(dyn ToSql + Sync)> = vec![&conversation_id.0, &item_ids, &added_ats];
+
+        let hook_extra = current_extra_columns().unwrap_or_default();
+        let extra_cols: Vec<(&str, Option<String>)> = resolve_extra_column_values(sl, &hook_extra);
+        for (name, val) in &extra_cols {
+            col_names.push(*name);
+            params.push(val);
+        }
+
+        let sql = link_items_sql(&table, &col_names);
+
+        let client = self.client().await?;
+        execute_cached(&client, &sql, &params)
+            .await
+            .map_err(ConversationItemStorageError::from_pg)?;
+        Ok(())
+    }
+
     async fn list_items(
         &self,
         conversation_id: &ConversationId,
@@ -1369,6 +1408,44 @@ fn link_sql(table: &str, col_names: &[&str]) -> String {
     }
     format!(
         "INSERT INTO {table} ({columns}) VALUES ({placeholders}) ON CONFLICT ({key}) DO UPDATE SET {}",
+        updates.join(", ")
+    )
+}
+
+fn link_items_sql(table: &str, col_names: &[&str]) -> String {
+    let columns = col_names.join(", ");
+    let key = col_names
+        .iter()
+        .take(2)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut select_exprs: Vec<String> = ["$1", "t.item_id", "t.added_at"]
+        .into_iter()
+        .take(col_names.len())
+        .map(str::to_string)
+        .collect();
+    for i in 4..=col_names.len() {
+        select_exprs.push(format!("${i}"));
+    }
+    let updates: Vec<String> = col_names
+        .iter()
+        .skip(2)
+        .map(|col| format!("{col} = EXCLUDED.{col}"))
+        .collect();
+    if updates.is_empty() {
+        return format!(
+            "INSERT INTO {table} ({columns}) SELECT {} \
+             FROM UNNEST($2::text[], $3::timestamptz[]) AS t(item_id, added_at) \
+             ON CONFLICT ({key}) DO NOTHING",
+            select_exprs.join(", ")
+        );
+    }
+    format!(
+        "INSERT INTO {table} ({columns}) SELECT {} \
+         FROM UNNEST($2::text[], $3::timestamptz[]) AS t(item_id, added_at) \
+         ON CONFLICT ({key}) DO UPDATE SET {}",
+        select_exprs.join(", "),
         updates.join(", ")
     )
 }

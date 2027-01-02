@@ -101,12 +101,13 @@ pub async fn create_storage(config: StorageFactoryConfig<'_>) -> Result<StorageB
                     .retention()
                     .map_or_else(|| "none".to_string(), |r| format!("{} s", r.as_secs()))
             );
+            let conversation_storage = MemoryConversationStorage::with_config(&memory);
+            let conversation_item_storage =
+                MemoryConversationItemStorage::with_conversations(&memory, &conversation_storage);
             StorageBundle {
                 response_storage: Arc::new(MemoryResponseStorage::with_config(&memory)),
-                conversation_storage: Arc::new(MemoryConversationStorage::with_config(&memory)),
-                conversation_item_storage: Arc::new(MemoryConversationItemStorage::with_config(
-                    &memory,
-                )),
+                conversation_storage: Arc::new(conversation_storage),
+                conversation_item_storage: Arc::new(conversation_item_storage),
             }
         }
         HistoryBackend::None => {

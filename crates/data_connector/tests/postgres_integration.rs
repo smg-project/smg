@@ -2036,3 +2036,145 @@ async fn a_transition_keeps_the_columns_written_when_the_record_was_created() {
     drop(bundle);
     scratch.drop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
+async fn link_items_links_a_batch_in_one_round_trip_keeping_the_last_stamp() {
+    let Some(db_url) = test_db_url() else {
+        return;
+    };
+    let scratch = ScratchDatabase::create(&db_url, "link_items")
+        .await
+        .expect("scratch database");
+    let (relayed_url, meter) = relayed_database(&scratch.url).expect("start the relay");
+    let mut schema = SchemaConfig {
+        auto_migrate: true,
+        ..Default::default()
+    };
+    schema.conversation_item_links.extra_columns.insert(
+        "team".to_string(),
+        ColumnDef {
+            sql_type: "VARCHAR(64)".to_string(),
+            default_value: None,
+        },
+    );
+    let postgres_cfg = PostgresConfig {
+        db_url: relayed_url,
+        pool_max: 1,
+        op_timeout_secs: PostgresConfig::default_op_timeout_secs(),
+        schema: Some(schema),
+    };
+    let bundle = create_storage(StorageFactoryConfig {
+        backend: &HistoryBackend::Postgres,
+        oracle: None,
+        postgres: Some(&postgres_cfg),
+        redis: None,
+        memory: None,
+        hook: None,
+    })
+    .await
+    .expect("create storage");
+    let conv = bundle
+        .conversation_storage
+        .create_conversation(NewConversation::default())
+        .await
+        .expect("create conversation");
+    let items = bundle.conversation_item_storage.clone();
+    let mut ids = Vec::new();
+    for id in ["msg_warm", "msg_z", "msg_m", "msg_a"] {
+        let created = items
+            .create_item(NewConversationItem {
+                id: Some(ConversationItemId::from(id)),
+                response_id: None,
+                item_type: "message".to_string(),
+                role: Some("assistant".to_string()),
+                content: json!([]),
+                status: Some("completed".to_string()),
+                tenant: None,
+            })
+            .await
+            .expect("create item");
+        ids.push(created.id);
+    }
+
+    let before_empty = meter.ready_for_query.load(Ordering::SeqCst);
+    items
+        .link_items(&conv.id, &[])
+        .await
+        .expect("empty batch is a no-op");
+    assert_eq!(
+        meter.ready_for_query.load(Ordering::SeqCst) - before_empty,
+        0,
+        "an empty batch sends no query"
+    );
+
+    let base = chrono::DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("fixed timestamp");
+    items
+        .link_items(&conv.id, &[(ids[0].clone(), base)])
+        .await
+        .expect("warm up link_items statement");
+
+    let batch = [
+        (ids[1].clone(), base + TimeDelta::microseconds(1)),
+        (ids[2].clone(), base + TimeDelta::microseconds(2)),
+        (ids[3].clone(), base + TimeDelta::microseconds(3)),
+        (ids[1].clone(), base + TimeDelta::microseconds(4)),
+    ];
+    let before = meter.ready_for_query.load(Ordering::SeqCst);
+    with_extra_columns(
+        std::collections::HashMap::from([("team".to_string(), json!("acme"))]),
+        items.link_items(&conv.id, &batch),
+    )
+    .await
+    .expect("batch link_items");
+    assert_eq!(
+        meter.ready_for_query.load(Ordering::SeqCst) - before,
+        1,
+        "link_items sends one round trip after the statement is cached"
+    );
+
+    let listed: Vec<String> = items
+        .list_items(
+            &conv.id,
+            ListParams {
+                limit: 10,
+                order: SortOrder::Asc,
+                after: None,
+            },
+        )
+        .await
+        .expect("list items")
+        .into_iter()
+        .map(|item| item.id.0)
+        .collect();
+    assert_eq!(
+        listed,
+        vec!["msg_warm", "msg_m", "msg_a", "msg_z"],
+        "duplicate msg_z keeps its last timestamp"
+    );
+
+    let (client, connection) = tokio_postgres::connect(&scratch.url, tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test drives its own connection for the one query it makes"
+    )]
+    let driver = tokio::spawn(connection);
+    let rows = client
+        .query(
+            "SELECT item_id, team FROM conversation_item_links WHERE conversation_id = $1 AND item_id <> 'msg_warm'",
+            &[&conv.id.0],
+        )
+        .await
+        .expect("read extra columns");
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("acme"));
+    }
+    drop(client);
+    let _ = driver.await;
+    drop(items);
+    drop(bundle);
+    scratch.drop().await;
+}

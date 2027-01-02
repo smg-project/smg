@@ -261,8 +261,17 @@ impl ConversationItemStorage for HookedConversationItemStorage {
         conversation_id: &ConversationId,
         items: &[(ConversationItemId, DateTime<Utc>)],
     ) -> ConversationItemResult<()> {
-        let payload =
-            serde_json::json!({ "conversation_id": conversation_id, "items_count": items.len() });
+        let link_entries: Vec<serde_json::Value> = items
+            .iter()
+            .map(|(item_id, added_at)| {
+                serde_json::json!({ "item_id": item_id, "added_at": added_at })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "conversation_id": conversation_id,
+            "items_count": items.len(),
+            "items": link_entries,
+        });
         let extra = run_before(
             &*self.hook,
             StorageOperation::LinkItems,
