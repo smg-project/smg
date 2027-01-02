@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,7 +18,7 @@ use tracing::{debug, error, field, warn};
 
 use self::slots::{Kept, Outcomes, Waiter, WaiterSlot};
 use super::WorkerJobAsker;
-use crate::{registry::WorkerId, worker::JobStatus};
+use crate::{registry::WorkerId, sync_barrier::SyncWeak, worker::JobStatus};
 
 #[cfg(feature = "test-util")]
 pub mod testing;
@@ -56,6 +56,15 @@ pub trait JobHost: Send + Sync + 'static {
     /// Runs the job to its end.
     async fn execute(self: &Arc<Self>, job: &Self::Job, run: &JobRun<'_>)
         -> Result<String, String>;
+    /// Runs the job to its end with its registration admission id when the job is a registration.
+    async fn execute_with_admission(
+        self: &Arc<Self>,
+        job: &Self::Job,
+        run: &JobRun<'_>,
+        _admission_id: Option<u64>,
+    ) -> Result<String, String> {
+        self.execute(job, run).await
+    }
     /// The id whose cancel mark the job owns, if any.
     fn mark_id(&self, _job: &Self::Job) -> Option<WorkerId> {
         None
@@ -94,13 +103,41 @@ impl Default for JobQueueConfig {
     }
 }
 
+static NEXT_REGISTRATION_ADMISSION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct ActiveKey {
+    admissions: HashSet<u64>,
+    unclaimed: Option<u64>,
+}
+
+type ActiveRegistrations = DashMap<String, ActiveKey>;
+
+fn admit_registration(
+    active_registrations: &ActiveRegistrations,
+    key: &str,
+    store_unclaimed: bool,
+) -> u64 {
+    let id = NEXT_REGISTRATION_ADMISSION.fetch_add(1, Ordering::Relaxed);
+    let mut active = active_registrations.entry(key.to_string()).or_default();
+    active.admissions.insert(id);
+    if store_unclaimed {
+        debug_assert!(
+            active.unclaimed.is_none(),
+            "a claimed registration must not overwrite an unclaimed admission"
+        );
+        active.unclaimed = Some(id);
+    }
+    id
+}
+
 /// Queues jobs for a host and tracks their status and outcomes.
 pub struct JobQueue<H: JobHost> {
-    this: Weak<Self>,
+    this: SyncWeak<Self>,
     tx: mpsc::Sender<Queued<H>>,
-    host: Weak<H>,
+    host: SyncWeak<H>,
     status_map: Arc<DashMap<String, JobStatus>>,
-    active_registrations: Arc<DashMap<String, usize>>,
+    active_registrations: Arc<ActiveRegistrations>,
     concurrency_limit: Arc<Semaphore>,
     outcomes: Outcomes,
     next_waiter_id: AtomicU64,
@@ -113,33 +150,49 @@ pub struct JobQueue<H: JobHost> {
 /// Counts one registration in flight for its URL until dropped with its unused claim or the job's
 /// last status update.
 struct ActiveRegGuard {
-    active_registrations: Arc<DashMap<String, usize>>,
+    active_registrations: Arc<ActiveRegistrations>,
     key: String,
+    id: u64,
 }
 
 impl ActiveRegGuard {
-    fn acquire(active_registrations: &Arc<DashMap<String, usize>>, key: &str) -> Self {
-        *active_registrations.entry(key.to_string()).or_insert(0) += 1;
-        Self::of_claim(active_registrations, key)
-    }
-
-    /// Takes over the count that [`JobQueue::place_claim`] raised.
-    fn of_claim(active_registrations: &Arc<DashMap<String, usize>>, key: &str) -> Self {
+    fn acquire(active_registrations: &Arc<ActiveRegistrations>, key: &str) -> Self {
+        let id = admit_registration(active_registrations, key, false);
         Self {
             active_registrations: Arc::clone(active_registrations),
             key: key.to_string(),
+            id,
         }
+    }
+
+    /// Takes over the admission that [`JobQueue::place_claim`] placed. [`JobQueue::holds`] refuses
+    /// a registration's claim while another registration is counted, so the one left unclaimed is
+    /// this claim's; `None` would leave it counted for good.
+    fn of_claim(active_registrations: &Arc<ActiveRegistrations>, key: &str) -> Option<Self> {
+        let id = active_registrations
+            .get_mut(key)
+            .and_then(|mut active| active.unclaimed.take());
+        debug_assert!(
+            id.is_some(),
+            "a claimed registration finds its admission unclaimed"
+        );
+        let id = id?;
+        Some(Self {
+            active_registrations: Arc::clone(active_registrations),
+            key: key.to_string(),
+            id,
+        })
     }
 }
 
 impl Drop for ActiveRegGuard {
     fn drop(&mut self) {
         let key = std::mem::take(&mut self.key);
-        if let Entry::Occupied(mut count) = self.active_registrations.entry(key) {
-            if *count.get() <= 1 {
-                count.remove();
-            } else {
-                *count.get_mut() -= 1;
+        if let Entry::Occupied(mut active) = self.active_registrations.entry(key) {
+            let entry = active.get_mut();
+            entry.admissions.remove(&self.id);
+            if entry.admissions.is_empty() {
+                active.remove();
             }
         }
     }
@@ -148,7 +201,7 @@ impl Drop for ActiveRegGuard {
 #[derive(Clone)]
 struct StatusMaps {
     status_map: Arc<DashMap<String, JobStatus>>,
-    active_registrations: Arc<DashMap<String, usize>>,
+    active_registrations: Arc<ActiveRegistrations>,
 }
 
 struct Queued<H: JobHost> {
@@ -322,7 +375,7 @@ impl<H: JobHost> Drop for Unsent<'_, H> {
 /// removal that it kept back, answered before a registration came, runs before that one gets the
 /// URL. If another job holds the URL, the count goes, and the kept jobs run after that job.
 struct HeldCount<H: JobHost> {
-    queue: Weak<JobQueue<H>>,
+    queue: SyncWeak<JobQueue<H>>,
     count: Option<ActiveRegGuard>,
 }
 
@@ -370,9 +423,9 @@ impl<H: JobHost> JobQueue<H> {
         let cancelled_before_start = Arc::new(DashSet::new());
 
         let queue = Arc::new_cyclic(|this| Self {
-            this: this.clone(),
+            this: SyncWeak::from_weak(this.clone()),
             tx,
-            host: host.clone(),
+            host: SyncWeak::from_weak(host.clone()),
             status_map: status_map.clone(),
             active_registrations: active_registrations.clone(),
             concurrency_limit: concurrency_limit.clone(),
@@ -489,6 +542,14 @@ impl<H: JobHost> JobQueue<H> {
         self.active_registrations.contains_key(key)
     }
 
+    /// Admission ids of the registrations currently in flight for `key`.
+    pub fn active_registration_ids(&self, key: &str) -> Vec<u64> {
+        self.active_registrations
+            .get(key)
+            .map(|active| active.admissions.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     fn claim(&self, url: &str, guard_type: Option<&'static str>, job_type: &'static str) -> bool {
         let counts = &self.active_registrations;
         Self::claim_entry(&self.status_map, counts, 0, url, guard_type, job_type)
@@ -505,7 +566,7 @@ impl<H: JobHost> JobQueue<H> {
     /// registration counted beside the caller's `own` is, whatever the entry says.
     fn holds(
         entry: &Entry<'_, String, JobStatus>,
-        active_registrations: &DashMap<String, usize>,
+        active_registrations: &ActiveRegistrations,
         own: usize,
         guard_type: Option<&'static str>,
     ) -> bool {
@@ -516,14 +577,14 @@ impl<H: JobHost> JobQueue<H> {
             || (guard_type.is_none_or(|guarded| guarded == H::Job::REGISTRATION_TYPE)
                 && active_registrations
                     .get(entry.key())
-                    .is_some_and(|count| *count > own))
+                    .is_some_and(|active| active.admissions.len() > own))
     }
 
     /// Claims the URL's entry for a job of `job_type` unless [`Self::holds`] finds one of
     /// `guard_type` there.
     fn claim_entry(
         status_map: &DashMap<String, JobStatus>,
-        active_registrations: &DashMap<String, usize>,
+        active_registrations: &ActiveRegistrations,
         own: usize,
         url: &str,
         guard_type: Option<&'static str>,
@@ -540,12 +601,12 @@ impl<H: JobHost> JobQueue<H> {
     /// A registration counts from here on; its submission takes the count over.
     fn place_claim(
         entry: Entry<'_, String, JobStatus>,
-        active_registrations: &DashMap<String, usize>,
+        active_registrations: &ActiveRegistrations,
         job_type: &'static str,
     ) {
         let url = entry.key().clone();
         if job_type == H::Job::REGISTRATION_TYPE {
-            *active_registrations.entry(url.clone()).or_insert(0) += 1;
+            admit_registration(active_registrations, &url, true);
         }
         entry.insert(JobStatus::pending(job_type, &url));
     }
@@ -665,7 +726,7 @@ impl<H: JobHost> JobQueue<H> {
         worker_url: &str,
         host: &Arc<H>,
         status_map: &Arc<DashMap<String, JobStatus>>,
-        counts: &Arc<DashMap<String, usize>>,
+        counts: &Arc<ActiveRegistrations>,
         kept: &DashMap<String, Kept<H::Job>>,
         cancelled_before_start: &DashSet<WorkerId>,
         turn: &mut HeldCount<H>,
@@ -678,7 +739,8 @@ impl<H: JobHost> JobQueue<H> {
             let mut held = HeldCount {
                 queue: turn.queue.clone(),
                 count: (job_type == H::Job::REGISTRATION_TYPE)
-                    .then(|| ActiveRegGuard::of_claim(counts, worker_url)),
+                    .then(|| ActiveRegGuard::of_claim(counts, worker_url))
+                    .flatten(),
             };
             debug!(
                 asker = job.asker().map(field::debug),
@@ -701,7 +763,8 @@ impl<H: JobHost> JobQueue<H> {
                 own_id: own_id.as_ref(),
                 ended_by_delete: &ended_by_delete,
             };
-            let result = host.execute(&job, &run).await;
+            let admission_id = held.count.as_ref().map(|guard| guard.id);
+            let result = host.execute_with_admission(&job, &run, admission_id).await;
             if let (Some(id), Err(error)) = (&own_id, &result) {
                 Self::keep_own_failure(
                     status_map,
@@ -751,7 +814,9 @@ impl<H: JobHost> JobQueue<H> {
             queue: self,
             url: &worker_url,
             job_type,
-            count: registers.then(|| ActiveRegGuard::of_claim(counts, &worker_url)),
+            count: registers
+                .then(|| ActiveRegGuard::of_claim(counts, &worker_url))
+                .flatten(),
             held: false,
             refused: false,
         });
@@ -951,7 +1016,8 @@ impl<H: JobHost> JobQueue<H> {
                     own_id: own_id.as_ref(),
                     ended_by_delete: &ended_by_delete,
                 };
-                let result = host.execute(&job, &run).await;
+                let admission_id = held.count.as_ref().map(|guard| guard.id);
+                let result = host.execute_with_admission(&job, &run, admission_id).await;
                 let duration = start.elapsed();
                 if let (Some(id), Err(error)) = (&own_id, &result) {
                     Self::keep_own_failure(

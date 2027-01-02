@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::Mutex;
 
 use crate::{FRAME_OVERHEAD, GEN_BYTES};
@@ -36,15 +36,19 @@ impl SlotPool {
         }
     }
 
-    /// Returns `None` if the framed image exceeds `slot_bytes` or no slot is free (caller ->
-    /// inline).
+    /// Returns `None` if the framed image exceeds `slot_bytes`, `slot_key` is already occupied, or
+    /// no slot is free (caller -> inline).
     pub(crate) fn lease_and_write(
         &self,
         slot_key: i64,
         bytes: &[u8],
         now: Instant,
     ) -> Option<(u32, u64, u64)> {
-        if bytes.len() + FRAME_OVERHEAD > self.slot_bytes {
+        if bytes
+            .len()
+            .checked_add(FRAME_OVERHEAD)
+            .is_none_or(|n| n > self.slot_bytes)
+        {
             return None;
         }
         let slot = self.free.lock().pop_front()?;
@@ -69,7 +73,17 @@ impl SlotPool {
                 GEN_BYTES,
             );
         }
-        self.occupied.insert(slot_key, OccSlot { slot, at: now });
+        let inserted = match self.occupied.entry(slot_key) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(OccSlot { slot, at: now });
+                true
+            }
+            Entry::Occupied(_) => false,
+        };
+        if !inserted {
+            self.free.lock().push_back(slot);
+            return None;
+        }
         Some((slot, addr as u64, gen))
     }
 
@@ -79,6 +93,17 @@ impl SlotPool {
         }
     }
 
+    fn reap_if_stale(&self, slot_key: i64, now: Instant, ttl: Duration) -> bool {
+        let removed = self.occupied.remove_if(&slot_key, |_, occ| {
+            now.saturating_duration_since(occ.at) >= ttl
+        });
+        let Some((_key, occ)) = removed else {
+            return false;
+        };
+        self.free.lock().push_back(occ.slot);
+        true
+    }
+
     pub(crate) fn reap_stale(&self, now: Instant, ttl: Duration) -> usize {
         let stale: Vec<i64> = self
             .occupied
@@ -86,11 +111,10 @@ impl SlotPool {
             .filter(|e| now.saturating_duration_since(e.value().at) >= ttl)
             .map(|e| *e.key())
             .collect();
-        let n = stale.len();
-        for key in stale {
-            self.free_slot_key(key);
-        }
-        n
+        stale
+            .into_iter()
+            .filter(|&key| self.reap_if_stale(key, now, ttl))
+            .count()
     }
 }
 

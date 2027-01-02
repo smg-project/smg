@@ -1,0 +1,94 @@
+name: Benchmark - Gateway PR
+
+on:
+  pull_request:
+    branches: [ main, release/** ]
+    paths:
+      - '.github/workflows/benchmark-gateway-pr.yml'
+      - 'scripts/ci_gateway_benches.py'
+      - '.github/actions/build-gateway-benches/action.yml'
+      - '.github/workflows/_gateway-benches.yml'
+      - '.github/workflows/benchmark-manual-policy.yml'
+      - '.github/bench-gates/manual-policy.toml'
+      - 'scripts/bench_gate.py'
+      - 'model_gateway/benches/Cargo.toml'
+      - 'model_gateway/benches/manual_policy_benchmark.rs'
+      - 'model_gateway/src/policies/mod.rs'
+      - 'model_gateway/src/policies/manual.rs'
+      - 'model_gateway/src/policies/registry.rs'
+      - 'model_gateway/src/policies/factory.rs'
+      - 'model_gateway/src/routers/common/**'
+      - 'model_gateway/src/routers/grpc/backend_client.rs'
+      - 'model_gateway/src/observability/metrics.rs'
+      - 'crates/external_router/src/header_utils.rs'
+      - 'crates/worker/src/lib.rs'
+      - 'crates/worker/src/identity/**'
+      - 'crates/worker/src/periodic_task.rs'
+      - '.github/workflows/benchmark-request-processing.yml'
+      - '.github/bench-gates/request-processing.toml'
+      - 'model_gateway/benches/request_processing.rs'
+      - 'model_gateway/src/routers/http/pd_types.rs'
+      - 'crates/protocols/Cargo.toml'
+      - 'crates/protocols/src/**'
+      - 'crates/worker/Cargo.toml'
+      - '.github/workflows/benchmark-policy-selection.yml'
+      - '.github/bench-gates/policy-selection.toml'
+      - 'model_gateway/benches/policy_selection.rs'
+      - 'model_gateway/src/config/types.rs'
+      - 'model_gateway/src/engine_host/**'
+      - 'model_gateway/src/kv_events/**'
+      - 'model_gateway/src/observability/selection_tag.rs'
+      - 'model_gateway/src/policies/**'
+      - 'model_gateway/src/routers/grpc/mod.rs'
+      - 'model_gateway/src/routers/grpc/common/stages/mod.rs'
+      - 'model_gateway/src/routers/grpc/common/stages/worker_selection.rs'
+      - 'model_gateway/src/routers/grpc/common/stages/context_length.rs'
+      - 'crates/worker/src/identity/basic.rs'
+      - 'crates/worker/src/load/**'
+      - 'crates/worker/src/registry.rs'
+      - 'crates/worker/src/runtime.rs'
+      - 'crates/kv_index/src/**'
+      - '.github/workflows/benchmark-stream-state-machines.yml'
+      - '.github/bench-gates/stream-state-machines.toml'
+      - 'model_gateway/benches/stream_state_machines.rs'
+      - 'model_gateway/src/routers/grpc/**'
+      - 'crates/grpc_client/src/**'
+      - 'crates/symphony/src/**'
+      - 'crates/tokenizer/src/lib.rs'
+      - 'crates/tokenizer/src/traits.rs'
+      - 'crates/tokenizer/src/stop.rs'
+      - 'crates/tokenizer/src/sequence.rs'
+      - 'crates/tokenizer/src/stream.rs'
+      - 'crates/tokenizer/src/decode_activity.rs'
+      - '!**/*.md'
+
+concurrency:
+  group: benchmark-gateway-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+    with:
+      gateway-benches: true
+
+  benchmarks:
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
+      && needs.comment-only.outputs.plan != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(needs.comment-only.outputs.plan ||
+          '[{"features":"default","gates":["manual-policy","request-processing"]},
+          {"features":"test-util","gates":["policy-selection","stream-state-machines"]}]') }}
+    uses: ./.github/workflows/_gateway-benches.yml
+    with:
+      features: ${{ matrix.features }}
+      gates: ${{ toJSON(matrix.gates) }}

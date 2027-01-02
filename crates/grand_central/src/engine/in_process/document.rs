@@ -98,7 +98,7 @@ struct Named {
     binding: u32,
     name: Box<str>,
     number: Option<NonZeroU16>,
-    document: Option<InForce>,
+    document: Option<crate::sync_barrier::SyncBox<InForce>>,
 }
 
 pub(super) type Nameable<'d> = (Option<&'d InForce>, Option<NonZeroU16>);
@@ -322,9 +322,13 @@ impl InForce {
             binding: named.binding,
             number: numbered(&named.name),
             name: named.name,
-            document: named
-                .spec
-                .map(|spec| Self::build(spec, Some(thread_keeps_under), collapses)),
+            document: named.spec.map(|spec| {
+                crate::sync_barrier::SyncBox::new(Self::build(
+                    spec.into_inner(),
+                    Some(thread_keeps_under),
+                    collapses,
+                ))
+            }),
         });
         let named = named.collect();
         let samples = spec.engine().explain_sample() != 0;
@@ -445,7 +449,7 @@ impl InForce {
             self.tells_own = self.tells_in_line;
         }
         let named = self.named.iter_mut();
-        for named in named.filter_map(|named| named.document.as_mut()) {
+        for named in named.filter_map(|named| named.document.as_deref_mut()) {
             if named.pair_beside == PairBeside::Holds || named.settles || named.lists {
                 named.tells_in_line = apart(named.spec.generation());
             }
@@ -504,7 +508,7 @@ impl InForce {
     ) -> Result<Option<Nameable<'_>>, NoSuchProfile> {
         let by_name = |named: &Named| named.name.as_bytes().cmp(name);
         let found = self.nameable(binding, |allowed| allowed.binary_search_by(by_name).ok())?;
-        Ok(found.map(|named| (named.document.as_ref(), named.number)))
+        Ok(found.map(|named| (named.document.as_deref(), named.number)))
     }
 
     pub(super) fn kept(
@@ -514,7 +518,7 @@ impl InForce {
     ) -> Result<Option<&Self>, NoSuchProfile> {
         let by_number = |named: &Named| named.number == Some(number);
         let found = self.nameable(binding, |allowed| allowed.iter().position(by_number))?;
-        Ok(found.and_then(|named| named.document.as_ref()))
+        Ok(found.and_then(|named| named.document.as_deref()))
     }
 
     #[cfg(feature = "follower")]
@@ -555,7 +559,7 @@ impl InForce {
     fn named_documents(&self) -> impl Iterator<Item = &Self> {
         self.named
             .iter()
-            .filter_map(|named| named.document.as_ref())
+            .filter_map(|named| named.document.as_deref())
     }
 
     #[inline]

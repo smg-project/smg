@@ -712,7 +712,7 @@ struct Router {
     prometheus_duration_buckets: Option<Vec<f64>>,
     prometheus_host: Option<String>,
     prometheus_port: Option<u16>,
-    queue_size: usize,
+    queue_size: Option<usize>,
     queue_timeout_secs: u64,
     rate_limit_tokens_per_second: Option<i32>,
     rdma_listen_ip: Option<String>,
@@ -1328,10 +1328,13 @@ impl Router {
 
         let pd_pairing_mode = self.parse_pd_pairing_mode()?;
         let grouped_dp_sticky = self.parse_grouped_dp_sticky()?;
+        let grand_central = self.parse_grand_central()?;
 
         Ok(config::RouterConfig::builder()
             .mode(mode)
             .policy(policy)
+            .grand_central(grand_central)
+            .maybe_grand_central_address(self.grand_central_address.as_ref())
             .grand_central_answer_wait_ms(self.grand_central_answer_wait_ms)
             .cache_boundaries(self.cache_boundaries.clone())
             .connection_mode(connection_mode)
@@ -1366,6 +1369,9 @@ impl Router {
                     .parse_assignment_mode(config::ManualAssignmentMode::Delegate)?,
                 headers: self.routing_key_headers.clone(),
             })
+            .prefill_dp_aware(self.prefill_dp_aware)
+            .decode_dp_aware(self.decode_dp_aware)
+            .encode_dp_aware(self.encode_dp_aware)
             .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler))
     }
 
@@ -1494,7 +1500,6 @@ impl Router {
             None
         };
 
-        let grand_central = self.parse_grand_central()?;
         let supplied_worker_urls = if self.grand_central_address.is_some() {
             self.worker_urls
                 .iter()
@@ -1539,7 +1544,7 @@ impl Router {
             .pd_admission_wait_secs(self.pd_admission_wait_secs)
             .disable_pd_admission(self.disable_pd_admission)
             .max_concurrent_requests(self.max_concurrent_requests)
-            .queue_size(self.queue_size)
+            .maybe_queue_size(self.queue_size)
             .queue_timeout_secs(self.queue_timeout_secs)
             .priority_scheduler_enabled(self.priority_scheduler_enabled)
             .priority_scheduler_tenant_metric_top_n(self.priority_scheduler_tenant_metric_top_n)
@@ -1624,8 +1629,6 @@ impl Router {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
-            .grand_central(grand_central)
-            .maybe_grand_central_address(self.grand_central_address.as_ref())
             .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
             .maybe_grand_central_client_cert_path(self.grand_central_client_cert_path.as_ref())
             .maybe_grand_central_client_key_path(self.grand_central_client_key_path.as_ref())
@@ -1771,7 +1774,7 @@ impl Router {
         engine_metrics = false,
         epd_disaggregation = false,
         eviction_interval_secs = 120,
-        grand_central = String::from("off"),
+        grand_central = String::from("on"),
         grand_central_address = None,
         grand_central_answer_wait_ms = 5,
         grand_central_ca_cert_path = None,
@@ -1873,7 +1876,7 @@ impl Router {
         prometheus_duration_buckets = None,
         prometheus_host = None,
         prometheus_port = None,
-        queue_size = 100,
+        queue_size = None,
         queue_timeout_secs = 60,
         rate_limit_tokens_per_second = None,
         rdma_listen_ip = None,
@@ -2129,7 +2132,7 @@ impl Router {
         prometheus_duration_buckets: Option<Vec<f64>>,
         prometheus_host: Option<String>,
         prometheus_port: Option<u16>,
-        queue_size: usize,
+        queue_size: Option<usize>,
         queue_timeout_secs: u64,
         rate_limit_tokens_per_second: Option<i32>,
         rdma_listen_ip: Option<String>,
