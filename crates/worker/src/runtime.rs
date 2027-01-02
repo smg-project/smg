@@ -180,11 +180,17 @@ impl StallReason {
     }
 }
 
-const STALL_REASON_MASK: u8 = 0x7f;
+const STALL_REASON_MASK: u8 = 0x3f;
+/// An uncommitted `Wedged` in the stall byte, set only by `commit_provisional_stall` under
+/// `liveness_lock` ahead of its `SeqCst` progress recheck, then committed or rolled back in the
+/// same hold. `stall_reason()` masks it; the token fast path's `SeqCst` load in
+/// `has_stall_or_provisional` pairs with it.
+const STALL_PROVISIONAL_WEDGED_BIT: u8 = 0x40;
 /// An uncommitted `Unreachable` in the stall byte, set only inside `note_contact_failure` (under
 /// `unreachable_since_ms` and `publish_lock`). `stall_reason()` masks it; a contact path tests it
 /// after moving the epoch, then waits on `liveness_lock` for that failure to commit or roll back.
 const STALL_PROVISIONAL_UNREACHABLE_BIT: u8 = 0x80;
+const STALL_PROVISIONAL_MASK: u8 = STALL_PROVISIONAL_UNREACHABLE_BIT | STALL_PROVISIONAL_WEDGED_BIT;
 
 /// The places of a worker's [`Facts`] in their word, a byte each. The bits above count their moves.
 const STATUS: u32 = 0;
@@ -965,8 +971,8 @@ impl LoadTimeline {
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
-    /// One word, so that a read has the [`Facts`] of one moment. The stall byte's low 7 bits hold a
-    /// [`StallReason`] (0 = none); its high bit is the private `STALL_PROVISIONAL_UNREACHABLE_BIT`.
+    /// One word, so that a read has the [`Facts`] of one moment. The stall byte's low 6 bits hold a
+    /// [`StallReason`] (0 = none); its top two bits are private (`STALL_PROVISIONAL_MASK`).
     facts: AtomicU64,
     status_epoch: AtomicU64,
     cache_trace_epochs_valid: AtomicBool,
@@ -992,7 +998,7 @@ pub struct WorkerRuntime {
     cooldown_until_ms: AtomicU64,
     /// Serializes liveness's moves of the veto and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
-    /// outside `publish_lock` and `prefill`.
+    /// outside `unreachable_since_ms`, `publish_lock`, and `prefill`.
     liveness_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
@@ -1014,7 +1020,10 @@ pub struct WorkerRuntime {
     unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
     load_record_seq: AtomicU64,
-    engine_stalled: AtomicBool,
+    /// Packed `(gen << 1) | stalled`, updated monotonically by report generation.
+    engine_stall_state: AtomicU64,
+    engine_stall_gen: AtomicU64,
+    stall_progress_ms: AtomicU64,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
     warmup_base_admitted_ms: AtomicU64,
@@ -1039,6 +1048,8 @@ pub struct WorkerRuntime {
 #[derive(Debug)]
 pub struct EngineActivity {
     last_token_ms: AtomicU64,
+    report_seq: AtomicU64,
+    progress_gen: AtomicU64,
     busy_since_ms: AtomicU64,
     active_requests: AtomicUsize,
     tracked_in_flight: AtomicUsize,
@@ -1055,6 +1066,8 @@ impl EngineActivity {
     pub(crate) fn new(now_ms: u64) -> Self {
         Self {
             last_token_ms: AtomicU64::new(now_ms),
+            report_seq: AtomicU64::new(0),
+            progress_gen: AtomicU64::new(0),
             busy_since_ms: AtomicU64::new(0),
             active_requests: AtomicUsize::new(0),
             tracked_in_flight: AtomicUsize::new(0),
@@ -1253,10 +1266,23 @@ impl EngineActivity {
             .then(|| WorkerRuntime::age_of(self.last_token_ms.load(Ordering::Relaxed)))
     }
 
+    /// Stamp token progress and advance `progress_gen` above any reserved report generation.
     pub fn note_engine_progress_at(&self, now: u64) {
-        if self.last_token_ms.load(Ordering::Relaxed) < now {
-            self.last_token_ms.fetch_max(now, Ordering::Relaxed);
+        if self.last_token_ms.load(Ordering::SeqCst) < now {
+            self.last_token_ms.fetch_max(now, Ordering::SeqCst);
         }
+        let target = self.report_seq.load(Ordering::SeqCst).saturating_add(1);
+        if self.progress_gen.load(Ordering::SeqCst) < target {
+            self.progress_gen.fetch_max(target, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn progress_gen(&self) -> u64 {
+        self.progress_gen.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reserve_report_gen(&self) -> u64 {
+        self.report_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub(crate) fn tracked_load(&self) -> usize {
@@ -1265,7 +1291,7 @@ impl EngineActivity {
 
     pub(crate) fn progress_reference_ms(&self) -> u64 {
         self.last_token_ms
-            .load(Ordering::Relaxed)
+            .load(Ordering::SeqCst)
             .max(self.busy_since_ms.load(Ordering::Relaxed))
     }
 
@@ -1701,7 +1727,9 @@ impl WorkerRuntime {
             unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
             load_record_seq: AtomicU64::new(0),
-            engine_stalled: AtomicBool::new(false),
+            engine_stall_state: AtomicU64::new(0),
+            engine_stall_gen: AtomicU64::new(0),
+            stall_progress_ms: AtomicU64::new(0),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
             warmup_base_admitted_ms: AtomicU64::new(u64::MAX),
@@ -1774,6 +1802,9 @@ impl WorkerRuntime {
                 .last_token_ms
                 .store(super::health::liveness::now_ms(), Ordering::Relaxed);
         }
+        self.engine_stall_state.store(0, Ordering::Release);
+        self.engine_stall_gen.store(0, Ordering::Release);
+        self.stall_progress_ms.store(0, Ordering::Release);
         self.activity.store(activity);
     }
 
@@ -1894,13 +1925,45 @@ impl WorkerRuntime {
     }
 
     pub(crate) fn has_stall_or_provisional(&self) -> bool {
-        (self.facts.load(Ordering::Acquire) >> STALL) as u8 != 0
+        (self.facts.load(Ordering::SeqCst) >> STALL) as u8 != 0
+    }
+
+    pub(crate) fn commit_provisional_stall(
+        &self,
+        gen: u64,
+        ref_ms: Option<u64>,
+        engine_stalled: bool,
+    ) -> bool {
+        self.move_fact(STALL, STALL_PROVISIONAL_WEDGED_BIT);
+        fence(Ordering::SeqCst);
+        let activity = self.activity.load();
+        if activity.progress_gen() > gen
+            || (!engine_stalled && ref_ms.is_some_and(|ms| activity.progress_reference_ms() > ms))
+        {
+            self.move_fact(STALL, 0);
+            return false;
+        }
+        if engine_stalled {
+            self.commit_engine_stall(true, gen);
+        }
+        if let Some(ms) = ref_ms {
+            self.commit_local_stall(gen, ms);
+        }
+        true
+    }
+
+    pub(crate) fn can_clear_wedged_on_progress(&self, progress_gen: u64, progress_ms: u64) -> bool {
+        progress_gen > self.engine_stall_gen.load(Ordering::Acquire)
+            && progress_ms > self.stall_progress_ms.load(Ordering::Acquire)
     }
 
     fn set_stall_locked(&self, since: &mut u64, reason: Option<StallReason>) -> bool {
         let next = reason.map_or(0, |r| r as u8);
         if self.move_fact(STALL, next) & STALL_REASON_MASK == next {
             return false;
+        }
+        if reason != Some(StallReason::Wedged) {
+            self.stall_progress_ms.store(0, Ordering::Release);
         }
         *since = (reason == Some(StallReason::Unreachable))
             .then(super::health::liveness::now_ms)
@@ -2320,6 +2383,10 @@ impl WorkerRuntime {
         self.activity.load().note_engine_progress_at(now);
     }
 
+    pub(crate) fn reserve_report_gen(&self) -> u64 {
+        self.activity.load().reserve_report_gen()
+    }
+
     /// `notify_one` semantics: a contact before anyone waits is not lost.
     pub fn contact_wake(&self) -> Arc<Notify> {
         Arc::clone(&self.contact_wake)
@@ -2369,7 +2436,7 @@ impl WorkerRuntime {
             return false;
         }
         self.pushed_loads.store(false, Ordering::Relaxed);
-        self.engine_stalled.store(false, Ordering::Relaxed);
+        self.note_engine_stall(false);
         true
     }
 
@@ -2420,17 +2487,40 @@ impl WorkerRuntime {
     }
 
     pub fn note_engine_stall(&self, stalled: bool) {
-        self.engine_stalled.store(stalled, Ordering::Relaxed);
+        if stalled {
+            let gen = self.reserve_report_gen();
+            self.commit_engine_stall(true, gen);
+        } else {
+            self.engine_stall_state.fetch_and(!1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn commit_engine_stall(&self, stalled: bool, gen: u64) {
+        let next = (gen << 1) | u64::from(stalled);
+        let applied = self
+            .engine_stall_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                ((cur >> 1) <= gen).then_some(next)
+            })
+            .is_ok();
+        if applied && stalled {
+            self.engine_stall_gen.fetch_max(gen, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn commit_local_stall(&self, gen: u64, ref_ms: u64) {
+        self.engine_stall_gen.fetch_max(gen, Ordering::Release);
+        self.stall_progress_ms.fetch_max(ref_ms, Ordering::Release);
     }
 
     pub fn engine_stalled(&self) -> bool {
-        self.engine_stalled.load(Ordering::Relaxed)
+        self.engine_stall_state.load(Ordering::Acquire) & 1 != 0
     }
 
     /// Time without a token or completion, counted from the later of the last one and the start of
     /// the current run of in-flight requests.
     pub fn token_progress_age(&self) -> Duration {
-        Self::age_of(self.progress_reference_ms())
+        self.activity.load().token_progress_age()
     }
 
     /// The stamp [`Self::token_progress_age`] counts from.
@@ -2544,7 +2634,7 @@ impl WorkerRuntime {
             .swap(load, Ordering::Relaxed)
     }
 
-    fn age_of(stamp_ms: u64) -> Duration {
+    pub(crate) fn age_of(stamp_ms: u64) -> Duration {
         Duration::from_millis(super::health::liveness::now_ms().saturating_sub(stamp_ms))
     }
 
@@ -2554,7 +2644,7 @@ impl WorkerRuntime {
 
     pub(super) fn facts(&self) -> Facts {
         summary_hook(18);
-        const PRIVATE: u64 = (STALL_PROVISIONAL_UNREACHABLE_BIT as u64) << STALL;
+        const PRIVATE: u64 = (STALL_PROVISIONAL_MASK as u64) << STALL;
         Facts(self.facts.load(Ordering::Acquire) & !PRIVATE)
     }
 
@@ -2572,10 +2662,10 @@ impl WorkerRuntime {
     }
 
     /// Stores one fact and counts the move in one step; returns the byte before. A store that
-    /// changes nothing but the private bit is no move.
+    /// changes nothing but the private bits is no move.
     fn move_fact(&self, fact: u32, to: u8) -> u8 {
         let step = |word: u64| match (word >> fact) as u8 ^ to {
-            by @ (0 | STALL_PROVISIONAL_UNREACHABLE_BIT) => word ^ (u64::from(by) << fact),
+            by if by & !STALL_PROVISIONAL_MASK == 0 => word ^ (u64::from(by) << fact),
             by => (word ^ (u64::from(by) << fact)).wrapping_add(MOVE),
         };
         (self.facts.update(Ordering::AcqRel, Ordering::Acquire, step) >> fact) as u8
@@ -3349,7 +3439,7 @@ pub(crate) mod tests {
 
         pub(crate) fn set_progress_stamps_for_test(&self, ms: u64) {
             let activity = self.activity.load();
-            activity.last_token_ms.store(ms, Ordering::Relaxed);
+            activity.last_token_ms.store(ms, Ordering::SeqCst);
             activity.busy_since_ms.store(ms, Ordering::Relaxed);
         }
 
@@ -5626,5 +5716,119 @@ pub(crate) mod tests {
         );
         assert_eq!(runtime.load_at_window(t1, t1), Some(1));
         assert_eq!(runtime.load_at_window(t0, t1), None);
+    }
+
+    #[test]
+    fn provisional_wedged_bit_stays_private_from_facts_and_moves_no_counter() {
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        let before = runtime.facts();
+        assert!(!runtime.has_stall_or_provisional());
+        assert!(!runtime.unreachable_or_provisional());
+
+        let old_ms = now_ms().saturating_sub(10_000).max(1);
+        runtime.set_progress_stamps_for_test(old_ms);
+        let gen = runtime.reserve_report_gen();
+        assert!(runtime.commit_provisional_stall(gen, Some(old_ms), false));
+
+        assert!(
+            runtime.facts() == before,
+            "provisional wedged bit must stay masked from facts() and move no counter"
+        );
+        assert_eq!(runtime.stall_reason(), None);
+        assert_eq!(runtime.liveness_veto(), None);
+        assert!(
+            !runtime.unreachable_or_provisional(),
+            "provisional wedged bit must not read as provisional unreachable"
+        );
+        assert!(
+            runtime.has_stall_or_provisional(),
+            "token fast path must see the provisional wedged bit"
+        );
+
+        assert!(runtime.set_stall(Some(StallReason::Wedged)));
+        assert_eq!(runtime.stall_reason(), Some(StallReason::Wedged));
+        assert!(runtime.facts() != before);
+
+        assert!(runtime.set_stall(None));
+        let gen2 = runtime.reserve_report_gen();
+        let fresh_ms = now_ms();
+        let activity = runtime.engine_activity();
+        activity.note_engine_progress_at(fresh_ms);
+        assert!(activity.progress_gen() > gen2);
+        assert!(
+            !runtime.commit_provisional_stall(gen2, Some(old_ms), false),
+            "fresh progress stamped after reserving the report generation must roll back provisional wedged"
+        );
+        assert!(!runtime.has_stall_or_provisional());
+        assert_eq!(runtime.stall_reason(), None);
+    }
+
+    #[test]
+    fn engine_stall_state_orders_by_generation_and_resets_on_activity_replace() {
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        let g1 = runtime.reserve_report_gen();
+        let g2 = runtime.reserve_report_gen();
+        assert!(g2 > g1);
+
+        runtime.commit_engine_stall(false, g2);
+        assert!(!runtime.engine_stalled());
+        runtime.commit_engine_stall(true, g1);
+        assert!(
+            !runtime.engine_stalled(),
+            "older stalled report must not overwrite a newer healthy report"
+        );
+
+        runtime.commit_engine_stall(true, g2);
+        assert!(runtime.engine_stalled());
+        runtime.note_engine_stall(false);
+        assert!(!runtime.engine_stalled());
+        runtime.commit_engine_stall(true, g1);
+        assert!(
+            !runtime.engine_stalled(),
+            "clearing engine_stalled must preserve its generation ceiling against stale reports"
+        );
+
+        let g3 = runtime.reserve_report_gen();
+        runtime.commit_engine_stall(true, g3);
+        assert!(runtime.engine_stalled());
+        assert!(!runtime.can_clear_wedged_on_progress(g3, 100));
+
+        let next_activity = Arc::new(EngineActivity::new(now_ms()));
+        runtime.replace_activity(next_activity);
+        assert!(!runtime.engine_stalled());
+        let fresh_g1 = runtime.reserve_report_gen();
+        assert_eq!(fresh_g1, 1);
+        runtime.commit_engine_stall(true, fresh_g1);
+        assert!(
+            runtime.engine_stalled(),
+            "replacing activity for a new engine must reset the stall generation epoch"
+        );
+    }
+
+    #[test]
+    fn progress_generation_stamps_above_reserved_reports_without_re_bumping_between_reports() {
+        let activity = EngineActivity::new(100);
+        activity.note_engine_progress_at(100);
+        assert_eq!(activity.progress_gen(), 1);
+        activity.note_engine_progress_at(100);
+        assert_eq!(
+            activity.progress_gen(),
+            1,
+            "same-generation tokens between reports keep the same progress generation"
+        );
+
+        let r1 = activity.reserve_report_gen();
+        assert_eq!(r1, 1);
+        assert_eq!(
+            activity.progress_gen(),
+            1,
+            "reserving a report generation does not advance an earlier token's progress generation"
+        );
+        activity.note_engine_progress_at(100);
+        assert_eq!(
+            activity.progress_gen(),
+            2,
+            "even a same-millisecond token after a report advances strictly past the report generation"
+        );
     }
 }

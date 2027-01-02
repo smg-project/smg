@@ -1851,8 +1851,14 @@ async fn apply_connect_signal_and_refresh<G: Generation>(
 ) {
     #[cfg(feature = "workflow")]
     if let Some(queue) = job_queue {
-        if let Some(worker) = registry.get_by_url(&connected.url) {
-            if worker.revision() == connected.revision && needs_rank_refresh(&worker) {
+        let snapshot = registry
+            .get_id_by_url(&connected.url)
+            .and_then(|id| registry.snapshot_for_probe(&id));
+        if let Some(ProbeSnapshot {
+            worker, revision, ..
+        }) = snapshot
+        {
+            if revision == connected.revision && needs_rank_refresh(&worker) {
                 submit_label_refresh(&worker, queue).await;
                 return;
             }
@@ -1894,26 +1900,21 @@ fn apply_connect_signal<G: Generation>(
         debug!(worker_url = %Endpoint::redacted_str(&url), "Connect signal for an unknown worker; ignoring");
         return None;
     };
-    let Some(worker) = registry.get(&worker_id) else {
+    let Some(snap) = registry.snapshot_for_probe(&worker_id) else {
         debug!(worker_url = %Endpoint::redacted_str(&url), "Connect signal for a removed worker; ignoring");
         return None;
     };
-    let slot = ProbeSlot::of_worker(
-        registry,
-        &worker_id,
-        worker.as_ref(),
-        worker.status(),
-        config,
-    );
+    if snap.revision != revision {
+        debug!(worker_url = %Endpoint::redacted_str(&url), "Connect signal for a replaced worker; ignoring");
+        return None;
+    }
+    let slot = ProbeSlot::of_snapshot(snap.worker.as_ref(), snap.status, snap.origin, config);
     if slot == ProbeSlot::Removal {
         debug!(worker_url = %Endpoint::redacted_str(&url), "Connect signal for a worker being removed; ignoring");
         return None;
     }
-    if matches!(slot, ProbeSlot::Probe(_)) && *worker.connection_mode() != ConnectionMode::Zmq {
-        if worker.revision() != revision {
-            debug!(worker_url = %Endpoint::redacted_str(&url), "Connect signal for a replaced worker; ignoring");
-            return None;
-        }
+    if matches!(slot, ProbeSlot::Probe(_)) && *snap.worker.connection_mode() != ConnectionMode::Zmq
+    {
         debug!(worker_url = %Endpoint::redacted_str(&url), "Contact from a demoted worker: its health probe runs now");
         schedule_at(
             next_check,
@@ -1929,8 +1930,13 @@ fn apply_connect_signal<G: Generation>(
             debug!(worker_url = %Endpoint::redacted_str(&url), ?old, ?new, "Promoted worker on connect signal");
             // Schedule it whatever its slot was (a Failed worker's may have gone):
             // else a later engine death leaves it Ready with a dead client forever.
-            let worker = registry.get(&worker_id)?;
-            let slot = ProbeSlot::of_worker(registry, &worker_id, worker.as_ref(), new, config);
+            let snap = registry.snapshot_for_probe(&worker_id)?;
+            let status = if snap.revision == revision {
+                new
+            } else {
+                snap.status
+            };
+            let slot = ProbeSlot::of_snapshot(snap.worker.as_ref(), status, snap.origin, config);
             schedule_at(
                 next_check,
                 worker_id.clone(),
@@ -1938,7 +1944,7 @@ fn apply_connect_signal<G: Generation>(
                 tokio::time::Instant::now(),
                 false,
             );
-            Some((worker_id, worker))
+            Some((worker_id, snap.worker))
         }
         None => {
             debug!(worker_url = %Endpoint::redacted_str(&url), "Connect signal applied no transition");
