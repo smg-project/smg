@@ -33,8 +33,8 @@ use crate::{
                     decode_silence_response, dispatch_prefill_within,
                     first_prefill_response_within, is_prefill_silence, owe_decode_end,
                     pd_start_failure_response, prefill_silence_response, retire_pd_side,
-                    tell_prefill_failure, void_round, PdSides, PrefillBound, PrefillWait,
-                    Retirement, SideDispatch, StreamResult,
+                    tell_prefill_failure, void_round, PdSides, PrefillBound, PrefillSend,
+                    PrefillWait, Retirement, SideDispatch, StreamResult,
                 },
                 MovedDecode, RequestAgain, WorkerSelectionStage,
             },
@@ -45,7 +45,7 @@ use crate::{
             multimodal::worker_language_model_only,
             proto_wrapper::{
                 FirstItem, PrefillCachedTokens, PrefillTicket, ProtoGenerateRequest,
-                ProtoInputLogProbs, ProtoResponseVariant, ProtoStream,
+                ProtoInputLogProbs, ProtoResponseVariant, ProtoStream, ShmCleanupGuard,
             },
             utils::{
                 account_pd_side_failure, mark_error_reason,
@@ -62,7 +62,7 @@ use crate::{
 const DECODE_SIDE_SILENCE_MESSAGE: &str = "decode side produced nothing within";
 
 /// Only when decode pulls its prompt KV from prefill: with n>1 decode recomputes the prompt and
-/// needs the references, even where legacy Mooncake injects host and port.
+/// needs the references itself.
 fn apply_prefill_media_identity(
     decode_request: &mut ProtoGenerateRequest,
     handed_off: bool,
@@ -148,7 +148,7 @@ impl DecodeBound {
     }
 }
 
-/// `handed_off` alone is not enough: legacy Mooncake hands off a fan-out in name only.
+/// Only a relayed handoff lets decode pull prompt KV from prefill; otherwise decode prefills.
 fn worker_prefilling_before_decode(
     workers: &WorkerSelection,
     handed_off: bool,
@@ -440,6 +440,13 @@ pub(crate) struct SequentialPlan {
     streaming: bool,
 }
 
+pub(crate) fn batch_skips_prefill(ws: &WorkerSelection, reqs: &[ProtoGenerateRequest]) -> bool {
+    let non_store = ws
+        .prefill_worker()
+        .is_none_or(|w| connector_mode_for_worker(w.as_ref()) != KvConnectorMode::Store);
+    non_store && !reqs.is_empty() && reqs.iter().all(|r| r.sampling_n() > 1)
+}
+
 impl SequentialPlan {
     /// [`Self::refuses`] makes the same refusals without the plan: a refusal added here is added
     /// there.
@@ -631,11 +638,11 @@ pub(crate) struct DecodeBehindPrefill<'a> {
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn execute_sequential_pd(
     plan: SequentialPlan,
-    proto_request: ProtoGenerateRequest,
+    mut proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
     model: &str,
-    (prefill_guard, count): (PrefillLoadGuard, CountAtSend),
+    prefill: impl PrefillSend,
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
     batch_dispatched_at: Option<Instant>,
@@ -649,9 +656,47 @@ pub(crate) async fn execute_sequential_pd(
         clients.disaggregated_or_mismatch("execute_sequential_pd")?;
 
     let kv_connector_label = plan.mode.metrics_label();
+    if !plan.relay_kv_params && plan.mode != KvConnectorMode::Store {
+        debug_assert!(!plan.stripped_mm_decode);
+        if let ProtoGenerateRequest::Vllm(r) = &mut proto_request {
+            r.ec_transfer_params_json = None;
+        }
+        if let Some(d) = workers.decode_worker() {
+            if !worker_registry.is_current_handle(d) {
+                return Err(deregistered_decode_response(d.as_ref()));
+            }
+            if let Some(rank) = d.dp_rank() {
+                proto_request.set_data_parallel_rank(rank as i32);
+            }
+        }
+        debug!(request_id = %proto_request.request_id(), "vLLM PD gRPC n>1: dispatching to decode only");
+        let decode_count = prefill.skipped();
+        if let (Some(behind), Some(decode)) = (behind, workers.decode()) {
+            behind.guards.map_decode(|ahead| decode.sent(ahead));
+        }
+        let sides = PdSides::of(workers, ledger, &proto_request, plan.streaming);
+        let (stream, sent) = sequential_decode_side(
+            &sides,
+            &plan,
+            proto_request,
+            decode_client.clone(),
+            false,
+            decode_count,
+            batch_dispatched_at,
+        )
+        .await?;
+        Metrics::record_pd_kv_connector_mode(kv_connector_label);
+        return Ok(ExecutionResult::Single {
+            stream,
+            dispatch_start: batch_dispatched_at.unwrap_or(sent),
+        });
+    }
+
+    let (prefill_guard, count) = prefill.sent()?;
     let (prefill_request, mut decode_request) = plan.requests(proto_request, workers);
     let mut sides = PdSides::of(workers, ledger, &prefill_request, plan.streaming);
 
+    let prefill_shm = ShmCleanupGuard::track_current(&prefill_request);
     let harvest = sequential_prefill_side(
         &sides,
         Box::pin({
@@ -659,7 +704,7 @@ pub(crate) async fn execute_sequential_pd(
             let prefill_cooled = workers.prefill_worker().cloned();
             async move {
                 let sent = client.generate_with_cache_session(prefill_request, None, count);
-                cool_down_stream(sent.await, prefill_cooled.as_ref())
+                cool_down_stream(prefill_shm.guard(sent).await, prefill_cooled.as_ref())
             }
         }),
         prefill_guard,
@@ -770,6 +815,7 @@ pub(crate) async fn execute_sequential_pd(
         decode_request,
         decode_client,
         handed_off,
+        CountAtSend::default(),
         batch_dispatched_at,
     )
     .await?;
@@ -1015,7 +1061,7 @@ fn relay_to_decode(
             ));
             handed_off = true;
         }
-        (KvConnectorMode::Mooncake { host, port, .. }, _) => {
+        (KvConnectorMode::Mooncake { host, port, .. }, _) if relay_kv_params => {
             debug!(
                 remote_host = %host,
                 remote_port = port,
@@ -1088,6 +1134,7 @@ async fn sequential_decode_side(
     decode_request: ProtoGenerateRequest,
     mut decode_client: BackendClient,
     handed_off: bool,
+    count: CountAtSend,
     batch_dispatched_at: Option<Instant>,
 ) -> Result<(ProtoStream, Instant), Response> {
     let workers = sides.workers;
@@ -1107,13 +1154,12 @@ async fn sequential_decode_side(
     };
     let decode_worker = workers.decode_worker().cloned();
     let decode_cooled = decode_worker.clone();
+    let decode_shm = ShmCleanupGuard::track_current(&decode_request);
     let decode_stream = dispatch_decode_within(
         decode_bound,
         Box::pin(async move {
-            cool_down_stream(
-                decode_client.generate(decode_request).await,
-                decode_cooled.as_ref(),
-            )
+            let sent = decode_client.generate_with_cache_session(decode_request, None, count);
+            cool_down_stream(decode_shm.guard(sent).await, decode_cooled.as_ref())
         }),
         decode_worker.clone(),
         sides.decode_label,
@@ -2347,3 +2393,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/sequential_pd/deregistered_decode.rs"]
 mod deregistered_decode;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/sequential_pd/fanout_skips_prefill.rs"]
+mod fanout_skips_prefill;

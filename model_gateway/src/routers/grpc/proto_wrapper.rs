@@ -84,7 +84,7 @@ pub(crate) use self::{
     request::VLLM_MROPE_GRID_KEYS,
     shm::{
         cleanup_generate_request_shm, cleanup_tokenspeed_items_encoder_shm,
-        finish_tokenspeed_request, finish_vllm_request,
+        finish_tokenspeed_request, finish_vllm_request, ShmCleanupGuard, ShmSendGuard,
     },
 };
 
@@ -767,8 +767,9 @@ pub enum ProtoStream {
     Watched(SyncBox<WatchedStream>),
     Reported(SyncBox<ReportedStream>),
     /// Wire-level one-shot cooldown: cools the worker once on the first connection-failure read.
-    Cooled(SyncBox<(ProtoStream, Option<Arc<dyn Worker>>)>),
+    Cooled(SyncBox<CooledInner>),
 }
+pub type CooledInner = (ProtoStream, Option<Arc<dyn Worker>>, Option<ShmSendGuard>);
 
 /// Lies under the stream's tracked layer and is the one reader that tells a worker's end from a
 /// client's leaving; a stream dropped early still flushes counts gathered so far.
@@ -1638,7 +1639,19 @@ fn reject_engine_error(
 impl ProtoStream {
     #[must_use]
     pub(crate) fn cool_on_disconnect(self, worker: Arc<dyn Worker>) -> Self {
-        Self::Cooled(SyncBox::new((self, Some(worker))))
+        let mut s = self;
+        match &mut s {
+            Self::Cooled(c) if c.1.is_none() => c.1 = Some(worker),
+            _ => return Self::Cooled(SyncBox::new((s, Some(worker), None))),
+        }
+        s
+    }
+    pub(crate) fn restore_shm_on_first_error(mut self, shm: ShmSendGuard) -> Self {
+        match &mut self {
+            Self::Cooled(c) if c.2.is_none() => c.2 = Some(shm),
+            _ => return Self::Cooled(SyncBox::new((self, None, Some(shm)))),
+        }
+        self
     }
 
     /// Counts this stream's responses as progress for `worker`, and `prompt_tokens` as pending
@@ -2180,14 +2193,17 @@ impl ProtoStream {
     }
 
     async fn next_cooled(&mut self, reject: bool) -> FanoutItem {
-        let (stream, cooled) = match self {
+        let (stream, cooled, shm) = match self {
             Self::Cooled(c) => {
-                let (inner, worker) = &mut **c;
-                (inner, Some(worker))
+                let (inner, worker, shm) = &mut **c;
+                (inner, Some(worker), Some(shm))
             }
-            other => (other, None),
+            other => (other, None, None),
         };
         let item = stream.next_uncooled(reject).await;
+        if let Some(shm) = shm.and_then(Option::take) {
+            shm.on_first_item(&item);
+        }
         if let (Some(slot), Some(Err(s))) = (cooled, &item) {
             if let Some((cause, w)) = s.connection_failure().and_then(|k| Some((k, slot.take()?))) {
                 liveness::on_request_transport_failure(&w, cause);
@@ -2428,8 +2444,8 @@ impl ProtoStream {
                 Self::Reported(reported)
             }
             Self::Cooled(c) => {
-                let (inner, worker) = c.into_inner();
-                Self::Cooled(SyncBox::new((inner.defer_abort_within(bound), worker)))
+                let (inner, worker, shm) = c.into_inner();
+                Self::Cooled(SyncBox::new((inner.defer_abort_within(bound), worker, shm)))
             }
         }
     }

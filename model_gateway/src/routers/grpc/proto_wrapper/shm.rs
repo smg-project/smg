@@ -6,17 +6,20 @@
 
 use std::{
     fs::{read_dir, remove_file, OpenOptions},
+    future::Future,
     io::Write,
     path::{Path, PathBuf},
     process,
     sync::{
         atomic::{AtomicU64, Ordering},
-        OnceLock,
+        Arc, OnceLock,
     },
+    task::{Context, Poll},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use memmap2::MmapOptions;
+use parking_lot::Mutex;
 #[cfg(target_os = "linux")]
 use rustix::fs::FallocateFlags;
 use smg_grpc_client::{common_proto as common, tokenspeed_proto as tokenspeed, vllm_proto as vllm};
@@ -237,6 +240,9 @@ pub fn collect_tokenspeed_generate_request_shm_handles(
 }
 
 pub fn cleanup_mm_shm_handles(handles: &[common::ShmHandle]) {
+    if TRACKED_SEND.get() {
+        return;
+    }
     for handle in handles {
         let Some(name) = validate_tokenspeed_shm_name_for_cleanup(&handle.name) else {
             tracing::warn!(
@@ -260,17 +266,103 @@ pub fn cleanup_mm_shm_handles(handles: &[common::ShmHandle]) {
     }
 }
 
-pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
-    let handles = match request {
+fn generate_request_shm_handles(request: &ProtoGenerateRequest) -> Vec<common::ShmHandle> {
+    match request {
         ProtoGenerateRequest::Vllm(request) => collect_vllm_generate_request_shm_handles(request),
         ProtoGenerateRequest::TokenSpeed(request) => {
             collect_tokenspeed_generate_request_shm_handles(request)
         }
         ProtoGenerateRequest::Sglang(_)
         | ProtoGenerateRequest::Trtllm(_)
-        | ProtoGenerateRequest::Mlx(_) => return,
-    };
-    cleanup_mm_shm_handles(&handles);
+        | ProtoGenerateRequest::Mlx(_) => Vec::new(),
+    }
+}
+pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
+    cleanup_mm_shm_handles(&generate_request_shm_handles(request));
+}
+struct ResetTracked(bool);
+impl Drop for ResetTracked {
+    fn drop(&mut self) {
+        TRACKED_SEND.set(self.0);
+    }
+}
+/// Slot 0 holds unsent/restored handles; slot 1 holds timeout cleanup obligations.
+struct ShmInner(Mutex<[Vec<common::ShmHandle>; 2]>);
+impl Drop for ShmInner {
+    fn drop(&mut self) {
+        let _r = ResetTracked(TRACKED_SEND.replace(false));
+        for h in self.0.get_mut() {
+            cleanup_mm_shm_handles(h);
+        }
+    }
+}
+type ShmHold = Arc<Mutex<ShmCleanupGuard>>;
+#[derive(Clone, Default)]
+pub(crate) struct ShmCleanupGuard(Option<Arc<ShmInner>>);
+struct SendShm(Arc<ShmInner>, Vec<common::ShmHandle>, ShmHold);
+pub struct ShmSendGuard(Option<Box<SendShm>>);
+tokio::task_local! { static ACTIVE_SHM_GUARD: ShmCleanupGuard; }
+thread_local! { static TRACKED_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+impl ShmCleanupGuard {
+    pub(crate) fn collect<'a>(reqs: impl Iterator<Item = &'a ProtoGenerateRequest>) -> Self {
+        let h: Vec<_> = reqs.flat_map(generate_request_shm_handles).collect();
+        Self((!h.is_empty()).then(|| Arc::new(ShmInner(Mutex::new([h, Vec::new()])))))
+    }
+    pub(crate) fn scope<F: Future>(self, fut: F) -> impl Future<Output = F::Output> {
+        ACTIVE_SHM_GUARD.scope(self, fut)
+    }
+    pub(crate) fn track_current(req: &ProtoGenerateRequest) -> ShmSendGuard {
+        let tracked = ACTIVE_SHM_GUARD.try_with(|g| g.track_send(req));
+        tracked.unwrap_or(ShmSendGuard(None))
+    }
+    pub(crate) fn track_send(&self, req: &ProtoGenerateRequest) -> ShmSendGuard {
+        ShmSendGuard(self.0.as_ref().and_then(|g| {
+            let mut sent = generate_request_shm_handles(req);
+            if !sent.is_empty() {
+                let s = g.0.lock();
+                sent.retain(|h| s.iter().flatten().any(|o| o.name == h.name));
+            }
+            (!sent.is_empty()).then(|| Box::new(SendShm(Arc::clone(g), sent, Arc::default())))
+        }))
+    }
+}
+pin_project_lite::pin_project! {
+    /// Field order guarantees a cancelled `send` drops before `guard` can unlink `/dev/shm`.
+    pub(crate) struct GuardedSend<F> { #[pin] send: F, guard: ShmSendGuard }
+}
+impl<F: Future<Output = Result<super::ProtoStream, E>>, E> Future for GuardedSend<F> {
+    type Output = Result<super::ProtoStream, E>;
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let _t = ResetTracked(TRACKED_SEND.replace(this.guard.0.is_some() || TRACKED_SEND.get()));
+        let out = std::task::ready!(this.send.poll(cx));
+        Poll::Ready(out.map(|mut stream| {
+            if let Some(b) = this.guard.0.take() {
+                b.0 .0.lock()[0].retain(|h| !b.1.iter().any(|s| s.name == h.name));
+                b.2.lock().0 = Some(Arc::clone(&b.0));
+                stream.hold(Box::new(Arc::clone(&b.2)));
+                return stream.restore_shm_on_first_error(ShmSendGuard(Some(b)));
+            }
+            stream
+        }))
+    }
+}
+impl ShmSendGuard {
+    pub(crate) fn guard<F>(self, send: F) -> GuardedSend<F> {
+        GuardedSend { send, guard: self }
+    }
+    pub(crate) fn on_first_item(self, item: &super::FanoutItem) {
+        let Some(b) = self.0 else { return };
+        let timed_out = matches!(item, Some(Err(s)) if smg_grpc_client::is_request_timeout(s));
+        if !timed_out {
+            b.2.lock().0 = None;
+        }
+        if !matches!(item, Some(Ok(_))) {
+            let mut s = b.0 .0.lock();
+            s[usize::from(timed_out)].retain(|e| !b.1.iter().any(|h| h.name == e.name));
+            s[usize::from(timed_out)].extend(b.1);
+        }
+    }
 }
 
 pub(crate) fn finish_tokenspeed_request(
@@ -619,5 +711,66 @@ mod tests {
         let refused = |_: &mut [u8]| Err(std::io::Error::other("refused"));
         assert!(write_tokenspeed_shm_with(4, refused).is_err());
         assert!(write_epd_shm_with(4, refused).is_err());
+    }
+
+    #[test]
+    fn shm_cleanup_guard_scope_does_not_double_future_size() {
+        let make_inner = || async {
+            let buf = [7_u8; 4096];
+            std::future::pending::<()>().await;
+            buf[0]
+        };
+        let inner = make_inner();
+        let inner_size = size_of_val(&inner);
+        assert!(inner_size >= 4096);
+        let scoped = ShmCleanupGuard::default().scope(inner);
+        let scoped_size = size_of_val(&scoped);
+        assert!(
+            scoped_size < inner_size + 512,
+            "scope must return TaskLocalFuture directly without doubling inner future size (inner={inner_size}, scoped={scoped_size})"
+        );
+    }
+
+    #[test]
+    fn cooled_merges_worker_and_shm_hooks_into_single_wrapper() {
+        use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
+
+        use super::super::{FanoutStream, ProtoStream};
+        use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:9001")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let shm_then_worker = ProtoStream::Fanout(FanoutStream::new(Vec::new()))
+            .restore_shm_on_first_error(ShmSendGuard(None))
+            .cool_on_disconnect(Arc::clone(&worker));
+        let ProtoStream::Cooled(inner) = shm_then_worker else {
+            panic!("expected Cooled wrapper");
+        };
+        assert!(
+            !matches!(inner.0, ProtoStream::Cooled(_)),
+            "attaching worker after SHM guard must reuse the single Cooled wrapper"
+        );
+        assert!(inner.1.is_some(), "worker cooldown hook must be attached");
+        assert!(inner.2.is_some(), "SHM hook must remain attached");
+
+        let worker_then_shm = ProtoStream::Fanout(FanoutStream::new(Vec::new()))
+            .cool_on_disconnect(worker)
+            .restore_shm_on_first_error(ShmSendGuard(None));
+        let ProtoStream::Cooled(inner) = worker_then_shm else {
+            panic!("expected Cooled wrapper");
+        };
+        assert!(
+            !matches!(inner.0, ProtoStream::Cooled(_)),
+            "attaching SHM guard after worker must reuse the single Cooled wrapper"
+        );
+        assert!(
+            inner.1.is_some(),
+            "worker cooldown hook must remain attached"
+        );
+        assert!(inner.2.is_some(), "SHM hook must be attached");
     }
 }

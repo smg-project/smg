@@ -624,7 +624,7 @@ impl StreamingProcessor {
         load_guards: Option<context::LoadGuards>,
         source: utils::StreamSource,
     ) -> Response {
-        let source = source.with_backend(self.backend_type);
+        let source = source.for_stream(self.backend_type, &execution_result);
         let guards = body_guards(load_guards, reservation.as_ref());
         use bytes::Bytes;
 
@@ -902,7 +902,7 @@ impl StreamingProcessor {
         load_guards: Option<context::LoadGuards>,
         source: utils::StreamSource,
     ) -> Response {
-        let source = source.with_backend(self.backend_type);
+        let source = source.for_stream(self.backend_type, &execution_result);
         let guards = body_guards(load_guards, reservation.as_ref());
         let dispatch_wait = context::dispatch_wait(generation_start(&execution_result));
         let (tx, rx) = driven_channel();
@@ -2010,7 +2010,7 @@ impl StreamingProcessor {
         load_guards: Option<context::LoadGuards>,
         source: utils::StreamSource,
     ) -> Response {
-        let source = source.with_backend(self.backend_type);
+        let source = source.for_stream(self.backend_type, &execution_result);
         let guards = body_guards(load_guards, reservation.as_ref());
         let stop_params = (
             messages_request.stop_sequences.take(),
@@ -2284,7 +2284,7 @@ impl StreamingProcessor {
         load_guards: Option<context::LoadGuards>,
         source: utils::StreamSource,
     ) -> Response {
-        let source = source.with_backend(self.backend_type);
+        let source = source.for_stream(self.backend_type, &execution_result);
         let guards = body_guards(load_guards, reservation.as_ref());
         let dispatch_wait = context::dispatch_wait(generation_start(&execution_result));
         let (tx, rx) = driven_channel();

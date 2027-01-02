@@ -27,7 +27,7 @@ use crate::{
     routers::{
         error::error_type_for_status,
         grpc::{
-            context::{DispatchMetadata, WorkerSelection},
+            context::{DispatchMetadata, ExecutionResult, WorkerSelection},
             proto_wrapper::ProtoStream,
         },
     },
@@ -311,6 +311,18 @@ impl StreamSource {
     pub(crate) fn with_backend(mut self, backend_type: &'static str) -> Self {
         self.backend_type = backend_type;
         self
+    }
+
+    pub(crate) fn for_stream(mut self, backend: &'static str, r: &ExecutionResult) -> Self {
+        fn has_prefill(r: &ExecutionResult) -> bool {
+            match r {
+                ExecutionResult::PrefillDecode { .. } => true,
+                ExecutionResult::Batch { results } => results.iter().any(has_prefill),
+                ExecutionResult::Single { .. } | ExecutionResult::Embedding { .. } => false,
+            }
+        }
+        self.prefill = self.prefill.filter(|_| has_prefill(r));
+        self.with_backend(backend)
     }
 
     pub(crate) async fn explain(&self, failure: &StreamFailure) -> Option<StreamFailure> {

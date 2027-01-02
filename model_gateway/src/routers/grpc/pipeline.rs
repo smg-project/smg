@@ -32,6 +32,7 @@ use super::{
     },
     context::*,
     mode::Mode,
+    proto_wrapper::ShmCleanupGuard,
     regular::{
         processor,
         stages::{
@@ -706,6 +707,7 @@ impl RequestPipeline {
                 spec,
                 stamp,
             } = build;
+            let shm_guard = ShmCleanupGuard::collect(plan.generate_requests_mut().map(|r| &*r));
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {
@@ -751,14 +753,14 @@ impl RequestPipeline {
                 let keep = wait.is_some();
                 let saved = keep.then(|| dctx.response.prompt_text.clone()).flatten();
                 let ran = {
-                    let r = std::pin::pin!(self.run_attempt(
+                    let r = std::pin::pin!(shm_guard.clone().scope(self.run_attempt(
                         &mut dctx,
                         &mut plan,
                         &mut spec,
                         &stamp,
                         attempt,
                         last_attempt && !keep,
-                    ));
+                    )));
                     placement::watch_attempt(
                         policies,
                         &model_id,
