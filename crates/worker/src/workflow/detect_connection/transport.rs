@@ -135,11 +135,7 @@ impl<H: WorkflowHost> RegistrationTransport<H> for GrpcRegistration {
     }
 
     async fn discover_dp(&self, host: &H, data: &Data<H>, rank_aware: bool) -> DpRes {
-        if rank_aware {
-            discover_grpc_dp(host, data).await
-        } else {
-            Ok(None)
-        }
+        discover_grpc_dp(host, data, rank_aware).await
     }
 }
 

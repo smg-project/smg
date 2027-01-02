@@ -247,11 +247,21 @@ async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
 
 /// Whole-worker running window, scaled for unpinned grouped-DP until a complete load reports it.
 pub fn effective_running_window(w: &dyn Worker) -> Option<u64> {
-    if let Some(r) = w.reported_window().and_then(WindowSource::get_wide) {
-        return Some(r);
+    let meta = w.metadata();
+    if meta.running_window.is_none() {
+        if let Some(reported) = w.reported_window().and_then(WindowSource::get_wide) {
+            return Some(reported);
+        }
+        return w.max_running_requests().filter(|&n| n > 0).map(u64::from);
     }
     let window = w.max_running_requests().filter(|&n| n > 0)?;
-    Some(u64::from(window).saturating_mul(w.metadata().running_window_scale.0.max(1)))
+    if meta.grouped_window.is_grouped() && Some(window) == meta.running_window {
+        if let Some(reported) = w.reported_window().and_then(WindowSource::get_wide) {
+            return Some(reported);
+        }
+        return Some(u64::from(window).saturating_mul(meta.grouped_window.scale.max(1)));
+    }
+    Some(u64::from(window))
 }
 
 pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {

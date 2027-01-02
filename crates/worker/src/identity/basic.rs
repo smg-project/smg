@@ -395,9 +395,11 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Keep the running window `load` states, for [`Self::max_running_requests`] or `effective_running_window`.
     fn record_running_window(&self, load: &WorkerLoadResponse) {
-        let (m, n) = (self.metadata(), self.metadata().running_window_scale.1);
-        if m.running_window.is_none()
-            || (n > 1 && (!load.dp_rank_count_unverified || load.loads.len() as u64 >= n))
+        let meta = self.metadata();
+        if meta.running_window.is_none()
+            || (meta.grouped_window.is_grouped()
+                && (!load.dp_rank_count_unverified
+                    || load.loads.len() as u64 >= meta.grouped_window.ranks))
         {
             if let Some(source) = self.reported_window() {
                 source.record(load);
@@ -416,7 +418,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// event says. Override [`Self::reported_window`] instead: `RoutingSnapshot` cannot track a
     /// window it learns of only here, so it leaves that decode's buckets unbounded.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        if self.metadata().running_window.is_some() && self.metadata().running_window_scale.1 <= 1 {
+        if self.metadata().running_window.is_some() && !self.metadata().grouped_window.is_grouped()
+        {
             return None;
         }
         self.reported_window().map(WindowSource::moves)
@@ -2009,7 +2012,7 @@ impl Worker for BasicWorker {
     }
 
     fn reported_window(&self) -> Option<WindowSource<'_>> {
-        (self.metadata.running_window.is_none() || self.metadata.running_window_scale.1 > 1)
+        (self.metadata.running_window.is_none() || self.metadata.grouped_window.is_grouped())
             .then(|| self.reported_window.source())
     }
 

@@ -4681,7 +4681,7 @@ struct ImportRecord {
 
 pub fn encode_mesh_worker_spec(w: &dyn Worker) -> Result<Vec<u8>, serde_json::Error> {
     let mut b = serde_json::to_vec(&*w.metadata().spec)?;
-    if w.metadata().running_window_scale.1 > 1 && b.last() == Some(&b'}') {
+    if w.metadata().grouped_window.is_grouped() && b.last() == Some(&b'}') {
         b.splice(b.len() - 1.., *br#","discovered_window":true}"#);
     }
     Ok(b)

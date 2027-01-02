@@ -1038,26 +1038,38 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
 }
 
 #[tokio::test]
-async fn vllm_multi_frontend_discovery_records_managed_dp_rank_count() {
+async fn vllm_metadata_reads_are_deterministic_and_decoupled_from_slow_or_changing_get_loads() {
+    use std::{
+        collections::VecDeque,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+    };
+
     use async_trait::async_trait;
 
     use crate::{
         connection::engine::{
             AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
         },
-        identity::basic::{ConnectionMode, WorkerType},
-        load::capacity::effective_running_window,
-        test_support::BasicWorkerBuilder,
         worker::{EngineConnectError, ProfileOptions, WorkerLoadResponse},
     };
 
-    struct LoadsConn {
+    enum LoadStep {
+        Answer(Result<WorkerLoadResponse, tonic::Code>),
+        Delay(Duration, WorkerLoadResponse),
+        Stall,
+    }
+
+    struct ScriptedLoadsConn {
         inner: ScriptedAnswers,
-        loads: Result<WorkerLoadResponse, tonic::Code>,
+        calls: Arc<AtomicUsize>,
+        steps: Mutex<VecDeque<LoadStep>>,
     }
 
     #[async_trait]
-    impl EngineConnection for LoadsConn {
+    impl EngineConnection for ScriptedLoadsConn {
         fn carries_admin_calls(&self) -> bool {
             false
         }
@@ -1068,218 +1080,17 @@ async fn vllm_multi_frontend_discovery_records_managed_dp_rank_count() {
             self.inner.health_answer().await
         }
         async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
-            self.loads
-                .clone()
-                .map_err(|code| tonic::Status::new(code, "scripted"))
-        }
-        async fn flush_cache(&self, t: f32) -> Result<AdminAnswer, tonic::Status> {
-            self.inner.flush_cache(t).await
-        }
-        async fn start_profile(&self, o: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
-            self.inner.start_profile(o).await
-        }
-        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
-            self.inner.stop_profile().await
-        }
-        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
-            self.inner.model_labels().await
-        }
-        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
-            self.inner.server_labels().await
-        }
-        async fn subscribe_kv_events(
-            &self,
-            s: u64,
-        ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.inner.subscribe_kv_events(s).await
-        }
-        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
-            self.inner.subscribe_load_records().await
-        }
-    }
-
-    struct SingleConn(Arc<dyn EngineConnection>);
-
-    impl std::fmt::Debug for SingleConn {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("SingleConn")
-        }
-    }
-
-    #[async_trait]
-    impl EngineConnector for SingleConn {
-        async fn connect_grpc(
-            &self,
-            _base_url: &str,
-            _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-            Ok(Arc::clone(&self.0))
-        }
-        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("unused".to_string())
-        }
-        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    let make = |loads: Result<WorkerLoadResponse, tonic::Code>| {
-        SingleConn(Arc::new(LoadsConn {
-            inner: ScriptedAnswers::describing(
-                Ok(&[("model_path", "org/model-a")]),
-                Ok(&[("data_parallel_size", "4"), ("max_num_seqs", "64")]),
-            ),
-            loads,
-        }))
-    };
-    let build = |labels: HashMap<String, String>| {
-        BasicWorkerBuilder::new(GRPC_URL)
-            .worker_type(WorkerType::Decode)
-            .connection_mode(ConnectionMode::Grpc)
-            .runtime_type(RuntimeType::Vllm)
-            .labels(labels.clone())
-            .discovered_labels(labels)
-            .build()
-    };
-
-    let (labels, _) = fetch_grpc_metadata(
-        &make(Ok(WorkerLoadResponse {
-            dp_rank_count: 2,
-            ..Default::default()
-        })),
-        GRPC_URL,
-        "vllm",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(label(&labels, "dp_size"), Some("4"));
-    assert_eq!(label(&labels, "dp_size_local"), Some("2"));
-    assert_eq!(effective_running_window(&build(labels)), Some(128));
-
-    let (one_rank, _) = fetch_grpc_metadata(
-        &make(Ok(WorkerLoadResponse {
-            dp_rank_count: 1,
-            ..Default::default()
-        })),
-        GRPC_URL,
-        "vllm",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(label(&one_rank, "dp_size_local"), Some("1"));
-    assert_eq!(effective_running_window(&build(one_rank)), Some(64));
-
-    let (full, _) = fetch_grpc_metadata(
-        &make(Ok(WorkerLoadResponse {
-            dp_rank_count: 4,
-            ..Default::default()
-        })),
-        GRPC_URL,
-        "vllm",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(label(&full, "dp_size_local"), None);
-    assert_eq!(effective_running_window(&build(full)), Some(256));
-
-    let (unverified, _) = fetch_grpc_metadata(
-        &make(Ok(WorkerLoadResponse {
-            dp_rank_count: 2,
-            dp_rank_count_unverified: true,
-            ..Default::default()
-        })),
-        GRPC_URL,
-        "vllm",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(label(&unverified, "dp_size_local"), Some("1"));
-    assert_eq!(effective_running_window(&build(unverified)), Some(64));
-
-    let (tolerated, _) = fetch_grpc_metadata(
-        &make(Err(tonic::Code::Unavailable)),
-        GRPC_URL,
-        "vllm",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(label(&tolerated, "dp_size"), Some("4"));
-    assert!(
-        fetch_grpc_metadata(&make(Err(tonic::Code::Unavailable)), GRPC_URL, "vllm", true,)
-            .await
-            .is_err()
-    );
-    assert!(fetch_grpc_metadata(
-        &make(Err(tonic::Code::Unimplemented)),
-        GRPC_URL,
-        "vllm",
-        true,
-    )
-    .await
-    .is_ok());
-}
-
-#[tokio::test]
-async fn vllm_stalled_or_inconclusive_get_loads_preserves_metadata_and_avoids_over_admission() {
-    use std::sync::Arc;
-
-    use async_trait::async_trait;
-    use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
-
-    use crate::{
-        connection::{
-            engine::{
-                AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream,
-                ZmqLink,
-            },
-            http_client::WorkerHttpClientCache,
-        },
-        identity::basic::{ConnectionMode, Worker, WorkerType},
-        jobs::{WorkerJobAsker, WorkerRegistrationMode},
-        load::capacity::effective_running_window,
-        settings::RegistrationSettings,
-        test_support::{BasicWorkerBuilder, Members, WorkerRegistry},
-        worker::{
-            EngineConnectError, ProfileOptions, SchedulerLoadSnapshot, WorkerLoadResponse,
-            WorkerSpec,
-        },
-        workflow::{
-            data::{WorkerKind, WorkerRegistrationWorkflowData},
-            discover_metadata::DiscoverMetadataStep,
-            host::{
-                testing::{registration_settings, RegistryHost},
-                WorkflowHost,
-            },
-        },
-    };
-
-    struct ProbeConn {
-        inner: ScriptedAnswers,
-        loads: Option<Result<WorkerLoadResponse, tonic::Code>>,
-    }
-
-    #[async_trait]
-    impl EngineConnection for ProbeConn {
-        fn carries_admin_calls(&self) -> bool {
-            false
-        }
-        fn is_alive(&self) -> bool {
-            true
-        }
-        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
-            self.inner.health_answer().await
-        }
-        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
-            match &self.loads {
-                None => std::future::pending().await,
-                Some(res) => res
-                    .clone()
-                    .map_err(|code| tonic::Status::new(code, "scripted")),
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let step = self.steps.lock().unwrap().pop_front();
+            match step {
+                Some(LoadStep::Answer(res)) => {
+                    res.map_err(|code| tonic::Status::new(code, "scripted"))
+                }
+                Some(LoadStep::Delay(delay, resp)) => {
+                    tokio::time::sleep(delay).await;
+                    Ok(resp)
+                }
+                Some(LoadStep::Stall) | None => std::future::pending().await,
             }
         }
         async fn flush_cache(&self, t: f32) -> Result<AdminAnswer, tonic::Status> {
@@ -1308,16 +1119,16 @@ async fn vllm_stalled_or_inconclusive_get_loads_preserves_metadata_and_avoids_ov
         }
     }
 
-    struct ConnConnector(Arc<dyn EngineConnection>);
+    struct SingleConnConnector(Arc<dyn EngineConnection>);
 
-    impl std::fmt::Debug for ConnConnector {
+    impl std::fmt::Debug for SingleConnConnector {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("ConnConnector")
+            f.write_str("SingleConnConnector")
         }
     }
 
     #[async_trait]
-    impl EngineConnector for ConnConnector {
+    impl EngineConnector for SingleConnConnector {
         async fn connect_grpc(
             &self,
             _base_url: &str,
@@ -1333,143 +1144,59 @@ async fn vllm_stalled_or_inconclusive_get_loads_preserves_metadata_and_avoids_ov
         }
     }
 
-    struct StalledHost {
-        base: RegistryHost,
-        settings: RegistrationSettings,
-        connector: Arc<dyn EngineConnector>,
-    }
-
-    impl WorkflowHost for StalledHost {
-        type Generation = Members;
-        type RegistrationNotes = ();
-
-        fn worker_registry(&self) -> &Arc<WorkerRegistry> {
-            self.base.worker_registry()
-        }
-        fn worker_client_cache(&self) -> &WorkerHttpClientCache {
-            self.base.worker_client_cache()
-        }
-        fn registration_settings(&self) -> &RegistrationSettings {
-            &self.settings
-        }
-        fn engine_connector(&self) -> Arc<dyn EngineConnector> {
-            Arc::clone(&self.connector)
-        }
-    }
-
-    let make_conn = |loads: Option<Result<WorkerLoadResponse, tonic::Code>>| {
-        Arc::new(ConnConnector(Arc::new(ProbeConn {
+    let make = |steps: Vec<LoadStep>| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let conn = Arc::new(ScriptedLoadsConn {
             inner: ScriptedAnswers::describing(
                 Ok(&[("model_path", "org/model-a")]),
                 Ok(&[("data_parallel_size", "4"), ("max_num_seqs", "64")]),
             ),
-            loads,
-        })))
+            calls: Arc::clone(&calls),
+            steps: Mutex::new(VecDeque::from(steps)),
+        });
+        (SingleConnConnector(conn), calls)
     };
-    let build = |labels: HashMap<String, String>| {
-        BasicWorkerBuilder::new(GRPC_URL)
-            .worker_type(WorkerType::Decode)
-            .connection_mode(ConnectionMode::Grpc)
-            .runtime_type(RuntimeType::Vllm)
-            .labels(labels.clone())
-            .discovered_labels(labels)
-            .build()
-    };
+
+    let (flip, flip_calls) = make(vec![
+        LoadStep::Answer(Err(tonic::Code::Unavailable)),
+        LoadStep::Answer(Ok(WorkerLoadResponse {
+            dp_rank_count: 4,
+            ..Default::default()
+        })),
+    ]);
+    let (lenient, _) = fetch_grpc_metadata(&flip, GRPC_URL, "vllm", false)
+        .await
+        .expect("lenient metadata read succeeds");
+    let (strict, _) = fetch_grpc_metadata(&flip, GRPC_URL, "vllm", true)
+        .await
+        .expect("strict metadata read succeeds");
+    assert_eq!(lenient, strict);
+    assert_eq!(label(&lenient, "dp_size_local"), None);
+    assert_eq!(flip_calls.load(Ordering::SeqCst), 0);
 
     tokio::time::pause();
-
-    // Registration step (10 s budget) with a stalled GetLoads RPC must preserve model & server labels.
-    let host = Arc::new(StalledHost {
-        base: RegistryHost {
-            worker_registry: Arc::new(WorkerRegistry::new()),
-        },
-        settings: registration_settings(),
-        connector: make_conn(None),
-    });
-    let mut data = WorkerRegistrationWorkflowData::new(
-        WorkerSpec::new(GRPC_URL),
-        WorkerRegistrationMode::Upsert,
-        host,
-        WorkerJobAsker::Api,
-    );
-    data.worker_kind = Some(WorkerKind::Local);
-    data.connection_mode = Some(ConnectionMode::Grpc);
-    data.detected_runtime_type = Some("vllm".to_string());
-    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
-    let step = tokio::time::timeout(
-        Duration::from_secs(10),
-        DiscoverMetadataStep.execute(&mut ctx),
-    )
-    .await
-    .expect("stalled GetLoads must not exhaust the 10 s DiscoverMetadataStep timeout")
-    .expect("DiscoverMetadataStep succeeds on stalled GetLoads");
-    assert_eq!(step, StepResult::Success);
-    assert_eq!(
-        label(&ctx.data.discovered_labels, "model_path"),
-        Some("org/model-a")
-    );
-    assert_eq!(label(&ctx.data.discovered_labels, "dp_size"), Some("4"));
-    assert_eq!(
-        label(&ctx.data.discovered_labels, "max_num_seqs"),
-        Some("64")
-    );
-    assert_eq!(
-        label(&ctx.data.discovered_labels, "dp_size_local"),
-        Some("1")
-    );
-
-    let worker = build(ctx.data.discovered_labels);
-    assert_eq!(effective_running_window(&worker), Some(64));
-    worker.record_running_window(&WorkerLoadResponse {
-        dp_rank_count: 2,
-        loads: vec![
-            SchedulerLoadSnapshot {
-                dp_rank: 2,
-                max_running_requests: 64,
+    let (slow, slow_calls) = make(vec![
+        LoadStep::Delay(
+            Duration::from_secs(3),
+            WorkerLoadResponse {
+                dp_rank_count: 4,
                 ..Default::default()
             },
-            SchedulerLoadSnapshot {
-                dp_rank: 3,
-                max_running_requests: 64,
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    });
-    assert_eq!(effective_running_window(&worker), Some(128));
-
-    let err = fetch_grpc_metadata(make_conn(None).as_ref(), GRPC_URL, "vllm", true)
+        ),
+        LoadStep::Stall,
+    ]);
+    for case in ["3s delayed GetLoads", "stalled GetLoads"] {
+        let (labels, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            fetch_grpc_metadata(&slow, GRPC_URL, "vllm", true),
+        )
         .await
-        .expect_err("strict refresh fails on stalled GetLoads");
-    assert!(err.contains("timed out"), "{err}");
-
-    for probe in [
-        Ok(WorkerLoadResponse {
-            dp_rank_count: 2,
-            dp_rank_count_unverified: true,
-            ..Default::default()
-        }),
-        Err(tonic::Code::Unavailable),
-        Err(tonic::Code::Unimplemented),
-    ] {
-        let (labels, _) =
-            fetch_grpc_metadata(make_conn(Some(probe)).as_ref(), GRPC_URL, "vllm", false)
-                .await
-                .expect("non-strict preserves metadata");
-        assert_eq!(label(&labels, "dp_size_local"), Some("1"));
-        let w = build(labels);
-        assert_eq!(effective_running_window(&w), Some(64));
-        w.record_running_window(&WorkerLoadResponse {
-            dp_rank_count: 4,
-            loads: (0..4)
-                .map(|dp_rank| SchedulerLoadSnapshot {
-                    dp_rank,
-                    max_running_requests: 64,
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        });
-        assert_eq!(effective_running_window(&w), Some(256));
+        .unwrap_or_else(|_| panic!("strict refresh must not wait on {case}"))
+        .unwrap_or_else(|e| panic!("strict refresh must succeed with {case}: {e}"));
+        assert_eq!(label(&labels, "model_path"), Some("org/model-a"));
+        assert_eq!(label(&labels, "dp_size"), Some("4"));
+        assert_eq!(label(&labels, "max_num_seqs"), Some("64"));
+        assert_eq!(label(&labels, "dp_size_local"), None);
     }
+    assert_eq!(slow_calls.load(Ordering::SeqCst), 0);
 }

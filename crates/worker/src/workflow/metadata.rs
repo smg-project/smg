@@ -478,24 +478,6 @@ pub(super) async fn fetch_grpc_metadata_guarded(
     }
 
     normalize_grpc_keys(&mut labels);
-    let dp = labels.get("dp_size").and_then(|v| v.parse::<i32>().ok());
-    if let Some(dp) = dp.filter(|&n| runtime == RuntimeType::Vllm && n > 1) {
-        let p = tokio::time::timeout(Duration::from_secs(2), connection.get_loads());
-        let local = match grpc_probe(dial, p).await? {
-            Ok(Ok(l)) if !l.dp_rank_count_unverified && l.dp_rank_count >= 1 => l.dp_rank_count,
-            Ok(Ok(_)) => 1,
-            Ok(Err(e)) if e.code() == tonic::Code::Unimplemented => 1,
-            Ok(Err(e)) if strict => return Err(format!("Failed to fetch gRPC loads: {e}")),
-            Err(_) if strict => return Err("Failed to fetch gRPC loads: timed out after 2s".into()),
-            other => {
-                warn!("Failed to fetch gRPC loads: {other:?}");
-                1
-            }
-        };
-        if local < dp {
-            labels.insert("dp_size_local".into(), local.to_string());
-        }
-    }
     Ok((labels, runtime_type.to_string()))
 }
 

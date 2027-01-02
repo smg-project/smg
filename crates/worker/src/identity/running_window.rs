@@ -12,7 +12,10 @@ use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-use crate::{sync_barrier::SyncBox, worker::WorkerLoadResponse};
+use crate::{
+    sync_barrier::SyncBox,
+    worker::{RuntimeType, WorkerLoadResponse, WorkerSpec},
+};
 
 /// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
@@ -24,27 +27,55 @@ pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<
     first_count(labels, &WINDOW_LABELS, Some(worker)).map(saturated)
 }
 
-pub(crate) fn running_window_scale(
-    s: &crate::worker::WorkerSpec,
-    d: &HashMap<String, String>,
-) -> (u64, u64) {
-    let l = &s.labels;
-    let p = |k| l.get(k)?.parse::<u64>().ok().filter(|&n| n > 0);
-    let k = WINDOW_LABELS.into_iter().find(|&k| p(k).is_some());
-    if s.dp_rank.is_some()
-        || s.runtime_type == crate::worker::RuntimeType::TokenSpeed
-        || l.get("enable_dp_attention").is_some_and(|v| v == "true")
-        || k.is_none_or(|k| d.get(k) != l.get(k))
+/// Scaling and expected rank count for a discovered per-rank window on a grouped-DP worker.
+/// `ranks` is the managed local width when known (`scale > 1`), or the cluster-wide `dp_size` otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GroupedWindow {
+    pub(crate) scale: u64,
+    pub(crate) ranks: u64,
+}
+
+impl GroupedWindow {
+    pub(crate) const SINGLE: Self = Self { scale: 1, ranks: 1 };
+
+    pub(crate) fn is_grouped(self) -> bool {
+        self.ranks > 1
+    }
+}
+
+pub(crate) fn grouped_window(
+    spec: &WorkerSpec,
+    discovered: &HashMap<String, String>,
+) -> GroupedWindow {
+    let labels = &spec.labels;
+    let parse_pos = |key| labels.get(key)?.parse::<u64>().ok().filter(|&n| n > 0);
+    let window_key = WINDOW_LABELS
+        .into_iter()
+        .find(|&key| parse_pos(key).is_some());
+    if spec.dp_rank.is_some()
+        || spec.runtime_type == RuntimeType::TokenSpeed
+        || labels
+            .get("enable_dp_attention")
+            .is_some_and(|v| v == "true")
+        || window_key.is_none_or(|key| discovered.get(key) != labels.get(key))
     {
-        return (1, 1);
+        return GroupedWindow::SINGLE;
     }
-    match (p("attn_dp_size"), s.dp_size) {
-        (Some(n), _) if n > 1 => p("dp_size").map(|c| (c, c)),
-        (_, Some(n)) => Some((n as u64, n as u64)),
-        _ => p("dp_size").map(|c| (p("dp_size_local").map_or(c, |n| n.min(c)), c)),
+    let width = match (parse_pos("attn_dp_size"), spec.dp_size) {
+        (Some(attn), _) if attn > 1 => parse_pos("dp_size").map(|cluster| (cluster, cluster)),
+        (_, Some(size)) => Some((size as u64, size as u64)),
+        _ => parse_pos("dp_size").map(|cluster| {
+            let scale = parse_pos("dp_size_local").map_or(cluster, |local| local.min(cluster));
+            (scale, cluster)
+        }),
+    };
+    match width.filter(|&(_, cluster)| cluster > 1) {
+        Some((scale, cluster)) => GroupedWindow {
+            scale,
+            ranks: if scale > 1 { scale } else { cluster },
+        },
+        None => GroupedWindow::SINGLE,
     }
-    .filter(|&(_, c)| c > 1)
-    .map_or((1, 1), |(a, c)| (a, if a > 1 { a } else { c }))
 }
 
 /// The first count above zero among `family`'s labels; with a `worker` to name, warns of each skip.
