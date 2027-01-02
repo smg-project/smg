@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::{collections::BTreeSet, net::SocketAddr};
+use std::{collections::BTreeSet, net::SocketAddr, pin::Pin};
 
 use axum::http::StatusCode;
 use openai_protocol::{
@@ -2849,27 +2849,30 @@ fn stage_under(
     stage_at(served.address, settings, pushed, told, mode)
 }
 
-async fn stage_at(
+fn stage_at(
     address: SocketAddr,
     settings: RouterConfig,
     pushed: Digest,
     told: usize,
     mode: WorkerSelectionMode,
-) -> (AppContext, WorkerSelectionStage) {
-    let config = RouterConfig {
-        grand_central: true,
-        grand_central_address: Some(address.to_string()),
-        ..settings
-    };
-    let app = AppContext::from_config(config, 60, None, None).await;
-    let app = app.expect("the gateway starts");
-    joined(&app, told).await;
-    let engine = app.policy_registry.engine().expect("the engine runs");
-    let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
-    until("the controller's spec in force", taken).await;
-    let (workers, policies) = (&app.worker_registry, &app.policy_registry);
-    let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
-    (app, stage)
+) -> Pin<Box<dyn Future<Output = (AppContext, WorkerSelectionStage)> + Send>> {
+    Box::pin(async move {
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            ..settings
+        };
+        let app = AppContext::from_config(config, 60, None, None).await;
+        let app = app.expect("the gateway starts");
+        joined(&app, told).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
+        until("the controller's spec in force", taken).await;
+        let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+        let stage =
+            WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
+        (app, stage)
+    })
 }
 
 fn binding_the_bands_over_default(pair: bool) -> PolicySpec {
