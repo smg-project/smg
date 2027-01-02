@@ -458,6 +458,14 @@ impl Shared {
             }
         }
     }
+
+    pub(crate) fn take_step_metrics(&self) {
+        if let Some(client) = self.engine.client.get() {
+            for (engine_index, delta) in client.take_step_metrics() {
+                self.metrics.step_metrics(engine_index, &delta);
+            }
+        }
+    }
 }
 
 /// A running servicer's server: the gRPC listener on its runtime thread and
@@ -536,6 +544,7 @@ impl Server {
                             .map(|state| {
                                 let shared = state.shared();
                                 shared.take_cache_hits();
+                                shared.take_step_metrics();
                                 shared.snapshot()
                             })
                             .unwrap_or_default()

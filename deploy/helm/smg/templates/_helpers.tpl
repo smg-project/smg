@@ -654,8 +654,10 @@ Called from the router Deployment template.
 {{- end }}
 - "--max-concurrent-requests"
 - {{ .Values.router.maxConcurrentRequests | quote }}
+{{- if ne .Values.router.queueSize nil }}
 - "--queue-size"
 - {{ .Values.router.queueSize | quote }}
+{{- end }}
 - "--queue-timeout-secs"
 - {{ .Values.router.queueTimeoutSecs | quote }}
 {{- if not .Values.router.retry.enabled }}

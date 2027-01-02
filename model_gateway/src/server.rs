@@ -130,7 +130,7 @@ use crate::{
     server::{
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
-        gateway_count::{count_by_mesh, count_source, CountSource, GatewayCount},
+        gateway_count::{count_by_mesh, count_source, CountSource, GatewayCount, MeshSeek},
         health::{
             liveness_response, spawn_readiness_maintainer, start_probe_listener_with_handle,
             ProbeState,
@@ -1404,12 +1404,12 @@ pub fn build_apps(
         middleware::TenantResolutionState::new(&app_state.context.router_config)?;
     // Whether a serving key is configured is fixed at start-up (a reload swaps the keys, never
     // their presence), so deciding at build time is safe.
-    let serving_auth_layer = serving_auth_config.is_enabled().then(|| {
-        axum::middleware::from_fn_with_state(
-            serving_auth_config.clone(),
-            middleware::auth_middleware,
-        )
-    });
+    let serving_auth = serving_auth_config
+        .is_enabled()
+        .then(|| serving_auth_config.clone());
+    let serving_auth_layer = serving_auth
+        .as_ref()
+        .map(|cfg| axum::middleware::from_fn_with_state(cfg.clone(), middleware::auth_middleware));
 
     let admission_mode = middleware::scheduler::AdmissionMode::from_config(
         &app_state.context.router_config,
@@ -1427,33 +1427,30 @@ pub fn build_apps(
     // Invariant: a request parked at admission keeps its body unread; bodies are collected only at
     // handler extraction, after a permit is granted.
     let (priority_admission, legacy_limit) = match &admission_mode {
-        middleware::scheduler::AdmissionMode::Priority(scheduler_state) => (
-            Some(axum::middleware::from_fn_with_state(
-                scheduler_state.clone(),
-                middleware::scheduler::priority_admission_middleware,
-            )),
-            None,
-        ),
-        middleware::scheduler::AdmissionMode::Legacy
-            if app_state.context.rate_limiter.is_some() =>
-        {
-            (
-                None,
-                Some(middleware::ConcurrencyLimitLayer::new(app_state.clone())),
-            )
+        middleware::scheduler::AdmissionMode::Priority(scheduler_state) => {
+            (Some(scheduler_state.clone()), None)
         }
-        middleware::scheduler::AdmissionMode::Legacy => (None, None),
+        middleware::scheduler::AdmissionMode::Legacy => {
+            if let Some(bucket) = &app_state.context.rate_limiter {
+                if !bucket.is_fully_bypassed() {
+                    AdmissionQueue::log_state(app_state.admission_queue.as_deref());
+                }
+                (None, Some(app_state.clone()))
+            } else {
+                (None, None)
+            }
+        }
     };
-    let wasm_layer = (app_state.context.router_config.enable_wasm
+    let wasm_state = (app_state.context.router_config.enable_wasm
         && app_state.context.wasm_manager.is_some())
-    .then(|| axum::middleware::from_fn_with_state(app_state.clone(), middleware::wasm_middleware));
+    .then(|| app_state.clone());
 
-    // One stack: axum boxes routes once per `route_layer` call. The body-read bound is innermost,
-    // inside admission, so a stalled upload releases its permit.
+    // One stack: axum boxes routes once per `route_layer` call. Optional layers carry `Option`
+    // inline so `S` stays unnested instead of 2^N `InertService` growth.
     let typed_protection = tower::ServiceBuilder::new()
         .layer(middleware::MessagesErrorEnvelopeLayer)
-        .layer(InertLayer(wasm_layer.clone()))
-        .layer(InertLayer(serving_auth_layer.clone()))
+        .layer(middleware::WasmLayer(wasm_state.clone()))
+        .layer(middleware::ServingAuthLayer(serving_auth.clone()))
         .layer(tenant_resolution_state.clone().layer());
     let access_log_fields = middleware::AccessLogFields::from_fields(
         &app_state.context.router_config.access_log_fields,
@@ -1468,10 +1465,7 @@ pub fn build_apps(
     let pushed_request_id = pushed_request_id_layer(policies.engine(), pushed);
     let websocket_enabled = app_state.context.router_config.enable_responses_websocket;
     let typed_protection =
-        typed_protection
-            .layer(InertLayer(websocket_enabled.then(|| {
-                axum::middleware::from_fn(responses_ws::tenant_binding_guard)
-            })));
+        typed_protection.layer(responses_ws::TenantBindingGuardLayer(websocket_enabled));
     let typed_routes = Router::new()
         .route("/v1/responses", post(v1_responses))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
@@ -1515,10 +1509,15 @@ pub fn build_apps(
         .route("/v1/classify", post(v1_classify))
         .route("/v1/decisions", post(v1_decisions))
         .route("/v1/systemone", post(v1_systemone))
+        // The body-read bound stays innermost so a stalled upload releases its admission permit.
         .route_layer(
             typed_protection
-                .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone()))
+                .layer(middleware::scheduler::PriorityAdmissionLayer(
+                    priority_admission.clone(),
+                ))
+                .layer(middleware::ConcurrencyLimitLayer::optional(
+                    legacy_limit.clone(),
+                ))
                 .layer(
                     middleware::SseKeepAlive::from_config(&app_state.context.router_config).layer(),
                 )
@@ -1546,11 +1545,15 @@ pub fn build_apps(
         .route_layer(
             tower::ServiceBuilder::new()
                 .layer(middleware::MessagesErrorEnvelopeLayer)
-                .layer(InertLayer(wasm_layer))
-                .layer(InertLayer(serving_auth_layer.clone()))
+                .layer(middleware::WasmLayer(wasm_state))
+                .layer(middleware::ServingAuthLayer(serving_auth.clone()))
                 .layer(tenant_resolution_state.clone().layer())
-                .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone()))
+                .layer(middleware::scheduler::PriorityAdmissionLayer(
+                    priority_admission.clone(),
+                ))
+                .layer(middleware::ConcurrencyLimitLayer::optional(
+                    legacy_limit.clone(),
+                ))
                 .layer(
                     middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
                         .layer(),
@@ -1563,10 +1566,14 @@ pub fn build_apps(
         .route("/v1/realtime/calls", post(v1_realtime_webrtc))
         .route_layer(
             tower::ServiceBuilder::new()
-                .layer(InertLayer(serving_auth_layer.clone()))
+                .layer(middleware::ServingAuthLayer(serving_auth.clone()))
                 .layer(tenant_resolution_state.clone().layer())
-                .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone()))
+                .layer(middleware::scheduler::PriorityAdmissionLayer(
+                    priority_admission.clone(),
+                ))
+                .layer(middleware::ConcurrencyLimitLayer::optional(
+                    legacy_limit.clone(),
+                ))
                 .layer(
                     middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
                         .layer(),
@@ -1619,12 +1626,14 @@ pub fn build_apps(
         .route("/v1/audio/transcriptions", post(v1_audio_transcriptions))
         .route_layer(
             tower::ServiceBuilder::new()
-                .layer(InertLayer(serving_auth_layer.clone()))
+                .layer(middleware::ServingAuthLayer(serving_auth))
                 .layer(tenant_resolution_state.layer())
                 // A refusal reads the rest of an upload under this route's bounds.
                 .layer(Extension(upload_body))
-                .layer(InertLayer(priority_admission))
-                .layer(InertLayer(legacy_limit))
+                .layer(middleware::scheduler::PriorityAdmissionLayer(
+                    priority_admission,
+                ))
+                .layer(middleware::ConcurrencyLimitLayer::optional(legacy_limit))
                 .layer(upload_body.layer()),
         );
 
@@ -2023,9 +2032,23 @@ pub(crate) async fn start_observability_guarded(
 
 struct MeshFeed {
     self_name: String,
-    sought: Box<dyn Fn() -> bool + Send>,
+    sought: Box<dyn Fn() -> MeshSeek + Send>,
     changes: watch::Receiver<u64>,
     members: MemberTable,
+}
+
+impl MeshFeed {
+    fn from_handler(handler: Arc<MeshServerHandler>) -> Self {
+        Self {
+            self_name: handler.self_name.clone(),
+            changes: handler.watch_membership(),
+            members: handler.member_table(),
+            sought: Box::new(move || {
+                let seed = handler.bootstrap_fleet_size();
+                (handler.peers_sought(), seed)
+            }),
+        }
+    }
 }
 
 async fn start_discovery(
@@ -2074,7 +2097,15 @@ async fn start_discovery(
     let mesh = mesh_cluster_state.zip(mesh_feed);
     let mesh = mesh.filter(|_| source == CountSource::Mesh);
     if let Some(((state, feed), tell)) = mesh.zip(tell.clone()) {
-        let count = GatewayCount::new("the mesh", tell);
+        let mut seeded = false;
+        if let Some(bound) = &app_context.auto_bound {
+            if let Some(seed) = (feed.sought)().1 {
+                info!("Admission bound: shared across {seed} gateways, from --mesh-peer-urls");
+                bound.set_gateways(seed);
+                seeded = true;
+            }
+        }
+        let count = GatewayCount::new("the mesh", tell).with_seeded(seeded);
         let handle = count_by_mesh(count, state, feed.self_name, feed.sought, feed.changes);
         let name = "The mesh's count of gateways";
         discovery_tasks.0.push(supervise_discovery(name, handle));
@@ -2936,25 +2967,10 @@ async fn startup_with_inner(
     }
 
     let admission_queue =
-        if app_context.rate_limiter.is_some() && config.router_config.queue_size > 0 {
-            debug!(
-                "Admission queue enabled (size: {}, timeout: {}s)",
-                config.router_config.queue_size, config.router_config.queue_timeout_secs
-            );
-            Some(Arc::new(AdmissionQueue::new(
-                config.router_config.queue_size,
-                Duration::from_secs(config.router_config.queue_timeout_secs),
-            )))
-        } else {
-            None
-        };
+        AdmissionQueue::for_config(&config.router_config, app_context.rate_limiter.is_some());
 
     if app_context.rate_limiter.is_none() {
         info!("Admission control is disabled (max_concurrent_requests = 0)");
-    } else if admission_queue.is_none() {
-        debug!(
-            "Admission queue disabled (queue_size = 0): requests past the in-flight bound are rejected at once"
-        );
     }
 
     let mesh_cluster_state = mesh_handler.as_ref().map(|h| h.state.clone());
@@ -3060,12 +3076,7 @@ async fn startup_with_inner(
             config.mesh_discovery_config,
             &app_state.context,
             mesh_cluster_state,
-            mesh_handler.clone().map(|handler| MeshFeed {
-                self_name: handler.self_name.clone(),
-                changes: handler.watch_membership(),
-                members: handler.member_table(),
-                sought: Box::new(move || handler.peers_sought()),
-            }),
+            mesh_handler.clone().map(MeshFeed::from_handler),
             mesh_port,
             count_source,
         )

@@ -342,7 +342,7 @@ A gateway learns that count from one source, and with none it estimates its own 
 | Source | When | What it counts | A dead gateway leaves the count |
 |---|---|---|---|
 | Kubernetes (`--router-selector`) | With Kubernetes discovery. The mesh's count is then not read. | Router pods that are Ready and not terminating. | When its pod ends or stops being Ready: seconds for an exited container, 30 seconds for a hung one under the chart's readiness probe. |
-| The mesh (`--enable-mesh`) | Where the mesh runs and no router selector does. | This gateway and the other members `Alive` or `Suspected`, one per address. | At its second failed probe, when it turns `Down`: 1 to 3 seconds for an exited process, 20 to 80 seconds for a hung host. |
+| The mesh (`--enable-mesh`) | Where the mesh runs and no router selector does. | This gateway and other `Alive` or `Suspected` members, one per address; at startup, `--mesh-peer-urls` peers floor the count until membership reaches it or initial probing finishes. | At its second failed probe, when it turns `Down`: 1 to 3 seconds for an exited process, 20 to 80 seconds for a hung host. |
 | Found share (fallback) | With no router selector, no mesh, and no controller. | Own in-flight over reported running and waiting, per 5 s window once averaging 16 or more. | Peers' ratios rise as its requests finish; joining saturated peers stays skewed while all gateways stay saturated. |
 
 Under the mesh, the time from a peer's loss to the new share has three parts:
@@ -359,7 +359,7 @@ The count never falls under 1.
 Under a router selector, `auto` does not count gateways outside it that share the workers: write the share as a number there.
 
 Where an admission follows `share: auto` under a router selector, the mesh or a controller, `/readiness` answers 503 until the first count, with the reason `no count of gateways yet`.
-A fleet that starts together counts 1 at each gateway until its peers turn Ready, so for those seconds the parts sum to more than the whole.
+Under Kubernetes discovery, a fleet that starts together counts 1 at each gateway until its peers turn Ready, so for those seconds the parts sum to more than the whole.
 A gateway that finds its own share starts ready, with the whole of each limit until its first estimate.
 
 A gateway that starts while the Kubernetes API is unreachable turns ready once its watch lists the pods.

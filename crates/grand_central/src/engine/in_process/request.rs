@@ -374,6 +374,11 @@ pub struct PlaceRequest<'a> {
     pub ring: Option<&'a dyn LentRing>,
     pub admits: Option<WorkerRule<'a>>,
     pub admits_kept: Option<&'a RuleCell>,
+    /// Position-indexed membership matching `PairLists::decode_places` (`Some(&[])` allows none)
+    /// for O(1) controller-answer checks; `None` checks `decode_places` directly.
+    pub decode_place_flags: Option<&'a [bool]>,
+    /// Whether `PairLists::decode_places` is fixed for the generation owning `admits_kept`.
+    pub decode_places_kept: bool,
     pub ticket: Option<Ticket>,
     pub(crate) unjudged: bool,
     pub lifted_veto_kept: Option<&'a Cell<LiftedVeto>>,
@@ -426,6 +431,8 @@ impl<'a> PlaceRequest<'a> {
             ring: None,
             admits: None,
             admits_kept: None,
+            decode_place_flags: None,
+            decode_places_kept: false,
             ticket: None,
             unjudged: false,
             lifted_veto_kept: None,

@@ -845,15 +845,18 @@ mod response_ser {
         };
     }
 
-    struct ClientSecretSlot<'a, const E: u8, const V: u8>(&'a RealtimeSessionClientSecret);
+    struct ClientSecretSlot<'a, const E: u8, const V: u8> {
+        expires_at: i64,
+        value: &'a super::Redacted,
+    }
 
     impl<const E: u8, const V: u8> Serialize for ClientSecretSlot<'_, E, V> {
         #[inline(always)]
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let RealtimeSessionClientSecret { expires_at, value } = self.0;
+            let Self { expires_at, value } = self;
             let mut s = serializer.serialize_struct("RealtimeSessionClientSecret", 2)?;
             s.serialize_field("expires_at", &Slot::<E, _>(*expires_at))?;
-            s.serialize_field("value", &Slot::<V, _>(value))?;
+            s.serialize_field("value", &Slot::<V, _>(*value))?;
             s.end()
         }
     }
@@ -861,65 +864,74 @@ mod response_ser {
     impl Serialize for RealtimeSessionClientSecret {
         #[inline]
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            ClientSecretSlot::<0, 1>(self).serialize(serializer)
+            self.slots::<0, 1>().serialize(serializer)
         }
     }
 
-    #[inline(never)]
-    fn serialize_realtime_response_full<S: Serializer>(
-        resp: &RealtimeSessionCreateResponse,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let RealtimeSessionCreateResponse {
-            client_secret,
-            r#type,
-            audio,
-            include,
-            instructions,
-            max_output_tokens,
-            model,
-            output_modalities,
-            prompt,
-            tool_choice,
-            tools,
-            tracing,
-            truncation,
-        } = resp;
-        let len = 2
-            + usize::from(audio.is_some())
-            + usize::from(include.is_some())
-            + usize::from(instructions.is_some())
-            + usize::from(max_output_tokens.is_some())
-            + usize::from(model.is_some())
-            + usize::from(output_modalities.is_some())
-            + usize::from(prompt.is_some())
-            + usize::from(tool_choice.is_some())
-            + usize::from(tools.is_some())
-            + usize::from(tracing.is_some())
-            + usize::from(truncation.is_some());
-        let mut s = serializer.serialize_struct("RealtimeSessionCreateResponse", len)?;
-        s.serialize_field(
-            "client_secret",
-            &Slot::<6, _>(ClientSecretSlot::<29, 30>(client_secret)),
-        )?;
-        s.serialize_field("type", &Slot::<7, _>(r#type))?;
-        ser_opt!(s, "audio", audio, Slot::<8, _>);
-        ser_opt!(s, "include", include.as_deref(), Slice::<9, _>);
-        ser_opt!(s, "instructions", instructions.as_deref(), Slot::<10, _>);
-        ser_opt!(s, "max_output_tokens", max_output_tokens, Slot::<11, _>);
-        ser_opt!(s, "model", model.as_deref(), Slot::<12, _>);
-        ser_opt!(
-            s,
-            "output_modalities",
-            output_modalities.as_deref(),
-            Slice::<13, _>
-        );
-        ser_opt!(s, "prompt", prompt, Slot::<14, _>);
-        ser_opt!(s, "tool_choice", tool_choice, Slot::<15, _>);
-        ser_opt!(s, "tools", tools.as_deref(), Slice::<16, _>);
-        ser_opt!(s, "tracing", tracing, Slot::<17, _>);
-        ser_opt!(s, "truncation", truncation, Slot::<18, _>);
-        s.end()
+    impl RealtimeSessionClientSecret {
+        #[inline(always)]
+        fn slots<const E: u8, const V: u8>(&self) -> ClientSecretSlot<'_, E, V> {
+            ClientSecretSlot {
+                expires_at: self.expires_at,
+                value: &self.value,
+            }
+        }
+    }
+
+    impl RealtimeSessionCreateResponse {
+        #[inline(never)]
+        fn serialize_full<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let RealtimeSessionCreateResponse {
+                client_secret,
+                r#type,
+                audio,
+                include,
+                instructions,
+                max_output_tokens,
+                model,
+                output_modalities,
+                prompt,
+                tool_choice,
+                tools,
+                tracing,
+                truncation,
+            } = self;
+            let len = 2
+                + usize::from(audio.is_some())
+                + usize::from(include.is_some())
+                + usize::from(instructions.is_some())
+                + usize::from(max_output_tokens.is_some())
+                + usize::from(model.is_some())
+                + usize::from(output_modalities.is_some())
+                + usize::from(prompt.is_some())
+                + usize::from(tool_choice.is_some())
+                + usize::from(tools.is_some())
+                + usize::from(tracing.is_some())
+                + usize::from(truncation.is_some());
+            let mut s = serializer.serialize_struct("RealtimeSessionCreateResponse", len)?;
+            s.serialize_field(
+                "client_secret",
+                &Slot::<6, _>(client_secret.slots::<29, 30>()),
+            )?;
+            s.serialize_field("type", &Slot::<7, _>(r#type))?;
+            ser_opt!(s, "audio", audio, Slot::<8, _>);
+            ser_opt!(s, "include", include.as_deref(), Slice::<9, _>);
+            ser_opt!(s, "instructions", instructions.as_deref(), Slot::<10, _>);
+            ser_opt!(s, "max_output_tokens", max_output_tokens, Slot::<11, _>);
+            ser_opt!(s, "model", model.as_deref(), Slot::<12, _>);
+            ser_opt!(
+                s,
+                "output_modalities",
+                output_modalities.as_deref(),
+                Slice::<13, _>
+            );
+            ser_opt!(s, "prompt", prompt, Slot::<14, _>);
+            ser_opt!(s, "tool_choice", tool_choice, Slot::<15, _>);
+            ser_opt!(s, "tools", tools.as_deref(), Slice::<16, _>);
+            ser_opt!(s, "tracing", tracing, Slot::<17, _>);
+            ser_opt!(s, "truncation", truncation, Slot::<18, _>);
+            s.end()
+        }
     }
 
     impl Serialize for RealtimeSessionCreateResponse {
@@ -950,13 +962,13 @@ mod response_ser {
                 || tracing.is_some()
                 || truncation.is_some()
             {
-                return serialize_realtime_response_full(self, serializer);
+                return self.serialize_full(serializer);
             }
             let len = 2 + usize::from(model.is_some()) + usize::from(output_modalities.is_some());
             let mut s = serializer.serialize_struct("RealtimeSessionCreateResponse", len)?;
             s.serialize_field(
                 "client_secret",
-                &Slot::<2, _>(ClientSecretSlot::<31, 32>(client_secret)),
+                &Slot::<2, _>(client_secret.slots::<31, 32>()),
             )?;
             s.serialize_field("type", &Slot::<3, _>(r#type))?;
             s.skip_field("audio")?;
@@ -979,32 +991,31 @@ mod response_ser {
         }
     }
 
-    #[inline(never)]
-    fn serialize_transcription_response_full<S: Serializer>(
-        resp: &RealtimeTranscriptionSessionCreateResponse,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let RealtimeTranscriptionSessionCreateResponse {
-            id,
-            object,
-            r#type,
-            audio,
-            expires_at,
-            include,
-        } = resp;
-        let len = 3
-            + usize::from(audio.is_some())
-            + usize::from(expires_at.is_some())
-            + usize::from(include.is_some());
-        let mut s =
-            serializer.serialize_struct("RealtimeTranscriptionSessionCreateResponse", len)?;
-        s.serialize_field("id", &Slot::<19, _>(id.as_str()))?;
-        s.serialize_field("object", &Slot::<20, _>(object.as_str()))?;
-        s.serialize_field("type", &Slot::<21, _>(r#type))?;
-        ser_opt!(s, "audio", audio, Slot::<22, _>);
-        ser_opt!(s, "expires_at", *expires_at, Slot::<23, _>);
-        ser_opt!(s, "include", include.as_deref(), Slice::<24, _>);
-        s.end()
+    impl RealtimeTranscriptionSessionCreateResponse {
+        #[inline(never)]
+        fn serialize_full<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let RealtimeTranscriptionSessionCreateResponse {
+                id,
+                object,
+                r#type,
+                audio,
+                expires_at,
+                include,
+            } = self;
+            let len = 3
+                + usize::from(audio.is_some())
+                + usize::from(expires_at.is_some())
+                + usize::from(include.is_some());
+            let mut s =
+                serializer.serialize_struct("RealtimeTranscriptionSessionCreateResponse", len)?;
+            s.serialize_field("id", &Slot::<19, _>(id.as_str()))?;
+            s.serialize_field("object", &Slot::<20, _>(object.as_str()))?;
+            s.serialize_field("type", &Slot::<21, _>(r#type))?;
+            ser_opt!(s, "audio", audio, Slot::<22, _>);
+            ser_opt!(s, "expires_at", *expires_at, Slot::<23, _>);
+            ser_opt!(s, "include", include.as_deref(), Slice::<24, _>);
+            s.end()
+        }
     }
 
     impl Serialize for RealtimeTranscriptionSessionCreateResponse {
@@ -1019,7 +1030,7 @@ mod response_ser {
                 include,
             } = self;
             if audio.is_some() || include.is_some() {
-                return serialize_transcription_response_full(self, serializer);
+                return self.serialize_full(serializer);
             }
             let len = 3 + usize::from(expires_at.is_some());
             let mut s =

@@ -2356,16 +2356,20 @@ async fn scripted_request(
                     })
                     .collect(),
             });
-        let (finish_reason, stop_reason) = if frame.last {
+        let (finish_reason, stop_reason, error) = if frame.last {
+            let finish = map_finish(&answer.finish_reason);
             (
-                Some(map_finish(&answer.finish_reason)),
+                Some(finish),
                 answer.matched_stop.as_ref().map(|stop| match stop {
                     MatchedStop::Token(id) => StopReason::TokenId(*id),
                     MatchedStop::Text(text) => StopReason::Text(text.clone()),
                 }),
+                (finish == EngineCoreFinishReason::Error)
+                    .then(|| answer.error.as_ref().and_then(wire_error))
+                    .flatten(),
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let states_set = frame.last
             && (include_finished || finish_reason == Some(EngineCoreFinishReason::Abort));
@@ -2378,6 +2382,7 @@ async fn scripted_request(
                 finish_reason,
                 stop_reason,
                 prefill_stats: prefill.take(),
+                error,
                 ..Default::default()
             }],
             scheduler_stats: load,
@@ -4094,13 +4099,8 @@ mod tests {
             drop(_dir);
         }
 
-        async fn send(
-            client: &mut VllmClient,
-            id: &str,
-            prompt: &[u32],
-            max_tokens: u32,
-        ) -> Vec<vllm::GenerateResponse> {
-            let req = vllm::GenerateRequest {
+        fn request(id: &str, prompt: &[u32], max_tokens: u32) -> vllm::GenerateRequest {
+            vllm::GenerateRequest {
                 request_id: id.to_string(),
                 input: Some(vllm::generate_request::Input::Tokenized(
                     vllm::TokenizedInput {
@@ -4114,13 +4114,46 @@ mod tests {
                 }),
                 stream: true,
                 ..Default::default()
-            };
-            let mut stream = client.generate(req).await.expect("generate").into_inner();
+            }
+        }
+
+        async fn send(
+            client: &mut VllmClient,
+            id: &str,
+            prompt: &[u32],
+            max_tokens: u32,
+        ) -> Vec<vllm::GenerateResponse> {
+            let mut stream = client
+                .generate(Self::request(id, prompt, max_tokens))
+                .await
+                .expect("generate")
+                .into_inner();
             let mut frames = Vec::new();
             while let Some(frame) = stream.message().await.expect("frame") {
                 frames.push(frame);
             }
             frames
+        }
+
+        async fn send_err(
+            client: &mut VllmClient,
+            id: &str,
+            prompt: &[u32],
+            max_tokens: u32,
+        ) -> (Vec<vllm::GenerateResponse>, tonic::Status) {
+            let mut stream = client
+                .generate(Self::request(id, prompt, max_tokens))
+                .await
+                .expect("generate")
+                .into_inner();
+            let mut before = Vec::new();
+            loop {
+                match within(stream.message(), id).await {
+                    Ok(Some(frame)) => before.push(frame),
+                    Ok(None) => panic!("{id}: expected stream error (saw {} frames)", before.len()),
+                    Err(status) => return (before, status),
+                }
+            }
         }
 
         async fn generate(&mut self, id: &str, prompt: &[u32], max_tokens: u32) {
@@ -4757,25 +4790,28 @@ mod tests {
             endpoint("in.sock"),
             endpoint("out.sock"),
         );
-        let bootstrap_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let bootstrap_port = kv_zmq::alloc_non_ephemeral_port(1);
         let index: u16 = 219;
         let mut cfg = test_config();
         cfg.role = Some(Role::Prefill);
         cfg.grpc_count = 2;
         cfg.bootstrap_base_port = Some(bootstrap_port - 2 - index);
+        let (rank_fut, rank_errs) =
+            with_captured_errors(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
         #[expect(
             clippy::disallowed_methods,
             reason = "serve loops until the test drops its handles"
         )]
-        let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
+        let mut rank = tokio::spawn(rank_fut);
 
-        let transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
-            .await
-            .expect("frontend handshake");
+        let transport = handshake_watching_rank(
+            &mut rank,
+            &rank_errs,
+            connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10)),
+            "frontend handshake",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
         let client = EngineCoreClient::new(transport);
         let ready = &client.engines()[0].ready_response;
         assert_eq!(ready.disaggregation_role(), Some("prefill"));
@@ -5341,13 +5377,24 @@ mod tests {
         }
 
         async fn add(&mut self, id: &str, prompt: &[u32], max_tokens: u32) {
-            send_raw_add(
+            self.add_with_logprobs(id, prompt, max_tokens, None).await;
+        }
+
+        async fn add_with_logprobs(
+            &mut self,
+            id: &str,
+            prompt: &[u32],
+            max_tokens: u32,
+            logprobs: Option<i32>,
+        ) {
+            send_raw_add_with_logprobs(
                 &mut self.input,
                 &self.engine_id,
                 &self.layout,
                 id,
                 prompt,
                 max_tokens,
+                logprobs,
             )
             .await;
         }
@@ -7839,7 +7886,17 @@ mod tests {
     }
 
     async fn run_req(rank: &mut RawRank, id: &str, prompt: &[u32], max: u32) -> Vec<RawBatch> {
-        rank.add(id, prompt, max).await;
+        run_req_with_logprobs(rank, id, prompt, max, None).await
+    }
+
+    async fn run_req_with_logprobs(
+        rank: &mut RawRank,
+        id: &str,
+        prompt: &[u32],
+        max: u32,
+        logprobs: Option<i32>,
+    ) -> Vec<RawBatch> {
+        rank.add_with_logprobs(id, prompt, max, logprobs).await;
         let mut seen = Vec::new();
         loop {
             let batch = rank.recv_batch().await;
@@ -10343,6 +10400,618 @@ mod tests {
         rank.drain_shutdown().await;
     }
 
+    #[tokio::test]
+    async fn a_scripted_zmq_answer_carries_structured_request_error_cause_on_final_error_frame_only(
+    ) {
+        use zeromq::SocketRecv as _;
+
+        let parse_script = |v: serde_json::Value| -> script::Scripted {
+            Answer::parse(&v).expect("valid test script")
+        };
+
+        for (tag, coord, want_finished, index) in [
+            ("default", None, false, 4_801u32),
+            ("coordinator", Some("ipc://coord-out.sock"), true, 4_802u32),
+        ] {
+            let (mut rank, _engine) = start_rank(linear_cfg(false, 0.0), index, coord).await;
+            let worker = format!("zmq:{index}");
+            let prompt = [29_001u32, 29_002, 29_003];
+
+            // (1) Error-only zero-token answer with default message and retryable=false.
+            script::enqueue(
+                &worker,
+                vec![parse_script(serde_json::json!({
+                    "error": {"code": "validation_error"}
+                }))],
+            )
+            .expect("enqueue error-only");
+            let got = run_req(&mut rank, "scr-zero", &prompt, 4).await;
+            assert_eq!(got.len(), 1, "{tag}/scr-zero");
+            assert_eq!(got[0].outputs.len(), 1, "{tag}/scr-zero");
+            let out0 = &got[0].outputs[0];
+            assert_eq!(out0.new_token_ids, Vec::<u32>::new(), "{tag}/scr-zero");
+            assert_eq!(out0.new_logprobs, None, "{tag}/scr-zero");
+            assert_eq!(
+                out0.finish_reason,
+                Some(EngineCoreFinishReason::Error),
+                "{tag}/scr-zero"
+            );
+            assert_eq!(out0.prefill_stats, None, "{tag}/scr-zero");
+            assert_eq!(
+                out0.error.as_deref(),
+                Some(&want_request_error("validation_error", "injected", false)),
+                "{tag}/scr-zero"
+            );
+            let want_ids: Vec<&str> = if want_finished {
+                vec!["scr-zero"]
+            } else {
+                Vec::new()
+            };
+            let got_ids: Vec<&str> = got[0]
+                .finished_request_ids
+                .iter()
+                .map(|id| id.as_str())
+                .collect();
+            assert_eq!(
+                got_ids, want_ids,
+                "{tag}/scr-zero: finished_requests follows include_finished_set"
+            );
+
+            // (2) Multi-token answer ending in Error with chunks, logprobs, cached_tokens, and
+            // prompt_tokens: every token frame carries its logprobs, frame 0 carries exact
+            // prefill_stats, and only the final frame carries Error + cause alongside its tokens.
+            script::enqueue(
+                &worker,
+                vec![parse_script(serde_json::json!({
+                    "output_ids": [10, 20, 30],
+                    "chunks": [2, 1],
+                    "logprobs": [-0.25, -0.5, -0.75],
+                    "cached_tokens": 2,
+                    "prompt_tokens": 5,
+                    "error": {"code": "engine_paused", "message": "paused mid-stream", "retryable": true}
+                }))],
+            )
+            .expect("enqueue multi-token");
+            let got = run_req_with_logprobs(&mut rank, "scr-multi", &prompt, 4, Some(1)).await;
+            assert_eq!(got.len(), 2, "{tag}/scr-multi");
+            assert_eq!(got[0].outputs.len(), 1, "{tag}/scr-multi frame 0");
+            assert_eq!(got[1].outputs.len(), 1, "{tag}/scr-multi frame 1");
+            assert_eq!(got[0].outputs[0].new_token_ids, vec![10, 20]);
+            assert_eq!(got[0].outputs[0].finish_reason, None);
+            assert_eq!(got[0].outputs[0].error, None, "{tag}/scr-multi frame 0");
+            assert_eq!(
+                got[0].outputs[0].prefill_stats,
+                Some(prefill_stats(5, 2)),
+                "{tag}/scr-multi frame 0 exact prefill_stats"
+            );
+            let lp0: Vec<(u32, f32, u32)> = got[0].outputs[0]
+                .new_logprobs
+                .as_ref()
+                .expect("frame 0 logprobs")
+                .positions
+                .iter()
+                .map(|pos| {
+                    assert_eq!(pos.entries.len(), 2, "{tag}/scr-multi lp0 entries");
+                    (
+                        pos.entries[0].token_id,
+                        pos.entries[0].logprob,
+                        pos.entries[0].rank,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                lp0,
+                vec![(10, -0.25, 1), (20, -0.5, 1)],
+                "{tag}/scr-multi lp0"
+            );
+            assert!(got[0].finished_request_ids.is_empty());
+            assert_eq!(got[1].outputs[0].new_token_ids, vec![30]);
+            assert_eq!(
+                got[1].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Error)
+            );
+            assert_eq!(
+                got[1].outputs[0].error.as_deref(),
+                Some(&want_request_error(
+                    "engine_paused",
+                    "paused mid-stream",
+                    true
+                )),
+                "{tag}/scr-multi final frame"
+            );
+            let lp1: Vec<(u32, f32, u32)> = got[1].outputs[0]
+                .new_logprobs
+                .as_ref()
+                .expect("frame 1 logprobs")
+                .positions
+                .iter()
+                .map(|pos| {
+                    assert_eq!(pos.entries.len(), 2, "{tag}/scr-multi lp1 entries");
+                    (
+                        pos.entries[0].token_id,
+                        pos.entries[0].logprob,
+                        pos.entries[0].rank,
+                    )
+                })
+                .collect();
+            assert_eq!(lp1, vec![(30, -0.75, 1)], "{tag}/scr-multi lp1");
+            assert_eq!(got[1].outputs[0].prefill_stats, None);
+            let want_multi_ids: Vec<&str> = if want_finished {
+                vec!["scr-multi"]
+            } else {
+                Vec::new()
+            };
+            let got_multi_ids: Vec<&str> = got[1]
+                .finished_request_ids
+                .iter()
+                .map(|id| id.as_str())
+                .collect();
+            assert_eq!(got_multi_ids, want_multi_ids);
+
+            // (2b) chunk_tokens beside "error" groups frames into chunks of chunk_tokens and
+            // attaches the cause only to the last frame.
+            script::enqueue(
+                &worker,
+                vec![parse_script(serde_json::json!({
+                    "output_ids": [10, 20, 30],
+                    "chunk_tokens": 2,
+                    "error": {"code": "validation_error", "message": "chunked"}
+                }))],
+            )
+            .expect("enqueue chunk_tokens");
+            let got = run_req(&mut rank, "scr-chunk-tokens", &prompt, 4).await;
+            assert_eq!(got.len(), 2, "{tag}/scr-chunk-tokens");
+            assert_eq!(got[0].outputs.len(), 1);
+            assert_eq!(got[1].outputs.len(), 1);
+            assert_eq!(got[0].outputs[0].new_token_ids, vec![10, 20]);
+            assert_eq!(got[0].outputs[0].new_logprobs, None);
+            assert_eq!(got[0].outputs[0].finish_reason, None);
+            assert_eq!(got[0].outputs[0].error, None);
+            assert_eq!(got[0].outputs[0].prefill_stats, Some(prefill_stats(3, 0)));
+            assert!(got[0].finished_request_ids.is_empty());
+            assert_eq!(got[1].outputs[0].new_token_ids, vec![30]);
+            assert_eq!(got[1].outputs[0].new_logprobs, None);
+            assert_eq!(
+                got[1].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Error)
+            );
+            assert_eq!(
+                got[1].outputs[0].error.as_deref(),
+                Some(&want_request_error("validation_error", "chunked", false))
+            );
+            assert_eq!(got[1].outputs[0].prefill_stats, None);
+            let want_chunk_ids: Vec<&str> = if want_finished {
+                vec!["scr-chunk-tokens"]
+            } else {
+                Vec::new()
+            };
+            let got_chunk_ids: Vec<&str> = got[1]
+                .finished_request_ids
+                .iter()
+                .map(|id| id.as_str())
+                .collect();
+            assert_eq!(got_chunk_ids, want_chunk_ids);
+
+            // (3) Request max_tokens cuts the scripted answer to Length, dropping the error cause.
+            script::enqueue(
+                &worker,
+                vec![parse_script(serde_json::json!({
+                    "output_ids": [10, 20],
+                    "error": {"code": "validation_error", "message": "never emitted"}
+                }))],
+            )
+            .expect("enqueue cut");
+            let got = run_req(&mut rank, "scr-cut", &prompt, 1).await;
+            assert_eq!(got.len(), 1, "{tag}/scr-cut");
+            assert_eq!(got[0].outputs[0].new_token_ids, vec![10]);
+            assert_eq!(
+                got[0].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Length)
+            );
+            assert_eq!(
+                got[0].outputs[0].error, None,
+                "{tag}/scr-cut: Length must never carry error cause"
+            );
+
+            // (4) Bare finish_reason=error without "error" keeps error == None.
+            script::enqueue(
+                &worker,
+                vec![parse_script(serde_json::json!({
+                    "output_text": "",
+                    "finish_reason": "error"
+                }))],
+            )
+            .expect("enqueue bare error");
+            let got = run_req(&mut rank, "scr-bare", &prompt, 4).await;
+            assert_eq!(got.len(), 1, "{tag}/scr-bare");
+            assert_eq!(
+                got[0].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Error)
+            );
+            assert_eq!(got[0].outputs[0].error, None, "{tag}/scr-bare");
+
+            // (5) Even if an Answer carries error alongside a non-Error finish_reason,
+            // scripted_request suppresses the cause on non-Error terminals.
+            let mut non_error = parse_script(serde_json::json!({
+                "output_ids": [15],
+                "error": {"code": "validation_error", "message": "suppressed on stop"}
+            }));
+            non_error.answer.finish_reason = "stop".to_string();
+            script::enqueue(&worker, vec![non_error]).expect("enqueue non-error");
+            let got = run_req(&mut rank, "scr-stop-guard", &prompt, 4).await;
+            assert_eq!(got.len(), 1, "{tag}/scr-stop-guard");
+            assert_eq!(got[0].outputs[0].new_token_ids, vec![15]);
+            assert_eq!(
+                got[0].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Stop)
+            );
+            assert_eq!(
+                got[0].outputs[0].error, None,
+                "{tag}/scr-stop-guard: Stop must never carry error cause"
+            );
+
+            // (6) Empty chunks [0, 0] with stall_ms and delay_ms: cause only on the second frame.
+            script::enqueue(
+                &worker,
+                vec![parse_script(serde_json::json!({
+                    "chunks": [0, 0],
+                    "stall_ms": 10,
+                    "delay_ms": 5,
+                    "error": {"code": "validation_error", "message": "delayed empty"}
+                }))],
+            )
+            .expect("enqueue empty chunks");
+            let delayed_started = Instant::now();
+            let got = run_req(&mut rank, "scr-chunks0", &prompt, 4).await;
+            assert!(
+                delayed_started.elapsed() >= Duration::from_millis(15),
+                "{tag}/scr-chunks0: expected stall_ms (10) + delay_ms (5)"
+            );
+            assert_eq!(got.len(), 2, "{tag}/scr-chunks0");
+            assert_eq!(got[0].outputs[0].new_token_ids, Vec::<u32>::new());
+            assert_eq!(got[0].outputs[0].finish_reason, None);
+            assert_eq!(got[0].outputs[0].error, None);
+            assert_eq!(got[1].outputs[0].new_token_ids, Vec::<u32>::new());
+            assert_eq!(
+                got[1].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Error)
+            );
+            assert_eq!(
+                got[1].outputs[0].error.as_deref(),
+                Some(&want_request_error(
+                    "validation_error",
+                    "delayed empty",
+                    false
+                ))
+            );
+
+            rank.drain_shutdown().await;
+        }
+
+        // Raw msgpack frame check: tuple index 18 is Nil on non-final/bare frames and a 3-key map
+        // on the final scripted Error frame.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hs = format!("ipc://{}/hs.sock", dir.path().display());
+        let inp = format!("ipc://{}/in.sock", dir.path().display());
+        let out = format!("ipc://{}/out.sock", dir.path().display());
+        let (stop, mut tasks) = spawn_ranks(Arc::new(linear_cfg(false, 0.0)), &hs, &[4_803]);
+        let task = tasks.pop().expect("rank task");
+        let mut transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+            .await
+            .expect("handshake");
+        let engine_id = transport.engines[0].engine_id.clone();
+        let layout = VllmProtocol::read_layout(&transport.engines[0].ready_response);
+        let mut input_recv = transport.input_recv;
+        #[expect(clippy::disallowed_methods, reason = "aborted before the test returns")]
+        let recv_driver = tokio::spawn(async move { while input_recv.recv().await.is_ok() {} });
+
+        let recv_error_col = |frames: &[bytes::Bytes]| -> rmpv::Value {
+            assert_eq!(frames.len(), 1, "expected 1 msgpack wire frame");
+            let root: rmpv::Value = rmp_serde::from_slice(&frames[0]).expect("msgpack root");
+            let outputs = root.as_array().expect("outputs array")[1]
+                .as_array()
+                .expect("outputs vec");
+            assert_eq!(outputs.len(), 1, "expected 1 EngineCoreOutput in batch");
+            let fields = outputs[0].as_array().expect("output tuple");
+            assert_eq!(
+                fields.len(),
+                19,
+                "EngineCoreOutput wire tuple must have 19 fields (error at index 18)"
+            );
+            fields[18].clone()
+        };
+
+        script::enqueue(
+            "zmq:4803",
+            vec![
+                parse_script(serde_json::json!({
+                    "output_text": "",
+                    "finish_reason": "error"
+                })),
+                parse_script(serde_json::json!({
+                    "output_ids": [5, 6],
+                    "chunks": [1, 1],
+                    "error": {"code": "validation_error", "message": "raw map", "retryable": true}
+                })),
+            ],
+        )
+        .expect("enqueue raw");
+
+        send_raw_add(
+            &mut transport.input_send,
+            &engine_id,
+            &layout,
+            "raw-scr-bare",
+            &[1, 2],
+            4,
+        )
+        .await;
+        let bare_frames = within(transport.output_socket.recv(), "raw-scr-bare")
+            .await
+            .expect("recv")
+            .into_vec();
+        assert_eq!(recv_error_col(&bare_frames), rmpv::Value::Nil);
+
+        send_raw_add(
+            &mut transport.input_send,
+            &engine_id,
+            &layout,
+            "raw-scr-cause",
+            &[1, 2],
+            4,
+        )
+        .await;
+        let first_frames = within(transport.output_socket.recv(), "raw-scr-cause-0")
+            .await
+            .expect("recv 0")
+            .into_vec();
+        assert_eq!(
+            recv_error_col(&first_frames),
+            rmpv::Value::Nil,
+            "non-final frame must keep Nil at index 18"
+        );
+        let final_frames = within(transport.output_socket.recv(), "raw-scr-cause-1")
+            .await
+            .expect("recv 1")
+            .into_vec();
+        let err_val = recv_error_col(&final_frames);
+        let entries = err_val.as_map().expect("RequestError msgpack map");
+        assert_eq!(entries.len(), 3, "exact 3-key map: {entries:?}");
+        let find_key = |k: &str| {
+            entries
+                .iter()
+                .find(|(key, _)| key.as_str() == Some(k))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("missing key {k} in {entries:?}"))
+        };
+        assert_eq!(find_key("code").as_str(), Some("validation_error"));
+        assert_eq!(find_key("message").as_str(), Some("raw map"));
+        assert_eq!(find_key("retryable").as_bool(), Some(true));
+
+        recv_driver.abort();
+        let _ = stop.send(true);
+        drop(transport.input_send);
+        drop(transport.output_socket);
+        let _ = within(task, "raw rank stop").await;
+    }
+
+    #[tokio::test]
+    async fn a_scripted_zmq_error_cause_maps_through_the_servicer_including_concurrent_keyed_prompts(
+    ) {
+        let parse_script = |v: serde_json::Value| -> script::Scripted {
+            Answer::parse(&v).expect("valid test script")
+        };
+
+        let index = 4_804u32;
+        let worker = format!("zmq:{index}");
+        let mut srv = ServicerRank::start(linear_cfg(false, 0.0), index).await;
+        let prompt = [29_101u32, 29_102, 29_103];
+
+        script::enqueue(
+            &worker,
+            vec![parse_script(serde_json::json!({
+                "output_text": "",
+                "finish_reason": "error"
+            }))],
+        )
+        .expect("enqueue bare");
+        let (bare_before, bare_status) =
+            ServicerRank::send_err(&mut srv.client, "scr-srv-bare", &prompt, 4).await;
+        assert!(
+            bare_before.is_empty(),
+            "scr-srv-bare: tokenless refusal must fail on the first read, saw {bare_before:?}"
+        );
+        assert_eq!(bare_status.code(), tonic::Code::Internal);
+        assert!(!smg_grpc_client::is_constraint_refusal(&bare_status));
+        assert!(!bare_status.message().is_empty());
+        let bare_message = bare_status.message().to_string();
+
+        for (case, script_json, want_code, want_refusal, want_fragment, masked_path) in [
+            (
+                "scr-srv-val",
+                serde_json::json!({
+                    "error": {"code": "validation_error", "message": "bad param at /tmp/secret.py"}
+                }),
+                tonic::Code::InvalidArgument,
+                false,
+                Some("bad param"),
+                Some("/tmp/secret.py"),
+            ),
+            (
+                "scr-srv-grammar",
+                serde_json::json!({
+                    "error": {
+                        "code": "validation_error",
+                        "message": "Invalid structured outputs: /project/schema.cc:12: bad range"
+                    }
+                }),
+                tonic::Code::InvalidArgument,
+                true,
+                Some("bad range"),
+                Some("/project/schema.cc"),
+            ),
+            (
+                "scr-srv-paused",
+                serde_json::json!({
+                    "error": {
+                        "code": "engine_paused",
+                        "message": "Generation is paused. Please retry after it resumes.",
+                        "retryable": true
+                    }
+                }),
+                tonic::Code::Internal,
+                false,
+                None,
+                None,
+            ),
+        ] {
+            script::enqueue(&worker, vec![parse_script(script_json)]).expect(case);
+            let (before, err_status) =
+                ServicerRank::send_err(&mut srv.client, case, &prompt, 4).await;
+            assert!(
+                before.is_empty(),
+                "{case}: tokenless refusal must emit no frame before error, saw {before:?}"
+            );
+            assert_eq!(err_status.code(), want_code, "{case}: {err_status}");
+            assert_eq!(
+                smg_grpc_client::is_constraint_refusal(&err_status),
+                want_refusal,
+                "{case}: {err_status:?}"
+            );
+            if let Some(fragment) = want_fragment {
+                assert!(
+                    err_status.message().contains(fragment),
+                    "{case}: expected {fragment:?} in {:?}",
+                    err_status.message()
+                );
+            } else {
+                assert_eq!(
+                    err_status.message(),
+                    bare_message,
+                    "{case}: non-validation cause must fall back to the bare Error status message"
+                );
+            }
+            if let Some(path) = masked_path {
+                assert!(
+                    !err_status.message().contains(path),
+                    "{case}: expected {path:?} to be masked in {:?}",
+                    err_status.message()
+                );
+            }
+        }
+
+        script::enqueue(
+            &worker,
+            vec![parse_script(serde_json::json!({
+                "output_ids": [51, 52],
+                "chunks": [1, 1],
+                "error": {"code": "validation_error", "message": "failed after token"}
+            }))],
+        )
+        .expect("enqueue after-token error");
+        let (after_tok_frames, after_tok_status) =
+            ServicerRank::send_err(&mut srv.client, "scr-srv-after-tok", &prompt, 4).await;
+        assert_eq!(
+            after_tok_frames.len(),
+            1,
+            "expected exactly one streamed chunk before error, saw {after_tok_frames:?}"
+        );
+        match after_tok_frames[0].response.as_ref() {
+            Some(vllm::generate_response::Response::Chunk(ch)) => {
+                assert_eq!(ch.token_ids, vec![51]);
+            }
+            other => panic!("scr-srv-after-tok: expected Chunk([51]), got {other:?}"),
+        }
+        assert_eq!(after_tok_status.code(), tonic::Code::InvalidArgument);
+        assert!(!smg_grpc_client::is_constraint_refusal(&after_tok_status));
+        assert!(
+            after_tok_status.message().contains("failed after token"),
+            "{after_tok_status:?}"
+        );
+
+        let prompt_a = [29_201u32, 29_202];
+        let prompt_b = [29_301u32, 29_302];
+        let prompt_c = [29_401u32, 29_402];
+        script::enqueue(
+            &worker,
+            vec![
+                parse_script(serde_json::json!({
+                    "input_ids": prompt_a,
+                    "stall_ms": 20,
+                    "error": {"code": "validation_error", "message": "prompt-a invalid"}
+                })),
+                parse_script(serde_json::json!({
+                    "input_ids": prompt_b,
+                    "stall_ms": 10,
+                    "error": {
+                        "code": "validation_error",
+                        "message": "Invalid structured outputs: prompt-b bad schema"
+                    }
+                })),
+                parse_script(serde_json::json!({
+                    "input_ids": prompt_c,
+                    "output_ids": [41, 42],
+                    "finish_reason": "stop"
+                })),
+            ],
+        )
+        .expect("enqueue keyed concurrent");
+
+        let mut client_a = srv.client.clone();
+        let mut client_b = srv.client.clone();
+        let mut client_c = srv.client.clone();
+        let ((before_a, status_a), (before_b, status_b), frames_c) = tokio::join!(
+            ServicerRank::send_err(&mut client_a, "conc-a", &prompt_a, 4),
+            ServicerRank::send_err(&mut client_b, "conc-b", &prompt_b, 4),
+            ServicerRank::send(&mut client_c, "conc-c", &prompt_c, 4),
+        );
+        assert!(
+            before_a.is_empty(),
+            "conc-a: tokenless refusal must fail on first read, saw {before_a:?}"
+        );
+        assert_eq!(status_a.code(), tonic::Code::InvalidArgument);
+        assert!(!smg_grpc_client::is_constraint_refusal(&status_a));
+        assert!(
+            status_a.message().contains("prompt-a invalid"),
+            "{status_a:?}"
+        );
+
+        assert!(
+            before_b.is_empty(),
+            "conc-b: tokenless refusal must fail on first read, saw {before_b:?}"
+        );
+        assert_eq!(status_b.code(), tonic::Code::InvalidArgument);
+        assert!(smg_grpc_client::is_constraint_refusal(&status_b));
+        assert!(
+            status_b.message().contains("prompt-b bad schema"),
+            "{status_b:?}"
+        );
+
+        let (last_c, leading_c) = frames_c.split_last().expect("conc-c must yield frames");
+        let chunk_tokens_c: Vec<Vec<u32>> = leading_c
+            .iter()
+            .map(|frame| match frame.response.as_ref() {
+                Some(vllm::generate_response::Response::Chunk(ch)) => ch.token_ids.clone(),
+                other => panic!("conc-c: expected leading Chunk, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            chunk_tokens_c,
+            vec![vec![41], vec![42]],
+            "conc-c must stream both chunks independently of Complete"
+        );
+        match last_c.response.as_ref() {
+            Some(vllm::generate_response::Response::Complete(c)) => {
+                assert_eq!(c.output_ids, vec![41, 42]);
+                assert_eq!(c.finish_reason, "stop");
+                assert_eq!(c.completion_tokens, 2);
+            }
+            other => panic!("conc-c: expected trailing Complete, got {other:?}"),
+        }
+
+        srv.shutdown().await;
+    }
+
     async fn send_raw_add(
         input: &mut zeromq::RouterSendHalf,
         engine_id: &EngineId,
@@ -10351,11 +11020,24 @@ mod tests {
         prompt: &[u32],
         max_tokens: u32,
     ) {
+        send_raw_add_with_logprobs(input, engine_id, layout, id, prompt, max_tokens, None).await;
+    }
+
+    async fn send_raw_add_with_logprobs(
+        input: &mut zeromq::RouterSendHalf,
+        engine_id: &EngineId,
+        layout: &VllmLayout,
+        id: &str,
+        prompt: &[u32],
+        max_tokens: u32,
+        logprobs: Option<i32>,
+    ) {
         let req = EngineCoreRequest {
             request_id: id.to_string(),
             prompt_token_ids: Some(prompt.to_vec()),
             sampling_params: Some(EngineCoreSamplingParams {
                 max_tokens,
+                logprobs,
                 ..Default::default()
             }),
             ..Default::default()

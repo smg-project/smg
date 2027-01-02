@@ -42,13 +42,13 @@ use tracing::{debug, info, warn};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
-    engine_host::labels::Respec,
+    engine_host::{labels::Respec, lent_trees::EngineCaches},
     kv_events::event_monitor::KvEventMonitor,
     middleware::{
         concurrency::AutoAdmissionBound, scheduler::SchedulerSettings, AuthConfig, TokenBucket,
     },
     observability::{inflight_tracker::InFlightRequestTracker, metrics::Metrics},
-    policies::{EngineCaches, PolicyRegistry},
+    policies::PolicyRegistry,
     rate_limit::RateLimitManager,
     rl_adapter,
     routers::{
@@ -998,9 +998,7 @@ impl AppContextBuilder {
     }
 
     fn maybe_rate_limiter(mut self, config: &RouterConfig, spec_holds: bool) -> Self {
-        let auto = config.max_concurrent_requests < 0
-            && !config.priority_scheduler_enabled
-            && config.grand_central_address.is_none();
+        let auto = config.uses_auto_admission_bound();
         let bypassed =
             config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled && spec_holds;
         let capacity = match effective_max_concurrent_requests(config.max_concurrent_requests) {

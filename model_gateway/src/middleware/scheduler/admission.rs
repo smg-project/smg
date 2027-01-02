@@ -1,9 +1,13 @@
 //! Run after tenant resolution so the clamp sees `RouteRequestMeta`, and before the handler so it
 //! can watch the permit's preemption token.
 
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+use std::{
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    task::{Context, Poll},
 };
 
 use axum::{
@@ -13,8 +17,10 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use futures_util::future::{BoxFuture, Either};
 use smg_auth::RequestId;
 use tokio_util::sync::CancellationToken;
+use tower::{Layer, Service};
 use tracing::trace;
 
 use super::{
@@ -71,11 +77,14 @@ fn rejection_outcome(reason: RejectionReason) -> &'static str {
     }
 }
 
-pub async fn priority_admission_middleware(
-    State(state): State<Arc<SchedulerState>>,
+async fn run_priority_admission<S>(
+    state: Arc<SchedulerState>,
     mut req: Request<Body>,
-    next: Next,
-) -> Response {
+    mut next: S,
+) -> Response
+where
+    S: Service<Request<Body>, Response = Response, Error = Infallible>,
+{
     let tenant = req
         .extensions()
         .get::<RouteRequestMeta>()
@@ -114,7 +123,10 @@ pub async fn priority_admission_middleware(
         AdmitOutcome::Admitted(permit) => {
             req.extensions_mut().insert(permit.cancel_token());
             restamp_accepted_at(req.extensions_mut());
-            let mut response = next.run(req).await;
+            let mut response = match next.call(req).await {
+                Ok(response) => response,
+                Err(err) => match err {},
+            };
             // Preemption after 200 headers but before the first byte cannot add the tag, so an
             // untagged 200 counts as admitted.
             let outcome = if response.headers().contains_key(HEADER_X_SMG_PREEMPTED) {
@@ -146,6 +158,61 @@ pub async fn priority_admission_middleware(
             state.refused_body.discard_refused(req).await;
             SchedulerError::from(reason).into_response()
         }
+    }
+}
+
+pub async fn priority_admission_middleware(
+    State(state): State<Arc<SchedulerState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    run_priority_admission(state, req, next).await
+}
+
+/// Optional priority-admission layer keeping `S` unnested in a single `ServiceBuilder` stack.
+#[derive(Clone)]
+pub(crate) struct PriorityAdmissionLayer(pub(crate) Option<Arc<SchedulerState>>);
+
+impl<S> Layer<S> for PriorityAdmissionLayer {
+    type Service = PriorityAdmissionService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        PriorityAdmissionService {
+            inner,
+            state: self.0.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PriorityAdmissionService<S> {
+    inner: S,
+    state: Option<Arc<SchedulerState>>,
+}
+
+impl<S> Service<Request<Body>> for PriorityAdmissionService<S>
+where
+    S: Service<Request<Body>, Response = Response, Error = Infallible> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = Either<S::Future, BoxFuture<'static, Result<Response, Infallible>>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<Body>) -> Self::Future {
+        let Some(state) = &self.state else {
+            return Either::Left(self.inner.call(req));
+        };
+        let clone = self.inner.clone();
+        let ready = std::mem::replace(&mut self.inner, clone);
+        let state = Arc::clone(state);
+        Either::Right(Box::pin(async move {
+            Ok(run_priority_admission(state, req, ready).await)
+        }))
     }
 }
 
