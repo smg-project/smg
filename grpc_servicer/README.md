@@ -1052,8 +1052,9 @@ launches), applied only where it raises the engine's default, for both servicer
 implementations, and logged once at start (`CUDA-graph capture cap: ...`).
 Multi-node launches (`--nnodes > 1`, `--headless`, multi-node DP including
 `--data-parallel-size-local 0` API-only heads, explicit `--data-parallel-rank`,
-hybrid/external LB, or `external_launcher`) skip per-process GPU and runner
-probing so ranks never diverge on asymmetric probes; on legacy configs they use
+hybrid/external LB, or `external_launcher`) skip per-process GPU probing (and
+runner probing, except confirmed single-node loopback `--headless` workers) so
+ranks never diverge on asymmetric probes; on legacy configs they use
 the deterministic 512 default ceiling (pass `--max-cudagraph-capture-size N` or
 set `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` on every node to raise them together). On
 vLLM releases that expose split `max_prefill_cudagraph_capture_tokens` and

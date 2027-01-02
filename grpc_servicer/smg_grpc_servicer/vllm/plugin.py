@@ -54,7 +54,7 @@ import os
 import sys
 import time
 import types
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # Loaded in every vLLM process: nothing heavier than the package init here.
 from smg_grpc_servicer import metrics_flag, servicer_impl_flag
@@ -72,6 +72,9 @@ from smg_grpc_servicer.vllm.launcher_switch import (
     install_launcher_switch,
 )
 from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
+
+if TYPE_CHECKING:
+    from smg_grpc_servicer.vllm.start_defaults import RunnerLookup
 
 logger = logging.getLogger(__name__)
 
@@ -168,7 +171,12 @@ def launches_engine(parser: argparse.ArgumentParser, parsed: Any) -> bool:
 
 
 def handoff_start_defaults(
-    parser: Any, parsed: Any, args: Any = None, *, explicit: bool = False, runner_out: Any = None
+    parser: Any,
+    parsed: Any,
+    args: Any = None,
+    *,
+    explicit: bool = False,
+    runner_out: list[RunnerLookup] | None = None,
 ):
     if not launches_engine(parser, parsed):
         return None
@@ -183,7 +191,7 @@ def handoff_start_defaults(
 
 
 def handoff_capture_cap(
-    parser: argparse.ArgumentParser, parsed: Any, *, runner_type: Any = None
+    parser: argparse.ArgumentParser, parsed: Any, *, runner_type: RunnerLookup | None = None
 ) -> Any | None:
     """After a parse that launches an engine for gRPC: the CUDA-graph capture
     cap derived from the admission step joins the namespace where the
@@ -492,10 +500,9 @@ def register() -> None:
         # process (so a flag stays `source=flag`), and the set values go into
         # the environment too; on every gRPC parse, the flags' origin aside.
         handoff_mm_flags(self, parsed)
-        runner: list[Any] = []
-        handoff_start_defaults(
-            self, parsed, args, explicit=prev is not None or wrote, runner_out=runner
-        )
+        runner: list[RunnerLookup] = []
+        exp = prev is not None or wrote
+        handoff_start_defaults(self, parsed, args, explicit=exp, runner_out=runner)
         # A launch that builds an engine for gRPC: the capture cap the
         # engine would default below the admission step is derived here.
         handoff_capture_cap(self, parsed, runner_type=runner[0] if runner else None)

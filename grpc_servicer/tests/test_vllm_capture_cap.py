@@ -2046,3 +2046,46 @@ def test_auto_runner_probe_skips_pooling_checkpoints_and_preserves_case(
     # Plugin parse with --runner pooling skips capture cap on SM 9.0+.
     parsed_pool = _serve_parser(parser_class).parse_args(["--grpc", "m", "--runner", "pooling"])
     assert parsed_pool.max_cudagraph_capture_size is None
+
+
+def test_multiline_runner_probe_exception_flattens_info_line_and_keeps_debug_traceback(
+    monkeypatch, caplog, mock_vllm_runner_resolver
+):
+    from smg_grpc_servicer.vllm import start_defaults
+
+    monkeypatch.setattr(
+        capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
+    )
+    mock_vllm_runner_resolver(lambda _args: ValueError("bad config\ncheck model"))
+
+    with caplog.at_level(logging.DEBUG, logger="smg_grpc_servicer.vllm.capture_cap"):
+        ns = _namespace(
+            model="Qwen/Qwen3-8B", runner="auto", max_num_seqs=None, max_num_batched_tokens=None
+        )
+        dec = apply_capture_cap(ns, environ={})
+        capture_cap.log_capture_cap(dec)
+
+    assert dec.cap == 1024
+    info_lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO and r.getMessage().startswith("CUDA-graph capture cap:")
+    ]
+    assert len(info_lines) == 1
+    assert "\n" not in info_lines[0] and "\r" not in info_lines[0]
+    assert (
+        "runner type unresolved (ValueError: bad config check model); treated as generate"
+        in info_lines[0]
+    )
+
+    debug_tb = [r for r in caplog.records if r.levelno == logging.DEBUG and r.exc_info is not None]
+    assert len(debug_tb) == 1
+    assert isinstance(debug_tb[0].exc_info[1], ValueError)
+    assert "bad config\ncheck model" in str(debug_tb[0].exc_info[1])
+    assert (
+        start_defaults.RunnerProbeFailed(RuntimeError("  \n\t ")).note
+        == "runner type unresolved (RuntimeError); treated as generate"
+    )
+    assert start_defaults.RunnerLookup == str | start_defaults.RunnerProbeFailed
+    assert start_defaults.RunnerProbeFailed.__doc__
+    assert capture_cap.detect_runner_type.__doc__ != start_defaults.resolve_runner_type.__doc__
