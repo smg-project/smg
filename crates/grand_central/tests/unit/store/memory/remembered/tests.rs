@@ -117,7 +117,11 @@ fn a_file_remembers_the_last_4096_ends_and_the_oldest_leaves_first() {
     assert_eq!(of(&mut table, 1), [1, 2]);
     let [second, third] = [2, 3].map(|gateway| of(&mut table, gateway).len());
     assert_eq!(second + third, REMEMBERED - 2);
-    assert!(second.abs_diff(third) <= 1);
+    assert_eq!(
+        [second, third],
+        [(REMEMBERED - 2) / 2; 2],
+        "equal-count tie favors incoming gateway deterministically"
+    );
     table.forget_gateways(&[GatewayId(3)]);
     let left = second + 2;
     assert_eq!(table.held(), (left, left), "one that goes takes its places");
@@ -392,6 +396,48 @@ fn a_file_remembers_the_last_4096_ends_and_the_oldest_leaves_first() {
     keep_again(&mut table, key(2, REMEMBERED as u64), t0);
     keep_again(&mut table, key(2, REMEMBERED as u64 + 1), t0);
     assert!(remembers_of(&mut table, 1, 1, t0) && !remembers_of(&mut table, 2, 1, t0));
+
+    // Equal-count repeat tie-break favors the incoming gateway regardless of gateway id order,
+    // and deadline sweeps break equal-count repeat ties deterministically by smallest gateway id.
+    for (first, incoming) in [(2u64, 3u64), (3, 2), (100, 1)] {
+        let mut table = Remembered::default();
+        let half = REMEMBERED as u64 / 2;
+        for id in 1..=half {
+            keep_again(&mut table, key(first, id), t0);
+            keep_again(&mut table, key(incoming, id), t0);
+        }
+        keep_again(&mut table, key(incoming, half + 1), t0);
+        assert!(
+            remembers_of(&mut table, first, 1, t0),
+            "peer {first} keeps its oldest on equal-count tie with incoming {incoming}"
+        );
+        assert!(
+            !remembers_of(&mut table, incoming, 1, t0),
+            "incoming {incoming} yields its own oldest on equal-count tie with {first}"
+        );
+        assert!(remembers_of(&mut table, incoming, half + 1, t0));
+    }
+    let mut table = Remembered::default();
+    let per = REMEMBERED as u64 / 4;
+    for gw in [10u64, 2, 7, 4] {
+        for id in 1..=per {
+            keep_again(&mut table, key(gw, id), t0);
+        }
+    }
+    keep(&mut table, 1, t0);
+    assert!(
+        !remembers_of(&mut table, 2, 1, t0),
+        "smallest id yields first"
+    );
+    assert!(remembers_of(&mut table, 4, 1, t0));
+    for id in 2..=REMEMBERED as u64 {
+        keep(&mut table, id, t0);
+    }
+    assert_eq!(
+        (table.held(), table.ordered()),
+        ((REMEMBERED, REMEMBERED), REMEMBERED)
+    );
+    assert!(remembers(&mut table, 1, t0) && remembers(&mut table, REMEMBERED as u64, t0));
 }
 
 #[test]
@@ -634,6 +680,12 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     alone.hold(held, single(held, t0), false, (false, 0, 0, false), t0);
     alone.forget_gateways(&[GatewayId(1)]);
     assert_eq!((alone.held(), alone.room()), ((0, 0), (0, 0)));
+    alone.hold(held, single(held, t0), false, (false, 0, 0, false), t0);
+    assert!(alone.keep_held(held, false, None), "first place asks sweep");
+    let next = key(1, 2);
+    alone.hold(next, single(next, t0), false, (false, 0, 0, false), t0);
+    assert!(!alone.keep_held(next, false, Some(later)));
+    assert_eq!(alone.held(), (2, 2));
 
     // Replacing a remembered repeat with hold uncounts its gateway's live repeats.
     let mut table = Remembered::default();
