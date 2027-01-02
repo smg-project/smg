@@ -89,14 +89,10 @@ jobs:
             group: benchmark-radix-tree-refs/pull/{0}/merge
           - workflow: Benchmark - Symphony
             group: benchmark-symphony-refs/pull/{0}/merge
-          - workflow: Benchmark - Grand Central Engine
-            group: benchmark-grand-central-engine-refs/pull/{0}/merge
+          - workflow: Benchmark - Grand Central PR
+            group: benchmark-grand-central-pr-refs/pull/{0}/merge
           - workflow: Benchmark - Grand Central perf
             group: benchmark-grand-central-perf-refs/pull/{0}/merge
-          - workflow: Benchmark - Policy Store
-            group: benchmark-policy-store-refs/pull/{0}/merge
-          - workflow: Benchmark - Policy Store Journal
-            group: benchmark-policy-store-journal-refs/pull/{0}/merge
           - workflow: Bellwether Fixtures
             group: bellwether-fixtures-pr-{0}
           - workflow: Release SMG+Engine Docker Image

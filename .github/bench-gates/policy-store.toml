@@ -1,5 +1,5 @@
 # Regression gate for `cargo bench -p smg-grand-central --bench store_view`, run by
-# .github/workflows/benchmark-policy-store.yml on pull requests through scripts/bench_gate.py.
+# .github/workflows/benchmark-grand-central-pr.yml on pull requests through scripts/bench_gate.py.
 #
 # The gate runs ten single-threaded rows of the store's bench and holds each of them to a threshold.
 # Three are the reference cell at 8, 64 and 512 workers (`policy_store/floor/<n>`): the decision benches' gated

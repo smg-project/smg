@@ -1,12 +1,30 @@
-name: Build gateway benchmarks
-description: Build the selected gate binaries for the PR and base with one Cargo feature set
+name: Build PR benchmarks
+description: Build the selected gate binaries for the PR and base in one Cargo target directory
 inputs:
+  suite:
+    description: gateway or grand-central
+    required: false
+    default: gateway
   features:
-    description: default or test-util
+    description: default or Cargo feature list
     required: true
   gates:
     description: Space-separated gate names
     required: true
+  check-identical:
+    description: Evaluate identical binary pairs in place and exclude them from measure_gates
+    required: false
+    default: 'false'
+outputs:
+  measure_gates:
+    description: JSON array of gates that require a measure runner
+    value: ${{ steps.build.outputs.measure_gates }}
+  has_measure_gates:
+    description: "'true' when at least one gate requires a measure runner"
+    value: ${{ steps.build.outputs.has_measure_gates }}
+  has_identical_results:
+    description: "'true' when at least one gate had identical images and wrote results in build"
+    value: ${{ steps.build.outputs.has_identical_results }}
 runs:
   using: composite
   steps:
@@ -15,40 +33,21 @@ runs:
         cache: 'false'
 
     - name: Build each side in one target directory
+      id: build
       shell: bash
       env:
+        # Align functions to 64 bytes so code-size shifts do not move unchanged hot loops (symphony.toml); repeat .cargo/config.toml's outliner flag.
         RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never -C llvm-args=-align-all-functions=6
+        SUITE: ${{ inputs.suite }}
         FEATURES: ${{ inputs.features }}
         GATES: ${{ inputs.gates }}
+        CHECK_IDENTICAL: ${{ inputs.check-identical }}
       run: |
         # shellcheck source=/dev/null
         source "$HOME/.cargo/env"
-        head=$(git rev-parse HEAD)
-        flags=()
-        if [[ "$FEATURES" == test-util ]]; then flags=(--features test-util); fi
-        out="$RUNNER_TEMP/gateway"
-        mkdir -p "$out"
-        cp scripts/bench_gate.py .github/bench-gates/*.toml "$out/"
-        for side in pr base; do
-          package=smg-gateway-benches
-          sources=()
-          if [[ "$side" == base ]]; then
-            git -c advice.detachedHead=false checkout --quiet HEAD^1
-            trap 'git checkout --quiet "$head"' EXIT
-            if [[ -f model_gateway/benches/Cargo.toml ]]; then
-              sources=(--sources-from "$head")
-            else
-              package=smg
-            fi
-          fi
-          for gate in $GATES; do
-            bench=${gate//-/_}
-            if [[ "$gate" == manual-policy ]]; then bench=manual_policy_benchmark; fi
-            if [[ "$side" == base && "$gate" == stream-state-machines && ! -f model_gateway/benches/stream_state_machines.rs ]]; then
-              touch "$out/$gate/no-base"
-              continue
-            fi
-            python3 "$out/bench_gate.py" build --gates "$out/$gate.toml" "${sources[@]}" \
-              --out "$out/$gate/$side" -- cargo bench -p "$package" "${flags[@]}" --bench "$bench" --no-run
-          done
-        done
+        extra=()
+        if [[ "$CHECK_IDENTICAL" == true ]]; then extra=(--check-identical); fi
+        read -r -a gates <<< "$GATES"
+        python3 scripts/ci_gateway_benches.py build \
+          --suite "$SUITE" --features "$FEATURES" --out "$RUNNER_TEMP/$SUITE" \
+          "${extra[@]}" "${gates[@]}"

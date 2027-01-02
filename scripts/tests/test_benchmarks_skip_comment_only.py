@@ -51,6 +51,9 @@ def test_every_job_of_a_benchmark_waits_for_the_verdict(workflow: Path) -> None:
             "benchmark-request-processing",
             "benchmark-policy-selection",
             "benchmark-stream-state-machines",
+            "benchmark-grand-central-engine",
+            "benchmark-policy-store",
+            "benchmark-policy-store-journal",
         }
         return
     jobs = jobs_of(workflow)
@@ -98,7 +101,7 @@ def test_the_verdict_is_given_on_pull_requests_alone() -> None:
     assert classify["if"].startswith("github.event_name == 'pull_request' && (")
     assert classify["outputs"] == {
         "comment-only": "${{ steps.comment-only.outputs.comment-only }}",
-        "plan": "${{ steps.gateway.outputs.plan }}",
+        "plan": "${{ steps.benches.outputs.plan }}",
     }
 
 

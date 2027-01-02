@@ -1,0 +1,70 @@
+name: Benchmark - Grand Central PR
+
+on:
+  pull_request:
+    branches: [ main, release/** ]
+    paths:
+      - '.github/workflows/benchmark-grand-central-pr.yml'
+      - 'scripts/ci_gateway_benches.py'
+      - '.github/actions/build-gateway-benches/action.yml'
+      - '.github/workflows/_gateway-benches.yml'
+      - '.github/workflows/benchmark-grand-central-engine.yml'
+      - '.github/workflows/benchmark-policy-store.yml'
+      - '.github/workflows/benchmark-policy-store-journal.yml'
+      - '.github/bench-gates/grand-central-engine.toml'
+      - '.github/bench-gates/grand-central-engine-power-of-two.toml'
+      - '.github/bench-gates/grand-central-engine-affinity.toml'
+      - '.github/bench-gates/grand-central-engine-prefix-hash.toml'
+      - '.github/bench-gates/grand-central-engine-bucket.toml'
+      - '.github/bench-gates/policy-store.toml'
+      - '.github/bench-gates/policy-store-journal.toml'
+      - 'scripts/bench_gate.py'
+      - 'crates/grand_central/Cargo.toml'
+      - 'crates/grand_central/src/**'
+      - 'crates/grand_central/benches/affinity.rs'
+      - 'crates/grand_central/benches/bucket.rs'
+      - 'crates/grand_central/benches/decision.rs'
+      - 'crates/grand_central/benches/power_of_two.rs'
+      - 'crates/grand_central/benches/prefix_hash.rs'
+      - 'crates/grand_central/benches/store_view.rs'
+      - 'crates/grand_central/benches/store_journal.rs'
+      - 'crates/grand_central/benches/common/column.rs'
+      - 'crates/grand_central/benches/common/filled.rs'
+      - 'crates/grand_central/benches/common/mod.rs'
+      - 'crates/grand_central/benches/common/placed.rs'
+      - 'crates/grand_central/benches/common/preset.rs'
+      - '!crates/grand_central/**/tests/**'
+      - '!**/*.md'
+
+concurrency:
+  group: benchmark-grand-central-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+    with:
+      suite: grand-central
+
+  benchmarks:
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
+      && needs.comment-only.outputs.plan != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(needs.comment-only.outputs.plan ||
+          '[{"features":"default","gates":["grand-central-engine","grand-central-engine-power-of-two",
+          "grand-central-engine-affinity","grand-central-engine-prefix-hash","grand-central-engine-bucket",
+          "policy-store","policy-store-journal"]}]') }}
+    uses: ./.github/workflows/_gateway-benches.yml
+    with:
+      suite: grand-central
+      features: ${{ matrix.features }}
+      gates: ${{ toJSON(matrix.gates) }}

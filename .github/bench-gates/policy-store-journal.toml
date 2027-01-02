@@ -1,5 +1,5 @@
 # Regression gate for `cargo bench -p smg-grand-central --bench store_journal`, run by
-# .github/workflows/benchmark-policy-store-journal.yml on pull requests through scripts/bench_gate.py.
+# .github/workflows/benchmark-grand-central-pr.yml on pull requests through scripts/bench_gate.py.
 #
 # The gate runs the eighteen single-threaded rows of the store's journal. Fifteen are at 8, 64 and 512
 # workers, each beside its twin on a store with no journal (`plain`): one status write
