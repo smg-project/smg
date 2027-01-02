@@ -71,7 +71,7 @@ from smg_grpc_servicer.constrained_decoding import (
     tokenspeed_constrained_decoding_start,
     tokenspeed_grammar_backend,
 )
-from smg_grpc_servicer.hostport import host_flags, host_port
+from smg_grpc_servicer.hostport import host_flags, host_port, parse_tcp_port, split_tcp_host_port
 from smg_grpc_servicer.metrics_flag import add_metrics_arguments as _add_metrics_arguments
 from smg_grpc_servicer.pd_pairing import pairing_protocol_from_env
 from smg_grpc_servicer.redact import redact_secrets
@@ -692,6 +692,79 @@ def kv_events_unpublishable(server_args: Any, model_config: Any = None) -> str |
     )
 
 
+def _tcp_port(endpoint: str) -> int | None:
+    if not endpoint.startswith("tcp://"):
+        return None
+    host, raw_port = split_tcp_host_port(endpoint)
+    if not host or (":" in host and not endpoint.startswith("tcp://[")):
+        return None
+    return parse_tcp_port(raw_port)
+
+
+def _reserved_port_labels(
+    server_args: Any, exclude: Iterable[int | None] = ()
+) -> dict[int, list[str]]:
+    mode = EngineConfigView(server_args).server_args.disaggregation_mode
+    dist_raw = str(getattr(server_args, "dist_init_addr", None) or "").strip()
+    dist = None
+    if dist_raw and not positive_int(getattr(server_args, "node_rank", None)):
+        dist = _tcp_port(dist_raw if "://" in dist_raw else f"tcp://{dist_raw}")
+    raw_boot = getattr(server_args, "disaggregation_bootstrap_port", None)
+    boot = () if isinstance(raw_boot, bool) else bootstrap_ports(server_args)
+    peer = None if mode == "encode" else getattr(server_args, "peer_prefix_port", None)
+    labels: dict[int, list[str]] = {}
+    for flag, raw in (
+        ("--port", getattr(server_args, "port", None)),
+        ("--grpc-port", getattr(server_args, "grpc_port", None)),
+        *(("--disaggregation-bootstrap-port", p) for p in boot),
+        *(("--metrics-port", p) for p in engine_metrics_ports(server_args)),
+        ("--peer-prefix-port", peer),
+        ("--dist-init-addr", dist),
+        *(("reserved servicer port", p) for p in exclude),
+    ):
+        if (port := positive_int(raw)) and port <= 65535:
+            if flag != "reserved servicer port" or port not in labels:
+                labels.setdefault(port, []).append(flag)
+    return labels
+
+
+def reserved_launch_ports(server_args: Any) -> tuple[int, ...]:
+    """Fixed TCP ports TokenSpeed binds beside ``--port`` and servicer listeners."""
+    return tuple(p for p, fs in _reserved_port_labels(server_args).items() if set(fs) - {"--port"})
+
+
+def validate_kv_events_ports(server_args: Any, *, exclude: Iterable[int | None] = ()) -> None:
+    """Reject explicit ``--kv-events-config`` TCP ranges colliding with reserved ports."""
+    view = EngineConfigView(server_args).server_args
+    if view.disaggregation_mode == "encode" or not (
+        cfg := resolve_kv_events_config(server_args, log=False)
+    ):
+        return
+    dp_size = view.attention_dp_size or 1
+    labels, blocks = _reserved_port_labels(server_args, exclude), []
+    for field, ep in (("endpoint", cfg.endpoint), ("replay_endpoint", cfg.replay_endpoint)):
+        if (base := _tcp_port(ep)) is None:
+            continue
+        last = base + dp_size - 1
+        span = f"{base}..{last}" if dp_size > 1 else str(base)
+        if last > 65535:
+            raise ServicerConfigError(
+                f"--kv-events-config {field}={ep!r} (dp_size={dp_size}) binds {span} (>65535)"
+            )
+        ports = range(base, last + 1)
+        if hits := [f"{p} ({'/'.join(labels[p])})" for p in ports if p in labels]:
+            raise ServicerConfigError(
+                f"--kv-events-config {field}={ep!r} (dp_size={dp_size}, ports {span}) collides "
+                f"with {', '.join(hits)}; pick a disjoint base or omit --kv-events-config"
+            )
+        blocks.append(ports)
+    if len(blocks) == 2 and (overlap := sorted(set(blocks[0]) & set(blocks[1]))):
+        raise ServicerConfigError(
+            f"--kv-events-config endpoint={cfg.endpoint!r} and replay_endpoint="
+            f"{cfg.replay_endpoint!r} overlap on port(s) {overlap} (dp_size={dp_size})"
+        )
+
+
 def default_kv_events_config(
     server_args: Any,
     environ: Mapping[str, str] | None = None,
@@ -709,7 +782,11 @@ def default_kv_events_config(
     (:func:`kv_events_unpublishable`, on ``model_config`` when the caller has
     TokenSpeed's ``ModelConfig`` already): then the publisher stays off and
     the reason is logged once. ``unless`` is that question as the caller asks
-    it (the launcher keeps the answer for its facts)."""
+    it (the launcher keeps the answer for its facts). Also excludes
+    :func:`reserved_launch_ports` and validates explicit configs."""
+    if getattr(server_args, "kv_events_config", None) not in (None, ""):
+        validate_kv_events_ports(server_args, exclude=exclude)
+        return None
     return apply_kv_events_default(
         server_args,
         default_kv_events_json,
@@ -717,7 +794,7 @@ def default_kv_events_config(
         environ=environ,
         ranks=EngineConfigView(server_args).server_args.attention_dp_size or 1,
         unless=unless or (lambda: kv_events_unpublishable(server_args, model_config)),
-        exclude=exclude,
+        exclude=(*reserved_launch_ports(server_args), *exclude),
         replay=True,
     )
 
@@ -1210,7 +1287,7 @@ class TokenSpeedLauncher(RustLauncher):
         return self._cached_model_config
 
     def listener_ports(self, args: Any) -> tuple[int, ...]:
-        return (*bootstrap_ports(args), *engine_metrics_ports(args))
+        return reserved_launch_ports(args)
 
     def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
         # An encode worker runs the vision tower only, with no KV cache to

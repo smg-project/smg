@@ -21,6 +21,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import grpc
 from smg_grpc_proto.generated import common_pb2
@@ -38,6 +39,7 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+_QUIET_LOG = SimpleNamespace(info=lambda *_a, **_kw: None, warning=lambda *_a, **_kw: None)
 
 # Defaults mirror tokenspeed.runtime.pd.kv_events.KVEventsConfig.
 _DEFAULT_ENDPOINT = "tcp://*:5557"
@@ -55,13 +57,16 @@ class ResolvedKvEventsConfig:
     replay_endpoint: str = ""
 
 
-def resolve_kv_events_config(server_args: object) -> ResolvedKvEventsConfig | None:
+def resolve_kv_events_config(
+    server_args: object, *, log: bool = True
+) -> ResolvedKvEventsConfig | None:
     """Return the resolved ZMQ endpoint iff TokenSpeed KV events are enabled, else None.
 
     Reads ``server_args.kv_events_config`` (a JSON string). Returns ``None`` —
     leaving ``SubscribeKvEvents`` to report UNIMPLEMENTED — when events are
     disabled, the publisher is not ``zmq``, or the config is absent/malformed.
     """
+    logger = logging.getLogger(__name__) if log else _QUIET_LOG
     raw = EngineConfigView(server_args).server_args.kv_events_config
     if not raw:
         return None
