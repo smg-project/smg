@@ -37,6 +37,12 @@ impl SessionPlace {
         self.gateways
             .gone(self.gateway, self.session, &self.superseded, now);
     }
+
+    pub(crate) fn restore(&self, vetoes: &[(WorkerId, i32, Instant)], now: Instant) -> usize {
+        self.gateways
+            .restore((self.gateway, self.session, None), vetoes, now)
+            .unwrap_or(0)
+    }
 }
 
 impl Gateways {
@@ -125,15 +131,16 @@ impl Gateways {
         let mut table = self.table.lock();
         if Self::standing(&mut table, gateway, seat.session).is_some_and(|r| !r.welcomed) {
             let _ = self.store.commit_newcomer(
-                gateway,
-                now,
-                || Ok::<(), ()>(()),
-                || {
-                    if let Some(row) = Self::standing(&mut table, gateway, seat.session) {
-                        row.welcomed = true;
-                        self.restate(&mut table, now);
-                    }
-                },
+                (gateway, now),
+                (
+                    || Ok::<(), ()>(()),
+                    || {
+                        if let Some(row) = Self::standing(&mut table, gateway, seat.session) {
+                            row.welcomed = true;
+                            self.restate(&mut table, now);
+                        }
+                    },
+                ),
             );
         }
         Ok(seat)

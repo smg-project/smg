@@ -61,11 +61,13 @@ pub(super) fn before_veto_write() {
 }
 
 #[cfg(feature = "controller")]
-pub(super) fn vetoes_published() {
+pub(super) fn pause_vetoes<T>(guard: T, relock: impl FnOnce() -> T) -> T {
+    drop(guard);
     let hook = VETOES_PUBLISHED.with(|held| held.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
+    relock()
 }
 
 #[cfg(feature = "controller")]

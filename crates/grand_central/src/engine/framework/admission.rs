@@ -2722,6 +2722,11 @@ struct Kept {
     /// Set while a pass mutates state so any unwind forces a full latch next; cleared after latching.
     latch_all: bool,
     share_changed: bool,
+    last_now: Option<Instant>,
+}
+
+fn advance_now(last: &mut Option<Instant>, now: Instant) -> Instant {
+    *last.insert(last.unwrap_or(now).max(now))
 }
 
 fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u64) {
@@ -3274,23 +3279,6 @@ impl Admitted {
         }
     }
 
-    #[cfg(feature = "controller")]
-    pub(crate) fn share_vetoed(&self, vetoed: Arc<AllVetoed>) {
-        let _ = self.all_vetoed.set(vetoed);
-    }
-
-    #[cfg_attr(not(feature = "controller"), expect(clippy::unused_self))]
-    fn vetoed_check(&self) -> impl Fn(WorkerId) -> bool + '_ {
-        #[cfg(feature = "controller")]
-        let g = self.all_vetoed.get().and_then(|v| {
-            fence(SeqCst);
-            Some(v.load()).filter(|g| !g.is_empty())
-        });
-        #[cfg(not(feature = "controller"))]
-        let g: Option<arc_swap::Guard<Arc<FxHashSet<WorkerId>>>> = None;
-        move |id| g.as_deref().is_some_and(|v| v.contains(&id))
-    }
-
     pub(crate) fn set_generation(&mut self, generation: u64) {
         self.generation = generation;
     }
@@ -3725,6 +3713,7 @@ impl Admitted {
             return 0;
         };
         let mut judged = 0;
+        let mut vetoed = VetoCache::default();
         for &(pool, list) in joins.iter().flatten() {
             let same = |(workers, token, labels, _): &Listed| {
                 std::ptr::addr_eq(workers.as_ptr(), Arc::as_ptr(list.0))
@@ -3737,7 +3726,7 @@ impl Admitted {
             } else if let Some(drops) = ahead.as_deref_mut() {
                 kept.latch_all = true;
                 let drops = (&mut drops.workers, &mut drops.reopened);
-                self.join_pool(&mut kept, at, load_limits, pool, list, drops);
+                self.join_pool(&mut kept, (at, pool), load_limits, list, drops, &mut vetoed);
                 let kept = &mut *kept;
                 for &(_, key) in kept.known[at].lists[pool].last().map_or(&[][..], |l| &*l.3) {
                     retain_retry(&mut kept.retry, key, &kept.workers[&key], loads);
@@ -3777,6 +3766,7 @@ impl Admitted {
             return (false, 0);
         };
         let mut joined = 0_u8;
+        let mut vetoed = VetoCache::default();
         for &(pool, list) in pools.iter().flatten() {
             if !should_join(pool) {
                 continue;
@@ -3785,11 +3775,11 @@ impl Admitted {
             let step = || {
                 self.join_pool(
                     &mut kept,
-                    known_idx,
+                    (known_idx, pool),
                     load_limits,
-                    pool,
                     list,
                     (workers, reopened),
+                    &mut vetoed,
                 );
             };
             match catch_unwind(AssertUnwindSafe(step)) {
@@ -3844,11 +3834,11 @@ impl Admitted {
     fn join_pool(
         &self,
         kept: &mut Kept,
-        known_idx: usize,
+        (known_idx, pool): (usize, usize),
         load_limits: &Arc<LoadLimits>,
-        pool: usize,
         (workers, live, ids, cut, labels): JoinList<'_>,
         (out_workers, reopened): (&mut Vec<Arc<dyn Worker>>, &mut bool),
+        vetoed: &mut VetoCache,
     ) {
         let Kept {
             known,
@@ -3881,6 +3871,7 @@ impl Admitted {
                         // object; a sweep rebind reads `latest` if a snapshot is kept.
                         mark_dirty(dirty, key, held.ranks);
                         let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
+                        self.init_vetoed(key.0, held, vetoed);
                         retry.remove(&key);
                         if woke {
                             *reopened = true;
@@ -3893,7 +3884,9 @@ impl Admitted {
                 Entry::Vacant(entry) => {
                     let incoming = Held::of(worker);
                     index_url(by_url, &incoming.filed, key);
-                    entry.insert(incoming)
+                    let held = entry.insert(incoming);
+                    self.init_vetoed(key.0, held, vetoed);
+                    held
                 }
             };
             if let Some(resumed) = held.join(load_limits, pool, key, wake, Some((workers, parked)))
@@ -4158,6 +4151,7 @@ impl Admitted {
         now: Instant,
     ) -> bool {
         let now_micros = clock.micros(now);
+        let _ = advance_now(&mut kept.last_now, now);
         let Kept {
             latest,
             last_cursor,
@@ -4173,6 +4167,7 @@ impl Admitted {
             pending_latches,
             latch_all,
             share_changed,
+            last_now: _,
         } = kept;
         let forced = std::mem::replace(latch_all, true);
         pending_latches.clear();
@@ -4301,6 +4296,7 @@ impl Admitted {
                             by_url,
                             expiries,
                         );
+                        self.init_vetoed(key.0, held, &mut VetoCache::default());
                         if is_sweep {
                             retry.insert(*key, None);
                         } else {
@@ -4368,7 +4364,6 @@ impl Admitted {
         let forced = forced || (refresh && due.nth(known.len()).is_some());
         let through = if let Some(changed_urls) = incremental {
             scoped_latch = true;
-            let vetoed = self.vetoed_check();
             let mut pending = if retry.is_empty() {
                 FxHashMap::default()
             } else {
@@ -4382,7 +4377,6 @@ impl Admitted {
                 let was_pending = pend.is_some();
                 let retained = pend.flatten().filter(|_| !no_report);
                 let out = (&mut *retry, &mut cleared, &mut *payloads);
-                held.vetoed = vetoed(key.0);
                 let (until, woke, _) = held.step_update(
                     key,
                     (None, published, retained.as_deref()),
@@ -4442,7 +4436,6 @@ impl Admitted {
                 *share_changed = false;
             }
             let prev_through = self.valid_through.load(Relaxed);
-            let vetoed = self.vetoed_check();
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
@@ -4452,7 +4445,6 @@ impl Admitted {
                     .flatten()
                     .filter(|_| !no_report);
                 let pub_snap = published.or_else(|| pend.then_some(latest_heard).flatten());
-                held.vetoed = vetoed(key.0);
                 let flags = (force_all || pend, is_sweep, pend);
                 let mut step = || {
                     let out = (&mut *retry, &mut cleared, &mut *payloads);
@@ -4661,13 +4653,11 @@ impl Admitted {
         if expiries.first().is_none_or(|first| *first >= end) {
             return reopened;
         }
-        let vetoed = self.vetoed_check();
         let mut index = Restated(expiries, end, Vec::new());
         for &(at, key) in index.0.range(..end) {
             index.1 = (at, key);
             if let Some(held) = workers.get_mut(&key) {
                 let due = held.due(now_micros);
-                held.vetoed = vetoed(key.0);
                 let res =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads);
                 if let Some(pending) = pending_latches.as_mut().filter(|_| due) {
@@ -4739,6 +4729,7 @@ impl Admitted {
         let mut payloads = DeferredPayloads::default();
         let mut defer = LoadDefer::enter(&mut payloads);
         let mut kept = self.kept.lock();
+        let _ = advance_now(&mut kept.last_now, now);
         let Kept {
             known,
             workers,
@@ -4749,7 +4740,6 @@ impl Admitted {
         } = &mut *kept;
         *latch_all = true;
         pending_latches.clear();
-        let vetoed = self.vetoed_check();
         let mut reopened_for_waiters = false;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
@@ -4760,7 +4750,6 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    held.vetoed = vetoed(id);
                     match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
@@ -4776,57 +4765,6 @@ impl Admitted {
         drop(kept);
         drop(defer);
         (reopened_for_waiters | self.takes_owed(), faults)
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn restate_vetoed(
-        &self,
-        ids: &[WorkerId],
-        clock: &DecisionClock,
-        now: Instant,
-    ) -> (bool, u64) {
-        debug_assert!(ids.is_sorted(), "ids are looked up by binary search");
-        let (now_us, mut payloads) = (clock.micros(now), DeferredPayloads::default());
-        let (mut defer, mut kept) = (LoadDefer::enter(&mut payloads), self.kept.lock());
-        let (k, vetoed, sink) = (&mut *kept, self.vetoed_check(), defer.sink());
-        let all = k.workers.keys().copied();
-        let mut keys: Vec<_> = all.filter(|k| ids.binary_search(&k.0).is_ok()).collect();
-        let end = (now_us.max(1), (WorkerId(0), 0));
-        if keys.is_empty() && k.expiries.first().is_none_or(|f| *f >= end) {
-            return (self.takes_owed(), 0);
-        }
-        keys.sort_unstable_by_key(|k| !vetoed(k.0));
-        let split = keys.partition_point(|k| vetoed(k.0));
-        k.latch_all = true;
-        k.pending_latches.clear();
-        let mut reopened = false;
-        for (pass, slice) in [&keys[..split], &keys[split..]].into_iter().enumerate() {
-            if pass == 1 {
-                let (w, e, r) = (&mut k.workers, &mut k.expiries, &mut k.retry);
-                reopened |= self.restate_expired(w, e, r, None, now_us, sink);
-            }
-            for &key in slice {
-                if let Some(h) = k.workers.get_mut(&key) {
-                    let old = h.valid_through;
-                    h.vetoed = vetoed(key.0);
-                    let res = h.refresh_until(key, now_us, &self.columns, (true, false), sink);
-                    let Some((until, woke)) = res else {
-                        k.retry.entry(key).or_insert(None);
-                        update_expiry(&mut k.expiries, key, old, park_due(h, now_us));
-                        continue;
-                    };
-                    reopened |= woke;
-                    update_expiry(&mut k.expiries, key, old, until);
-                }
-            }
-        }
-        self.latched(&mut k.known, sink);
-        k.latch_all = false;
-        self.valid_through
-            .store(k.expiries.first().map_or(u64::MAX, |e| e.0), Release);
-        let faults = sink.faults;
-        drop((kept, defer));
-        (reopened | self.takes_owed(), faults)
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep
@@ -5439,6 +5377,93 @@ pub struct AdmissionLoadLimitUse<'a> {
     pub ceiling: f64,
     pub workers: u32,
     pub without_window: u32,
+}
+
+#[derive(Default)]
+struct VetoCache(
+    #[cfg(feature = "controller")] Option<Option<arc_swap::Guard<Arc<FxHashSet<WorkerId>>>>>,
+);
+
+impl Admitted {
+    #[cfg_attr(not(feature = "controller"), expect(clippy::unused_self))]
+    fn init_vetoed(&self, id: WorkerId, held: &mut Held, slot: &mut VetoCache) {
+        #[cfg(feature = "controller")]
+        {
+            let set = slot.0.get_or_insert_with(|| {
+                let s = self.all_vetoed.get()?;
+                fence(SeqCst);
+                Some(s.load()).filter(|g| !g.is_empty())
+            });
+            held.vetoed = set.as_deref().is_some_and(|v| {
+                #[cfg(test)]
+                tests::count_veto_probe();
+                v.contains(&id)
+            });
+        }
+        #[cfg(not(feature = "controller"))]
+        let _ = (id, held, slot);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn share_vetoed(&self, vetoed: Arc<AllVetoed>) {
+        let _ = self.all_vetoed.set(vetoed);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn restate_vetoed(
+        &self,
+        (ids, next, publish): (&[WorkerId], &Arc<FxHashSet<WorkerId>>, Option<&AllVetoed>),
+        (clock, now): (&DecisionClock, Instant),
+    ) -> (bool, Instant, u64) {
+        debug_assert!(ids.is_sorted(), "ids are looked up by binary search");
+        let mut payloads = DeferredPayloads::default();
+        let (mut defer, mut kept) = (LoadDefer::enter(&mut payloads), self.kept.lock());
+        if let Some(slot) = publish {
+            slot.store(Arc::clone(next));
+        }
+        let (k, sink) = (&mut *kept, defer.sink());
+        let at = advance_now(&mut k.last_now, now);
+        let now_us = clock.micros(at);
+        let hit = k
+            .workers
+            .keys()
+            .copied()
+            .filter(|k| ids.binary_search(&k.0).is_ok());
+        let (close, open): (Vec<_>, Vec<_>) = hit.partition(|k| next.contains(&k.0));
+        let end = now_us.max(1);
+        if close.is_empty() && open.is_empty() && k.expiries.first().is_none_or(|f| f.0 >= end) {
+            return (self.takes_owed(), at, 0);
+        }
+        k.latch_all = true;
+        k.pending_latches.clear();
+        let mut reopened = false;
+        for (vetoed, slice) in [(true, close), (false, open)] {
+            if !vetoed {
+                let (w, e, r) = (&mut k.workers, &mut k.expiries, &mut k.retry);
+                reopened |= self.restate_expired(w, e, r, None, now_us, sink);
+            }
+            for key in slice {
+                if let Some(h) = k.workers.get_mut(&key) {
+                    let old = h.valid_through;
+                    h.vetoed = vetoed;
+                    let res = h.refresh_until(key, now_us, &self.columns, (true, false), sink);
+                    let (u, w) = res.unwrap_or_else(|| {
+                        k.retry.entry(key).or_insert(None);
+                        (park_due(h, now_us), false)
+                    });
+                    reopened |= w;
+                    update_expiry(&mut k.expiries, key, old, u);
+                }
+            }
+        }
+        self.latched(&mut k.known, sink);
+        k.latch_all = false;
+        self.valid_through
+            .store(k.expiries.first().map_or(u64::MAX, |e| e.0), Release);
+        let faults = sink.faults;
+        drop((kept, defer));
+        (reopened | self.takes_owed(), at, faults)
+    }
 }
 
 #[cfg(test)]

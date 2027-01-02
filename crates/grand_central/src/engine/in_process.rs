@@ -73,6 +73,8 @@ use std::{
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+#[cfg(feature = "controller")]
+use rustc_hash::FxHashSet;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
 pub use self::document::SpecHandle;
@@ -784,14 +786,34 @@ impl InProcess {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn restate_vetoed(&self, workers: &[WorkerId], now: Instant) {
+    pub(crate) fn apply_vetoed(
+        &self,
+        next: Arc<FxHashSet<WorkerId>>,
+        ids: &[WorkerId],
+        now: Instant,
+        after: impl FnOnce(),
+    ) {
         use std::sync::atomic::fence;
-        fence(Ordering::SeqCst);
-        let doc = self.document.load_full();
-        if let Some(a) = doc.spec.engine().admitted() {
-            let (reopened, faults) = a.restate_vetoed(workers, &self.clock, now);
-            self.note_upkeep(faults);
-            reopened.then(|| self.word_caught(|| self.tickets.reported(&*doc, now)));
+        let (mut doc, mut put) = (self.document.load_full(), Some(&**self.all_vetoed()));
+        let wake = loop {
+            let mut wake = None;
+            if let Some(a) = doc.spec.engine().admitted() {
+                let (ok, at, f) = a.restate_vetoed((ids, &next, put.take()), (&self.clock, now));
+                self.note_upkeep(f);
+                wake = ok.then(|| (Arc::clone(&doc), at));
+            } else if let Some(slot) = put.take() {
+                slot.store(Arc::clone(&next));
+            }
+            fence(Ordering::SeqCst);
+            let cur = self.document.load_full();
+            if Arc::ptr_eq(&cur, &doc) {
+                break wake;
+            }
+            doc = cur;
+        };
+        after();
+        if let Some((doc, at)) = wake {
+            self.word_caught(|| self.tickets.reported(&*doc, at));
         }
     }
 

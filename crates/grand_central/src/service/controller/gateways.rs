@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 use tokio::{
     sync::{watch, Mutex as AsyncMutex, Notify},
@@ -250,9 +250,13 @@ impl SessionPlace {
             .say(self.gateway, self.session, protocol, zone);
     }
 
-    pub(crate) fn restore(&self, vetoes: &[(WorkerId, i32, Instant)], now: Instant) -> usize {
+    pub(super) fn restore_for(
+        &self,
+        (term, now): (u64, Instant),
+        vetoes: &[(WorkerId, i32, Instant)],
+    ) -> Result<usize, Refused> {
         self.gateways
-            .restore(self.gateway, self.session, vetoes, now)
+            .restore((self.gateway, self.session, Some(term)), vetoes, now)
     }
 
     pub(super) async fn restore_step<T>(
@@ -301,21 +305,25 @@ impl SessionPlace {
 
     /// Queue the first frame before another session can take this seat.
     pub(super) fn send_welcome(&self, term: u64, send: impl FnOnce(u32)) -> Result<(), Refused> {
-        let mut table = self.gateways.table.lock();
+        let now = Instant::now();
+        let mut table = self.gateways.lock_drained(Some(term), now)?;
         self.if_current(term, || {
-            let (gw, s, now) = (self.gateway, self.session, Instant::now());
+            let (gw, s) = (self.gateway, self.session);
             if Gateways::standing(&mut table, gw, s).is_none_or(|r| r.welcomed) {
                 send(self.gateways.stated());
                 return Ok(());
             }
             let check = || check_hello_term(term, self.gateways.fence.leader_term(Instant::now()));
-            self.gateways.store.commit_newcomer(gw, now, check, || {
+            let done = || {
                 if let Some(row) = Gateways::standing(&mut table, gw, s) {
                     row.welcomed = true;
                     self.gateways.restate(&mut table, now);
                 }
                 send(self.gateways.stated());
-            })
+            };
+            self.gateways
+                .store
+                .commit_newcomer((gw, now), (check, done))
         })?
     }
 }
@@ -455,7 +463,7 @@ impl Gateways {
         term: u64,
         now: Instant,
     ) -> Result<SessionPlace, Refused> {
-        let mut table = self.table.lock();
+        let mut table = self.lock_drained(Some(term), now)?;
         let Some(session) = table.sessions.checked_add(1) else {
             return Err(Refused::Exhausted);
         };
@@ -568,6 +576,23 @@ impl Gateways {
         }
     }
 
+    fn lock_drained(
+        &self,
+        term: Option<u64>,
+        now: Instant,
+    ) -> Result<MutexGuard<'_, Table>, Refused> {
+        loop {
+            let mut t = self.table.lock();
+            let shown = self.observe(&mut t, now);
+            term.map_or(Ok(()), |want| check_hello_term(want, shown))?;
+            if shown.is_none() || !t.deadlines.first().is_some_and(|&(at, _)| at <= now) {
+                return Ok(t);
+            }
+            drop(t);
+            self.sweep(now);
+        }
+    }
+
     /// One sweep pass at `now`: every gateway whose period is over is released, in one store
     /// write for all. Returns how many were released. A replica that does not lead at `now`
     /// releases nothing.
@@ -615,7 +640,7 @@ impl Gateways {
         // no `Hello` waits for the read or for a line.
         let term = table.led.unwrap_or(0);
         drop(table);
-        self.store.sync_vetoes(None, now);
+        self.store.sync_vetoes(None, &[], now);
         if let Some(sizes) = self.sizes.as_ref() {
             if sizes.block_sizes_epoch() != self.resized.borrow().epoch {
                 let snap = session::hashing_snapshot(sizes, term);
@@ -699,6 +724,7 @@ impl Gateways {
         let wake_orders = self
             .store
             .with_snapshot(|world| world.applied().ticket_wake());
+        // Non-leader sweeps leave due expiries standing; `tried` stops a spin until tick or change.
         let (mut veto_expiry, mut tried) = (self.store.veto_expiry(), None);
         loop {
             let next = *veto_expiry.borrow_and_update();
@@ -733,7 +759,7 @@ impl Gateways {
                 _ = veto_expiry.changed() => tried = None,
                 _ = recheck.tick() => self.store.deciding(|world| world.front().recheck()),
                 () = wake_orders.notified() => {
-                    let now = TokioInstant::now().into_std();
+                    let now = tokio::time::Instant::now().into_std();
                     self.store.deciding(|world| {
                         world.applied().wake_tickets(now);
                     });
@@ -829,8 +855,12 @@ impl Gateways {
         }
         let deadline = self.deadline(row, now);
         Self::set_deadline(&mut table, gateway, deadline);
+        let due = table.deadlines.first().is_some_and(|&(at, _)| at <= now);
         drop(table);
-        self.store.sync_vetoes(Some(worker), now);
+        if due {
+            self.sweep(now);
+        }
+        self.store.sync_vetoes(Some(worker), &[], now);
         vetoed
     }
 
@@ -864,8 +894,10 @@ impl Gateways {
     pub(crate) fn seen(&self, now: Instant) -> Vec<Seen> {
         let mut table = self.table.lock();
         self.observe(&mut table, now);
-        let rows = table.rows.iter();
-        let held = rows.filter(|(_, r)| r.welcomed && !self.over(r, now));
+        let rows = &table.rows;
+        let held = rows
+            .iter()
+            .filter(|(_, r)| r.welcomed && !self.over(r, now));
         held.map(|(&gateway, row)| Seen {
             gateway,
             subject: row.subject.clone(),
@@ -890,14 +922,13 @@ impl Gateways {
 
     fn restore(
         &self,
-        gateway: GatewayId,
-        session: u64,
+        (gateway, session, term): (GatewayId, u64, Option<u64>),
         vetoes: &[(WorkerId, i32, Instant)],
         now: Instant,
-    ) -> usize {
-        let mut table = self.table.lock();
+    ) -> Result<usize, Refused> {
+        let mut table = self.lock_drained(term, now)?;
         let Some(row) = Self::standing(&mut table, gateway, session) else {
-            return 0;
+            return term.map_or(Ok(0), |_| Err(Refused::Replaced));
         };
         let mut listed: FxHashMap<WorkerId, Ends> = FxHashMap::default();
         for &(worker, kind, end) in vetoes {
@@ -910,13 +941,15 @@ impl Gateways {
                 None => ends.push((kind, end)),
             }
         }
-        let items = listed
-            .iter()
-            .filter_map(|(&w, e)| Some((w, latest(e)?, hold_of(e))));
-        let batch: Vec<_> = items.collect();
-        let kept = self
-            .store
-            .replace_vetoes(gateway, &batch, row.welcomed.then_some(now));
+        let item = |(&w, e): (&WorkerId, &Ends)| Some((w, latest(e)?, hold_of(e)));
+        let batch: Vec<_> = listed.iter().filter_map(item).collect();
+        let check = || {
+            term.map_or(Ok(()), |t| {
+                check_hello_term(t, self.fence.leader_term(Instant::now()))
+            })
+        };
+        let sync = row.welcomed.then_some(now);
+        let kept = self.store.replace_vetoes((gateway, sync), &batch, check)?;
         listed.retain(|w, _| kept.contains(w));
         row.vetoes = listed;
         // The list replaced the record, so the next capped frame asks the store whatever the epoch.
@@ -926,7 +959,7 @@ impl Gateways {
         let held = row.held;
         let deadline = self.deadline(row, now);
         Self::set_deadline(&mut table, gateway, deadline);
-        held
+        Ok(held)
     }
 
     /// Returns the active leader term if leading. At the first read under a higher term, or after
@@ -983,7 +1016,7 @@ impl Gateways {
     /// Call under the table lock, so a gateway is never welcomed and then released.
     fn end(&self, gone: Vec<(GatewayId, Row)>, now: Instant) {
         let gateways: Vec<GatewayId> = gone.iter().map(|(gateway, _)| *gateway).collect();
-        (!gateways.is_empty()).then(|| self.store.forget_present(&gateways, now));
+        (!gateways.is_empty()).then(|| self.store.sync_vetoes(None, &gateways, now));
         let leases = self.store.drop_gateways(&gateways);
         self.store.with_snapshot(|world| {
             let front = world.front();

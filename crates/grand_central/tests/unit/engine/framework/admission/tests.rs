@@ -76,6 +76,13 @@ impl Admitted {
         self.valid_through.load(Relaxed)
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn veto_probes_for_test<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        VETO_PROBES.with(|count| count.set(0));
+        let out = f();
+        (out, VETO_PROBES.with(std::cell::Cell::get))
+    }
+
     pub(crate) fn staffed_into(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -3747,6 +3754,8 @@ type JoinStep = Box<dyn Fn(&dyn Worker)>;
 thread_local! {
     static AT_THE_JOIN: RefCell<Option<JoinStep>> = const { RefCell::new(None) };
     static SENDER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(feature = "controller")]
+    static VETO_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
@@ -3761,6 +3770,11 @@ pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
 
 pub(super) fn count_sender_probe() {
     SENDER_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "controller")]
+pub(super) fn count_veto_probe() {
+    VETO_PROBES.with(|count| count.set(count.get() + 1));
 }
 
 struct JoinHookGuard;

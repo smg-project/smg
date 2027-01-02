@@ -554,7 +554,7 @@ async fn concurrent_sync_during_second_gateway_hello_does_not_reopen_all_vetoed_
     let fired = Arc::clone(&sync_fired);
     seam::on_veto_write(move || {
         fired.store(true, Ordering::SeqCst);
-        store.sync_vetoes(None, now);
+        store.sync_vetoes(None, &[], now);
     });
 
     let mut gw_b = Driven::over_as(&bed.shared, "gw-b");
@@ -1120,4 +1120,118 @@ async fn unwelcomed_row_with_restored_leases_logs_when_grace_ends() {
             && text.contains("leases=1"),
         "expiring unwelcomed row that released leases must log: {text}"
     );
+}
+
+#[tokio::test]
+async fn rejected_reconnect_losing_leadership_on_veto_sync_does_not_reopen_worker() {
+    use std::{sync::mpsc, thread};
+
+    use crate::store::memory::seam;
+
+    let (mut bed, _gw_a, id_a, dead, _other, now) = all_vetoed_session_bed().await;
+    let id_b = told("gw-b").gateway();
+
+    let mut gw_b = open_as(bed.addr, "gw-b").await;
+    let mut hello_b = proto::Hello {
+        gateway_id: "gw-b".to_owned(),
+        protocol_min: PROTOCOL_VERSION,
+        protocol_max: PROTOCOL_VERSION,
+        veto_count: 1,
+        vetoes: vec![proto::VetoAssertion {
+            worker_id: dead.0,
+            kind: 1,
+            remaining_micros: MINUTE,
+        }],
+        ..proto::Hello::default()
+    };
+    gw_b.send(frame(0, Some(Frame::Hello(hello_b.clone()))))
+        .await;
+    let welcomed_b = gw_b.frame().await;
+    assert!(matches!(
+        welcomed_b.frame,
+        Some(controller_frame::Frame::Welcome(_))
+    ));
+    drop(gw_b);
+
+    let aux = ready(
+        &bed.store,
+        &bed.shared.objects,
+        "h-aux",
+        "other-model",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    bed.store
+        .gateway_veto(id_a, aux, Some(now + Duration::from_secs(60)));
+    bed.store
+        .gateway_veto(id_b, aux, Some(now + Duration::from_secs(60)));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let gateways_bg = Arc::clone(&bed.shared.gateways);
+    let sweeper = thread::spawn(move || {
+        seam::on_vetoes_published(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        assert_eq!(gateways_bg.sweep(now), 0);
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sweeper holds veto_sync");
+
+    hello_b.veto_count = 0;
+    hello_b.vetoes.clear();
+    let shared_b = Arc::clone(&bed.shared);
+    let handle = tokio::runtime::Handle::current();
+    let reconnect_thread = thread::spawn(move || {
+        let _enter = handle.enter();
+        let mut gw_b2 = Driven::over_as(&shared_b, "gw-b");
+        gw_b2.begins(0);
+        gw_b2.hand(&frame(0, Some(Frame::Hello(hello_b))));
+        loop {
+            match gw_b2.poll() {
+                Poll::Ready(Some(Ok(ans))) => return ans.frame,
+                Poll::Ready(other) => panic!("unexpected stream end for gw-b: {other:?}"),
+                Poll::Pending => thread::yield_now(),
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if bed.shared.gateways.table_locked() {
+            thread::sleep(Duration::from_millis(20));
+            if bed.shared.gateways.table_locked() {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reconnecting gw-b never blocked on veto_sync inside replace_vetoes"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(bed.elector.release().expect("release fence"));
+    let _ = release_tx.send(());
+    sweeper.join().expect("sweeper finished");
+
+    match reconnect_thread.join().expect("reconnect thread finished") {
+        Some(controller_frame::Frame::NotLeader(_)) => {}
+        other => panic!("expected NotLeader after leadership loss during reconnect: {other:?}"),
+    }
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(id_a).take().is_empty()),
+        "rejected reconnect losing leadership on veto_sync must not wake queued ticket"
+    );
+    assert!(
+        bed.store.vetoed(id_b, dead, now),
+        "rejected reconnect must not clear standing veto on dead worker"
+    );
+    let mut counted = 0;
+    bed.store
+        .with_snapshot(|w| w.front().admission_load_limits(|l| counted += l.workers));
+    assert_eq!(counted, 1);
 }

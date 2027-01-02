@@ -755,11 +755,10 @@ fn restate_vetoed_during_spec_reload_behind_document_store_marks_new_generation(
                 .uses(|u| gen2_workers += u.workers);
             assert_eq!(gen2_workers, 2, "both workers staffed open in gen 2");
 
-            // Publish all_vetoed and call restate_vetoed while self.applied is still gen 1.
+            // Publish all_vetoed and restate while self.applied is still gen 1.
             let mut set = FxHashSet::default();
             set.insert(w0);
-            world.front().all_vetoed().store(Arc::new(set));
-            world.front().restate_vetoed(&[w0], t0);
+            world.front().apply_vetoed(Arc::new(set), &[w0], t0, || {});
         });
     });
 
@@ -1051,7 +1050,7 @@ fn reconnecting_veto_swap_publishes_no_partial_list_to_concurrent_sync() {
     let now = bed.t0;
     seam::on_veto_write(move || {
         seen.store(true, Ordering::SeqCst);
-        store.sync_vetoes(None, now);
+        store.sync_vetoes(None, &[], now);
     });
 
     assert_eq!(
@@ -1113,6 +1112,10 @@ async fn veto_expiry_timer_reconciles_overdue_gateway_before_reopening_worker() 
         tokio::task::yield_now().await;
     }
 
+    assert!(
+        bed.gateways.subject(OTHER).is_none(),
+        "overdue OTHER must have departed on veto-expiry sweep"
+    );
     assert_eq!(
         bed.counted_workers(),
         1,
@@ -1225,7 +1228,7 @@ fn delayed_veto_clear_rebuilds_signal_expiry_so_subsequent_request_refreshes() {
     );
     assert_eq!(bed.counted_workers(), 0);
 
-    let _ = bed.decide_single(2, GATEWAY, None, bed.t0 + Duration::from_secs(2));
+    let _ticket = ticket_of(&bed.decide_single(2, GATEWAY, None, bed.t0 + Duration::from_secs(2)));
     bed.store.with_snapshot(|world| {
         let admitted = world.spec().engine().admitted().expect("admitted");
         assert_eq!(admitted.valid_through_for_test(), u64::MAX);
@@ -1235,19 +1238,106 @@ fn delayed_veto_clear_rebuilds_signal_expiry_so_subsequent_request_refreshes() {
         seat.veto(w0, BREAKER, None, bed.t0 + Duration::from_millis(500)),
         Vetoed::Shown
     );
-    bed.store.with_snapshot(|world| {
-        let admitted = world.spec().engine().admitted().expect("admitted");
-        assert_ne!(
-            admitted.valid_through_for_test(),
-            u64::MAX,
-            "delayed veto clear must rebuild signal expiry deadline in valid_through"
-        );
-    });
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(GATEWAY).take().is_empty()),
+        "delayed veto clear must not grant queued ticket a turn against expired signal"
+    );
+    assert_eq!(
+        bed.counted_workers(),
+        0,
+        "delayed veto clear must not restore capacity against already expired signal"
+    );
 
     let later = bed.decide_single(3, GATEWAY, None, bed.t0 + Duration::from_millis(2_500));
     assert!(
         matches!(later, Decision::Queue(_)),
         "subsequent request past signal expiry must refresh and hold: {later:?}"
+    );
+    assert_eq!(bed.counted_workers(), 0);
+}
+
+#[test]
+fn veto_clear_before_signal_expiry_rebuilds_valid_through_so_later_request_refreshes() {
+    let mut document = with_aged_signal(
+        PolicySpec::preset("round_robin").expect("round_robin preset"),
+        1_000,
+    );
+    document.generation = 1;
+    let admission = serde_json::from_value(serde_json::json!({
+        "share": 1.0,
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "metrics": [{ "name": "sent.requests" }, { "name": "signal.held" }],
+            }],
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60_000 }],
+        },
+    }))
+    .expect("admission spec");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let digest = document.digest().expect("spec digests");
+    let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[])
+        .expect("signal spec validates");
+
+    let bed = VetoBed::with_spec(spec, |store, objects| vec![member(store, objects, 0)]);
+    let seat = bed.welcome(GATEWAY, "gw-a", bed.t0);
+    let w0 = bed.workers[0];
+    let key = bed.objects.read_row(w0).expect("row").facts.key;
+    let loads = signal_loads(key, bed.t0);
+
+    let request = Checked::new(frame_of(1, None)).expect("checked frame");
+    let mut taken = taken_at(&request, GATEWAY, (bed.t0, bed.t0), None);
+    taken.term = TERM;
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let first = bed
+        .store
+        .deciding(|world| {
+            decide(
+                &bed.store,
+                world,
+                &bed.objects,
+                &taken,
+                &mut frames,
+                &loads,
+                &own,
+            )
+        })
+        .expect("first decision")
+        .0;
+    assert_eq!(first_picked(&first), Some(w0));
+    assert_eq!(bed.counted_workers(), 1);
+
+    assert_eq!(
+        seat.veto(
+            w0,
+            BREAKER,
+            Some(bed.t0 + MINUTE),
+            bed.t0 + Duration::from_millis(100),
+        ),
+        Vetoed::Shown
+    );
+    assert_eq!(bed.counted_workers(), 0);
+
+    assert_eq!(
+        seat.veto(w0, BREAKER, None, bed.t0 + Duration::from_millis(500)),
+        Vetoed::Shown
+    );
+    assert_eq!(bed.counted_workers(), 1);
+    bed.store.with_snapshot(|world| {
+        let admitted = world.spec().engine().admitted().expect("admitted");
+        assert_ne!(admitted.valid_through_for_test(), u64::MAX);
+    });
+
+    let later = bed.decide_single(2, GATEWAY, None, bed.t0 + Duration::from_secs(2));
+    assert!(
+        matches!(later, Decision::Queue(_)),
+        "later request past signal expiry must refresh and hold: {later:?}"
     );
     assert_eq!(bed.counted_workers(), 0);
 }
@@ -1354,5 +1444,331 @@ fn lifting_prefill_veto_expires_due_decode_signal_before_waking_pair_ticket() {
         bed.store
             .with_snapshot(|w| w.front().turned_of(GATEWAY).take().is_empty()),
         "lifting prefill veto must expire due decode signal before waking pair ticket"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_load_report_during_reconnect_veto_swap_does_not_open_pair_room() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use smg_worker::{
+        identity::basic::Worker,
+        load::{
+            monitor::WorkerMonitor,
+            port::{LoadSink, PollMode, PolledMember, PolledRanks},
+        },
+        worker::{LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+
+    use crate::store::memory::seam;
+
+    struct SilentSink;
+    impl LoadSink for SilentSink {
+        fn record(
+            &self,
+            _: &Arc<dyn Worker>,
+            _: i32,
+            _: &WorkerLoadResponse,
+            _: Instant,
+            _: Instant,
+        ) {
+        }
+        fn poll_mode(&self, _: &Arc<dyn Worker>, _: Instant, _: Duration) -> PollMode {
+            PollMode::Suppressed
+        }
+        fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
+            PolledRanks::default()
+        }
+        fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
+            Vec::new()
+        }
+        fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
+        fn forget(&self, _: &Arc<dyn Worker>) {}
+        fn reset(&self) {}
+    }
+
+    struct RunningSample(i32);
+    impl LoadRecord for RunningSample {
+        fn age(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn telemetry(&self) -> LoadTelemetry {
+            LoadTelemetry::all()
+        }
+        fn fields(&self) -> SchedulerLoadSnapshot {
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: self.0,
+                ..Default::default()
+            }
+        }
+        fn values_sent(&self) -> usize {
+            0
+        }
+        fn engine_silence(&self) -> Option<Duration> {
+            None
+        }
+        fn reports_every_step(&self) -> bool {
+            false
+        }
+        fn prefill_pending(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    let bed = VetoBed::with_spec(pair_limit(1, 1), |store, objects| {
+        let p0 = side_member(store, objects, "p0", Role::Prefill, None);
+        let p1 = side_member(store, objects, "p1", Role::Prefill, None);
+        let d0 = side_member(store, objects, "d0", Role::Decode, None);
+        let d1 = side_member(store, objects, "d1", Role::Decode, None);
+        vec![p0, p1, d0, d1]
+    });
+    let hand = open(&bed.store, GATEWAY);
+    let seat_a = bed.welcome(GATEWAY, "gw-a", bed.t0);
+    let seat_b = bed.welcome(OTHER, "gw-b", bed.t0);
+    let (busy_pair, busy_decode) = bed.dispatch_pair(&hand, 1, GATEWAY, bed.t0);
+    let idle_prefill = if busy_pair.booked == bed.workers[0] {
+        bed.workers[1]
+    } else {
+        bed.workers[0]
+    };
+    let idle_decode = if busy_decode == bed.workers[2] {
+        bed.workers[3]
+    } else {
+        bed.workers[2]
+    };
+
+    assert_eq!(
+        seat_a.veto(idle_prefill, BREAKER, Some(bed.t0 + MINUTE), bed.t0),
+        Vetoed::Shown
+    );
+    assert_eq!(
+        seat_a.veto(idle_decode, BREAKER, Some(bed.t0 + MINUTE), bed.t0),
+        Vetoed::Shown
+    );
+    assert_eq!(
+        seat_b.veto(idle_prefill, BREAKER, Some(bed.t0 + MINUTE), bed.t0),
+        Vetoed::Shown
+    );
+    assert_eq!(bed.counted_workers(), 3);
+    let _ticket = ticket_of(&bed.decide_pair_at(2, GATEWAY, None, bed.t0));
+
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(bed.objects.registry()),
+        Arc::new(SilentSink),
+        60,
+        false,
+        false,
+    ));
+    for &id in &bed.workers {
+        let obj = bed.objects.object_of(id).expect("worker");
+        monitor.apply_pushed_load(&obj, 0, &RunningSample(0), bed.t0);
+    }
+    monitor.flush_pushed_for_test();
+    let baseline = monitor.load_snapshot();
+    bed.store
+        .with_snapshot(|w| w.front().admitted_loads(&baseline, bed.t0));
+
+    let prefill_obj = bed.objects.object_of(idle_prefill).expect("idle prefill");
+    monitor.apply_pushed_load(&prefill_obj, 0, &RunningSample(0), bed.t0 + MS);
+    monitor.flush_pushed_for_test();
+    let prefill_only = monitor.load_snapshot();
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&fired);
+    let store = Arc::clone(&bed.store);
+    let at = bed.t0 + MS;
+    seam::on_vetoes_published(move || {
+        seen.store(true, Ordering::SeqCst);
+        store.with_snapshot(|w| w.front().admitted_loads(&prefill_only, at));
+    });
+
+    assert_eq!(
+        seat_b.restore(&[(idle_decode, BREAKER, bed.t0 + MINUTE)], bed.t0 + MS),
+        1
+    );
+    assert!(fired.load(Ordering::SeqCst));
+    assert_eq!(bed.counted_workers(), 3);
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(GATEWAY).take().is_empty()),
+        "prefill-only load report during reconnect veto swap must not wake pair ticket"
+    );
+}
+
+#[test]
+fn overdue_sibling_gateway_departs_together_when_another_overdue_gateway_reconnects() {
+    let bed = VetoBed::single(2, 1);
+    let hand_a = open(&bed.store, GATEWAY);
+    let hand_c = open(&bed.store, THIRD);
+    let seat_a = bed.welcome(GATEWAY, "gw-a", bed.t0);
+    let seat_b = bed.welcome(OTHER, "gw-b", bed.t0);
+    let seat_c = bed.welcome(THIRD, "gw-c", bed.t0);
+
+    let first = bed.dispatch_single(&hand_a, 1, GATEWAY, None, bed.t0);
+    let second = bed.dispatch_single(&hand_c, 2, THIRD, None, bed.t0);
+    assert_ne!(first.booked, second.booked);
+    let dead = second.booked;
+
+    assert_eq!(
+        seat_a.veto(dead, BREAKER, Some(bed.t0 + MINUTE), bed.t0),
+        Vetoed::Shown
+    );
+    assert_eq!(bed.counted_workers(), 2);
+    let _ticket = ticket_of(&bed.decide_single(3, GATEWAY, None, bed.t0));
+
+    seat_b.end(bed.t0);
+    seat_c.end(bed.t0);
+
+    let after_grace = bed.t0 + GRACE_PERIOD;
+    let _rejoined = bed
+        .gateways
+        .welcome_staged(THIRD, "gw-c", 1, after_grace)
+        .expect("overdue THIRD stages fresh Hello");
+
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(GATEWAY).take().is_empty()),
+        "releasing overdue C's lease must not wake A's ticket while overdue B is also past grace"
+    );
+    assert!(bed.gateways.subject(OTHER).is_none());
+    assert_eq!(
+        bed.counted_workers(),
+        1,
+        "overdue B must depart with overdue C so A's veto closes dead before C's lease releases"
+    );
+}
+
+#[test]
+fn live_veto_drains_overdue_gateway_before_syncing_unanimity() {
+    let bed = VetoBed::single(2, 1);
+    let hand_a = open(&bed.store, GATEWAY);
+    let hand_b = open(&bed.store, OTHER);
+    let seat_a = bed.welcome(GATEWAY, "gw-a", bed.t0);
+    let seat_b = bed.welcome(OTHER, "gw-b", bed.t0);
+
+    let first = bed.dispatch_single(&hand_a, 1, GATEWAY, None, bed.t0);
+    let second = bed.dispatch_single(&hand_b, 2, OTHER, None, bed.t0);
+    assert_ne!(first.booked, second.booked);
+    let dead = second.booked;
+    let _ticket = ticket_of(&bed.decide_single(3, GATEWAY, None, bed.t0));
+
+    seat_b.end(bed.t0);
+
+    let after_grace = bed.t0 + GRACE_PERIOD;
+    assert_eq!(
+        seat_a.veto(dead, BREAKER, Some(after_grace + MINUTE), after_grace),
+        Vetoed::Shown
+    );
+    assert_eq!(
+        bed.counted_workers(),
+        1,
+        "live veto must drain overdue gateway before evaluating unanimity"
+    );
+    assert!(bed.gateways.subject(OTHER).is_none());
+    assert!(
+        bed.store
+            .with_snapshot(|w| w.front().turned_of(GATEWAY).take().is_empty()),
+        "draining overdue B during A's live veto must close dead before releasing B's lease"
+    );
+}
+
+#[test]
+fn uncached_request_reuses_held_veto_marks_without_probing_health_set_for_enrolled_workers() {
+    use crate::engine::framework::admission::Admitted;
+
+    let bed = VetoBed::single(8, 2);
+    let seat = bed.welcome(GATEWAY, "gw-a", bed.t0);
+    let _ = bed.decide_single(1, GATEWAY, None, bed.t0);
+    assert_eq!(bed.counted_workers(), 8);
+
+    let dead = bed.workers[0];
+    assert_eq!(
+        seat.veto(dead, BREAKER, Some(bed.t0 + MINUTE), bed.t0),
+        Vetoed::Shown
+    );
+    assert_eq!(bed.counted_workers(), 7);
+
+    let extra = ready(
+        &bed.store,
+        &bed.objects,
+        "h-model-b",
+        "model-b",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let mut req = frame_for("model-b", 2, 2);
+    req.facts.as_mut().expect("facts").priority = -100;
+    req.holds_requests = true;
+    let checked = Checked::new(req).expect("model-b frame");
+    let mut taken = taken_at(&checked, GATEWAY, (bed.t0, bed.t0), None);
+    taken.term = TERM;
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+
+    let (decision, probes) = Admitted::veto_probes_for_test(|| {
+        bed.store
+            .deciding(|world| {
+                decide(
+                    &bed.store,
+                    world,
+                    &bed.objects,
+                    &taken,
+                    &mut frames,
+                    &loads,
+                    &own,
+                )
+            })
+            .expect("model-b decides")
+            .0
+    });
+    assert_eq!(first_picked(&decision), Some(extra));
+    assert!(
+        probes <= 1,
+        "uncached request must probe veto set only for newly enrolled workers, not all 8 enrolled (got {probes})"
+    );
+    assert_eq!(bed.counted_workers(), 8);
+
+    let pre_vetoed = ready(
+        &bed.store,
+        &bed.objects,
+        "h-model-c",
+        "model-c",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    assert_eq!(
+        seat.veto(pre_vetoed, BREAKER, Some(bed.t0 + MINUTE), bed.t0),
+        Vetoed::Shown
+    );
+    let mut req_c = frame_for("model-c", 3, 3);
+    req_c.facts.as_mut().expect("facts").priority = -100;
+    req_c.holds_requests = true;
+    let checked_c = Checked::new(req_c).expect("model-c frame");
+    let mut taken_c = taken_at(&checked_c, GATEWAY, (bed.t0, bed.t0), None);
+    taken_c.term = TERM;
+    let (decision_c, probes_c) = Admitted::veto_probes_for_test(|| {
+        bed.store
+            .deciding(|world| {
+                decide(
+                    &bed.store,
+                    world,
+                    &bed.objects,
+                    &taken_c,
+                    &mut frames,
+                    &loads,
+                    &own,
+                )
+            })
+            .expect("model-c decides")
+            .0
+    });
+    assert!(
+        matches!(decision_c, Decision::Queue(_)),
+        "pre-vetoed worker enrolled on first request must initialize vetoed: {decision_c:?}"
+    );
+    assert!(
+        probes_c <= 1,
+        "pre-vetoed single-worker join must probe veto set at most once (got {probes_c})"
     );
 }

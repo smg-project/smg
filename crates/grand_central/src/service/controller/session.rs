@@ -534,7 +534,10 @@ async fn session(
             (WorkerId(veto.worker_id), veto.kind, now + remaining)
         })
         .collect();
-    let vetoes_restored = seat.restore(&vetoes, now);
+    let vetoes_restored = match seat.restore_for((term, now), &vetoes) {
+        Ok(n) => n,
+        Err(why) => return Some(refused_hello(shared, answers, why).await),
+    };
     let mut hand = shared.hand(gateway);
     let restored = restore_hello(&seat, &hand, term, now, &hello, protocol, pages.as_mut()).await;
     let (leases_restored, pins_restored) = match restored {
