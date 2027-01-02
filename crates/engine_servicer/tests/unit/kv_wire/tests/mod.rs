@@ -1,5 +1,7 @@
 mod bounds;
+mod cross_tier_lattice;
 mod cross_tier_namespace;
+mod differential_fuzz;
 mod shapes;
 mod zero_copy_hashes;
 

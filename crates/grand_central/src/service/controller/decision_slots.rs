@@ -1078,7 +1078,7 @@ impl Deciding {
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
                     Some(lease) => self.decode_asked_again(gateway, lease),
-                    None => self.asked_again(request, gateway),
+                    None => self.asked_again(request, gateway, now),
                 }
             }
         }
@@ -1090,9 +1090,9 @@ impl Deciding {
     }
 
     #[cold]
-    fn asked_again(&self, request: &Checked, gateway: GatewayId) {
+    fn asked_again(&self, request: &Checked, gateway: GatewayId, now: Instant) {
         let Reads { store, counts, .. } = &self.reads;
-        let ended = store.asked_again(gateway, fingerprint(request.id()));
+        let ended = store.asked_again(gateway, fingerprint(request.id()), now);
         counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
     }
 
