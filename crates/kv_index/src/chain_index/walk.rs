@@ -123,9 +123,9 @@ impl ChainIndex {
     ) -> usize {
         // Only the words that can carry a holder, not the whole ceiling: reading and sweeping the
         // rest for every run visited would cost most of a lookup in a small fleet.
-        let mut words = self.coverage_words();
+        let mut words = self.slab.live_words.load(Ordering::Acquire);
         if let 1 = words {
-            if let Some(walked) = self.walk_from_sized::<1, true, true, _, _>(
+            if let Some(walked) = self.walk_from_sized::<1, true, 0, _, _>(
                 entry,
                 1,
                 content_hashes,
@@ -135,10 +135,10 @@ impl ChainIndex {
             ) {
                 return walked;
             }
-            words = self.coverage_words();
+            words = self.slab.live_words.load(Ordering::Acquire);
         }
         if let 2 = words {
-            if let Some(walked) = self.walk_from_sized::<2, true, true, _, _>(
+            if let Some(walked) = self.walk_from_sized::<2, true, 0, _, _>(
                 entry,
                 2,
                 content_hashes,
@@ -150,7 +150,7 @@ impl ChainIndex {
             }
             // `None` returns only from a first hop before any `holders` method runs, so
             // restarting at a wider width never double-reports.
-            words = self.coverage_words();
+            words = self.slab.live_words.load(Ordering::Acquire);
         }
         self.walk_from_wide(entry, words, content_hashes, &hash_of, early_exit, holders)
     }
@@ -165,19 +165,20 @@ impl ChainIndex {
         early_exit: bool,
         holders: &mut H,
     ) -> usize {
-        // Never `None`: `coverage_words()` is capped at `MAX_WORDS` (`max_workers` is clamped).
-        self.walk_from_sized::<MAX_WORDS, false, true, _, _>(
-            entry,
-            words,
-            content_hashes,
-            hash_of,
-            early_exit,
-            holders,
-        )
-        .unwrap_or(0)
+        let (ch, w, ee, hd) = (content_hashes, words.min(self.words), early_exit, holders);
+        if words & COLLISION_BIT == 0 {
+            if let Some(n) =
+                self.walk_from_sized::<MAX_WORDS, false, 0, _, _>(entry, w, ch, &hash_of, ee, hd)
+            {
+                return n;
+            }
+        }
+        let cw = self.coverage_words();
+        self.walk_from_sized::<MAX_WORDS, false, 1, _, _>(entry, cw, ch, hash_of, ee, hd)
+            .unwrap_or(0)
     }
 
-    fn walk_from_sized<const W: usize, const EXACT: bool, const RETRY_ROOT: bool, T, H: Holders>(
+    fn walk_from_sized<const W: usize, const EXACT: bool, const COLLISIONS: u8, T, H: Holders>(
         &self,
         entry: (u32, u32),
         mut dyn_words: usize,
@@ -203,18 +204,12 @@ impl ChainIndex {
             let matched =
                 self.matched_blocks(window.block + window.base, &rest[..available], &hash_of);
             let next = if window.children != NONE && matched < rest.len() {
-                let head = hash_of(&rest[matched]);
+                let (head, tbl) = (hash_of(&rest[matched]), window.children);
                 let key = self.child_key(matched, head);
-                if self.arena.child_key_collision.load(Ordering::Acquire) {
-                    self.resolve_in_window(
-                        run,
-                        version,
-                        window.children,
-                        key,
-                        (position + matched, head),
-                    )
+                if self.has_collisions() {
+                    self.resolve_in_window(run, version, (tbl, key), (position + matched, head))
                 } else {
-                    self.arena.table_find(window.children, key)
+                    self.arena.table_find(tbl, key)
                 }
             } else {
                 None
@@ -237,17 +232,18 @@ impl ChainIndex {
                     matched,
                     words,
                     early_exit,
+                    collisions: COLLISIONS != 0,
                 };
                 self.finish_table_partial_hop(hop, &mut held, &mut alive, holders)
             } else {
                 // Inline words change only inside a version step, after any bit they hand to
                 // coverage is set: the snapshot settles them, so coverage is not read again.
-                self.hop_confirmed(run, version, position, words)
+                self.hop_confirmed(run, version, position, words, COLLISIONS != 0)
                     .then_some(false)
             };
             let Some(early_done) = confirmed else {
                 if position == 0 {
-                    if EXACT {
+                    if EXACT || COLLISIONS == 0 {
                         return None;
                     }
                     dyn_words = self.coverage_words();
@@ -331,11 +327,8 @@ impl ChainIndex {
                 }
             }
         }
-        if position == 0 && self.arena.child_key_collision.load(Ordering::Acquire) {
-            if RETRY_ROOT {
-                return Some(self.walk_colliding_root(rest, hash_of, early_exit, holders));
-            }
-            return Some(walked);
+        if COLLISIONS == 1 && position == 0 {
+            return Some(self.walk_colliding_root(rest, hash_of, early_exit, holders));
         }
         let words = if EXACT { W } else { dyn_words };
         emit(&alive[..words], position as u32, holders);
@@ -351,19 +344,7 @@ impl ChainIndex {
         early_exit: bool,
         holders: &mut H,
     ) -> usize {
-        let (h, w) = (hash_of(&contents[0]), self.coverage_words());
-        let Some(e) = self.resolve_root_child(h) else {
-            return 0;
-        };
-        self.walk_from_sized::<MAX_WORDS, false, false, _, _>(
-            e, w, contents, hash_of, early_exit, holders,
-        )
-        .unwrap_or(0)
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn resolve_root_child(&self, head: u64) -> Option<(u32, u32)> {
+        let (head, cw) = (hash_of(&contents[0]), self.coverage_words());
         let (shard, key) = self.root_for_key(head);
         let root = &self.roots[shard as usize].run;
         let ok = |id, g| self.child_match(id, g, 0, head) == Some(true);
@@ -377,7 +358,12 @@ impl ChainIndex {
                     .table_find_if(w.children, key, |id, g| !root.run.confirm(pv) || ok(id, g))
             };
             if root.run.confirm(pv) {
-                return found;
+                return found.map_or(0, |e| {
+                    self.walk_from_sized::<MAX_WORDS, false, 2, _, _>(
+                        e, cw, contents, hash_of, early_exit, holders,
+                    )
+                    .unwrap_or(0)
+                });
             }
         }
     }
@@ -386,14 +372,13 @@ impl ChainIndex {
     #[inline(never)]
     pub(super) fn resolve_in_window(
         &self,
-        parent: &Run,
-        ver: u64,
-        table: u32,
-        key: u64,
-        (start, head): (usize, u64),
+        p: &Run,
+        v: u64,
+        (t, k): (u32, u64),
+        (s, h): (usize, u64),
     ) -> Option<(u32, u32)> {
-        self.arena.table_find_if(table, key, |id, g| {
-            !parent.confirm(ver) || self.child_match(id, g, start, head) == Some(true)
+        self.arena.table_find_if(t, k, |id, g| {
+            !p.confirm(v) || self.child_match(id, g, s, h) == Some(true)
         })
     }
 
@@ -508,8 +493,14 @@ impl ChainIndex {
     }
 
     #[inline(always)]
-    fn hop_confirmed(&self, run: &Run, version: u64, position: usize, words: usize) -> bool {
-        run.confirm(version) && (position != 0 || self.coverage_words() == words)
+    pub(super) fn has_collisions(&self) -> bool {
+        self.slab.live_words.load(Ordering::Acquire) & COLLISION_BIT != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn hop_confirmed(&self, r: &Run, v: u64, pos: usize, w: usize, col: bool) -> bool {
+        let mask = if col { !COLLISION_BIT } else { !0 };
+        r.confirm(v) && (pos != 0 || self.slab.live_words.load(Ordering::Acquire) & mask == w)
     }
 
     #[inline(never)]
@@ -529,7 +520,8 @@ impl ChainIndex {
         // A worker moving from a prefix to the whole run gains its bit before it loses its entry,
         // so coverage is read again after a partial table and a bit seen either time counts.
         hop.coverage.or_into(&mut held[..hop.words.min(W)]);
-        if !self.hop_confirmed(hop.run, hop.version, hop.position, hop.words) {
+        let h = &hop;
+        if !self.hop_confirmed(h.run, h.version, h.position, h.words, h.collisions) {
             return None;
         }
         Some(Self::apply_table_slice(
@@ -555,7 +547,8 @@ impl ChainIndex {
         let mut buf = [0u64; MAX_PARTIAL];
         let partials = self.arena.read_partial_table(hop.table, &mut buf);
         hop.coverage.or_into(&mut held[..hop.words.min(W)]);
-        if !self.hop_confirmed(hop.run, hop.version, hop.position, hop.words) {
+        let h = &hop;
+        if !self.hop_confirmed(h.run, h.version, h.position, h.words, h.collisions) {
             return None;
         }
         Some(Self::apply_table_slice(
@@ -577,6 +570,7 @@ struct HopState<'a> {
     matched: usize,
     words: usize,
     early_exit: bool,
+    collisions: bool,
 }
 
 /// Every word of one score comes before the next score or the next single worker.

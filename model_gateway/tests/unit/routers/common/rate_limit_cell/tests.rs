@@ -7,7 +7,8 @@ use super::*;
 use crate::{
     config::types::RouterConfig,
     rate_limit::{
-        test_support::RecordingBackend, RateLimitBackend, ReserveOutcome, UsageSettlement,
+        test_support::RecordingBackend, RateLimitBackend, ReservationAttachment, ReserveOutcome,
+        UsageSettlement,
     },
     tenant::TenantKey,
 };

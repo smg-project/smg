@@ -1904,6 +1904,11 @@ impl ZmqEngineClient {
                 .all(|engine| wire_carries_control_calls(&engine.ready_response.positional_layouts))
     }
 
+    /// Whether the shared TokenSpeed layout includes `request_timing` on a non-prefill connection.
+    pub fn tokenspeed_carries_request_timing(&self) -> bool {
+        self.meta.tokenspeed.carries_request_timing
+    }
+
     async fn control_calls(
         &self,
         rpc: &str,
@@ -2052,6 +2057,14 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.flush_aborts().await,
             ZmqBackend::Sglang(client) => client.flush_aborts().await,
             ZmqBackend::Trtllm(client) => client.flush_aborts().await,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn hold_tokenspeed_input_credit(&self) -> Option<Arc<dyn Send + Sync>> {
+        match &self.backend {
+            ZmqBackend::TokenSpeed(c) => Some(c.hold_input_credit().await),
+            _ => None,
         }
     }
 

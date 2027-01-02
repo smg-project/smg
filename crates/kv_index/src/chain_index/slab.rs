@@ -182,6 +182,32 @@ impl Run {
         })
     }
 
+    /// Snapshot only while `self` stays in `expected_gen`; rejects a reincarnated generation
+    /// before spinning on an odd version so an in-flight child claim cannot deadlock a split cycle.
+    #[inline]
+    pub(super) fn snapshot_at_gen(&self, expected_gen: u32) -> Option<(ReadWindow, u64)> {
+        loop {
+            let before = self.version.load(Ordering::Acquire);
+            if (before >> 32) as u32 != expected_gen {
+                return None;
+            }
+            if before & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let window = ReadWindow {
+                block: self.block.load(Ordering::Relaxed),
+                base: self.base.load(Ordering::Relaxed),
+                len: self.len.load(Ordering::Acquire),
+                children: self.children.load(Ordering::Relaxed),
+                partials: self.partials.load(Ordering::Relaxed),
+            };
+            if self.confirm(before) {
+                return Some((window, before));
+            }
+        }
+    }
+
     /// Full window including writer-side `engine` and `forwards`, under this run's seqlock.
     #[inline]
     pub(super) fn snapshot_full(&self, writer: &RunWriter) -> (Window, u64) {
@@ -425,7 +451,8 @@ impl RunSlab {
             }
         };
         slot.get_or_init(|| {
-            let base = self.live_words.load(Ordering::Acquire).clamp(1, self.words);
+            let base =
+                (self.live_words.load(Ordering::Acquire) & !COLLISION_BIT).clamp(1, self.words);
             RunChunk {
                 arrays: Box::new(RunArrays {
                     runs: std::array::from_fn(|_| Run::blank()),

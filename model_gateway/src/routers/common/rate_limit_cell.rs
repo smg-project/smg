@@ -9,8 +9,8 @@ use parking_lot::Mutex;
 use crate::{
     middleware::TenantRequestMeta,
     rate_limit::{
-        rejection_response, RateLimitManager, Reservation, ReservationAttachment, ReserveRequest,
-        SharedReservationHandle, UsageSettlement,
+        rejection_response, RateLimitManager, Reservation, ReserveRequest, SharedReservationHandle,
+        UsageSettlement,
     },
 };
 
@@ -91,6 +91,10 @@ impl RateLimitCell {
         cell.and_then(Self::take_for_streaming_handoff)
     }
 
+    pub(crate) fn reclaim_for_requeue(&self) {
+        self.handed_off.store(false, Ordering::Release);
+    }
+
     pub(crate) async fn settle(&self, usage: UsageSettlement) {
         if let Some(RateLimitOutcome::Admitted(handle)) = self.peek() {
             handle.settle_success(usage).await;
@@ -110,8 +114,7 @@ impl Drop for RateLimitCell {
             return;
         }
         if let Some(RateLimitOutcome::Admitted(handle)) = self.outcome.get_mut().take() {
-            // Dropping the attachment calls the private `SharedReservationHandle::abandon_if_open`.
-            drop(ReservationAttachment::new(handle));
+            handle.abandon_if_open();
         }
     }
 }

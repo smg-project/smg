@@ -351,7 +351,7 @@ fn table_for_preserves_load_factor_headroom_after_split_and_compaction() {
         (0x2003, 72, 1),
         (0x2004, 73, 1),
     ];
-    let compacted = arena.table_from(&compacted_entries).expect("compacted");
+    let (compacted, _) = arena.table_from(&compacted_entries).expect("compacted");
     let slots = arena.table_slots(compacted);
     assert_eq!(slots, 8);
     assert_eq!(arena.table_live(compacted), 4);

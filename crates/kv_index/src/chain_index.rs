@@ -155,6 +155,7 @@ const MAX_WORDS: usize = 16;
 pub(crate) const DEFAULT_MAX_WORKERS: usize = 256;
 const MAX_PARTIAL: usize = MAX_WORDS * 64;
 const PARTIAL_CAP: usize = 16;
+const COLLISION_BIT: usize = 1 << (usize::BITS - 1);
 
 enum Hop {
     Next(BlockRef, u32),
@@ -638,9 +639,12 @@ impl ChainIndex {
                         let id = (registry.names.len() - 1) as u32;
                         // Published before the id can hold anything: the worker's first store
                         // comes after this returns.
-                        self.slab
-                            .live_words
-                            .fetch_max(id as usize / 64 + 1, Ordering::Release);
+                        let n = id as usize / 64 + 1;
+                        let _ = self.slab.live_words.try_update(
+                            Ordering::Release,
+                            Ordering::Relaxed,
+                            |c| (c & !COLLISION_BIT < n).then_some((c & COLLISION_BIT) | n),
+                        );
                         id
                     }
                     None => return Err(WorkerIdExhausted),
@@ -846,8 +850,8 @@ impl ChainIndex {
     fn child_match(&self, id: u32, g: u32, start: usize, head: u64) -> Option<bool> {
         let run = self.slab.run(id);
         loop {
-            let (w, v) = run.snapshot();
-            if (v >> 32) as u32 != g || w.len == 0 {
+            let (w, v) = run.snapshot_at_gen(g)?;
+            if w.len == 0 {
                 return None;
             }
             let ok = run.start() == start
@@ -858,10 +862,20 @@ impl ChainIndex {
         }
     }
 
+    fn note_collision(&self) {
+        self.slab
+            .live_words
+            .fetch_or(COLLISION_BIT, Ordering::Release);
+    }
+
     fn claim_child(&self, table: u32, run: &Run, at: usize, head: u64, id: u32, g: u32) -> Claim {
         let (key, start) = (self.child_key(at, head), run.start() + at);
         self.arena.table_claim_if(table, key, id, g, |cand, cg| {
-            self.child_match(cand, cg, start, head)
+            let m = self.child_match(cand, cg, start, head);
+            if m == Some(false) {
+                self.note_collision();
+            }
+            m == Some(true)
         })
     }
 
@@ -1004,7 +1018,9 @@ impl ChainIndex {
                     let prev_val = root.single_val.load(Ordering::Relaxed);
                     self.arena
                         .table_put(fresh, prev_key, prev_val as u32, (prev_val >> 32) as u32);
-                    self.arena.table_put(fresh, key, child, generation);
+                    if self.arena.table_put(fresh, key, child, generation) {
+                        self.note_collision();
+                    }
                     root.single_key.store(0, Ordering::Relaxed);
                     root.single_val.store(0, Ordering::Relaxed);
                     run.children.store(fresh, Ordering::Relaxed);
@@ -1104,7 +1120,7 @@ impl ChainIndex {
         } else if self.arena.table_dead(table) > self.arena.table_slots(table) / 2 {
             run.begin_update();
             writer.wait_inflight();
-            if let Some(fresh) = self.arena.table_from(&self.arena.table_entries(table)) {
+            if let Some((fresh, _)) = self.arena.table_from(&self.arena.table_entries(table)) {
                 run.children.store(fresh, Ordering::Relaxed);
                 run.end_update();
                 self.arena.free_table(table);
@@ -1231,7 +1247,7 @@ impl ChainIndex {
 
     #[inline]
     fn coverage_words(&self) -> usize {
-        self.slab.live_words.load(Ordering::Acquire).min(self.words)
+        (self.slab.live_words.load(Ordering::Acquire) & !COLLISION_BIT).min(self.words)
     }
 
     #[inline]
@@ -1454,7 +1470,7 @@ impl ChainIndex {
             let suffix_children = suffix_partials.and_then(|_| self.arena.table_from(&moved));
             let table = suffix_children.and_then(|_| self.arena.table_for(kept.len() + 1));
             let suffix_id = match (suffix_partials, suffix_children, table) {
-                (Some(partials), Some(children), Some(_)) => self.slab.alloc_with(
+                (Some(partials), Some((children, _)), Some(_)) => self.slab.alloc_with(
                     start + at,
                     run_id,
                     Window {
@@ -1475,12 +1491,16 @@ impl ChainIndex {
             };
             let (Some(suffix_id), Some(table)) = (suffix_id, table) else {
                 self.arena.free_partials(suffix_partials.unwrap_or(NONE));
-                self.arena.free_table(suffix_children.unwrap_or(NONE));
+                self.arena
+                    .free_table(suffix_children.map_or(NONE, |(t, _)| t));
                 self.arena.free_table(table.unwrap_or(NONE));
                 self.arena.free_table(grown_forwards);
                 run.end_update();
                 return Err(AtCap);
             };
+            if suffix_children.is_some_and(|(_, collided)| collided) {
+                self.note_collision();
+            }
             let suffix = self.slab.run(suffix_id);
             for &(_, child, _) in &moved {
                 self.slab
@@ -1494,7 +1514,9 @@ impl ChainIndex {
                 suffix.generation(),
             ));
             for &(key, child, generation) in &kept {
-                self.arena.table_put(table, key, child, generation);
+                if self.arena.table_put(table, key, child, generation) {
+                    self.note_collision();
+                }
             }
             run.len.store(at as u32, Ordering::Relaxed);
             run.children.store(table, Ordering::Relaxed);
