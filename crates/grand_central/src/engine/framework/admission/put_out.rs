@@ -28,7 +28,11 @@ use super::{
 use crate::{
     document::spec::QueuePreemptible,
     engine::{decision::Target, view::WorkerId},
-    tracking::{lease::Side, rank_credit::SendSize},
+    tracking::{
+        lease::Side,
+        rank_credit::{EndCredit, SendSize},
+        Lease,
+    },
 };
 
 const SHARDS: usize = 16;
@@ -251,6 +255,7 @@ pub(crate) struct Listed {
     live_guards: AtomicU32,
     target: (WorkerId, u16),
     decided: Option<(u64, u64, bool)>,
+    sent_at: AtomicU64,
     guard: Guard,
     handoff: Mutex<Handoff>,
     /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
@@ -299,6 +304,14 @@ impl Listed {
         let pool = self.pool_sent_by(side);
         if pool != 0 {
             self.sent.fetch_or(pool, AcqRel);
+        }
+    }
+
+    pub(crate) fn note_sent(&self, side: Side, held: bool, since: u32) {
+        let ok = held && self.pool_sent_by(side) == FIRST;
+        if let Some((_, i, _)) = self.decided.filter(|_| ok) {
+            self.sent_at
+                .store(i.saturating_add(u64::from(since)), SeqCst);
         }
     }
 
@@ -497,13 +510,16 @@ struct Shard {
     listed: Mutex<ShardListed>,
 }
 
+#[derive(Default)]
+struct Owns {
+    guards: bool,
+    booking: bool,
+}
 type Guard = (Option<Weak<dyn Worker>>, Option<Weak<WorkerRuntime>>);
 type Decided = Option<(u64, u64, bool)>;
-type Flags = (bool, bool);
 type ReadRt<'a> = &'a dyn Fn() -> Option<Option<Arc<WorkerRuntime>>>;
 type Bound<'a> = (&'a Arc<dyn Worker>, ReadRt<'a>);
-type Meta<'a> = ((WorkerId, u16), Decided, Option<Bound<'a>>, Flags);
-pub(crate) type ListedFrom<'a> = (u64, &'a crate::tracking::Lease, Bound<'a>, bool);
+pub(crate) type ListedAs = (u64, Lease, Target, bool, Option<(Side, (u32, u32), u32)>);
 
 fn same_worker(w: &Weak<dyn Worker>, obj: *const ()) -> bool {
     w.strong_count() != 0 && w.as_ptr().cast::<()>() == obj
@@ -604,7 +620,7 @@ impl List {
         &self,
         (part, pools, band): (Part, u8, i32),
         [first, decode]: [Option<Weak<WorkerLoad>>; 2],
-        (target, decided, worker, (reads_if, owns_booking)): Meta<'_>,
+        (target, decided, guard, owns): ((WorkerId, u16), Decided, Guard, Owns),
         mark: Mark,
         carried: Option<Carried>,
         sent: impl FnOnce(&Listed),
@@ -616,8 +632,6 @@ impl List {
         if reach == QueuePreemptible::Never {
             return None;
         }
-        let f = first.as_ref().filter(|_| reads_if);
-        let (guard, owns_guards) = resolve_guard(f, worker.filter(|_| reads_if))?;
         let turn = self.listings.fetch_add(1, Relaxed);
         let at = usize::try_from(turn % SHARDS as u64).unwrap_or(0);
         let shard = self.shards.get(at)?;
@@ -633,6 +647,7 @@ impl List {
             live_guards: AtomicU32::new(0),
             target,
             decided,
+            sent_at: AtomicU64::new(u64::MAX),
             guard,
             handoff: Mutex::new(Handoff::Pending),
             decode: Mutex::new(DecodeState {
@@ -641,13 +656,13 @@ impl List {
             }),
             on: Mutex::new(FirstState {
                 on: first,
-                owns_guards,
+                owns_guards: owns.guards,
                 relinks: false,
             }),
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
             always: reach == QueuePreemptible::Always && carried.is_some(),
-            owns_booking,
+            owns_booking: owns.booking,
             turn,
             carried: carried.unwrap_or_default(),
             back: OnceLock::new(),
@@ -887,9 +902,7 @@ impl List {
         }
         let mut live = self.live.lock();
         live.retain(|&k, w| w.upgrade().is_some_and(|l| l.live_for(k)));
-        if live.is_empty() {
-            *live = FxHashMap::default();
-        }
+        live.shrink_to_fit();
     }
 
     pub(super) fn is_quiescent(&self) -> bool {
@@ -960,7 +973,7 @@ impl LoadLimits {
         load: &WorkerLoad,
         level: usize,
         listed: &Listed,
-        (off, (owns_guards, owns_booking)): ((i64, i64, i64), Flags),
+        (off, owns): ((i64, i64, i64), Owns),
         (pool, asked, lacks): (usize, Option<Part>, bool),
     ) -> bool {
         let turn = load.restating.load(SeqCst);
@@ -978,14 +991,14 @@ impl LoadLimits {
         // Read `sent_on` and `live_guards` after `turn` so a guard release that
         // already lowered `worker.load()` before this restate is reflected here.
         let dispatched = listed.sent_on(pool);
-        let has_part = owns_booking || dispatched;
+        let has_part = owns.booking || dispatched;
         let off = if has_part { off } else { (0, 0, 0) };
         let live_guards = if pool == 0 {
             i64::from(listed.live_guards())
         } else {
             0
         };
-        let off_if = if pool != 0 || !owns_guards {
+        let off_if = if pool != 0 || !owns.guards {
             0
         } else if dispatched || live_guards > 0 {
             live_guards
@@ -996,7 +1009,7 @@ impl LoadLimits {
         let entries = &self.hold.entries;
         let on = load.on.read();
         let sent = load.sent.read();
-        let own = if owns_booking { on } else { sent };
+        let own = if owns.booking { on } else { sent };
         let unsent = [on.0 - sent.0, on.1 - sent.1, on.2 - sent.2].map(|x| x.max(0) as f64);
         let taken = (off.0.min(own.0), off.1.min(own.1), off.2.min(own.2));
         let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
@@ -1027,12 +1040,13 @@ impl LoadLimits {
             }
             let (whole, cap) = stated.read();
             let marks = rule.marks(entries, level, cap);
-            let (counts_free, rep_free) = rule.end_eligibility(listed, dispatched, pool);
+            let end = rule.end_eligibility(listed, dispatched, pool);
+            let (counts_free, rep_free) = (end.live, end.report);
             let frees_in_flight = rule.terms.in_flight != 0.0 && off_if > 0;
             // Under a finite `sent_ttl_ms`, an unsent booking has no issued TTL credit yet:
             // cancelling it removes the entire booking from `load.on`.
             let booking_free =
-                (counts_free && has_part) || (frees_in_flight && !dispatched && owns_booking);
+                (counts_free && has_part) || (frees_in_flight && !dispatched && owns.booking);
             let drop = [
                 if counts_free { rest.0 } else { 0 },
                 if counts_free { rest.1 } else { 0 },
@@ -1074,7 +1088,7 @@ impl LoadLimits {
                 let rep = stated.reported();
                 let pos = |x: f64| x.max(0.0);
                 let if_f = if frees_in_flight { stays_if } else { on_if } as f64;
-                let k = if owns_booking { [0.0; 3] } else { unsent };
+                let k = if owns.booking { [0.0; 3] } else { unsent };
                 let (a, c) = if counts_free {
                     let s = [0, 1, 2].map(|i| pos(live[i] - k[i]) - off_f[i]);
                     ([0, 1, 2].map(|i| pos(s[i]) + k[i]), s.map(|x| pos(-x)))
@@ -1127,20 +1141,21 @@ impl LoadLimits {
         self.listing.upgrade()
     }
 
-    fn first_for(&self, l: &Listed, slot: &mut FirstState) -> (Option<Arc<WorkerLoad>>, Flags) {
+    fn first_for(&self, l: &Listed, slot: &mut FirstState) -> (Option<Arc<WorkerLoad>>, Owns) {
         let cur = slot.on.as_ref().and_then(Weak::upgrade);
         let live = cur.as_ref().is_some_and(|w| w.live_for(l.target));
-        if live || (!slot.relinks && l.live_guards() == 0) {
-            return (cur, (slot.owns_guards, !slot.relinks && l.owns_booking));
-        }
-        let Some(found) = self.outs.as_deref().and_then(|o| o.live_for(l.target)) else {
-            return (None, (false, false));
+        let (on, guards, booking) = if live || (!slot.relinks && l.live_guards() == 0) {
+            (cur, slot.owns_guards, !slot.relinks && l.owns_booking)
+        } else if let Some(found) = self.outs.as_deref().and_then(|o| o.live_for(l.target)) {
+            let guards = owns_guards_on(&l.guard, &found);
+            if slot.relinks {
+                (slot.on, slot.owns_guards) = (Some(Arc::downgrade(&found)), guards);
+            }
+            ((slot.relinks || guards).then_some(found), guards, false)
+        } else {
+            (None, false, false)
         };
-        let owns = owns_guards_on(&l.guard, &found);
-        if slot.relinks {
-            (slot.on, slot.owns_guards) = (Some(Arc::downgrade(&found)), owns);
-        }
-        ((slot.relinks || owns).then_some(found), (owns, false))
+        (on, Owns { guards, booking })
     }
 
     /// A missing credit means that side sent nothing.
@@ -1175,15 +1190,19 @@ impl LoadLimits {
         listed.holding.fetch_or(pool, AcqRel);
     }
 
-    fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>, Flags) {
+    fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>, Owns) {
         if pool != 0 {
             let (frees, on) = listed.decode_frees();
-            return (frees, on, (false, true));
+            let owns = Owns {
+                guards: false,
+                booking: true,
+            };
+            return (frees, on, owns);
         }
         if listed.holding.load(Acquire) & FIRST == 0 {
-            return ([0; 3], None, (false, false));
+            return ([0; 3], None, Owns::default());
         }
-        let (on, flags) = self.first_for(listed, &mut listed.on.lock());
+        let (on, owns) = self.first_for(listed, &mut listed.on.lock());
         let part = listed.first_part();
         let frees = if self.sized() {
             let whole = Left(part).whole();
@@ -1191,7 +1210,7 @@ impl LoadLimits {
         } else {
             [1, part.tokens.into(), 0]
         };
-        (frees, on, flags)
+        (frees, on, owns)
     }
 
     #[cfg(test)]
@@ -1332,38 +1351,35 @@ impl LoadLimits {
 }
 
 impl Admitted {
-    #[cfg(test)]
-    pub(crate) fn list_placed(
+    pub(crate) fn list_placed_with(
         &self,
         room: &Arc<LoadLimits>,
         (part, pools, band): (Part, u8, i32),
         placed: &Target,
-        carried: Carried,
-    ) -> Option<Arc<Listed>> {
-        self.list_placed_with(room, (part, pools, band), placed, None, carried)
-    }
-
-    pub(crate) fn list_placed_with(
-        &self,
-        room: &Arc<LoadLimits>,
-        stated: (Part, u8, i32),
-        placed: &Target,
-        from: Option<ListedFrom<'_>>,
+        from: Option<(&ListedAs, Bound<'_>)>,
         carried: Carried,
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
-        let pools = stated.1;
-        let on = from.and_then(|(s, l, ..)| self.booked_on(s, l));
+        let on = from.and_then(|(a, _)| self.booked_on(a.0, &a.1));
         let mut on = on.unwrap_or_default();
-        let booked = from.is_none() || on[0].is_some();
+        let booking = from.is_none() || on[0].is_some();
         if (pools & FIRST != 0 && on[0].is_none()) || (pools & DECODES != 0 && on[1].is_none()) {
             let [f, d] = self.members_of(room, pools, placed);
             on = [on[0].take().or(f), on[1].take().or(d)];
         }
-        let d = from.map(|(_, l, _, u)| (l.generation, l.issued_micros, u));
-        let (w, f) = (from.map(|x| x.2), (room.reads_in_flight(), booked));
-        let meta = ((placed.id, placed.dp_rank), d, w, f);
-        list.list_as(stated, on, meta, Mark::new(), Some(carried), |_| {})
+        let rf = room.reads_in_flight();
+        let w = from.filter(|_| rf).map(|(_, b)| b);
+        let (g, guards) = resolve_guard(on[0].as_ref().filter(|_| rf), w)?;
+        let d = from.map(|(a, _)| (a.1.generation, a.1.issued_micros, a.3));
+        let meta = ((placed.id, placed.dp_rank), d, g, Owns { guards, booking });
+        let init = |listed: &Listed| {
+            if let Some((side, held, since)) = from.and_then(|(a, _)| a.4) {
+                listed.note_sent(side, true, since);
+                room.sent_listed(listed, side, Some(held));
+            }
+        };
+        let p = (part, pools, band);
+        list.list_as(p, on, meta, Mark::new(), Some(carried), init)
     }
 
     #[cfg(feature = "controller")]
@@ -1377,8 +1393,16 @@ impl Admitted {
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
         let on = self.members_of(room, pools, placed);
-        let (p, f) = ((part, pools, band), (room.reads_in_flight(), true));
-        let meta = ((placed.id, placed.dp_rank), decided, None, f);
+        let f = on[0].as_ref().filter(|_| room.reads_in_flight());
+        let (g, guards) = resolve_guard(f, None)?;
+        let owns = Owns {
+            guards,
+            booking: true,
+        };
+        let (p, meta) = (
+            (part, pools, band),
+            ((placed.id, placed.dp_rank), decided, g, owns),
+        );
         list.list_as(p, on, meta, Mark::waking(waker), None, sent)
     }
 }
@@ -1393,20 +1417,24 @@ impl LoadLimitRule {
         counts.into_iter().flatten().all(|count| count.takes_ends())
     }
 
-    fn end_eligibility(&self, listed: &Listed, dispatched: bool, pool: usize) -> Flags {
+    fn end_eligibility(&self, listed: &Listed, dispatched: bool, pool: usize) -> EndCredit {
         if !self.reads_dispatch_credits() {
-            return (false, false);
+            return EndCredit::default();
         }
-        let Some((g, at, u)) = listed.decided.filter(|_| dispatched && pool == 0) else {
-            let t = self.counts_take_ends();
-            return (t, t && dispatched);
-        };
-        let all = [&self.untold, &self.sent, &self.left];
-        let pair = if u { &all[..1] } else { &all[1..] };
-        pair.iter().copied().flatten().fold((true, true), |a, c| {
-            let e = c.end_eligibility(listed.target, (g, at));
-            (a.0 && e.0, a.1 && e.1)
-        })
+        let (mut live, mut report) = (true, true);
+        if let Some((g, at, u)) = listed.decided.filter(|_| dispatched && pool == 0) {
+            let sent = listed.sent_at.load(Acquire);
+            let all = [&self.untold, &self.sent, &self.left];
+            let pair = if u { &all[..1] } else { &all[1..] };
+            for c in pair.iter().copied().flatten() {
+                let e = c.end_eligibility(listed.target, (g, at, sent));
+                (live, report) = (live && e.live, report && e.report);
+            }
+        } else {
+            live = self.counts_take_ends();
+            report = live && dispatched;
+        }
+        EndCredit { live, report }
     }
 }
 

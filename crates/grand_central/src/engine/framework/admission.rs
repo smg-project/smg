@@ -2481,8 +2481,8 @@ impl Held {
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
             let resumed = self.resumed_parked(load_limits, pool, (id, first), unobservable, rejoin);
-            let (since, resumed_key) = match resumed {
-                Some(since) => (since, Some(())),
+            let (since, reactivated) = match resumed {
+                Some(since) => (since, true),
                 None => {
                     let load = Arc::new(WorkerLoad {
                         on: Tally::default(),
@@ -2515,10 +2515,10 @@ impl Held {
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
                     });
-                    (since, None)
+                    (since, false)
                 }
             };
-            let observer = runtime.as_ref().map(|runtime| {
+            let observer = runtime.map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
                     since: Arc::downgrade(&since),
                     wake: wake.cloned(),
@@ -2526,7 +2526,7 @@ impl Held {
                 runtime.register_load_observer(obs)
             });
             // Ahead of its publication, for a verdict reads these marks until its first judgment.
-            if resumed_key.is_some() {
+            if reactivated {
                 since.reactivate();
             } else {
                 load_limits.moved_over(pool, RETIRED, UNCOUNTED | UNREPORTED);

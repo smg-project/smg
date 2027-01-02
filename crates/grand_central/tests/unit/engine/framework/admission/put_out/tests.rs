@@ -38,12 +38,32 @@ const PART: Part = Part {
     output: 0,
 };
 
+impl Admitted {
+    pub(crate) fn list_placed(
+        &self,
+        room: &Arc<LoadLimits>,
+        (part, pools, band): (Part, u8, i32),
+        placed: &Target,
+        carried: Carried,
+    ) -> Option<Arc<Listed>> {
+        self.list_placed_with(room, (part, pools, band), placed, None, carried)
+    }
+}
+
 impl List {
     fn list(&self, part: Part, pools: u8, band: i32, carried: Carried) -> Option<Arc<Listed>> {
         self.list_as(
             (part, pools, band),
             [None, None],
-            ((WorkerId(0), 0), None, None, (false, true)),
+            (
+                (WorkerId(0), 0),
+                None,
+                (None, None),
+                Owns {
+                    guards: false,
+                    booking: true,
+                },
+            ),
             Mark::new(),
             Some(carried),
             |_| {},
@@ -412,7 +432,15 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
         .list_as(
             (PART, 1, -50),
             [None, None],
-            ((WorkerId(0), 0), None, None, (false, true)),
+            (
+                (WorkerId(0), 0),
+                None,
+                (None, None),
+                Owns {
+                    guards: false,
+                    booking: true,
+                },
+            ),
             Mark::waking(waker),
             None,
             before,

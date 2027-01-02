@@ -6063,3 +6063,212 @@ fn panicking_runtime_state_during_guard_resolution_counts_fault_and_contains_pay
     );
     drop((placed, members_b, members_a));
 }
+
+#[tokio::test]
+async fn dispatched_inside_preemptible_still_preempts() {
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&putting_out(holding(stock("round_robin"), 1, limits, 4)));
+    let members = PublishedList::new(pool(1));
+
+    let (victim, wait) = engine.preemptible(|| {
+        let mut placed = engine.place(&ask(&members, -100)).map(Placement::kept);
+        if let Ok(placed) = &mut placed {
+            placed.sent(Side::Single);
+        }
+        placed
+    });
+    let mut victim = victim.expect("worker admits victim");
+    let wait = wait.expect("victim listed");
+
+    let Err(Unplaced::Held(ticket)) = engine.place(&ask(&members, -5)) else {
+        panic!("dispatched victim fills limit 1");
+    };
+    assert!(
+        put_out(&wait).is_some(),
+        "victim dispatched inside preemptible must still preempt"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    let end = ended_ok(Side::Single, victim.id());
+    victim.ended(Side::Single, end);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    drop((victim, wait, members));
+
+    // Subcase B: sized sent.tokens victim dispatched inside preemptible carries its credited size.
+    let token_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
+    let eng_tok = hosted(&putting_out(holding(
+        stock("round_robin"),
+        1,
+        token_limits,
+        4,
+    )));
+    let tok_members = PublishedList::new(pool(1));
+    let ids = [1_u32; 100];
+    let sized = |priority: i32| PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&ids),
+            ..Prompt::NONE
+        },
+        ..request(priority, 0, None, WorkerLists::Single(tok_members.lent()))
+    };
+    let (tok_v, tok_w) = eng_tok.preemptible(|| {
+        let mut placed = eng_tok.place(&sized(-100)).map(Placement::kept);
+        if let Ok(placed) = &mut placed {
+            placed.sent(Side::Single);
+        }
+        placed
+    });
+    let mut tok_v = tok_v.expect("worker admits sized victim");
+    let tok_w = tok_w.expect("sized victim listed");
+    let Err(Unplaced::Held(tok_ticket)) = eng_tok.place(&sized(-5)) else {
+        panic!("100-token dispatched victim fills limit 100");
+    };
+    assert!(
+        put_out(&tok_w).is_some(),
+        "sized victim dispatched inside preemptible must carry credited tokens and preempt"
+    );
+    assert_eq!(counted_out(eng_tok), Some(1));
+    let end = ended_ok(Side::Single, tok_v.id());
+    tok_v.ended(Side::Single, end);
+    assert_eq!(eng_tok.turn(tok_ticket).await, Turn::Now);
+    drop((tok_v, tok_w, tok_members));
+}
+
+#[test]
+fn report_sampled_before_dispatch_does_not_evict_against_unrelated_reported_load() {
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    let limits = json!({
+        "single": [{
+            "limit": 2,
+            "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+        }]
+    });
+    let engine = hosted(&putting_out(holding(stock("round_robin"), 1, limits, 4)));
+    let members = PublishedList::new(pool(1));
+    let url = members.workers()[0].url().to_owned();
+
+    let mut older = engine
+        .place(&ask(&members, -100))
+        .expect("worker admits older send")
+        .kept();
+    older.sent(Side::Single);
+
+    let (victim, wait) =
+        engine.preemptible(|| engine.place(&ask(&members, -100)).map(Placement::kept));
+    let mut victim = victim.expect("worker admits victim");
+    let wait = wait.expect("victim listed");
+
+    let t0 = Instant::now();
+    while Instant::now().saturating_duration_since(t0) < Duration::from_micros(5) {
+        std::hint::spin_loop();
+    }
+    let snapshot = LoadSnapshot::from_loads_for_test(
+        [(url.clone(), one_rank_load_reqs_only(1, 0.0, 0.0))]
+            .into_iter()
+            .collect(),
+    );
+    engine.reported(&snapshot, Instant::now());
+
+    let t1 = Instant::now();
+    while Instant::now().saturating_duration_since(t1) < Duration::from_micros(5) {
+        std::hint::spin_loop();
+    }
+    victim.sent(Side::Single);
+
+    let Err(Unplaced::Held(first_ticket)) = engine.place(&ask(&members, -5)) else {
+        panic!("1 unrelated reported + 1 live victim fills limit 2");
+    };
+    assert!(
+        put_out(&wait).is_none(),
+        "report sampled before dispatch must not grant report credit while victim end is rejected"
+    );
+    assert_eq!(counted_out(engine), None);
+    engine.give_up(first_ticket, ReleaseReason::ClientGone);
+
+    let t2 = Instant::now();
+    while Instant::now().saturating_duration_since(t2) < Duration::from_micros(5) {
+        std::hint::spin_loop();
+    }
+    let later = LoadSnapshot::from_loads_for_test(
+        [(url, one_rank_load_reqs_only(2, 0.0, 0.0))]
+            .into_iter()
+            .collect(),
+    );
+    engine.reported(&later, Instant::now());
+
+    let arrival2 = engine.place(&ask(&members, -5));
+    assert!(matches!(arrival2.map(|_| ()), Err(Unplaced::Held(_))));
+    assert!(
+        put_out(&wait).is_some(),
+        "once a later report reaches dispatch time, victim must become eligible for report credit"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    drop((older, victim, wait, members));
+}
+
+#[test]
+fn unrelated_worker_churn_keeps_reported_victim_preemptible() {
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    let limits = json!({
+        "single": [{
+            "limit": 2,
+            "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+        }]
+    });
+    let engine = hosted(&putting_out(holding(stock("round_robin"), 1, limits, 4)));
+    let members = PublishedList::new(pool(1));
+    let url = members.workers()[0].url().to_owned();
+
+    let (victim, wait) =
+        engine.preemptible(|| engine.place(&ask(&members, -100)).map(Placement::kept));
+    let mut victim = victim.expect("worker A admits victim");
+    let wait = wait.expect("victim listed");
+    victim.sent(Side::Single);
+
+    let t0 = Instant::now();
+    while Instant::now().saturating_duration_since(t0) < Duration::from_micros(5) {
+        std::hint::spin_loop();
+    }
+    let snapshot = LoadSnapshot::from_loads_for_test(
+        [(url, one_rank_load_reqs_only(1, 0.0, 0.0))]
+            .into_iter()
+            .collect(),
+    );
+    engine.reported(&snapshot, Instant::now());
+
+    let t1 = Instant::now();
+    while Instant::now().saturating_duration_since(t1) < Duration::from_micros(5) {
+        std::hint::spin_loop();
+    }
+    for i in 0..1_025 {
+        engine.joined(&format!("http://churn-{i}:8000"));
+    }
+
+    let mut live_send = engine
+        .place(&ask(&members, -100))
+        .expect("worker A admits live send")
+        .kept();
+    live_send.sent(Side::Single);
+
+    let arrival = engine.place(&ask(&members, -5));
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "1 reported + 1 live send fills limit 2"
+    );
+    assert!(
+        put_out(&wait).is_some(),
+        "unrelated worker churn past DROPPED_KEPT must not suppress report credit for A's existing row"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    drop((victim, wait, live_send, members));
+}

@@ -108,6 +108,8 @@ enum Owed {
         side: Side,
         sent: Instant,
         worker: WorkerId,
+        #[cfg(feature = "in-process")]
+        since: u32,
     },
 }
 
@@ -676,6 +678,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             side,
             sent: now,
             worker,
+            #[cfg(feature = "in-process")]
+            since: dispatch.since_decision_micros,
         })
     }
 
@@ -782,7 +786,19 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             side,
             sent: now,
             worker,
+            #[cfg(feature = "in-process")]
+            since: dispatch.since_decision_micros,
         }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(super) fn first_sent(&self) -> Option<(Side, (u32, u32), u32)> {
+        use crate::engine::lease_events::held_at_send;
+        let Owed::Completion { side, since, .. } = self.owed else {
+            return None;
+        };
+        let c = held_at_send(&self.held()?, side, self.index);
+        Some((side, c, since))
     }
 
     /// A completion said with no dispatch says the dispatch first, at `now`, since the engine hears
@@ -878,6 +894,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 side,
                 sent,
                 worker,
+                ..
             } => {
                 let cancelled = Outcome {
                     side,

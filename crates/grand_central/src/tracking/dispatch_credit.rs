@@ -16,10 +16,10 @@ use parking_lot::Mutex;
 use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
 use crate::stages::cost_terms::Coefficients;
-#[cfg(feature = "in-process")]
-use crate::tracking::rank_credit::RankSend;
 #[cfg(all(test, feature = "in-process"))]
 use crate::tracking::rank_credit::SentCredit;
+#[cfg(feature = "in-process")]
+use crate::tracking::rank_credit::{EndCredit, RankSend};
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
@@ -502,11 +502,11 @@ impl DispatchCredit {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn end_eligibility(&self, rank: (WorkerId, u16), at: (u64, u64)) -> (bool, bool) {
+    pub(crate) fn end_eligibility(&self, rank: (WorkerId, u16), at: (u64, u64, u64)) -> EndCredit {
         if !self.takes_ends() || at.0 < self.ends_since() {
-            return (false, false);
+            return EndCredit::default();
         }
-        self.credits().end_eligibility(rank, at.1)
+        self.credits().end_eligibility(rank, at.1, at.2)
     }
 
     #[cfg(feature = "in-process")]
