@@ -205,9 +205,9 @@ async fn selection_multipart_retry_binds_each_attempt_to_its_winner() {
                 tracked_http_gate(snapshot.routing(), selected.target().worker()),
             ));
         }
-        registry.remove_by_url(first.target().url()).unwrap();
-        assert!(Arc::clone(selection::gate(&first)).try_reserve().is_none());
-        assert!(Arc::clone(selection::gate(&next)).try_reserve().is_some());
+        smg_worker::test_support::fence_http(registry, first.target().url());
+        assert!(first.reserve().is_err());
+        assert!(next.reserve().is_ok());
     }
 }
 

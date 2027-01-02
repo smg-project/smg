@@ -811,7 +811,7 @@ fn a_copy_is_cut_when_the_client_leaves() {
 #[test]
 fn a_shadow_stream_ends_when_its_handle_rejoins_without_cutting_the_live_stream() {
     use smg_worker::{
-        http_dispatch::HttpDrainState::{Drained, Stopped},
+        dispatch::DrainState::{Drained, Stopped},
         test_support::tracked_http_gate,
     };
 
@@ -3037,53 +3037,22 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
 }
 
 #[test]
-fn a_fenced_pick_leaves_the_first_real_send_eligible_for_one_copy() {
-    use crate::routers::common::test_support::fast_retry_config;
-
-    for tries in [1, 2] {
-        let page = page_of(async {
-            let stale = stub(Does::Answers).await;
-            let live = stub(Does::Answers).await;
-            let trial = stub(Does::Answers).await;
-            let mut router = two_sets(&stale, &trial.url);
-            router.retry_config = fast_retry_config(tries);
-            let mut req = Request::new(Body::empty());
-            req.extensions_mut().insert(tenant());
-            let picked = router
-                .select_worker_for_model(
-                    placement::OwnPlacer(router.policy_registry.engine()),
-                    None,
-                    "m",
-                    PlacementInputs::default(),
-                    None,
-                    placement::Stated::nothing,
-                )
-                .unwrap();
-            assert_eq!(picked.target().worker().url(), stale.url);
-            HandedBack::carry(&mut req, "m", HandedBackOutcome::Placed(picked), None);
-            worker_drain::rejoin(&router.worker_registry, &stale.url);
-            router
-                .worker_registry
-                .register(Arc::new(worker(&live.url, "live")))
-                .unwrap();
-
-            let caller = req.extensions().get::<TenantRequestMeta>().unwrap();
-            let answer = chat_of(&router, req.headers(), caller).await;
-            assert_eq!(answer.status(), StatusCode::OK);
-            let body = answer.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(body, whole());
-            until("the shadow has ended", || {
-                free(copies_of(&router)).0 == 1024
-            })
-            .await;
-            assert_eq!(
-                (stale.seen(), live.seen(), trial.seen()),
-                (0, 1, 1),
-                "tries={tries}"
-            );
-        });
-        assert!(dropped(&page).is_empty(), "{page}");
-    }
+fn a_fenced_live_send_starts_no_copy() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let router = two_sets(&live, &trial.url);
+        let registry = Arc::clone(&router.worker_registry);
+        let url = live.url.clone();
+        let answer = binding::before_reserve(
+            move || smg_worker::test_support::fence_http(&registry, &url),
+            chat(&router, &HeaderMap::new()),
+        )
+        .await;
+        assert_eq!(extract_error_code_from_response(&answer), "worker_draining");
+        assert_eq!((live.seen(), trial.seen()), (0, 0));
+        assert_eq!(free(copies_of(&router)).0, 1024);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
 }
 
 #[test]

@@ -24,12 +24,12 @@ use smg_worker::{
     labels::{has_control_character, DECLARED_PROVIDER_LABEL, SHADOW_LABEL},
     registry::WorkerId,
     worker::JobStatus,
-    workflow::{find_workers_by_url, RemovalSelection, WorkerRemovalRequest},
+    workflow::{find_workers_by_url, RemovalSelection, WorkerRemovalRequest, SETTLE_STEP_TIMEOUT},
 };
 use tracing::warn;
 use uuid::Uuid;
 
-use super::worker_drains::{DrainReceipt, DrainReceiptStore, DrainReservation, DrainStatus};
+use super::worker_drains::{DrainReceipt, DrainReceiptStore, DrainStatus};
 #[cfg(test)]
 use crate::workflow::steps::shared::registration_hold;
 use crate::{
@@ -684,11 +684,20 @@ impl WorkerService {
         job_queue: Arc<std::sync::OnceLock<Arc<JobQueue>>>,
         router_config: RouterConfig,
     ) -> Self {
+        Self::with_gateway_instance(worker_registry, job_queue, router_config, Uuid::now_v7())
+    }
+
+    pub(crate) fn with_gateway_instance(
+        worker_registry: Arc<WorkerRegistry>,
+        job_queue: Arc<std::sync::OnceLock<Arc<JobQueue>>>,
+        router_config: RouterConfig,
+        gateway_instance_id: Uuid,
+    ) -> Self {
         Self {
             worker_registry,
             job_queue,
             router_config,
-            drain_receipts: Arc::new(DrainReceiptStore::new()),
+            drain_receipts: Arc::new(DrainReceiptStore::new(gateway_instance_id)),
         }
     }
 
@@ -1004,16 +1013,126 @@ impl WorkerService {
         &self,
         worker_id_raw: &str,
     ) -> Result<DeleteWorkerResult, WorkerServiceError> {
-        self.delete_worker_inner(worker_id_raw, false).await
+        let worker_id = Self::parse_worker_id(worker_id_raw)?;
+
+        let url = self
+            .worker_registry
+            .get_url_by_id(&worker_id)
+            .ok_or_else(|| WorkerServiceError::NotFound {
+                worker_id: worker_id_raw.to_string(),
+            })?;
+        let job_queue = self.get_job_queue()?;
+
+        // An id with no worker is a group's, or a POST's still in flight: removing that cancels its
+        // job, which releases the id and the URL when it ends.
+        let mut in_flight = false;
+        if self.worker_registry.get(&worker_id).is_none() {
+            let ended = cancel_registration(job_queue, &url, &worker_id)
+                .await
+                .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
+            if ended.is_none() {
+                return Err(WorkerServiceError::NotFound {
+                    worker_id: worker_id_raw.to_string(),
+                });
+            }
+            in_flight = job_queue.has_registration_in_flight(&url);
+        }
+
+        #[cfg(test)]
+        registration_hold::honour(worker_id.as_str()).await;
+        // While a registration is in flight, the ranks can be its own. The removal waits for its
+        // end, and then takes the group if it is this id's.
+        let standing = if in_flight {
+            Vec::new()
+        } else {
+            find_workers_by_url(&self.worker_registry, &url)
+        };
+        // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
+        // goes, one registered under a fresh id stays.
+        let mut entries = standing
+            .into_iter()
+            .filter_map(|worker| {
+                let id = self.worker_registry.get_id_by_url(worker.url())?;
+                Some((id.as_str().to_string(), None))
+            })
+            .collect::<HashMap<String, Option<u64>>>();
+        // Read after the ranks: once the id is given back, they are another registration's.
+        let named = self.worker_registry.get_id_by_url_or_reservation(&url);
+        if named.as_ref() != Some(&worker_id) {
+            entries.clear();
+        }
+        entries.extend(in_flight.then(|| (WorkerRemovalRequest::group_pin(&worker_id), None)));
+        // The named worker's own id, not one read back through the URL: a registration landing at
+        // the URL between the two reads is not this request's to remove.
+        entries.insert(worker_id.as_str().to_string(), None);
+        let job = Job::RemoveWorker {
+            url: url.clone(),
+            selection: RemovalSelection::ByUrl(Some(entries)),
+            asker: WorkerJobAsker::Api,
+        };
+        // One removal per URL at a time: a second would find the worker draining and remove it
+        // without the drain wait; this one is kept and runs after the one in flight.
+        job_queue
+            .submit_or_defer(job)
+            .await
+            .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
+
+        Ok(DeleteWorkerResult {
+            worker_id,
+            url,
+            drain: None,
+        })
     }
 
-    /// Queue removal of just the observed registration and issue a receipt.
-    /// Acceptance is not a fence. Once applied, the fence is permanent.
+    /// Queue removal of the observed registration. Acceptance is not a fence.
     pub async fn delete_worker_strict(
         &self,
         worker_id_raw: &str,
     ) -> Result<DeleteWorkerResult, WorkerServiceError> {
-        self.delete_worker_inner(worker_id_raw, true).await
+        let worker_id = Self::parse_worker_id(worker_id_raw)?;
+        if !self.router_config.manages_regular_http_workers() {
+            return Err(WorkerServiceError::DrainUnsupported);
+        }
+        let observation = self
+            .worker_registry
+            .observe_http_drain(&worker_id)
+            .map_err(|error| match error {
+                HttpDrainObservationError::NotFound => WorkerServiceError::NotFound {
+                    worker_id: worker_id_raw.to_string(),
+                },
+                _ => WorkerServiceError::DrainUnsupported,
+            })?;
+        // Readiness can change in the queue. Don't install a permanent fence
+        // if the settle sleep alone could exhaust the workflow step.
+        if std::time::Duration::from_secs(observation.drain_settle_secs()) >= SETTLE_STEP_TIMEOUT {
+            return Err(WorkerServiceError::BadRequest {
+                message: format!(
+                    "Strict removal requires health.drain_settle_secs below {} seconds",
+                    SETTLE_STEP_TIMEOUT.as_secs()
+                ),
+            });
+        }
+        let job_queue = self.get_job_queue()?;
+        let (target, url, gate) = observation.into_parts();
+        let mut reservation = self
+            .drain_receipts
+            .reserve(&worker_id, gate)
+            .ok_or(WorkerServiceError::DrainReceiptsFull)?;
+        // Reuse evidence, not the submission: an earlier job may have failed.
+        let job = Job::RemoveWorker {
+            url: url.clone(),
+            selection: RemovalSelection::Exact(target),
+            asker: WorkerJobAsker::Api,
+        };
+        job_queue
+            .submit_or_defer_with_requeue(job, || reservation.retain_on_drop())
+            .await
+            .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
+        Ok(DeleteWorkerResult {
+            drain: Some(reservation.commit()),
+            worker_id,
+            url,
+        })
     }
 
     pub fn get_worker_drain(
@@ -1028,100 +1147,6 @@ impl WorkerService {
 
     pub(crate) fn drain_receipts(&self) -> Arc<DrainReceiptStore> {
         Arc::clone(&self.drain_receipts)
-    }
-
-    async fn delete_worker_inner(
-        &self,
-        worker_id_raw: &str,
-        strict: bool,
-    ) -> Result<DeleteWorkerResult, WorkerServiceError> {
-        let worker_id = Self::parse_worker_id(worker_id_raw)?;
-        let missing = || WorkerServiceError::NotFound {
-            worker_id: worker_id_raw.to_string(),
-        };
-        let (url, exact) = if strict {
-            if !self.router_config.manages_regular_http_workers() {
-                return Err(WorkerServiceError::DrainUnsupported);
-            }
-            let (target, url, gate) = self
-                .worker_registry
-                .observe_http_drain(&worker_id)
-                .map_err(|error| match error {
-                    HttpDrainObservationError::NotFound => missing(),
-                    _ => WorkerServiceError::DrainUnsupported,
-                })?
-                .into_parts();
-            (url, Some((target, gate)))
-        } else {
-            (
-                self.worker_registry
-                    .get_url_by_id(&worker_id)
-                    .ok_or_else(missing)?,
-                None,
-            )
-        };
-        let job_queue = self.get_job_queue()?;
-        let (selection, reservation) = if let Some((target, gate)) = exact {
-            let reservation = self
-                .drain_receipts
-                .reserve(&worker_id, gate)
-                .ok_or(WorkerServiceError::DrainReceiptsFull)?;
-            (RemovalSelection::Exact(target), Some(reservation))
-        } else {
-            // Only a plain DELETE may cancel a POST. Even if it does, the removal must
-            // wait for the job to end: the registration can already be writing ranks.
-            let in_flight = if self.worker_registry.get(&worker_id).is_none() {
-                cancel_registration(job_queue, &url, &worker_id)
-                    .await
-                    .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?
-                    .ok_or_else(missing)?;
-                job_queue.has_registration_in_flight(&url)
-            } else {
-                false
-            };
-
-            #[cfg(test)]
-            registration_hold::honour(worker_id.as_str()).await;
-            // Pin standing ranks by ID, following rebuilds but not a fresh registration.
-            // During registration the ranks can belong to another job: defer selection
-            // until the removal runs and the group ID can be checked again.
-            let mut entries = HashMap::new();
-            if in_flight {
-                entries.insert(WorkerRemovalRequest::group_pin(&worker_id), None);
-            } else {
-                for worker in find_workers_by_url(&self.worker_registry, &url) {
-                    if let Some(id) = self.worker_registry.get_id_by_url(worker.url()) {
-                        entries.insert(id.as_str().to_string(), None);
-                    }
-                }
-                // Read after the ranks: once the id is given back, they are another registration's.
-                let named = self.worker_registry.get_id_by_url_or_reservation(&url);
-                if named.as_ref() != Some(&worker_id) {
-                    entries.clear();
-                }
-            }
-            // Never substitute an ID read back through the URL for the one the caller named.
-            entries.insert(worker_id.as_str().to_string(), None);
-            (RemovalSelection::ByUrl(Some(entries)), None)
-        };
-        let job = Job::RemoveWorker {
-            url: url.clone(),
-            selection,
-            asker: WorkerJobAsker::Api,
-        };
-        // Reuse the receipt, not the submission: a previous removal may have
-        // failed. Commit on either submission or deferral in this same poll.
-        job_queue
-            .submit_or_defer(job)
-            .await
-            .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
-
-        let drain = reservation.map(DrainReservation::commit);
-        Ok(DeleteWorkerResult {
-            worker_id,
-            url,
-            drain,
-        })
     }
 
     fn check_key_for(&self, url: &str, key: Option<&str>) -> Result<(), WorkerServiceError> {
@@ -1155,7 +1180,7 @@ impl WorkerService {
             })?;
         let worker = self.worker_registry.get_by_url(&url);
         if let Some(worker) = &worker {
-            // An ordinary Draining pause remains patchable. Only a permanent
+            // An ordinary Draining registration remains patchable. Only a permanent
             // removal fence prevents replacing this registration.
             if self.worker_registry.http_registration_fenced(&worker_id) {
                 return Err(WorkerServiceError::StrictRemovalFenced {

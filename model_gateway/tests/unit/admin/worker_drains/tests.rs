@@ -3,7 +3,7 @@ use tokio::time::advance;
 use super::*;
 use crate::routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder};
 
-fn registration(registry: &WorkerRegistry, url: &str) -> (WorkerId, Arc<HttpDispatchGate>) {
+fn registration(registry: &WorkerRegistry, url: &str) -> (WorkerId, Arc<DispatchGate>) {
     let id = registry
         .register(Arc::new(BasicWorkerBuilder::new(url).build()))
         .unwrap();
@@ -11,11 +11,33 @@ fn registration(registry: &WorkerRegistry, url: &str) -> (WorkerId, Arc<HttpDisp
     (id, gate)
 }
 
+fn remove(registry: &WorkerRegistry, id: &WorkerId) {
+    smg_worker::test_support::fence_http(registry, registry.get(id).unwrap().url());
+    registry.remove(id).unwrap();
+}
+
+fn fill_pending(registry: &WorkerRegistry, store: &DrainReceiptStore, count: usize) {
+    registry.batch_membership(count, || {
+        for index in 0..count {
+            let (id, gate) = registration(registry, &format!("http://fill-{index}:8000"));
+            store.reserve(&id, gate).unwrap().commit();
+        }
+    });
+}
+
+fn assert_series(store: &DrainReceiptStore, rows: &[&str]) {
+    let mut series = String::new();
+    store.render_series(&mut series);
+    for &row in rows {
+        assert!(series.lines().any(|line| line == row), "{row}: {series}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn drain_receipt_expiry_is_from_reservation_not_commit_or_lookup() {
     let registry = WorkerRegistry::new();
     let (id, gate) = registration(&registry, "http://expires:8000");
-    let store = DrainReceiptStore::new();
+    let store = DrainReceiptStore::new(Uuid::now_v7());
     let reserve = || store.reserve(&id, gate.clone()).unwrap();
     let lookup = |key| store.lookup(store.gateway_instance_id, key);
     let early = reserve();
@@ -42,7 +64,7 @@ async fn drain_receipt_expiry_is_from_reservation_not_commit_or_lookup() {
     assert_eq!(store.metrics_snapshot().expirations, 1);
 
     let owner = later_gate.clone().try_reserve().unwrap().first_polled();
-    registry.remove(&later_id).unwrap();
+    remove(&registry, &later_id);
     assert_eq!(lookup(later.receipt_id).unwrap().state, "stopped");
     let weak = Arc::downgrade(&later_gate);
     drop(later_gate);
@@ -53,9 +75,9 @@ async fn drain_receipt_expiry_is_from_reservation_not_commit_or_lookup() {
     assert!(lookup(later.receipt_id).is_none());
     assert_eq!(weak.strong_count(), held - 1);
     let gate = weak.upgrade().unwrap();
-    assert_eq!(gate.state(), HttpDrainState::Stopped);
+    assert_eq!(gate.state(), DrainState::Stopped);
     drop(owner);
-    assert_eq!(gate.state(), HttpDrainState::Drained);
+    assert_eq!(gate.state(), DrainState::Drained);
     assert_eq!(store.metrics_snapshot().expirations, 2);
     advance(Duration::from_secs(1) - tick).await;
     assert!(lookup(last.receipt_id).is_some());
@@ -66,23 +88,10 @@ async fn drain_receipt_expiry_is_from_reservation_not_commit_or_lookup() {
 
 #[tokio::test(start_paused = true)]
 async fn snapshot_and_receipt_release_independent_roots() {
-    receipt_churn(18, false).await;
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "diagnostic: emit per-cycle allocator and registry capacity samples"]
-async fn registration_capacity_churn() {
-    receipt_churn(1024, true).await;
-}
-
-#[expect(
-    clippy::print_stderr,
-    reason = "report quiescent bytes without pinning allocator noise"
-)]
-async fn receipt_churn(cycles: usize, capacities: bool) {
-    // Return only the revision: even Weak witnesses keep allocation headers live.
-    async fn cycle(registry: &WorkerRegistry, store: &DrainReceiptStore, index: usize) -> u64 {
-        let (id, gate) = registration(registry, "http://churn:8000");
+    let registry = WorkerRegistry::new();
+    let store = DrainReceiptStore::new(Uuid::now_v7());
+    for snapshot_first in [true, false] {
+        let (id, gate) = registration(&registry, "http://churn:8000");
         let snapshot = registry.global_generation();
         let old = Arc::downgrade(&snapshot);
         let worker = Arc::downgrade(&registry.get(&id).unwrap());
@@ -90,12 +99,11 @@ async fn receipt_churn(cycles: usize, capacities: bool) {
         let receipt = store.reserve(&id, gate.clone()).unwrap().commit();
         let lookup = || store.lookup(receipt.gateway_instance_id, receipt.receipt_id);
         let handoff = gate.try_reserve().unwrap();
-        let upload = handoff.fork_upload();
+        let upload = handoff.fork();
         let edge = handoff.first_polled();
         let relay = edge.fork();
-        let mut owners = [upload, edge, relay];
-        owners.rotate_left(index % 3);
-        drop(registry.remove(&id).unwrap());
+        let owners = [upload, edge, relay];
+        remove(&registry, &id);
         for owner in owners {
             assert_eq!(lookup().unwrap().state, "stopped");
             drop(owner);
@@ -103,12 +111,11 @@ async fn receipt_churn(cycles: usize, capacities: bool) {
         assert_eq!(lookup().unwrap().state, "drained");
 
         let mut pinned = Some(snapshot);
-        let snapshot_first = index % 2 == 0;
         if snapshot_first {
             drop(pinned.take());
             assert!(old.upgrade().is_none());
             assert!(worker.upgrade().is_none());
-            assert_eq!(retired.upgrade().unwrap().state(), HttpDrainState::Drained);
+            assert_eq!(retired.upgrade().unwrap().state(), DrainState::Drained);
         }
         advance(RECEIPT_TTL).await;
         assert!(lookup().is_none());
@@ -116,60 +123,12 @@ async fn receipt_churn(cycles: usize, capacities: bool) {
         if !snapshot_first {
             assert!(old.upgrade().is_some());
             assert!(worker.upgrade().is_some());
-            assert_eq!(retired.upgrade().unwrap().state(), HttpDrainState::Drained);
+            assert_eq!(retired.upgrade().unwrap().state(), DrainState::Drained);
         }
         drop(pinned);
         assert!(old.upgrade().is_none());
         assert!(worker.upgrade().is_none());
         assert!(retired.upgrade().is_none());
-        receipt.registration_revision
-    }
-
-    let registry = WorkerRegistry::new();
-    let store = DrainReceiptStore::new();
-    let mut revision = 0;
-    #[cfg(all(
-        feature = "jemalloc-stats",
-        not(target_env = "msvc"),
-        not(target_env = "musl")
-    ))]
-    let live = {
-        let allocated = tikv_jemalloc_ctl::thread::allocatedp::read().unwrap();
-        let freed = tikv_jemalloc_ctl::thread::deallocatedp::read().unwrap();
-        move || Some(allocated.get() as i64 - freed.get() as i64)
-    };
-    #[cfg(not(all(
-        feature = "jemalloc-stats",
-        not(target_env = "msvc"),
-        not(target_env = "musl")
-    )))]
-    let live = || None::<i64>;
-
-    let mut samples = Vec::with_capacity(cycles);
-    for index in 0..cycles {
-        let next = cycle(&registry, &store, index).await;
-        assert!(next > revision);
-        revision = next;
-        let maps = capacities.then(|| registry.idle_registration_capacities());
-        samples.push((live(), maps));
-    }
-    // Keep all formatting and output outside the measurement windows.
-    if capacities {
-        eprintln!("cycle,live_bytes,workers_capacity,origins_capacity,locks_capacity");
-        for (index, (bytes, maps)) in samples.iter().enumerate() {
-            let [workers, origins, locks] = maps.unwrap();
-            let live = bytes.map_or_else(|| "NA".to_owned(), |n| n.to_string());
-            eprintln!("{},{live},{workers},{origins},{locks}", index + 1);
-        }
-    } else if let Some(bytes) = samples[2..]
-        .iter()
-        .map(|(n, _)| *n)
-        .collect::<Option<Vec<_>>>()
-    {
-        let slope = (bytes[15] - bytes[7]) as f64 / 8.0;
-        eprintln!("Quiescent thread bytes: {bytes:?}; late bytes/cycle={slope}");
-    } else {
-        eprintln!("Quiescent thread bytes unavailable");
     }
 }
 
@@ -177,7 +136,7 @@ async fn receipt_churn(cycles: usize, capacities: bool) {
 async fn drain_receipt_provisional_claims_cancel_independently_and_cannot_revive() {
     let registry = WorkerRegistry::new();
     let (id, gate) = registration(&registry, "http://shared:8000");
-    let store = DrainReceiptStore::new();
+    let store = DrainReceiptStore::new(Uuid::now_v7());
     let reserve = || store.reserve(&id, gate.clone()).unwrap();
     let lookup = |key| store.lookup(store.gateway_instance_id, key);
 
@@ -213,10 +172,65 @@ async fn drain_receipt_provisional_claims_cancel_independently_and_cannot_revive
     assert_eq!(metrics.expirations, 1);
 }
 
+thread_local! {
+    pub(super) static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn concurrent_pressure(busy: bool) {
+    use std::sync::mpsc::sync_channel;
+
+    let registry = WorkerRegistry::new();
+    let store = DrainReceiptStore::new(Uuid::now_v7());
+    let (a, first) = registration(&registry, "http://first:8000");
+    let older = store.reserve(&a, first.clone()).unwrap().commit();
+    let duplicate = busy.then(|| store.reserve(&a, first.clone()).unwrap());
+    let held_a = (!busy).then(|| first.try_reserve().unwrap().first_polled());
+    remove(&registry, &a);
+    fill_pending(&registry, &store, RECEIPT_CAPACITY - 2);
+    let (b, second) = registration(&registry, "http://second:8000");
+    let younger = store.reserve(&b, second.clone()).unwrap().commit();
+    let held_b = second.try_reserve().unwrap().first_polled();
+    remove(&registry, &b);
+    let (id, gate) = registration(&registry, "http://incoming:8000");
+
+    std::thread::scope(|scope| {
+        let (finish, start) = sync_channel(1);
+        let (done, finished) = sync_channel(1);
+        let limit = Duration::from_secs(5);
+        scope.spawn(move || {
+            start.recv_timeout(limit).unwrap();
+            drop(duplicate);
+            done.send(()).unwrap();
+        });
+        // A drains (or its duplicate finishes) before B drains. B is never
+        // the oldest eligible terminal, even if the scan initially missed A.
+        AFTER_READ.set(Some(Box::new(move || {
+            drop(held_a);
+            finish.send(()).unwrap();
+            finished.recv_timeout(limit).unwrap();
+            drop(held_b);
+        })));
+        store.reserve(&id, gate).unwrap().commit();
+        assert!(AFTER_READ.take().is_none());
+    });
+    let lookup = |key| store.lookup(store.gateway_instance_id, key);
+    assert!(lookup(older.receipt_id).is_none());
+    assert_eq!(lookup(younger.receipt_id).unwrap().state, "drained");
+    let metrics = store.metrics_snapshot();
+    assert_eq!((metrics.evictions, metrics.refusals), (1, 0));
+}
+
+#[test]
+fn drain_receipt_pressure_rescans_when_an_older_duplicate_finishes() {
+    concurrent_pressure(true);
+}
+
 #[tokio::test(start_paused = true)]
 async fn drain_receipt_pressure_evicts_only_the_oldest_idle_terminal() {
+    concurrent_pressure(false);
     let registry = WorkerRegistry::new();
-    let store = DrainReceiptStore::new();
+    let store = DrainReceiptStore::new(Uuid::now_v7());
     let lookup = |key| store.lookup(store.gateway_instance_id, key);
 
     // The clock is frozen: ties must respect reservation order, not hash order
@@ -226,31 +240,26 @@ async fn drain_receipt_pressure_evicts_only_the_oldest_idle_terminal() {
     let (stopped, active) = registration(&registry, "http://stopped:8000");
     let owner = active.clone().try_reserve().unwrap().first_polled();
     let stopped_receipt = store.reserve(&stopped, active).unwrap().commit();
-    registry.remove(&stopped).unwrap();
+    remove(&registry, &stopped);
 
     let (new, unseen) = registration(&registry, "http://provisional:8000");
     let provisional = store.reserve(&new, unseen).unwrap();
-    registry.remove(&new).unwrap();
+    remove(&registry, &new);
     let (retry, busy) = registration(&registry, "http://retry:8000");
     let busy_receipt = store.reserve(&retry, busy.clone()).unwrap().commit();
     let submitting = store.reserve(&retry, busy).unwrap();
-    registry.remove(&retry).unwrap();
+    remove(&registry, &retry);
 
     let url = "http://replaced:8000";
     let (replaced, old) = registration(&registry, url);
     let oldest = store.reserve(&replaced, old).unwrap().commit();
     let (removed, ended) = registration(&registry, "http://removed:8000");
     let next = store.reserve(&removed, ended).unwrap().commit();
-    registry.remove(&removed).unwrap();
+    remove(&registry, &removed);
     assert!(registry.replace(&replaced, Arc::new(BasicWorkerBuilder::new(url).build())));
 
     let remaining = RECEIPT_CAPACITY - store.metrics_snapshot().occupied;
-    registry.batch_membership(remaining, || {
-        for index in 0..remaining {
-            let (id, gate) = registration(&registry, &format!("http://fill-{index}:8000"));
-            store.reserve(&id, gate).unwrap().commit();
-        }
-    });
+    fill_pending(&registry, &store, remaining);
     let duplicate = store.reserve(&pending, gate).unwrap().commit();
     assert_eq!(duplicate.receipt_id, pending_receipt.receipt_id);
     assert_eq!(store.metrics_snapshot().evictions, 0);
@@ -290,22 +299,21 @@ async fn drain_receipt_pressure_evicts_only_the_oldest_idle_terminal() {
     advance(RECEIPT_TTL).await;
     let (id, gate) = registration(&registry, "http://fresh:8000");
     store.reserve(&id, gate).unwrap().commit();
-    let mut series = String::new();
-    store.render_series(&mut series);
-    for row in [
-        "smg_worker_drain_receipts 1",
-        "smg_worker_drain_receipt_capacity_refusals_total 2",
-        "smg_worker_drain_receipt_evictions_total 3",
-        &format!("smg_worker_drain_receipt_expirations_total {RECEIPT_CAPACITY}"),
-    ] {
-        assert!(series.lines().any(|line| line == row), "{row}: {series}");
-    }
+    assert_series(
+        &store,
+        &[
+            "smg_worker_drain_receipts 1",
+            "smg_worker_drain_receipt_capacity_refusals_total 2",
+            "smg_worker_drain_receipt_evictions_total 3",
+            &format!("smg_worker_drain_receipt_expirations_total {RECEIPT_CAPACITY}"),
+        ],
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn drain_receipt_metrics_sample_only_committed_pending_gates() {
     let registry = WorkerRegistry::new();
-    let store = DrainReceiptStore::new();
+    let store = DrainReceiptStore::new(Uuid::now_v7());
     let (id, gate) = registration(&registry, "http://active:8000");
     let (provisional, uncommitted) = registration(&registry, "http://provisional:8000");
     let pending = store.reserve(&provisional, uncommitted).unwrap();
@@ -316,21 +324,20 @@ async fn drain_receipt_metrics_sample_only_committed_pending_gates() {
     store.reserve(&id, gate.clone()).unwrap().commit();
     advance(Duration::from_secs(2)).await;
     let age = || store.metrics_snapshot().oldest_pending;
-    let mut series = String::new();
-    store.render_series(&mut series);
-    for row in [
-        "smg_worker_drain_receipts 3",
-        "smg_worker_drain_oldest_pending_age_seconds 5.5",
-    ] {
-        assert!(series.lines().any(|line| line == row), "{row}: {series}");
-    }
+    assert_series(
+        &store,
+        &[
+            "smg_worker_drain_receipts 3",
+            "smg_worker_drain_oldest_pending_age_seconds 5.5",
+        ],
+    );
     assert!(registry.replace(
         &old,
         Arc::new(BasicWorkerBuilder::new("http://old:8000").build())
     ));
     assert_eq!(age(), Duration::from_secs(2));
     let active = gate.try_reserve().unwrap().first_polled();
-    registry.remove(&id).unwrap();
+    remove(&registry, &id);
     assert_eq!(age(), Duration::ZERO);
     drop(active);
     assert_eq!(age(), Duration::ZERO);

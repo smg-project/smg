@@ -16,8 +16,8 @@ use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 use http_body_util::BodyExt;
 use smg_worker::{
+    dispatch::DrainState::{Drained, Stopped},
     health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
-    http_dispatch::HttpDrainState::{Drained, Stopped},
     identity::basic::{Worker, WorkerLoadGuard},
     test_support::RefusedAddress,
 };

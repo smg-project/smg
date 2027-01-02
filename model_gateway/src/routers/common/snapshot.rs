@@ -13,10 +13,7 @@ use smg_worker::{
     identity::basic::Worker,
     load,
     pd::pairing::PdPairingMode,
-    registry::{
-        self, Generation, Publication, PublishedModelAlias, Routed, RoutedGeneration,
-        RoutingSnapshot,
-    },
+    registry::{self, Generation, PublishedModelAlias, RoutingSnapshot},
 };
 use symphony::grammar::GrammarStart;
 
@@ -108,16 +105,6 @@ impl ModelWorkerSnapshot {
             aliased: false,
             transcription_family: None,
             served_models: None,
-        }
-    }
-
-    /// A policy refresh leaves both the routing pools and published model cards unchanged.
-    fn with_fresh_caches(&self) -> Self {
-        Self {
-            aliased: self.aliased,
-            transcription_family: self.transcription_family,
-            served_models: self.served_models.clone(),
-            ..Self::from_routing(Arc::clone(&self.routing))
         }
     }
 
@@ -319,76 +306,52 @@ impl Deref for ModelWorkerSnapshot {
     }
 }
 
-impl RoutedGeneration for ModelWorkerSnapshot {
-    fn routing(&self) -> &RoutingSnapshot {
-        Self::routing(self)
-    }
-
-    fn from_model(_: &str, routing: RoutingSnapshot) -> Self {
-        let family = family_for_members(routing.members());
-        Self::from_routing(Arc::new(routing)).with_family(family)
-    }
-
-    fn from_fleet(
-        routing: RoutingSnapshot,
-        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
-    ) -> Self {
-        let aliases = aliases();
-        let served = ServedModels::of(routing.members(), &aliases);
-        let mut fleet = Self::from_routing(Arc::new(routing));
-        fleet.aliased = !aliases.is_empty();
-        fleet.served_models = Some(Arc::new(served));
-        fleet
-    }
-}
-
 impl Generation for ModelWorkerSnapshot {
-    fn publication() -> impl Publication<Self> {
-        Routed
+    fn routing_snapshot(&self) -> Option<&RoutingSnapshot> {
+        Some(self.routing())
     }
 
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
         Self::new(members)
     }
 
-    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
-        Some(Self::from_model(
-            model_id,
-            RoutingSnapshot::of(Arc::clone(members)),
-        ))
+    fn of_model(_model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        Some(Self::new(Arc::clone(members)).with_family(family_for_members(members)))
     }
 
     fn of_fleet(
         members: &Arc<[Arc<dyn Worker>]>,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Option<Self> {
-        Some(Self::from_fleet(
-            RoutingSnapshot::of_fleet(Arc::clone(members)),
-            aliases,
-        ))
+        let mut fleet =
+            Self::from_routing(Arc::new(RoutingSnapshot::of_fleet(Arc::clone(members))));
+        let aliases = aliases();
+        fleet.aliased = !aliases.is_empty();
+        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases)));
+        Some(fleet)
     }
 
     fn again(&self) -> Self {
-        self.with_fresh_caches()
-    }
-
-    fn again_model(&self, _: &str) -> Option<Self> {
-        Some(self.with_fresh_caches())
+        Self::from_routing(Arc::clone(&self.routing))
     }
 
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
-        Some(self.with_fresh_caches())
+        let mut fleet = self.again();
+        fleet.aliased = self.aliased;
+        fleet.served_models.clone_from(&self.served_models);
+        Some(fleet)
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
         self.routing.members()
     }
 
+    fn again_model(&self, _model_id: &str) -> Option<Self> {
+        Some(self.again().with_family(self.transcription_family))
+    }
+
     fn refreshed_model(&self, _model_id: &str) -> Option<Self> {
-        Some(
-            Self::from_routing(Arc::new(self.routing.again()))
-                .with_family(self.transcription_family),
-        )
+        Some(Self::new(Arc::clone(self.members())).with_family(self.transcription_family))
     }
 }
 

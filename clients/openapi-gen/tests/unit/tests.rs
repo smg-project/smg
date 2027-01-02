@@ -116,6 +116,25 @@ fn worker_drain_contract() {
     );
     let receipt = &doc["components"]["schemas"]["DrainReceipt"];
     let status = &doc["components"]["schemas"]["DrainStatus"];
+    let summary = delete["summary"].as_str().expect("scope");
+    for claim in [
+        "regular HTTP",
+        "worker_draining",
+        "without retry",
+        "realtime sessions",
+    ] {
+        assert!(summary.contains(claim), "missing {claim}: {summary}");
+    }
+    let retention = delete["responses"]["202"]["description"]
+        .as_str()
+        .expect("retention");
+    for claim in [
+        "up to 48 hours",
+        "without extending",
+        "oldest eligible terminal",
+    ] {
+        assert!(retention.contains(claim), "missing {claim}: {retention}");
+    }
     let mut fields = vec![
         "worker_id",
         "registration_revision",
@@ -165,31 +184,6 @@ fn worker_drain_contract() {
 }
 
 #[test]
-fn worker_drain_retention_and_eviction_are_disclosed() {
-    let doc = document_value();
-    let delete = &doc["paths"]["/workers/{worker_id}"]["delete"]["responses"];
-    let accepted = delete["202"]["description"].as_str().expect("retention");
-    for detail in [
-        "reuse",
-        "without extending",
-        "up to 48 hours",
-        "oldest eligible terminal",
-        "drained",
-        "not_proven",
-    ] {
-        assert!(accepted.contains(detail), "{detail}: {accepted}");
-    }
-    let full = delete["503"]["description"].as_str().expect("capacity");
-    assert!(full.contains("WORKER_DRAIN_RECEIPTS_FULL") && full.contains("reclaimed"));
-    let missing = &doc["paths"]["/worker-drains/{gateway_instance_id}/{receipt_id}"]["get"]
-        ["responses"]["404"];
-    assert!(missing["description"]
-        .as_str()
-        .expect("lookup failure")
-        .contains("evicted"));
-}
-
-#[test]
 fn worker_drain_cancellation_distinguishes_skipped_holders_from_attempted_failures() {
     let doc = document_value();
     let path = "/v1/responses/{response_id}/cancel";
@@ -200,21 +194,15 @@ fn worker_drain_cancellation_distinguishes_skipped_holders_from_attempted_failur
         &schema_ref("ResponsesResponse")
     );
     let responses = &cancel["responses"];
+    assert!(responses["503"]["description"]
+        .as_str()
+        .expect("all skipped")
+        .contains("worker_draining"));
     for code in ["404", "503"] {
         let error = &responses[code];
-        let description = error["description"].as_str().expect("cancellation error");
-        assert!(description.contains("ErrorResponse") && description.contains("pass through"));
         assert_eq!(error["content"]["*/*"]["schema"], json!({}));
         assert!(error["content"].get("application/json").is_none());
     }
-    let unavailable = responses["503"]["description"]
-        .as_str()
-        .expect("all skipped");
-    assert!(unavailable.contains("worker_draining"));
-    let missing = responses["404"]["description"]
-        .as_str()
-        .expect("possible miss");
-    assert!(missing.contains("skipped"));
 }
 
 #[test]

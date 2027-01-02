@@ -2,7 +2,10 @@ use openai_protocol::model_card::ModelCard;
 use smg_worker::{jobs::WorkerJobAsker, labels::SHADOW_LABEL};
 
 use super::*;
-use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+use crate::{
+    routers::grpc::backend_client::BasicWorkerBuilder,
+    workflow::{create_worker_workflow_data, WorkerWorkflowData},
+};
 
 #[path = "cleanup_wait.rs"]
 mod cleanup_wait;
@@ -19,69 +22,30 @@ fn worker(model_id: &str) -> Arc<dyn Worker> {
     worker_at("http://worker:8080", model_id)
 }
 
-#[tokio::test]
-async fn registration_yields_to_cleanup_and_cancels_without_a_late_write() {
-    use std::time::Duration;
-
-    use openai_protocol::worker::WorkerSpec;
-    use wfaas::WorkflowInstanceId;
-
+fn classic_context(registry: &Arc<WorkerRegistry>) -> Arc<AppContext> {
     use crate::{
-        app_context::testing::app_context_for_tests, config::RouterConfig,
-        workflow::create_worker_workflow_data,
+        app_context::testing::app_context_placed_by, config::RouterConfig, policies::PolicyRegistry,
     };
 
-    let registry = Arc::new(WorkerRegistry::new());
-    let app = app_context_for_tests(RouterConfig::default(), registry.clone());
-    let url = "http://rejoin:8080";
-    let id = registry.reserve_id_for_url(url);
-    let post = |workers| {
-        let mut data = create_worker_workflow_data(
-            WorkerSpec::new(url),
-            WorkerRegistrationMode::CreateOnly,
-            app.clone(),
-            WorkerJobAsker::Api,
-        );
-        data.actual_workers = Some(workers);
-        WorkflowContext::new(WorkflowInstanceId::new(), data)
+    let config = RouterConfig {
+        grand_central: false,
+        ..RouterConfig::default()
     };
+    app_context_placed_by(PolicyRegistry::of_config(&config), config, registry.clone())
+}
 
-    // A blocking poll would prevent even this current-thread runtime's deadline
-    // from firing. Bound the hold independently so that regression fails, not hangs.
-    let (ready, started) = tokio::sync::oneshot::channel();
-    let (release, hold) = std::sync::mpsc::channel();
-    let cleanup = tokio::task::spawn_blocking({
-        let registry = registry.clone();
-        move || {
-            let _claim = registry.claim_url_cleanup(url).unwrap();
-            ready.send(()).unwrap();
-            hold.recv_timeout(Duration::from_secs(5)).unwrap();
-        }
-    });
-    started.await.unwrap();
-    let other = "http://first-in-batch:8080";
-    let mut cancelled = post(vec![worker_at(other, "m"), worker_at(url, "m")]);
-    assert!(tokio::time::timeout(
-        Duration::from_millis(10),
-        RegisterWorkersStep.execute(&mut cancelled)
-    )
-    .await
-    .is_err());
-    assert!(registry.get_id_by_url_or_reservation(other).is_none());
-    assert_eq!(
-        registry.get_id_by_url_or_reservation(url).as_ref(),
-        Some(&id)
-    );
+fn registration(
+    app: Arc<AppContext>,
+    url: &str,
+    mode: WorkerRegistrationMode,
+    workers: Vec<Arc<dyn Worker>>,
+) -> WorkflowContext<WorkerWorkflowData> {
+    use openai_protocol::worker::WorkerSpec;
 
-    let next = worker_at(url, "next");
-    let mut retry = post(vec![next.clone()]);
-    let mut commit = RegisterWorkersStep.execute(&mut retry);
-    assert!(futures::poll!(&mut commit).is_pending());
-    release.send(()).unwrap();
-    cleanup.await.unwrap();
-    commit.await.unwrap();
-    assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &next));
-    assert!(registry.get_id_by_url_or_reservation(other).is_none());
+    let mut data =
+        create_worker_workflow_data(WorkerSpec::new(url), mode, app, WorkerJobAsker::Api);
+    data.actual_workers = Some(workers);
+    WorkflowContext::new(wfaas::WorkflowInstanceId::new(), data)
 }
 
 #[test]
@@ -305,6 +269,14 @@ fn upsert_puts_no_live_worker_at_a_shadow_workers_address() {
     assert!(upsert(built("http://other:8000")).is_ok());
 }
 
+fn direct_write(
+    registry: &Arc<WorkerRegistry>,
+    workers: &[Arc<dyn Worker>],
+    mode: WorkerRegistrationMode,
+) -> WorkflowResult<HashSet<String>> {
+    write_batch(registry, workers, &mode, None, None, None, None)
+}
+
 #[test]
 fn a_batch_waits_for_the_last_write_of_another_at_the_same_address() {
     use std::{sync::mpsc, thread, time::Duration};
@@ -320,7 +292,7 @@ fn a_batch_waits_for_the_last_write_of_another_at_the_same_address() {
         })
     };
     let upsert = |registry: &Arc<WorkerRegistry>, batch: &[Arc<dyn Worker>]| {
-        write_batch(registry, batch, &WorkerRegistrationMode::Upsert, None, None).is_ok()
+        direct_write(registry, batch, WorkerRegistrationMode::Upsert).is_ok()
     };
     for shadow_first in [false, true] {
         let registry = Arc::new(WorkerRegistry::new());
@@ -430,29 +402,18 @@ fn replace_by_id_does_not_restore_an_older_spec_over_a_newer_one() {
 
 #[tokio::test]
 async fn create_only_rejects_a_batch_that_repeats_a_url() {
-    use openai_protocol::worker::WorkerSpec;
-    use wfaas::WorkflowInstanceId;
-
-    use crate::{
-        app_context::testing::app_context_for_tests, config::RouterConfig,
-        workflow::create_worker_workflow_data,
-    };
-
     let registry = Arc::new(WorkerRegistry::new());
-    let app = app_context_for_tests(RouterConfig::default(), registry.clone());
     let urls = ["http://rank0:8080", "http://rank1:8080"];
-    let mut data = create_worker_workflow_data(
-        WorkerSpec::new(urls[0]),
+    let mut ctx = registration(
+        classic_context(&registry),
+        urls[0],
         WorkerRegistrationMode::CreateOnly,
-        app,
-        WorkerJobAsker::Api,
+        vec![
+            worker_at(urls[0], "new-model"),
+            worker_at(urls[0], "new-model"),
+            worker_at(urls[1], "new-model"),
+        ],
     );
-    data.actual_workers = Some(vec![
-        worker_at(urls[0], "new-model"),
-        worker_at(urls[0], "new-model"),
-        worker_at(urls[1], "new-model"),
-    ]);
-    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
     let result = RegisterWorkersStep.execute(&mut ctx).await;
     assert!(matches!(
         result,
@@ -461,7 +422,13 @@ async fn create_only_rejects_a_batch_that_repeats_a_url() {
 
     // Admission precedes validation. A failed batch must leave both URLs
     // vacant and available for cleanup, including the one claimed twice.
-    let (done, result) = tokio::sync::oneshot::channel();
+    assert_cleanup_available(registry, urls).await;
+}
+
+async fn assert_cleanup_available(registry: Arc<WorkerRegistry>, urls: [&'static str; 2]) {
+    use tokio::sync::oneshot;
+
+    let (done, result) = oneshot::channel();
     let cleanup = std::thread::spawn(move || {
         let _ = done.send(
             urls.iter()
@@ -561,12 +528,10 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
     let gateway = app_context.router_config.effective_retry_config();
     let overridden = gateway.max_retries + 3;
     let first = worker_overriding_retries(url, "model", &gateway, overridden);
-    write_batch(
+    direct_write(
         &registry,
         &[Arc::clone(&first)],
-        &WorkerRegistrationMode::CreateOnly,
-        None,
-        None,
+        WorkerRegistrationMode::CreateOnly,
     )
     .expect("the worker with the override registers");
     assert_eq!(
@@ -578,12 +543,10 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
     );
 
     let id = registry.get_id_by_url(url).expect("the worker has an id");
-    write_batch(
+    direct_write(
         &registry,
         &[worker_at(url, "model")],
-        &replace_by_id(&id, first.revision()),
-        None,
-        None,
+        replace_by_id(&id, first.revision()),
     )
     .expect("a spec without an override replaces it");
     assert_eq!(
@@ -607,23 +570,15 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
     let first = worker_overriding_retries(url, "model", &gateway, gateway.max_retries + 3);
     let second = worker_overriding_retries("http://worker-b:8080", "model", &gateway, overridden);
     for worker in [Arc::clone(&first), second] {
-        write_batch(
-            &registry,
-            &[worker],
-            &WorkerRegistrationMode::CreateOnly,
-            None,
-            None,
-        )
-        .expect("a worker with the override registers");
+        direct_write(&registry, &[worker], WorkerRegistrationMode::CreateOnly)
+            .expect("a worker with the override registers");
     }
 
     let id = registry.get_id_by_url(url).expect("the worker has an id");
-    write_batch(
+    direct_write(
         &registry,
         &[worker_at(url, "model")],
-        &replace_by_id(&id, first.revision()),
-        None,
-        None,
+        replace_by_id(&id, first.revision()),
     )
     .expect("a spec without an override replaces the first worker");
     assert_eq!(
@@ -649,14 +604,8 @@ async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
         gateway.max_retries + 3,
     );
     for worker in [overriding, worker_at("http://worker-b:8080", "model")] {
-        write_batch(
-            &registry,
-            &[worker],
-            &WorkerRegistrationMode::CreateOnly,
-            None,
-            None,
-        )
-        .expect("a worker of the model registers");
+        direct_write(&registry, &[worker], WorkerRegistrationMode::CreateOnly)
+            .expect("a worker of the model registers");
     }
     let id = registry
         .get_id_by_url("http://worker-a:8080")
@@ -673,19 +622,14 @@ async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
 
 #[tokio::test]
 async fn check_batch_rejects_stale_or_mismatched_pool_tls_policy_guard() {
-    use openai_protocol::worker::WorkerSpec;
     use smg_worker::{
         connection::backend_tls::{
             BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard,
         },
         inference_pool::InferencePoolKey,
     };
-    use wfaas::WorkflowInstanceId;
 
-    use crate::{
-        app_context::testing::app_context_for_tests, config::RouterConfig, server::http_client,
-        workflow::create_worker_workflow_data,
-    };
+    use crate::server::http_client;
 
     let registry = Arc::new(WorkerRegistry::new());
     let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
@@ -729,16 +673,14 @@ async fn check_batch_rejects_stale_or_mismatched_pool_tls_policy_guard() {
     .expect_err("mismatched expected digest must fail closed");
     assert!(matches!(err, WorkflowError::StepFailed { .. }));
 
-    let mut data = create_worker_workflow_data(
-        WorkerSpec::new(guarded.url()),
+    let mut ctx = registration(
+        classic_context(&registry),
+        guarded.url(),
         WorkerRegistrationMode::Upsert,
-        app_context_for_tests(RouterConfig::default(), registry.clone()),
-        WorkerJobAsker::Api,
+        vec![guarded.clone()],
     );
     let claim = registry.claim_url_cleanup(guarded.url()).unwrap();
-    data.expected_pool_tls_digest = Some(policy_v1.digest());
-    data.actual_workers = Some(vec![guarded.clone()]);
-    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    ctx.data.expected_pool_tls_digest = Some(policy_v1.digest());
     let mut commit = RegisterWorkersStep.execute(&mut ctx);
     assert!(futures::poll!(&mut commit).is_pending());
     tls_registry.replace(HashMap::from([(pool, Arc::clone(&policy_v2))]));

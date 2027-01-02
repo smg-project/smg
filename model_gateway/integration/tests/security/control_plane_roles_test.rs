@@ -86,7 +86,6 @@ fn reached_the_handler(status: StatusCode) -> bool {
 
 #[tokio::test]
 #[expect(
-    clippy::unwrap_used,
     clippy::disallowed_methods,
     reason = "the test owns both loopback servers and aborts them on completion"
 )]

@@ -1015,7 +1015,16 @@ impl RouterTrait for Gateway {
         let scope = scope_of_meta(Some(tenant_meta));
         let sole_model;
         let model_id = if self.requires_explicit_generate_model(model_id) {
-            sole_model = match self.model_for_model_less_generate(scope) {
+            let fenced = super::http::router::fenced_model(tenant_meta);
+            let sole = self.model_for_model_less_generate(scope);
+            if let Some(original) = fenced.filter(|id| sole.as_deref().ok() != Some(*id)) {
+                if let Some(answer) =
+                    self.handback(None, tenant_meta, original, "/generate", body.stream)
+                {
+                    return answer;
+                }
+            }
+            sole_model = match sole {
                 Ok(model) => model,
                 Err(refusal) => return refusal,
             };
@@ -1025,7 +1034,7 @@ impl RouterTrait for Gateway {
         } else {
             model_id
         };
-        let hb = |r| self.handback(Some(r), tenant_meta, model_id, "/generate", body.stream);
+        let hb = |r| self.handback(r, tenant_meta, model_id, "/generate", body.stream);
         let router = self.select_router_for_adapter(
             scope,
             model_id,
@@ -1034,14 +1043,14 @@ impl RouterTrait for Gateway {
         );
         match router {
             Ok(router) => {
-                if let Some(r) = hb(&*router) {
+                if let Some(r) = hb(Some(&*router)) {
                     return r;
                 }
                 router
                     .route_generate(headers, tenant_meta, body, model_id)
                     .await
             }
-            Err(response) => response,
+            Err(response) => hb(None).unwrap_or(response),
         }
     }
 
@@ -1075,7 +1084,7 @@ impl RouterTrait for Gateway {
         };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
         let route = "/v1/chat/completions";
-        let hb = |r| self.handback(Some(r), tenant_meta, model_id, route, body.stream);
+        let hb = |r| self.handback(r, tenant_meta, model_id, route, body.stream);
         match self.select_router_for_adapter(
             scope,
             model_id,
@@ -1083,14 +1092,14 @@ impl RouterTrait for Gateway {
             lora_model.is_some(),
         ) {
             Ok(router) => {
-                if let Some(r) = hb(&*router) {
+                if let Some(r) = hb(Some(&*router)) {
                     return r;
                 }
                 router
                     .route_chat(headers, tenant_meta, body, model_id)
                     .await
             }
-            Err(response) => response,
+            Err(response) => hb(None).unwrap_or(response),
         }
     }
 
@@ -1114,7 +1123,7 @@ impl RouterTrait for Gateway {
         };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
         let route = "/v1/completions";
-        let hb = |r| self.handback(Some(r), tenant_meta, model_id, route, body.stream);
+        let hb = |r| self.handback(r, tenant_meta, model_id, route, body.stream);
         match self.select_router_for_adapter(
             scope,
             model_id,
@@ -1122,14 +1131,14 @@ impl RouterTrait for Gateway {
             lora_model.is_some(),
         ) {
             Ok(router) => {
-                if let Some(r) = hb(&*router) {
+                if let Some(r) = hb(Some(&*router)) {
                     return r;
                 }
                 router
                     .route_completion(headers, tenant_meta, body, model_id)
                     .await
             }
-            Err(response) => response,
+            Err(response) => hb(None).unwrap_or(response),
         }
     }
 
@@ -1160,7 +1169,7 @@ impl RouterTrait for Gateway {
                         .route_messages(headers, tenant_meta, body, model_id)
                         .await
                 }
-                Err(resp) => resp,
+                Err(resp) => hb(None).unwrap_or(resp),
             };
         }
         match self.select_messages_router(body.max_tokens, model_id) {
@@ -1172,7 +1181,7 @@ impl RouterTrait for Gateway {
                     .route_messages(headers, tenant_meta, body, model_id)
                     .await
             }
-            None => no_router(),
+            None => hb(None).unwrap_or_else(no_router),
         }
     }
 
@@ -1323,24 +1332,25 @@ impl RouterTrait for Gateway {
         body: EmbeddingRequest,
         model_id: &str,
     ) -> Response {
-        let hb = |r: &dyn RouterTrait| {
-            self.handback(Some(r), tenant_meta, model_id, "/v1/embeddings", false)
+        let hb = |r: Option<&dyn RouterTrait>| {
+            self.handback(r, tenant_meta, model_id, "/v1/embeddings", false)
         };
         if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
             return match self.select_router_in_pool(scope, Some(model_id)) {
                 Ok(router) => {
-                    if let Some(r) = hb(&*router) {
+                    if let Some(r) = hb(Some(&*router)) {
                         return r;
                     }
                     router
                         .route_embeddings(headers, tenant_meta, body, model_id)
                         .await
                 }
-                Err(resp) => resp,
+                Err(resp) => hb(None).unwrap_or(resp),
             };
         }
-        self.dispatch(Some(model_id), no_router, |router| async move {
-            if let Some(r) = hb(&*router) {
+        let miss = || hb(None).unwrap_or_else(no_router);
+        self.dispatch(Some(model_id), miss, |router| async move {
+            if let Some(r) = hb(Some(&*router)) {
                 return r;
             }
             router
@@ -1357,24 +1367,25 @@ impl RouterTrait for Gateway {
         body: ClassifyRequest,
         model_id: &str,
     ) -> Response {
-        let hb = |r: &dyn RouterTrait| {
-            self.handback(Some(r), tenant_meta, model_id, "/v1/classify", false)
+        let hb = |r: Option<&dyn RouterTrait>| {
+            self.handback(r, tenant_meta, model_id, "/v1/classify", false)
         };
         if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
             return match self.select_router_in_pool(scope, Some(model_id)) {
                 Ok(router) => {
-                    if let Some(r) = hb(&*router) {
+                    if let Some(r) = hb(Some(&*router)) {
                         return r;
                     }
                     router
                         .route_classify(headers, tenant_meta, body, model_id)
                         .await
                 }
-                Err(resp) => resp,
+                Err(resp) => hb(None).unwrap_or(resp),
             };
         }
-        self.dispatch(Some(model_id), no_router, |router| async move {
-            if let Some(r) = hb(&*router) {
+        let miss = || hb(None).unwrap_or_else(no_router);
+        self.dispatch(Some(model_id), miss, |router| async move {
+            if let Some(r) = hb(Some(&*router)) {
                 return r;
             }
             router

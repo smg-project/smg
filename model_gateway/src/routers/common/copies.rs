@@ -466,18 +466,6 @@ impl Copies {
     }
 }
 
-/// A copy's body. Its bytes count as held until its last holder, the connection, lets go of them.
-struct Held {
-    body: Bytes,
-    _bytes: SemaphorePermit<'static>,
-}
-
-impl AsRef<[u8]> for Held {
-    fn as_ref(&self) -> &[u8] {
-        &self.body
-    }
-}
-
 impl RequestCopy {
     /// The error is the reason the copy is dropped for.
     async fn run(
@@ -589,10 +577,6 @@ impl RequestCopy {
         let outbound = Outbound::worker(worker.as_ref(), self.route);
         let request = outbound.client().post(outbound.url());
         let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let body = Held {
-            body: self.body,
-            _bytes: bytes,
-        };
         // The trace is the live request's: strip it only after placement, before forwarding.
         for left_out in ["traceparent", "tracestate"] {
             self.headers.remove(left_out);
@@ -600,7 +584,7 @@ impl RequestCopy {
         let request =
             apply_forwarded_request_headers(request, Some(&self.headers), worker.api_key());
         drop(self.headers);
-        let send = dispatch.prepare(request, body)?;
+        let send = dispatch.prepare(request, self.body, bytes)?;
         let mut _load = None;
         let answered = async {
             {

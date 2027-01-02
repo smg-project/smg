@@ -12,9 +12,9 @@ use axum::{
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use smg_worker::{
-    http_dispatch::{
-        HttpDispatchGate, HttpDispatchPermit,
-        HttpDrainState::{Drained, Stopped},
+    dispatch::{
+        DispatchGate, DispatchPermit,
+        DrainState::{Drained, Stopped},
     },
     test_support::{ready_worker, tracked_http_gate},
 };
@@ -31,25 +31,26 @@ use crate::{
 };
 
 // Isolate the response owner: no outstanding upload, live registration or transport.
-pub(crate) fn fenced_response_permit() -> (Arc<HttpDispatchGate>, HttpDispatchPermit) {
+pub(crate) fn fenced_response_permit() -> (Arc<DispatchGate>, DispatchPermit) {
     let registry = WorkerRegistry::new();
     let worker = ready_worker("http://127.0.0.1:9000", "m");
     registry.register(Arc::clone(&worker)).unwrap();
     let snapshot = registry.get_routing_snapshot("m");
     let gate = Arc::clone(tracked_http_gate(snapshot.routing(), &worker));
     let permit = Arc::clone(&gate).try_reserve().unwrap().first_polled();
+    smg_worker::test_support::fence_http(&registry, worker.url());
     registry.remove_by_url(worker.url()).unwrap();
     assert_eq!(gate.state(), Stopped);
     (gate, permit)
 }
 
-pub(crate) fn attach_worker_drain(response: &mut Response) -> Arc<HttpDispatchGate> {
+pub(crate) fn attach_worker_drain(response: &mut Response) -> Arc<DispatchGate> {
     let (gate, permit) = fenced_response_permit();
     BodyDuties::hold_for_delivery(response, permit.into());
     gate
 }
 
-pub(crate) fn read_buffered_at_edge(response: Response, gate: &HttpDispatchGate) -> Bytes {
+pub(crate) fn read_buffered_at_edge(response: Response, gate: &DispatchGate) -> Bytes {
     assert_eq!(
         gate.state(),
         Stopped,
@@ -89,13 +90,13 @@ fn app(
     body: Body,
     permit: TestPermit,
     tracker: Arc<InFlightRequestTracker>,
-) -> (Router, Arc<HttpDispatchGate>) {
+) -> (Router, Arc<DispatchGate>) {
     let mut response = Response::builder()
         .header(CONTENT_TYPE, "text/event-stream")
         .body(body)
         .expect("response");
     BodyDuties::hand(&mut response, |duties| {
-        duties.permit = Some(Box::new(permit))
+        duties.permit = Some(Box::new(permit));
     });
     let gate = attach_worker_drain(&mut response);
     let slot = Arc::new(Mutex::new(Some(response)));

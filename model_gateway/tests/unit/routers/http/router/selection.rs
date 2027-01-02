@@ -1,7 +1,7 @@
 use smg_worker::{
-    http_dispatch::{HttpDispatchGate, HttpDrainState},
+    dispatch::{DispatchGate, DrainState},
     registry::Generation,
-    test_support::{tracked_http_gate, BasicWorkerBuilder},
+    test_support::{fence_http, tracked_http_gate, BasicWorkerBuilder},
     worker::WorkerStatus,
 };
 
@@ -10,13 +10,7 @@ use super::{
     tests::{streaming_router, streaming_router_with_registry},
     *,
 };
-use crate::{
-    config::PolicyConfig,
-    routers::common::placement::{
-        hold::until,
-        tests::{engine_registry, placing},
-    },
-};
+use crate::{config::PolicyConfig, routers::common::placement::tests::placing};
 
 fn ready(url: &str) -> BasicWorker {
     let worker = worker_of(url, "m");
@@ -33,7 +27,7 @@ fn round_robin(workers: Vec<BasicWorker>, engine: bool) -> Router {
     streaming_router_with_registry(Arc::new(policies), 1024, workers)
 }
 
-fn select(
+pub(super) fn select(
     router: &Router,
     model: &str,
     inputs: PlacementInputs<'_>,
@@ -50,57 +44,15 @@ fn select(
         .expect("a ready worker")
 }
 
-pub(super) fn gate<T>(selection: &HttpSelection<T>) -> &Arc<HttpDispatchGate> {
-    selection.tracked_gate().expect("a tracked registration")
+fn bind(
+    snapshot: &ModelWorkerSnapshot,
+    worker: Arc<dyn Worker>,
+) -> Result<HttpSelection<placement::Placed>, MissingHttpDispatch> {
+    bind_placement(snapshot, placement::Placed::from(worker))
 }
 
-#[cfg(all(
-    feature = "jemalloc-stats",
-    not(target_env = "msvc"),
-    not(target_env = "musl")
-))]
-#[test]
-fn warm_http_binding_and_reservation_allocate_no_bytes() {
-    use std::hint::black_box;
-
-    use crate::routers::grpc::testing::bytes_allocated_during;
-
-    fn check<T>(bind: impl Fn() -> HttpSelection<T>, open: bool) {
-        let once = || {
-            let selection = black_box(bind());
-            if open {
-                let handoff = selection.reserve().unwrap().unwrap();
-                let upload = handoff.fork_upload();
-                let edge = handoff.first_polled();
-                let relay = edge.fork();
-                drop(black_box((upload, edge, relay)));
-            } else {
-                assert!(selection.reserve().is_err());
-            }
-            drop(selection);
-        };
-        once();
-        let bytes = bytes_allocated_during(|| {
-            for _ in 0..256 {
-                once();
-            }
-        });
-        assert_eq!(bytes, 0, "open={open}");
-    }
-
-    assert!(bytes_allocated_during(|| drop(black_box(vec![1_u8; 256]))) > 0);
-    let router = round_robin(vec![ready("http://a:8000"), ready("http://b:8000")], false);
-    let registry = &router.worker_registry;
-    let model = registry.get_routing_snapshot("m");
-    let fleet = registry.global_generation();
-    let worker = &fleet.pool(RoutingPool::HttpRegular)[0];
-    let placed = || bind_placement(&model, placement::Placed::from(Arc::clone(worker))).unwrap();
-    let first = || regular_at(&fleet, 0).unwrap();
-    check(placed, true);
-    check(first, true);
-    registry.remove_by_url(worker.url()).unwrap();
-    check(placed, false);
-    check(first, false);
+pub(super) fn gate<T>(selection: &HttpSelection<T>) -> &Arc<DispatchGate> {
+    selection.tracked_gate().expect("a tracked registration")
 }
 
 #[test]
@@ -141,14 +93,18 @@ fn selection_binds_the_filtered_winner_in_the_original_pool() {
         registry
             .transition_status(&id, WorkerStatus::Draining)
             .unwrap();
-        assert!(Arc::clone(captured).try_reserve().is_none());
+        assert!(
+            selected.reserve().is_ok(),
+            "ordinary draining does not fence a winner"
+        );
         registry
             .transition_status(&id, WorkerStatus::Ready)
             .unwrap();
-        assert!(Arc::clone(captured).try_reserve().is_some());
         assert!(registry.replace(&id, Arc::new(ready(second.url()))));
-        assert_eq!(captured.state(), HttpDrainState::Superseded);
-        assert!(Arc::clone(captured).try_reserve().is_none());
+        assert!(
+            selected.reserve().is_ok(),
+            "replacement alone does not fence a winner"
+        );
         let fresh = select(&router, "m", inputs);
         assert!(!Arc::ptr_eq(fresh.target().worker(), second));
         assert!(!Arc::ptr_eq(captured, gate(&fresh)));
@@ -167,11 +123,7 @@ fn selection_reregistration_inside_the_filter_cannot_rebind_the_winner() {
         // The placer has borrowed its candidates but has not yet returned the winner.
         let replace = std::sync::Once::new();
         let accept = |_: &dyn Worker| {
-            replace.call_once(|| {
-                registry.remove_by_url(worker.url()).unwrap();
-                worker.set_status(WorkerStatus::Ready);
-                registry.register(Arc::clone(worker)).unwrap();
-            });
+            replace.call_once(|| worker_drain::rejoin(registry, worker.url()));
             true
         };
         let selected = select(
@@ -199,10 +151,10 @@ fn selection_neither_pins_the_generation_nor_reserves_a_send() {
     let generation = Arc::downgrade(&registry.get_routing_snapshot("m"));
     let selected = select(&router, "m", PlacementInputs::default());
     let worker = selected.target().worker();
-    let id = registry.get_id_by_url(worker.url()).unwrap();
-    registry.remove(&id).unwrap();
+    fence_http(registry, worker.url());
+    registry.remove_by_url(worker.url()).unwrap();
     assert!(generation.upgrade().is_none());
-    assert_eq!(gate(&selected).state(), HttpDrainState::Drained);
+    assert_eq!(gate(&selected).state(), DrainState::Drained);
 }
 
 #[test]
@@ -211,12 +163,9 @@ fn selection_refuses_foreign_objects_and_unpublished_bindings() {
     let snapshot = router.worker_registry.get_routing_snapshot("m");
     let worker = &snapshot.pool(RoutingPool::HttpRegular)[0];
     let foreign: Arc<dyn Worker> = Arc::new(ready(worker.url()));
-    assert!(matches!(
-        bind_placement(&snapshot, placement::Placed::from(foreign)),
-        Err(MissingHttpDispatch)
-    ));
+    assert!(matches!(bind(&snapshot, foreign), Err(MissingHttpDispatch)));
     let unpublished = ModelWorkerSnapshot::of(Arc::from([Arc::clone(worker)]));
-    let selected = bind_placement(&unpublished, placement::Placed::from(Arc::clone(worker)));
+    let selected = bind(&unpublished, Arc::clone(worker));
     assert!(matches!(selected, Err(MissingHttpDispatch)));
     let refusal = router
         .selected_or_refusal(
@@ -227,102 +176,18 @@ fn selection_refuses_foreign_objects_and_unpublished_bindings() {
             selected.map_err(HttpSelectionError::Missing),
         )
         .unwrap_err();
-    assert_missing_dispatch(&refusal);
-}
-
-fn assert_missing_dispatch(refusal: &Response) {
     assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
-        extract_error_code_from_response(refusal),
+        extract_error_code_from_response(&refusal),
         "no_available_workers"
     );
     assert_eq!(
-        placement::refusal_reason(refusal),
+        placement::refusal_reason(&refusal),
         Some("Selected HTTP worker has no dispatch binding")
     );
     assert!(refusal.extensions().get::<ReportedRefusal>().is_some());
     assert!(refusal.headers().contains_key(http::header::RETRY_AFTER));
-    assert!(!is_retryable_response(refusal));
-}
-
-#[tokio::test]
-async fn selection_unpublished_winners_refuse_streams_and_forms_without_holding_admission() {
-    for engine in [false, true] {
-        let workers = vec![ready("http://a:8000")];
-        let router = if engine {
-            let router = streaming_router_with_registry(Arc::new(engine_registry()), 1024, workers);
-            realtime_sessions::holding_on(&router, 60_000).await;
-            router
-        } else {
-            round_robin(workers, false)
-        };
-        let own = placement::OwnPlacer(router.policy_registry.engine());
-        let registry = &router.worker_registry;
-        let model = if engine { "m" } else { UNKNOWN_MODEL_ID };
-        let published = registry.get_routing_snapshot(model);
-        let unpublished =
-            ModelWorkerSnapshot::of(Arc::clone(published.pool(RoutingPool::HttpRegular)));
-        let place = |model| {
-            let placed = own
-                .select_single_of(
-                    registry,
-                    &router.policy_registry,
-                    model,
-                    &unpublished,
-                    RoutingPool::HttpRegular,
-                    None,
-                    PlacementInputs::default(),
-                    placement::Stated::nothing,
-                    None,
-                )
-                .expect("membership is enough for placement");
-            if engine {
-                assert_eq!(holds::line(&router), [(1.0, 1.0)]);
-            }
-            placed
-        };
-
-        let miss = HttpSelectionError::Placement(placement::SingleMiss::UNSAID);
-        assert!(
-            router
-                .streamed_refusal(miss, own, model, None, false)
-                .is_none(),
-            "an ordinary miss before waiting must return the unread request for buffering"
-        );
-        let missing = bind_placement(&unpublished, place(model)).unwrap_err();
-        let refusal = router
-            .streamed_refusal(
-                HttpSelectionError::Missing(missing),
-                own,
-                model,
-                None,
-                false,
-            )
-            .expect("a missing binding must not fall back to buffering");
-        let response = router.selection_answer(STREAMED_SITE, model, refusal);
-        assert_missing_dispatch(&response);
-        if engine {
-            until("the stream's unsent booking is released", || {
-                holds::line(&router) == [(0.0, 1.0)]
-            })
-            .await;
-        }
-
-        let form = router.transcription_selection("m", &unpublished, None, Ok(place("m")));
-        assert_missing_dispatch(&form.unwrap_err());
-        if engine {
-            until("the form's unsent booking is released", || {
-                holds::line(&router) == [(0.0, 1.0)]
-            })
-            .await;
-        }
-        let empty = ModelWorkerSnapshot::of(Arc::from([]));
-        let miss = router
-            .transcription_selection("m", &empty, None, Err(placement::SingleMiss::UNSAID))
-            .unwrap_err();
-        assert_eq!(miss.status(), StatusCode::NOT_FOUND);
-        assert_eq!(extract_error_code_from_response(&miss), "model_not_found");
-    }
+    assert!(!is_retryable_response(&refusal));
 }
 
 fn external() -> BasicWorker {

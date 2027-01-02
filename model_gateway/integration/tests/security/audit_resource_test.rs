@@ -95,10 +95,6 @@ async fn a_worker_replacement_names_its_worker_id_and_a_refusal_or_a_read_names_
 }
 
 #[tokio::test]
-#[expect(
-    clippy::unwrap_used,
-    reason = "the fixture registers a worker and the accepted DELETE returns a receipt"
-)]
 async fn control_plane_worker_drain_names_only_the_accepted_mutation() {
     let mut config = TestRouterConfig::round_robin(4360);
     config.api_key = Some("serving-key".into());
@@ -161,10 +157,6 @@ async fn control_plane_worker_drain_names_only_the_accepted_mutation() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::unwrap_used,
-    reason = "the in-process gateway must admit the audited removal"
-)]
 async fn control_plane_shutdown_can_answer_503_while_an_audited_removal_still_runs() {
     use std::{sync::Arc, time::Duration};
 

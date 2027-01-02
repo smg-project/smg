@@ -17,7 +17,7 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use smg_worker::registry::Delivery;
+use smg_worker::dispatch::Delivery;
 
 use super::{
     logging::SpanDuty,

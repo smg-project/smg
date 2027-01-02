@@ -4,7 +4,7 @@ use openai_protocol::{
     worker::{HealthCheckConfig, WorkerStatus},
 };
 use smg_worker::{
-    http_dispatch::HttpDrainState,
+    dispatch::DrainState,
     identity::basic::{ConnectionMode, Worker},
     workflow::{DrainWorkersStep, FindWorkersToRemoveStep, RemoveFromWorkerRegistryStep},
 };
@@ -206,7 +206,7 @@ async fn strict_removal_settles_only_previously_ready_or_draining_workers() {
         );
         assert_eq!(ctx.data.drained_workers.len(), usize::from(waits));
         assert_eq!(registry.get(&id).unwrap().status(), Draining);
-        assert_eq!(gate.state(), HttpDrainState::Drained);
+        assert_eq!(gate.state(), DrainState::Drained);
         RemoveFromWorkerRegistryStep
             .execute(&mut ctx)
             .await
@@ -230,7 +230,10 @@ async fn strict_removal_leaves_replacements_before_and_during_settle() {
                     .transition_status(&id, WorkerStatus::Draining)
                     .unwrap();
             }
-            assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
+            assert_eq!(
+                registry.get(&id).unwrap().status() == WorkerStatus::Draining,
+                before_fence
+            );
         };
         FindWorkersToRemoveStep.execute(&mut ctx).await.unwrap();
         if before_fence {
@@ -326,7 +329,7 @@ async fn strict_fence_survives_a_failed_detach() {
     assert_eq!(registry.transition_status(&id, WorkerStatus::Ready), None);
     assert_eq!(
         registry.observe_http_drain(&id).unwrap().gate().state(),
-        HttpDrainState::Drained
+        DrainState::Drained
     );
 }
 

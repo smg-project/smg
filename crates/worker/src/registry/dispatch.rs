@@ -1,130 +1,182 @@
-//! Dispatch bindings belong to live registrations, not to the runtime shared by replacements.
+//! Admission and ownership for a single registration, independent of worker status.
 
 use std::sync::Arc;
 
-pub mod http;
+use parking_lot::Mutex;
 
-pub(super) use self::http::HttpDispatchColumn;
-use self::http::{HttpDispatchGate, HttpDispatchSlots};
-use super::{FleetUpdate, Generation, Publication, RegisteredWorker, Worker, WorkerStatus};
+pub(crate) mod http;
 
-/// Ownership handed to the downstream response. The edge can move it to a
-/// replacement body or drop it, but cannot fork another transport owner.
+/// Evidence for the registration that issued this binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DrainState {
+    /// No fence yet, or an admitted handoff has not returned from its first poll.
+    Pending,
+    /// No more sends can start, but some admitted work remains.
+    Stopped,
+    /// All handoffs and outstanding owners have finished after a fence.
+    Drained,
+    /// The registration left before fencing. Its completion cannot be proven.
+    Superseded,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Registration {
+    Live,
+    Fenced,
+    Superseded,
+}
+
 #[derive(Debug)]
-#[must_use = "hold until response delivery ends"]
-pub struct Delivery {
-    _owner: http::HttpDispatchPermit,
+struct State {
+    registration: Registration,
+    preparing: usize,
+    owners: usize,
 }
 
-impl From<http::HttpDispatchPermit> for Delivery {
-    fn from(permit: http::HttpDispatchPermit) -> Self {
-        Self { _owner: permit }
+/// Serializes reservations and drain evidence on one immutable registration revision.
+#[derive(Debug)]
+pub struct DispatchGate {
+    revision: u64,
+    inner: Mutex<State>,
+}
+
+impl DispatchGate {
+    pub(super) fn new(revision: u64) -> Arc<Self> {
+        Arc::new(Self {
+            revision,
+            inner: Mutex::new(State {
+                registration: Registration::Live,
+                preparing: 0,
+                owners: 0,
+            }),
+        })
     }
-}
 
-#[derive(Debug, Clone)]
-pub(super) enum Dispatch {
-    Untracked,
-    Http(Arc<HttpDispatchGate>),
-}
+    /// Identifies the registration within its issuing registry.
+    pub fn registration_revision(&self) -> u64 {
+        self.revision
+    }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum BindingChange {
-    Unchanged,
-    Retired,
-}
+    /// Only a strict fence refuses a send. This observation does not reserve one.
+    pub fn is_accepting(&self) -> bool {
+        self.inner.lock().registration != Registration::Fenced
+    }
 
-impl Dispatch {
-    pub(super) fn for_worker<G: Generation>(worker: &dyn Worker, update: &mut FleetUpdate) -> Self {
-        if !G::publication().is_routed() {
-            return Self::Untracked;
+    /// Reserve one attempt before preparation. Every resend needs a new reservation.
+    pub fn try_reserve(self: Arc<Self>) -> Option<DispatchHandoff> {
+        let mut state = self.inner.lock();
+        if state.registration == Registration::Fenced {
+            return None;
         }
-        HttpDispatchGate::for_regular_worker(worker, || update.next_registration_revision())
-            .map_or(Self::Untracked, Self::Http)
+        // Each owner holds a strong reference; both counts are bounded by Arc's count.
+        state.owners += 1;
+        state.preparing += 1;
+        drop(state);
+        Some(DispatchHandoff { gate: Some(self) })
     }
 
-    /// The caller holds the worker mutation lock, but no gate lock spans the status write.
-    pub(super) fn apply_transition(&self, next: WorkerStatus, publish: impl FnOnce()) -> bool {
-        if let Self::Http(gate) = self {
-            if next != WorkerStatus::Draining {
-                return gate.resume_after(publish);
-            }
-            gate.pause();
-        }
-        publish();
-        true
-    }
-
-    /// In-place refreshes keep the existing binding. Only retiring a binding
-    /// requires a recoverable publication if a snapshot builder unwinds.
-    pub(super) fn prepare_replacement(
-        &self,
-        same_handle: bool,
-        status: WorkerStatus,
-    ) -> BindingChange {
-        if let Self::Http(gate) = self {
-            if !same_handle {
-                gate.supersede();
-                return BindingChange::Retired;
-            }
-            if status == WorkerStatus::Draining {
-                gate.pause();
-            }
-        }
-        BindingChange::Unchanged
-    }
-
-    pub(super) fn is_fenced(&self) -> bool {
-        matches!(self, Self::Http(gate) if gate.is_fenced())
-    }
-
+    // Only the exact removal can fence a live registration, under its ID lock.
+    #[cfg(any(feature = "workflow", test, feature = "test-util"))]
     pub(super) fn fence(&self) {
-        if let Self::Http(gate) = self {
-            gate.fence();
+        let mut state = self.inner.lock();
+        if state.registration == Registration::Live {
+            state.registration = Registration::Fenced;
+        }
+    }
+
+    // Ordinary departure invalidates evidence, not previously selected bindings.
+    pub(super) fn retire(&self) {
+        let mut state = self.inner.lock();
+        if state.registration == Registration::Live {
+            state.registration = Registration::Superseded;
+        }
+    }
+
+    /// Sample the fence and all outstanding obligations together.
+    pub fn state(&self) -> DrainState {
+        let state = self.inner.lock();
+        match state.registration {
+            Registration::Live => DrainState::Pending,
+            Registration::Superseded => DrainState::Superseded,
+            Registration::Fenced if state.preparing != 0 => DrainState::Pending,
+            Registration::Fenced if state.owners != 0 => DrainState::Stopped,
+            Registration::Fenced => DrainState::Drained,
         }
     }
 }
 
-/// Bindings follow the same edits as membership. A missing binding invalidates the column,
-/// never the worker list. A batch that unwinds can publish the same projection again.
+/// An admitted send that may still be abandoned before its first poll.
 #[derive(Debug)]
-pub(super) struct DispatchProjection {
-    http_regular: Option<HttpDispatchSlots>,
+#[must_use = "dropping the handoff abandons this send"]
+pub struct DispatchHandoff {
+    gate: Option<Arc<DispatchGate>>,
 }
 
-impl DispatchProjection {
-    pub(super) fn new<G: Generation>() -> Self {
-        Self {
-            http_regular: G::publication()
-                .is_routed()
-                .then_some(HttpDispatchSlots::AllExempt(0)),
-        }
+#[expect(
+    clippy::expect_used,
+    reason = "only first_polled takes the gate and consumes the handoff"
+)]
+impl DispatchHandoff {
+    /// Hold independent work belonging to this attempt, not another send.
+    pub fn fork(&self) -> DispatchPermit {
+        DispatchPermit::fork_from(self.gate.as_ref().expect("live handoff"))
     }
 
-    pub(super) fn from_generation<G: Generation>(previous: &G) -> Self {
-        Self {
-            http_regular: G::publication()
-                .routing(previous)
-                .and_then(HttpDispatchSlots::from_snapshot),
+    /// End preparation after the first poll returns, even if it returns `Pending`.
+    pub fn first_polled(mut self) -> DispatchPermit {
+        let gate = self.gate.take().expect("live handoff");
+        gate.inner.lock().preparing -= 1;
+        DispatchPermit { gate }
+    }
+}
+
+impl Drop for DispatchHandoff {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.gate {
+            let mut state = gate.inner.lock();
+            state.preparing -= 1;
+            state.owners -= 1;
         }
     }
+}
 
-    pub(super) fn push_member(&mut self, row: &RegisteredWorker) {
-        if let Some(slots) = &mut self.http_regular {
-            if slots.push_member(row).is_err() {
-                self.http_regular = None;
-            }
-        }
+/// Keeps an admitted attempt outstanding until this owner finishes.
+#[derive(Debug)]
+#[must_use = "keep this permit until its work ends"]
+pub struct DispatchPermit {
+    gate: Arc<DispatchGate>,
+}
+
+impl DispatchPermit {
+    /// Hold another independent part of this attempt, not another send.
+    pub fn fork(&self) -> Self {
+        Self::fork_from(&self.gate)
     }
 
-    pub(super) fn remove_member(&mut self, members: &[Arc<dyn Worker>], index: usize) {
-        if let Some(slots) = &mut self.http_regular {
-            slots.remove_member(members, index);
-        }
+    fn fork_from(gate: &Arc<DispatchGate>) -> Self {
+        let gate = Arc::clone(gate);
+        gate.inner.lock().owners += 1;
+        Self { gate }
     }
+}
 
-    pub(super) fn finish_http_regular(&mut self, pool_len: usize) -> Option<HttpDispatchColumn> {
-        self.http_regular.as_mut()?.finish(pool_len)
+impl Drop for DispatchPermit {
+    fn drop(&mut self) {
+        self.gate.inner.lock().owners -= 1;
+    }
+}
+
+/// Delivery may transfer this owner, but cannot create additional work.
+#[derive(Debug)]
+#[must_use = "hold until delivery ends"]
+pub struct Delivery {
+    _owner: DispatchPermit,
+}
+
+impl From<DispatchPermit> for Delivery {
+    fn from(permit: DispatchPermit) -> Self {
+        Self { _owner: permit }
     }
 }
 

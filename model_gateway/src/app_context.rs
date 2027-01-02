@@ -700,12 +700,14 @@ impl AppContextBuilder {
         let worker_registry = self
             .worker_registry
             .ok_or(AppContextBuildError::MissingField("worker_registry"))?;
-        if let Some(wait) = router_config.worker_url_cleanup_wait() {
-            worker_registry.enable_url_cleanup(wait);
-        }
         let policy_registry = self
             .policy_registry
             .ok_or(AppContextBuildError::MissingField("policy_registry"))?;
+        if let Some(wait) =
+            router_config.worker_url_cleanup_wait_for(policy_registry.keeps_classic_policies())
+        {
+            worker_registry.enable_url_cleanup(wait);
+        }
         let worker_job_queue = self
             .worker_job_queue
             .ok_or(AppContextBuildError::MissingField("worker_job_queue"))?;
@@ -733,10 +735,12 @@ impl AppContextBuilder {
             policy_registry.keep_rings_warm(&worker_registry, &runtime);
         }
 
-        let worker_service = Arc::new(WorkerService::new(
+        let inflight_tracker = InFlightRequestTracker::new();
+        let worker_service = Arc::new(WorkerService::with_gateway_instance(
             worker_registry.clone(),
             worker_job_queue.clone(),
             router_config.clone(),
+            inflight_tracker.instance_id(),
         ));
 
         let client = self
@@ -825,7 +829,7 @@ impl AppContextBuilder {
             worker_client_cache,
             pool_backend_tls: Arc::new(PoolBackendTlsRegistry::new()),
             registration_settings,
-            inflight_tracker: InFlightRequestTracker::new(),
+            inflight_tracker,
             kv_event_monitor: self.kv_event_monitor,
             rl,
             realtime_registry: Arc::new(RealtimeRegistry::new()),
@@ -3053,7 +3057,9 @@ pub(crate) mod testing {
         router_config: RouterConfig,
         worker_registry: Arc<WorkerRegistry>,
     ) -> Arc<AppContext> {
-        if let Some(wait) = router_config.worker_url_cleanup_wait() {
+        if let Some(wait) =
+            router_config.worker_url_cleanup_wait_for(policies.keeps_classic_policies())
+        {
             worker_registry.enable_url_cleanup(wait);
         }
         let job_queue = Arc::new(std::sync::OnceLock::new());
@@ -3062,6 +3068,7 @@ pub(crate) mod testing {
             MultimodalConfigRegistry::with_tokenizer_registry(Arc::clone(&tokenizer_registry)),
         );
 
+        let inflight_tracker = InFlightRequestTracker::new();
         Arc::new(AppContext {
             gateway_auth: AuthConfig::new(None),
             client: http_client(),
@@ -3101,12 +3108,13 @@ pub(crate) mod testing {
             )),
             pool_backend_tls: Arc::new(super::PoolBackendTlsRegistry::new()),
             registration_settings: router_config.registration_settings(),
-            worker_service: Arc::new(WorkerService::new(
+            worker_service: Arc::new(WorkerService::with_gateway_instance(
                 worker_registry,
                 job_queue,
                 router_config,
+                inflight_tracker.instance_id(),
             )),
-            inflight_tracker: InFlightRequestTracker::new(),
+            inflight_tracker,
             kv_event_monitor: None,
             rl: None,
             realtime_registry: Arc::new(RealtimeRegistry::new()),

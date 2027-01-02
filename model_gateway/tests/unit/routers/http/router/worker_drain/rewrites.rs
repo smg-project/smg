@@ -4,11 +4,11 @@ use super::{
     super::{holds::worker_of, tests::spawn_capture_stub_on},
     *,
 };
-use crate::{middleware::edge_body::read_buffered_at_edge, tenant::TenantKey};
+use crate::middleware::edge_body::read_buffered_at_edge;
 
 #[tokio::test]
 async fn rerank_rewritten_answer_and_decode_error_keep_the_worker() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         for (payload, expected) in [
             (r#"{"results":[{"index":1,"relevance_score":0.9},{"index":0,"relevance_score":0.1}]}"#, StatusCode::OK),
             (r#"{"not":"a ranking"}"#, StatusCode::BAD_GATEWAY),
@@ -19,14 +19,14 @@ async fn rerank_rewritten_answer_and_decode_error_keep_the_worker() {
             let worker = registry.get_by_url(&url).unwrap();
             let snapshot = registry.get_routing_snapshot("m");
             let gate = tracked_http_gate(snapshot.routing(), &worker);
-            let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let caller = test_tenant();
             let request = RerankRequest {
                 model: "m".into(), query: "q".into(), documents: vec!["a".into(), "b".into()],
                 top_k: Some(1), return_documents: false, rid: None, user: None,
             };
             let response = router.route_rerank(None, &caller, request, "m").await;
             assert!(captured.lock().await.is_some());
-            registry.remove_by_url(&url).unwrap();
+            fence_http(registry, &url);
             assert_eq!(response.status(), expected);
             let bytes = read_buffered_at_edge(response, gate);
             if expected == StatusCode::OK {

@@ -394,7 +394,7 @@ async fn drain_receipt_scrapes_belong_to_the_issuing_gateway() {
                 .unwrap();
             match name {
                 "smg_worker_drain_receipts" => {
-                    assert_eq!(value.parse::<usize>().unwrap(), occupied)
+                    assert_eq!(value.parse::<usize>().unwrap(), occupied);
                 }
                 "smg_worker_drain_oldest_pending_age_seconds" if occupied != 0 => {
                     assert!(value.parse::<f64>().unwrap() >= 0.0);

@@ -4362,18 +4362,20 @@ fn an_eviction_from_the_index_takes_the_handle_and_not_its_address() {
         )
     };
     let (leaving, newcomer) = (built(), built());
-    let registered = RegisteredWorker {
-        worker: Arc::clone(&newcomer),
-        dispatch: Dispatch::Untracked,
-    };
-    registry.add_worker_to_model_index("llama", &registered, WorkerOrigin::Local);
+    let update = registry.global_routing_update.lock();
+    registry.add_worker_to_model_index(
+        &update,
+        "llama",
+        Arc::clone(&newcomer),
+        WorkerOrigin::Local,
+    );
 
-    registry.remove_worker_from_model_index("llama", &leaving);
+    registry.remove_worker_from_model_index(&update, "llama", &leaving);
     let llama = registry.get_by_model("llama");
     assert_eq!(llama.len(), 1);
     assert!(Arc::ptr_eq(&llama[0], &newcomer));
 
-    registry.remove_worker_from_model_index("llama", &newcomer);
+    registry.remove_worker_from_model_index(&update, "llama", &newcomer);
     assert!(registry.get_by_model("llama").is_empty());
 }
 

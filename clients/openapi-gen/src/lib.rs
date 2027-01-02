@@ -535,11 +535,18 @@ fn refused_with(
     responses
 }
 
+const DRAIN_SCOPE: &str = "For this registration, stopped prevents new regular HTTP serving handoffs by this gateway, not later socket writes by admitted attempts. \
+    drained additionally means all owners of uploads and upstream and downstream responses have finished or been dropped. An idle registration can go directly to drained. \
+    This excludes realtime sessions, /engine_metrics, cache flush, profiling, health probes, other management traffic and detached backend work.";
+
 fn worker_drain_schema(status: bool) -> Value {
     let mut properties = serde_json::json!({
         "worker_id": {"type": "string"},
         "registration_revision": {"type": "integer", "minimum": 0, "maximum": u64::MAX},
-        "gateway_instance_id": {"type": "string", "format": "uuid"},
+        "gateway_instance_id": {
+            "type": "string", "format": "uuid",
+            "description": "The issuing gateway's instance_id returned by /inflight"
+        },
         "receipt_id": {"type": "string", "format": "uuid"},
         "status_url": {"type": "string", "description": "Relative path to poll on the issuing gateway"}
     });
@@ -554,7 +561,7 @@ fn worker_drain_schema(status: bool) -> Value {
         properties["state"] = serde_json::json!({
             "type": "string",
             "enum": ["pending", "stopped", "drained", "not_proven"],
-            "description": "pending does not prove a fence and can persist after a failed job. stopped prevents new gateway handoffs but admitted work remains. drained means all gateway-owned work for this registration ended. It does not cover detached backend work or prove that the backend is idle. not_proven means replacement before fencing."
+            "description": format!("pending does not prove a fence and can persist after a failed job. {DRAIN_SCOPE} not_proven means this registration was removed or replaced before fencing.")
         });
         properties["reason"] = serde_json::json!({
             "type": "string", "enum": ["registration_changed"],
@@ -620,7 +627,7 @@ fn worker_deletion_responses(worker_error: &str, edge_error: &str) -> BTreeMap<S
         serde_json::json!({"oneOf": [schema_ref(worker_error), schema_ref(edge_error)]}),
     ));
     for (code, description) in [
-        ("400", "BAD_REQUEST: invalid worker UUID, unknown query key, or duplicate or invalid drain_mode. Only drain_mode=strict is accepted."),
+        ("400", "BAD_REQUEST: invalid worker UUID, unknown query key, or duplicate or invalid drain_mode. Only drain_mode=strict is accepted. Strict removal requires health.drain_settle_secs below 86400 seconds."),
         ("404", "WORKER_NOT_FOUND: the worker ID is unknown"),
         ("409", "WORKER_CONTROLLER_OWNED: the controller owns the worker list; WORKER_DRAIN_UNSUPPORTED: strict removal requires one locally managed regular HTTP worker in regular HTTP mode, without IGW, external providers, mesh imports, discovery ownership, DP ranks or Realtime support"),
         ("500", "INTERNAL_SERVER_ERROR: the removal could not be queued. If an audited mutation task fails to return an answer, the response has no body."),
@@ -865,7 +872,7 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         PathItem {
             post: Some(operation(
                 "cancelResponse",
-                "Cancel an in-progress response. HTTP fan-out skips paused or fenced tracked regular workers. \
+                "Cancel an in-progress response. HTTP fan-out skips strictly fenced regular workers. \
                  Decode workers and exempt workers are unaffected. Drain receipts do not track detached backend work.",
                 Some(response_id_param.clone()),
                 None,
@@ -876,7 +883,7 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                     );
                     for (status, reason) in [
                         ("404", "A 404 can miss the response holder if that worker was skipped. It does not prove the response is absent or cancelled."),
-                        ("503", "When all targeted branches are paused or fenced, the gateway returns a local error with error.code worker_draining without contacting a worker."),
+                        ("503", "When all targeted branches are strictly fenced, the gateway returns a local error with error.code worker_draining without contacting a worker."),
                     ] {
                         responses.insert(status.into(), Response {
                             description: format!("{reason} Local errors use JSON {error_name}. An attempted worker's failure can instead pass through with its own media type and body, including arbitrary JSON."),
@@ -1111,7 +1118,7 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
             )),
             delete: Some(operation(
                 "deleteWorker",
-                "Remove a worker. Omit drain_mode for ordinary removal without a receipt. drain_mode=strict targets only the observed registration and returns a gateway-local receipt. Once applied, its dispatch fence is permanent even if removal fails. A replacement registration is not removed.",
+                &format!("Remove a worker. Omit drain_mode for ordinary removal without a receipt. drain_mode=strict targets only the observed registration and returns a gateway-local receipt. Once applied, its dispatch fence is permanent even if removal fails. A replacement registration is not removed. An unsent request refused by this fence receives 503 worker_draining without retry or reselection. Ordinary removal and replacement do not install this fence. {DRAIN_SCOPE}"),
                 Some({
                     let mut params = worker_id_param;
                     params.push(typed_query_param("drain_mode", ParameterSchema {

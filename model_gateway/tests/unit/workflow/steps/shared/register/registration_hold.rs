@@ -1,11 +1,15 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock},
+    sync::{mpsc, Arc, LazyLock},
 };
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+
+tokio::task_local! {
+    pub(super) static BEFORE_WRITE_LOCK: mpsc::Sender<()>;
+}
 
 pub(crate) struct RegistrationHold {
     pub(crate) reached: Notify,

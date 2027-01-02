@@ -22,7 +22,7 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{Empty, Full};
 use reqwest::{multipart::Form, RequestBuilder};
 use smg_worker::{
-    http_dispatch::{HttpDispatchHandoff, HttpDispatchPermit},
+    dispatch::{DispatchHandoff, DispatchPermit},
     identity::{
         basic::{Worker, WorkerLoadGuard},
         endpoint::Endpoint,
@@ -33,15 +33,14 @@ use tracing::error;
 
 use super::{
     binding::Fenced, buffer_transcription_response, convert_reqwest_error, header_utils,
-    mark_non_retryable, placement, relay_transcription_stream, retry_after_error,
-    send_with_stale_conn_retry, untraced, worker_reply, CancelTarget, CopyDispatch, CountAtSend,
-    GuardedStream, HttpSelection, InferencePoolScope, Outbound, RelaySource, Router, SimpleRequest,
-    StreamProgress, StreamRelayMode, TranscriptionAttempt, DATA_PARALLEL_RANK_HEADER,
-    ROUTED_DP_RANK_OVERRIDE_HEADER,
+    mark_non_retryable, placement, record_transport_retry, relay_transcription_stream,
+    retry_transport_once, send_with_stale_conn_retry, untraced, worker_reply, CancelRequest,
+    CancelTarget, CopyDispatch, CountAtSend, GuardedStream, HttpSelection, InferencePoolScope,
+    Outbound, RelaySource, Router, StreamProgress, StreamRelayMode, TranscriptionAttempt,
+    DATA_PARALLEL_RANK_HEADER, ROUTED_DP_RANK_OVERRIDE_HEADER,
 };
 use crate::{
     middleware::edge_body::BodyDuties,
-    observability::metrics::{metrics_labels, Metrics},
     routers::{
         common::STREAM_UPSTREAM_BODY_OVER,
         http::{
@@ -58,21 +57,11 @@ impl HttpSelection<Arc<dyn Worker>> {
         scope: Option<&InferencePoolScope>,
         headers: Vec<(String, String)>,
     ) -> Response {
-        let next;
-        let (selection, handoff) = match self.reserve() {
-            Ok(handoff) => (self, handoff),
-            Err(fenced) => {
-                next = match router.reselect_get_worker(scope, self, fenced).await {
-                    Ok(selection) => selection,
-                    Err(response) => return response,
-                };
-                match next.reserve() {
-                    Ok(handoff) => (&next, handoff),
-                    Err(fenced) => return fenced.into_response(),
-                }
-            }
+        let handoff = match self.reserve() {
+            Ok(handoff) => handoff,
+            Err(fenced) => return fenced.into_response(),
         };
-        let worker = selection.target();
+        let worker = self.target();
         let outbound = match router.outbound_for(worker.as_ref(), &format!("/{endpoint}"), scope) {
             Ok(outbound) => outbound,
             Err(response) => return response,
@@ -84,7 +73,7 @@ impl HttpSelection<Arc<dyn Worker>> {
                 builder = builder.header(name, value);
             }
         }
-        match execute_bodyless(selection, handoff, builder).await {
+        match execute_bodyless(self, handoff, builder).await {
             Ok(head) => head
                 .buffer_simple(router.max_payload_size, Some(worker.url()))
                 .await
@@ -96,7 +85,7 @@ impl HttpSelection<Arc<dyn Worker>> {
                     "Failed to proxy GET request: {}",
                     cause(&e)
                 );
-                convert_reqwest_error(e)
+                self.post_error(e)
             }
         }
     }
@@ -104,17 +93,17 @@ impl HttpSelection<Arc<dyn Worker>> {
 
 impl CancelTarget {
     /// `Ok(None)` skips a fenced target without preparing or sending a request.
-    pub(super) async fn send_simple(
+    pub(super) async fn send_cancel(
         &self,
         router: &Router,
-        request: &SimpleRequest<'_>,
+        request: &CancelRequest<'_>,
         scope: Option<&InferencePoolScope>,
         endpoint: &str,
     ) -> Result<Option<RegularUpstream>, Response> {
         let worker = self.worker().as_ref();
-        let prepare = || {
+        let prepare = || -> Result<_, Response> {
             let outbound = router.outbound_for(worker, &request.route, scope)?;
-            request.build(&outbound, worker)
+            Ok(request.build(&outbound, worker))
         };
         let result = match self {
             Self::Regular(selection) => {
@@ -137,14 +126,17 @@ impl CancelTarget {
                 "Failed to send request: {}",
                 cause(&e)
             );
-            convert_reqwest_error(e)
+            match self {
+                Self::Regular(selection) => selection.post_error(e),
+                Self::Decode(_) => convert_reqwest_error(e),
+            }
         })
     }
 }
 
 async fn execute_bodyless(
     selection: &HttpSelection<Arc<dyn Worker>>,
-    handoff: Option<HttpDispatchHandoff>,
+    handoff: Option<DispatchHandoff>,
     builder: RequestBuilder,
 ) -> Result<RegularUpstream, reqwest::Error> {
     let replay = builder.try_clone();
@@ -153,15 +145,16 @@ async fn execute_bodyless(
 }
 
 impl CopyDispatch {
-    pub(crate) fn prepare(
+    pub(crate) fn prepare<P: Send + 'static>(
         &self,
         builder: RequestBuilder,
-        body: impl AsRef<[u8]> + Send + 'static,
+        body: Bytes,
+        budget: P,
     ) -> Result<impl Future<Output = Result<RegularUpstream, reqwest::Error>>, &'static str> {
         let handoff = self.0.reserve().map_err(|_| "worker_changed")?;
         let bytes = Bytes::from_owner(AttemptBytes {
             bytes: body,
-            _permit: handoff.as_ref().map(HttpDispatchHandoff::fork_upload),
+            _permit: (budget, handoff.as_ref().map(DispatchHandoff::fork)),
         });
         // Keep the inline copy charged through the response head, as for a
         // sized request, without giving Reqwest a replayable body. Larger
@@ -179,7 +172,17 @@ impl CopyDispatch {
 
 pub(super) struct Admitted<'a> {
     selection: &'a HttpSelection<placement::Placed>,
-    handoff: Option<HttpDispatchHandoff>,
+    handoff: Option<DispatchHandoff>,
+}
+
+impl<T> HttpSelection<T> {
+    pub(super) fn post_error(&self, error: reqwest::Error) -> Response {
+        let mut response = convert_reqwest_error(error);
+        if self.replay_vetoed() {
+            mark_non_retryable(&mut response);
+        }
+        response
+    }
 }
 
 impl HttpSelection<placement::Placed> {
@@ -192,6 +195,10 @@ impl HttpSelection<placement::Placed> {
 }
 
 impl<'a> Admitted<'a> {
+    pub(super) fn selection(&self) -> &'a HttpSelection<placement::Placed> {
+        self.selection
+    }
+
     pub(super) fn placed(&self) -> &'a placement::Placed {
         self.selection.target()
     }
@@ -243,7 +250,8 @@ impl BoundPost<'_> {
         mut source: RelaySource,
         (guard, count): (&mut Option<WorkerLoadGuard>, CountAtSend),
     ) -> Response {
-        let worker = self.admitted.placed().worker();
+        let selection = self.admitted.selection();
+        let worker = selection.target().worker();
         let start = || {
             WorkerMetrics::record_worker_request(worker.as_ref());
             count.count();
@@ -259,7 +267,7 @@ impl BoundPost<'_> {
                 source.cool_down_if_disconnected(&e);
                 source.end_mirror("error");
                 error!(worker_url = worker.redacted_url(), cause = %cause(&e), "Failed to send typed request");
-                return convert_reqwest_error(e);
+                return selection.post_error(e);
             }
         };
         upstream.forward(router, mode, source, guard).await
@@ -368,21 +376,20 @@ impl BoundPost<'_> {
 struct Reserved {
     request: reqwest::Request,
     client: reqwest::Client,
-    handoff: Option<HttpDispatchHandoff>,
+    handoff: Option<DispatchHandoff>,
 }
 
 fn guarded_reply(
     response: reqwest::Response,
-    drain: Option<&HttpDispatchPermit>,
+    drain: Option<&DispatchPermit>,
 ) -> Response<impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static> {
-    worker_reply(response)
-        .map(|stream| GuardedStream::new(stream, drain.map(HttpDispatchPermit::fork)))
+    worker_reply(response).map(|stream| GuardedStream::new(stream, drain.map(DispatchPermit::fork)))
 }
 
 #[derive(Debug)]
 pub(crate) struct RegularUpstream {
     response: reqwest::Response,
-    drain: Option<HttpDispatchPermit>,
+    drain: Option<DispatchPermit>,
 }
 
 impl RegularUpstream {
@@ -486,7 +493,7 @@ impl RegularUpstream {
     }
 }
 
-fn at_edge(mut answer: Response, drain: Option<HttpDispatchPermit>) -> Response {
+fn at_edge(mut answer: Response, drain: Option<DispatchPermit>) -> Response {
     if let Some(permit) = drain {
         BodyDuties::hold_for_delivery(&mut answer, permit.into());
     }
@@ -508,12 +515,12 @@ impl<T: AsRef<[u8]>, P> AsRef<[u8]> for AttemptBytes<T, P> {
 
 fn protected<T: AsRef<[u8]> + Into<Bytes> + Send + 'static>(
     body: T,
-    handoff: Option<&HttpDispatchHandoff>,
+    handoff: Option<&DispatchHandoff>,
 ) -> Bytes {
     match handoff {
         Some(h) if !body.as_ref().is_empty() => Bytes::from_owner(AttemptBytes {
             bytes: body,
-            _permit: h.fork_upload(),
+            _permit: h.fork(),
         }),
         _ => body.into(),
     }
@@ -521,7 +528,7 @@ fn protected<T: AsRef<[u8]> + Into<Bytes> + Send + 'static>(
 
 /// One gate fork per upload. The producer and every nonempty buffer share it;
 /// no per-buffer gate lock, no assumption about the order buffers are released.
-fn protect_chunk(bytes: Bytes, permit: &Arc<HttpDispatchPermit>) -> Bytes {
+fn protect_chunk(bytes: Bytes, permit: &Arc<DispatchPermit>) -> Bytes {
     if bytes.is_empty() {
         return bytes;
     }
@@ -540,7 +547,7 @@ fn attach_capped(
     let capped = CappedBodyStream::new(incoming.into_data_stream(), limit, progress);
     *reserved.request.body_mut() = Some(match &reserved.handoff {
         Some(handoff) => {
-            let permit = Arc::new(handoff.fork_upload());
+            let permit = Arc::new(handoff.fork());
             reqwest::Body::wrap_stream(capped.map_ok(move |bytes| protect_chunk(bytes, &permit)))
         }
         None => reqwest::Body::wrap_stream(capped),
@@ -555,7 +562,7 @@ fn attach_opaque(reserved: &mut Reserved) {
     if let Some(inner) = body.take() {
         *body = Some(reqwest::Body::wrap(GuardedUpload {
             inner,
-            permit: Arc::new(handoff.fork_upload()),
+            permit: Arc::new(handoff.fork()),
         }));
     }
 }
@@ -564,7 +571,7 @@ fn attach_opaque(reserved: &mut Reserved) {
 // ownership, so keep the encoded multipart length, trailers and EOF intact.
 struct GuardedUpload {
     inner: reqwest::Body,
-    permit: Arc<HttpDispatchPermit>,
+    permit: Arc<DispatchPermit>,
 }
 
 impl HttpBody for GuardedUpload {
@@ -592,7 +599,7 @@ impl HttpBody for GuardedUpload {
 impl Reserved {
     fn build(
         builder: RequestBuilder,
-        handoff: Option<HttpDispatchHandoff>,
+        handoff: Option<DispatchHandoff>,
     ) -> Result<Self, reqwest::Error> {
         let (client, request) = builder.build_split();
         Ok(Self {
@@ -627,7 +634,7 @@ fn reserve_head<T>(builder: RequestBuilder, selection: &HttpSelection<T>) -> Opt
     Some(Reserved {
         request: request.ok()?,
         client,
-        handoff: selection.reserve().ok()?,
+        handoff: selection.reserve_replay().ok()?,
     })
 }
 
@@ -635,17 +642,8 @@ async fn execute_retryable(
     first: Reserved,
     rebuild: impl FnOnce() -> Option<Reserved>,
 ) -> Result<RegularUpstream, reqwest::Error> {
-    let error = match execute_reserved(first, || {}).await {
-        Ok(head) => return Ok(head),
-        Err(error) => error,
-    };
-    let Some(retry) = retry_after_error(&error, Some(rebuild), || true).and_then(|build| build())
-    else {
-        return Err(error);
-    };
-    drop(error);
-    execute_reserved(retry, || {
-        Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
+    retry_transport_once(execute_reserved(first, || {}), || {
+        rebuild().map(|next| execute_reserved(next, record_transport_retry))
     })
     .await
 }
@@ -682,7 +680,7 @@ fn execute_reserved(
 
 async fn poll_regular(
     transport: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
-    mut handoff: Option<HttpDispatchHandoff>,
+    mut handoff: Option<DispatchHandoff>,
     on_start: impl FnOnce(),
 ) -> Result<RegularUpstream, reqwest::Error> {
     let mut drain = None;

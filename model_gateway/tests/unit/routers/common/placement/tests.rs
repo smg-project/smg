@@ -4386,18 +4386,6 @@ fn a_session_key_over_a_prefill_pool_keeps_the_overload_veto() {
 
 pub(crate) type Heard = Arc<Mutex<Vec<String>>>;
 
-tokio::task_local! {
-    static ON_ISSUE: RefCell<Box<dyn FnMut() + Send>>;
-}
-
-/// Mutate the registry after each engine pick, before the router gets it.
-pub(crate) async fn on_issue<T>(
-    action: impl FnMut() + Send + 'static,
-    work: impl Future<Output = T>,
-) -> T {
-    ON_ISSUE.scope(RefCell::new(Box::new(action)), work).await
-}
-
 #[derive(Debug)]
 struct Hears {
     heard: Heard,
@@ -4425,7 +4413,6 @@ impl Lifecycle for Hears {
 
     fn on_decision_issued(&self, _: &Lease, _: &Decision) {
         self.note("issued".to_owned());
-        let _ = ON_ISSUE.try_with(|action| action.borrow_mut()());
     }
 
     fn on_dispatched(&self, _: &Lease, _: &Target, side: Side, _: u32) {
@@ -4562,7 +4549,7 @@ pub(crate) fn hearing_session_engine() -> (PolicyRegistry, Heard) {
     }
     let policies = supplied_with(&document, false);
     let (heard, stages) = hearing_stages();
-    let settings = crate::config::RouterConfig::default();
+    let settings = RouterConfig::default();
     let spec = settings.hosted_policy(&document, &settings.stage_table(Some(stages)));
     engine_on(
         &policies,

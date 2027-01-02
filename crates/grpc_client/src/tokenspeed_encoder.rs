@@ -111,18 +111,10 @@ impl TokenSpeedEncoderClient {
 
     /// Nothing else removes an entry; its connections close once the calls in flight on them end.
     pub fn forget_cached(endpoint: &str) {
-        Self::forget_cached_if(endpoint, || true);
-    }
-
-    /// Recheck ownership under the pool lock so a rejoining worker cannot
-    /// acquire a new pool between this check and eviction.
-    pub fn forget_cached_if(endpoint: &str, unserved: impl FnOnce() -> bool) {
-        let mut cache = channel_cache()
+        channel_cache()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.contains_key(endpoint) && unserved() {
-            cache.remove(endpoint);
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(endpoint);
     }
 
     fn from_channel(channel: Channel) -> Self {

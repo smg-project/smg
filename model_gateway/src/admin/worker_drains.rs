@@ -9,7 +9,7 @@ use std::{
 use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
 use smg_worker::{
-    http_dispatch::{HttpDispatchGate, HttpDrainState},
+    dispatch::{DispatchGate, DrainState},
     registry::WorkerId,
 };
 use tokio::time::{Duration, Instant};
@@ -38,7 +38,7 @@ pub struct DrainStatus {
 
 struct Slot {
     worker_id: WorkerId,
-    gate: Arc<HttpDispatchGate>,
+    gate: Arc<DispatchGate>,
     expires_at: Instant,
     order: u64,
     committed: bool,
@@ -54,10 +54,11 @@ impl Slot {
 #[derive(Default)]
 struct Receipts {
     slots: HashMap<Uuid, Slot>,
-    // A registration owns exactly one gate. The slot holds its Arc for the
-    // lifetime of this index entry, so its address cannot be reused.
-    by_gate: HashMap<usize, Uuid>,
+    // Each store serves one registry, where registration revisions are unique.
+    by_revision: HashMap<u64, Uuid>,
     next_order: u64,
+    // An eviction scan omits busy slots. Restart if one became eligible.
+    idle_epoch: u64,
     // Rollback or eviction can leave an early hint, never a late one.
     next_expiry: Option<Instant>,
     refusals: u64,
@@ -68,7 +69,7 @@ struct Receipts {
 impl Receipts {
     fn remove(&mut self, id: Uuid) {
         if let Some(slot) = self.slots.remove(&id) {
-            self.by_gate.remove(&Arc::as_ptr(&slot.gate).addr());
+            self.by_revision.remove(&slot.gate.registration_revision());
         }
         if self.slots.is_empty() {
             self.next_expiry = None;
@@ -83,7 +84,7 @@ impl Receipts {
         let mut next = None;
         self.slots.retain(|_, slot| {
             if slot.expires_at <= now {
-                self.by_gate.remove(&Arc::as_ptr(&slot.gate).addr());
+                self.by_revision.remove(&slot.gate.registration_revision());
                 return false;
             }
             next = Some(slot.expires_at.min(next.unwrap_or(slot.expires_at)));
@@ -102,9 +103,9 @@ pub(crate) struct DrainReceiptStore {
 }
 
 impl DrainReceiptStore {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(gateway_instance_id: Uuid) -> Self {
         Self {
-            gateway_instance_id: Uuid::now_v7(),
+            gateway_instance_id,
             inner: Mutex::default(),
         }
     }
@@ -118,37 +119,56 @@ impl DrainReceiptStore {
         (records, now)
     }
 
-    fn admission(&self, key: usize) -> Option<(MutexGuard<'_, Receipts>, Instant)> {
+    fn admission(&self, revision: u64) -> Option<(MutexGuard<'_, Receipts>, Instant)> {
         let (mut records, mut now) = self.live();
-        while records.slots.len() == RECEIPT_CAPACITY && !records.by_gate.contains_key(&key) {
-            let candidates: Vec<_> = records
+        while records.slots.len() == RECEIPT_CAPACITY
+            && !records.by_revision.contains_key(&revision)
+        {
+            let epoch = records.idle_epoch;
+            let mut candidates: Vec<_> = records
                 .slots
                 .iter()
                 .filter(|(_, slot)| slot.idle())
                 .map(|(&id, slot)| (id, slot.order, Arc::clone(&slot.gate)))
                 .collect();
             drop(records);
+            #[cfg(test)]
+            if tests::AFTER_READ.with(|hook| hook.borrow().is_some()) {
+                candidates.sort_unstable_by_key(|(_, order, _)| *order);
+            }
 
-            // Terminal states cannot revert. Never take a gate lock under the
-            // store lock, and recheck both admission and ownership on return.
-            let oldest = candidates
-                .into_iter()
-                .filter(|(_, _, gate)| {
-                    matches!(
-                        gate.state(),
-                        HttpDrainState::Drained | HttpDrainState::Superseded
-                    )
-                })
-                .min_by_key(|(_, order, _)| *order);
+            // Read newest first, outside the store lock. Terminal states cannot
+            // revert, so every older gate found nonterminal was also nonterminal
+            // when we observed the last terminal candidate.
+            candidates.sort_unstable_by_key(|(_, order, _)| std::cmp::Reverse(*order));
+            let mut oldest = None;
+            for (id, order, gate) in candidates {
+                let state = gate.state();
+                #[cfg(test)]
+                if let Some(hook) = tests::AFTER_READ.take() {
+                    hook();
+                }
+                if matches!(state, DrainState::Drained | DrainState::Superseded) {
+                    oldest = Some((id, order));
+                }
+            }
             (records, now) = self.live();
-            if records.slots.len() < RECEIPT_CAPACITY || records.by_gate.contains_key(&key) {
+            if records.slots.len() < RECEIPT_CAPACITY || records.by_revision.contains_key(&revision)
+            {
                 break;
             }
-            let Some((id, _, _)) = oldest else {
+            if records.idle_epoch != epoch {
+                continue;
+            }
+            let Some((id, order)) = oldest else {
                 records.refusals = records.refusals.saturating_add(1);
                 return None;
             };
-            if records.slots.get(&id).is_some_and(Slot::idle) {
+            if records
+                .slots
+                .get(&id)
+                .is_some_and(|slot| slot.order == order && slot.idle())
+            {
                 records.remove(id);
                 records.evictions = records.evictions.saturating_add(1);
             }
@@ -159,12 +179,11 @@ impl DrainReceiptStore {
     pub(super) fn reserve<'a>(
         &'a self,
         worker_id: &'a WorkerId,
-        gate: Arc<HttpDispatchGate>,
+        gate: Arc<DispatchGate>,
     ) -> Option<DrainReservation<'a>> {
         let registration_revision = gate.registration_revision();
-        let key = Arc::as_ptr(&gate).addr();
-        let (mut records, now) = self.admission(key)?;
-        let receipt_id = if let Some(&id) = records.by_gate.get(&key) {
+        let (mut records, now) = self.admission(registration_revision)?;
+        let receipt_id = if let Some(&id) = records.by_revision.get(&registration_revision) {
             records.slots.get_mut(&id)?.submitting += 1;
             id
         } else {
@@ -185,7 +204,7 @@ impl DrainReceiptStore {
                     break id;
                 }
             };
-            records.by_gate.insert(key, id);
+            records.by_revision.insert(registration_revision, id);
             records.next_expiry = Some(expires_at.min(records.next_expiry.unwrap_or(expires_at)));
             id
         };
@@ -214,6 +233,13 @@ impl DrainReceiptStore {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn committed_id(&self, revision: u64) -> Option<Uuid> {
+        let (records, _) = self.live();
+        let id = *records.by_revision.get(&revision)?;
+        records.slots.get(&id)?.committed.then_some(id)
+    }
+
     pub(super) fn lookup(
         &self,
         gateway_instance_id: Uuid,
@@ -231,9 +257,9 @@ impl DrainReceiptStore {
             (slot.worker_id.clone(), Arc::clone(&slot.gate))
         };
         let (state, reason) = match gate.state() {
-            HttpDrainState::Stopped => ("stopped", None),
-            HttpDrainState::Drained => ("drained", None),
-            HttpDrainState::Superseded => ("not_proven", Some("registration_changed")),
+            DrainState::Stopped => ("stopped", None),
+            DrainState::Drained => ("drained", None),
+            DrainState::Superseded => ("not_proven", Some("registration_changed")),
             _ => ("pending", None),
         };
         Some(DrainStatus {
@@ -273,7 +299,7 @@ impl DrainReceiptStore {
         // A gate can change state without any change to the receipt table.
         for (expiry, gate) in candidates {
             let age = RECEIPT_TTL.saturating_sub(expiry.saturating_duration_since(now));
-            if age > metrics.oldest_pending && gate.state() == HttpDrainState::Pending {
+            if age > metrics.oldest_pending && gate.state() == DrainState::Pending {
                 metrics.oldest_pending = age;
             }
         }
@@ -324,8 +350,12 @@ pub(super) struct DrainReservation<'a> {
 }
 
 impl DrainReservation<'_> {
-    pub(super) fn commit(mut self) -> DrainReceipt {
+    pub(super) fn retain_on_drop(&mut self) {
         self.committed = true;
+    }
+
+    pub(super) fn commit(mut self) -> DrainReceipt {
+        self.retain_on_drop();
         self.store.receipt(
             self.worker_id.clone(),
             self.registration_revision,
@@ -341,7 +371,9 @@ impl Drop for DrainReservation<'_> {
         if let Some(slot) = records.slots.get_mut(&self.receipt_id) {
             slot.committed |= self.committed;
             slot.submitting -= 1;
-            if !slot.committed && slot.submitting == 0 {
+            if slot.idle() {
+                records.idle_epoch = records.idle_epoch.wrapping_add(1);
+            } else if slot.submitting == 0 {
                 records.remove(self.receipt_id);
             }
         }

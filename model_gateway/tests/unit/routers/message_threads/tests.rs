@@ -3,7 +3,7 @@ use std::{cell::Cell, time::Duration};
 use axum::{body::Bytes, http::header, response::IntoResponse, Json};
 use chrono::Utc;
 use futures::{stream, StreamExt};
-use smg_worker::http_dispatch::HttpDrainState::{Drained, Stopped};
+use smg_worker::dispatch::DrainState::{Drained, Stopped};
 use tracing_test::traced_test;
 
 use super::*;

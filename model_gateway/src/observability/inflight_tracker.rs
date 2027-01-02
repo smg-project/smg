@@ -98,6 +98,10 @@ impl InFlightRequestTracker {
         self.len() == 0
     }
 
+    pub(crate) fn instance_id(&self) -> Uuid {
+        self.instance_id
+    }
+
     /// Upgraded connections outlive the response and need protocol-specific draining; discard the
     /// snapshot if the instance ID changes.
     pub fn snapshot(&self) -> InFlightSnapshot {

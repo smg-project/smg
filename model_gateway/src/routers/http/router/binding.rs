@@ -1,38 +1,46 @@
-//! The only constructors resolve both the winner and its binding in the same publication.
+//! Resolve the winner and its registration in the same publication.
 
-use std::{sync::Arc, time::Duration};
+#[cfg(test)]
+use std::future::Future;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use smg_worker::{
-    http_dispatch::{HttpDispatch, HttpDispatchHandoff, HttpDrainState, MissingHttpDispatch},
+    dispatch::{DispatchGate, DispatchHandoff},
+    http_dispatch::{HttpDispatch, MissingHttpDispatch},
     identity::basic::Worker,
 };
-use tokio::sync::broadcast::error::RecvError;
 
-use super::{
-    placement, InferencePoolScope, ModelWorkerSnapshot, RelaySource, RoutingPool, WorkerRegistry,
-    WorkerRegistryExt,
-};
+use super::{placement, ModelWorkerSnapshot, RelaySource, RoutingPool, WorkerRegistry};
+
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_RESERVE: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>>;
+}
+
+#[cfg(test)]
+pub(super) fn before_reserve<R>(
+    hook: impl FnOnce() + Send + 'static,
+    future: impl Future<Output = R>,
+) -> impl Future<Output = R> {
+    BEFORE_RESERVE.scope(std::cell::RefCell::new(Some(Box::new(hook))), future)
+}
 
 #[derive(Debug)]
 pub(super) struct HttpSelection<T> {
     target: T,
     dispatch: HttpDispatch,
+    replay_vetoed: AtomicBool,
 }
 
 pub(super) fn bind_placement(
     snapshot: &ModelWorkerSnapshot,
     placed: placement::Placed,
 ) -> Result<HttpSelection<placement::Placed>, MissingHttpDispatch> {
-    let pool = RoutingPool::HttpRegular;
-    let routing = snapshot.routing();
-    let position = routing
-        .pool_member_index(pool)
-        .and_then(|index| index.position_of(snapshot.pool(pool), placed.worker()))
-        .ok_or(MissingHttpDispatch)?;
-    Ok(HttpSelection {
-        target: placed,
-        dispatch: routing.http_dispatch_at(position).cloned()?,
-    })
+    let dispatch = snapshot.routing().http_dispatch_for(placed.worker())?;
+    Ok(HttpSelection::new(placed, dispatch))
 }
 
 pub(super) fn regular_at(
@@ -44,10 +52,7 @@ pub(super) fn regular_at(
         .get(position)
         .ok_or(MissingHttpDispatch)?;
     let dispatch = fleet.routing().http_dispatch_at(position)?;
-    Ok(HttpSelection {
-        target: Arc::clone(worker),
-        dispatch: dispatch.clone(),
-    })
+    Ok(HttpSelection::new(Arc::clone(worker), dispatch))
 }
 
 /// A shadow keeps its original binding for the send and late outcome accounting.
@@ -78,16 +83,39 @@ impl CopyDispatch {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Fenced;
 
 impl<T> HttpSelection<T> {
+    fn new(target: T, dispatch: &HttpDispatch) -> Self {
+        Self {
+            target,
+            dispatch: dispatch.clone(),
+            replay_vetoed: AtomicBool::new(false),
+        }
+    }
+
     pub(super) fn target(&self) -> &T {
         &self.target
     }
 
+    pub(super) fn tracked_gate(&self) -> Option<&Arc<DispatchGate>> {
+        match &self.dispatch {
+            HttpDispatch::Tracked(gate) => Some(gate),
+            _ => None,
+        }
+    }
+
+    pub(super) fn closed(&self) -> bool {
+        self.tracked_gate().is_some_and(|gate| !gate.is_accepting())
+    }
+
     /// Only a published exemption can admit a send without a handoff.
-    pub(super) fn reserve(&self) -> Result<Option<HttpDispatchHandoff>, Fenced> {
+    pub(super) fn reserve(&self) -> Result<Option<DispatchHandoff>, Fenced> {
+        #[cfg(test)]
+        if let Ok(Some(hook)) = BEFORE_RESERVE.try_with(std::cell::RefCell::take) {
+            hook();
+        }
         match &self.dispatch {
             HttpDispatch::Tracked(gate) => Arc::clone(gate).try_reserve().map(Some).ok_or(Fenced),
             HttpDispatch::Exempt => Ok(None),
@@ -95,77 +123,14 @@ impl<T> HttpSelection<T> {
         }
     }
 
-    #[cold]
-    pub(super) async fn can_reselect(
-        &self,
-        registry: &WorkerRegistry,
-        model: &str,
-        scope: Option<&InferencePoolScope>,
-        previous: &Arc<dyn Worker>,
-    ) -> bool {
-        self.after_fence(registry, model, previous, || {
-            registry
-                .get_routing_snapshot(model)
-                .pool(RoutingPool::HttpRegular)
-                .iter()
-                .any(|worker| {
-                    !Arc::ptr_eq(worker, previous)
-                        && worker.is_healthy()
-                        && scope.is_none_or(|pool| pool.accepts(worker.as_ref()))
-                })
-                .then_some(())
-        })
-        .await
-        .is_some()
+    /// Record only an actual replay veto, not a later fence racing a wire error.
+    pub(super) fn reserve_replay(&self) -> Result<Option<DispatchHandoff>, Fenced> {
+        self.reserve()
+            .inspect_err(|_| self.replay_vetoed.store(true, Ordering::Relaxed))
     }
 
-    /// A replacement closes its gate before publication. Use the route's own
-    /// selection rule both before and after waiting for the new generation.
-    #[cold]
-    pub(super) async fn after_fence<R>(
-        &self,
-        registry: &WorkerRegistry,
-        model: &str,
-        previous: &Arc<dyn Worker>,
-        alternative: impl Fn() -> Option<R>,
-    ) -> Option<R> {
-        let HttpDispatch::Tracked(gate) = &self.dispatch else {
-            return None;
-        };
-        if let Some(found) = alternative() {
-            return Some(found);
-        }
-        let pool = RoutingPool::HttpRegular;
-        if matches!(gate.state(), HttpDrainState::Superseded) {
-            let mut changes = registry.subscribe_events();
-            let still_published = || {
-                let snapshot = registry.get_routing_snapshot(model);
-                let routing = snapshot.routing();
-                routing.pool_member_index(pool)
-                    .and_then(|index| index.position_of(snapshot.pool(pool), previous))
-                    .and_then(|pos| routing.http_dispatch_at(pos).ok())
-                    .is_some_and(|dispatch| matches!(dispatch, HttpDispatch::Tracked(current) if Arc::ptr_eq(current, gate)))
-            };
-            // Never wait out a drain or block indefinitely on an interrupted publisher.
-            let _ = tokio::time::timeout(Duration::from_millis(250), async {
-                while still_published() {
-                    if matches!(changes.recv().await, Err(RecvError::Closed)) {
-                        break;
-                    }
-                }
-            })
-            .await;
-            return alternative();
-        }
-        None
-    }
-
-    #[cfg(test)]
-    pub(super) fn tracked_gate(&self) -> Option<&Arc<smg_worker::http_dispatch::HttpDispatchGate>> {
-        match &self.dispatch {
-            HttpDispatch::Tracked(gate) => Some(gate),
-            _ => None,
-        }
+    pub(super) fn replay_vetoed(&self) -> bool {
+        self.replay_vetoed.load(Ordering::Relaxed)
     }
 }
 

@@ -62,6 +62,16 @@ impl<D: WorkflowData> InMemoryStore<D> {
         }
     }
 
+    /// Check cancellation at a synchronous commit boundary without suspending
+    /// while the caller holds its write lock.
+    pub fn is_cancelled_now(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<bool> {
+        self.states
+            .read()
+            .get(&instance_id)
+            .map(|s| s.status == WorkflowStatus::Cancelled)
+            .ok_or(WorkflowError::NotFound(instance_id))
+    }
+
     pub fn count_by_status(&self, status: WorkflowStatus) -> usize {
         self.states
             .read()
@@ -138,11 +148,7 @@ impl<D: WorkflowData> StateStore<D> for InMemoryStore<D> {
     }
 
     async fn is_cancelled(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<bool> {
-        self.states
-            .read()
-            .get(&instance_id)
-            .map(|s| s.status == WorkflowStatus::Cancelled)
-            .ok_or(WorkflowError::NotFound(instance_id))
+        self.is_cancelled_now(instance_id)
     }
 
     async fn cleanup_old_workflows(&self, ttl: Duration) -> usize {

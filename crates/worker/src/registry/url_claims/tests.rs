@@ -14,6 +14,16 @@ fn coordinated_registry() -> Registry {
     registry
 }
 
+fn claim_now<'a>(
+    registry: &'a Registry,
+    workers: &'a [Arc<dyn Worker>],
+) -> UrlPublications<'a, RoutingSnapshot> {
+    registry
+        .claim_registration_batch(workers)
+        .now_or_never()
+        .unwrap()
+}
+
 // The predicate holds the fleet mutex. A guard cannot release its claim until
 // the waiter atomically unlocks and parks. Observing it never wakes it.
 pub(super) fn note_contention<G: Generation>(registry: &WorkerRegistry<G>, blocked: bool) {
@@ -101,10 +111,7 @@ fn cleanup_waits_for_publication_then_spares_the_new_worker() {
     let registry = Arc::new(coordinated_registry());
     let url = "http://publisher:8000";
     let workers = [ready_worker(url, "m")];
-    let publication = registry
-        .claim_registration_batch(&workers)
-        .now_or_never()
-        .unwrap();
+    let publication = claim_now(&registry, &workers);
     let claimed = while_blocked(
         &registry,
         move |registry| registry.claim_url_cleanup(url).is_some(),
@@ -122,14 +129,8 @@ fn cleanup_waits_for_the_last_overlapping_publisher_even_when_neither_commits() 
     let url = "http://overlap:8000";
     let first = [ready_worker(url, "first")];
     let second = [ready_worker(url, "second")];
-    let a = registry
-        .claim_registration_batch(&first)
-        .now_or_never()
-        .unwrap();
-    let b = registry
-        .claim_registration_batch(&second)
-        .now_or_never()
-        .unwrap();
+    let a = claim_now(&registry, &first);
+    let b = claim_now(&registry, &second);
     drop(a);
     let claimed = while_blocked(
         &registry,
@@ -183,14 +184,8 @@ fn duplicate_urls_balance_and_a_blocked_tail_takes_no_partial_claims() {
         ready_worker(a, "second"),
         ready_worker(b, "third"),
     ];
-    let all = registry
-        .claim_registration_batch(&batch)
-        .now_or_never()
-        .unwrap();
-    let one = registry
-        .claim_registration_batch(&batch[..1])
-        .now_or_never()
-        .unwrap();
+    let all = claim_now(&registry, &batch);
+    let one = claim_now(&registry, &batch[..1]);
     {
         let update = registry.global_routing_update.lock();
         assert!(matches!(

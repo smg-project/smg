@@ -813,7 +813,12 @@ fn fleet_and_model_keep_the_same_dispatch_gate_across_policy_and_card_refreshes(
         &["alias"],
         WorkerType::Regular,
     );
-    registry.register(Arc::clone(&worker)).unwrap();
+    registry.batch_membership(2, || {
+        registry.register(Arc::clone(&worker)).unwrap();
+        registry
+            .register(worker_with_a_window("grpc://other:8081", "other", 8192))
+            .unwrap();
+    });
     let original = registry.global_generation();
     let gate = tracked_http_gate(original.routing(), &worker);
     let check = || {
@@ -840,19 +845,11 @@ fn fleet_and_model_keep_the_same_dispatch_gate_across_policy_and_card_refreshes(
     let original_model = registry.get_routing_snapshot("model");
     original_model.fill_hash_ring(None);
     original.fill_hash_ring(None);
-    let check_policy_refresh = |fleet: &ModelWorkerSnapshot| {
-        assert!(Arc::ptr_eq(&original.routing, &fleet.routing));
-        assert!(Arc::ptr_eq(&served, fleet.served_models.as_ref().unwrap()));
-        assert!(!fleet.hash_ring_is_filled());
-    };
-    check_policy_refresh(&original.again());
-    check_policy_refresh(
-        &original
-            .again_fleet(|| panic!("unexpected alias collection"))
-            .unwrap(),
-    );
     registry.publish_again();
-    check_policy_refresh(&registry.global_generation());
+    let fleet = registry.global_generation();
+    assert!(Arc::ptr_eq(&original.routing, &fleet.routing));
+    assert!(Arc::ptr_eq(&served, fleet.served_models.as_ref().unwrap()));
+    assert!(!fleet.hash_ring_is_filled());
     let model = registry.get_routing_snapshot("model");
     assert!(Arc::ptr_eq(&original_model.routing, &model.routing));
     assert!(!model.hash_ring_is_filled());
@@ -868,63 +865,6 @@ fn fleet_and_model_keep_the_same_dispatch_gate_across_policy_and_card_refreshes(
         Some(HashSet::from([worker.url()]))
     );
     assert_eq!(indexed_urls(&original, "new-alias"), Some(HashSet::new()));
-}
-
-#[test]
-fn batched_membership_keeps_fleet_eligibility_and_dispatch_aligned_with_model_pools() {
-    let registry = WorkerRegistry::new();
-    let http = |url| worker_with_model_aliases(url, "model", &[], WorkerType::Regular);
-    let first = http("http://first:8080");
-    let second = http("http://second:8080");
-    let third = http("http://third:8080");
-    let first_id = registry.register(Arc::clone(&first)).unwrap();
-    let original = registry.global_generation();
-    let first_gate = tracked_http_gate(original.routing(), &first);
-    let grpc = worker_with_a_window("grpc://other:8081", "other", 8192);
-    registry.batch_membership(2, || {
-        registry.register(Arc::clone(&second)).unwrap();
-        registry.register(grpc).unwrap();
-    });
-
-    let check = |workers: [&Arc<dyn Worker>; 2]| {
-        let fleet = registry.global_generation();
-        let model = registry.get_routing_snapshot("model");
-        assert_eq!(
-            indexed_urls(&fleet, "model"),
-            Some(HashSet::from(workers.map(|w| w.url())))
-        );
-        assert!(indexed_urls(&model, "model").is_none());
-        assert_eq!(model.len(), workers.len());
-        for worker in workers {
-            assert!(Arc::ptr_eq(
-                tracked_http_gate(fleet.routing(), worker),
-                tracked_http_gate(model.routing(), worker)
-            ));
-        }
-        assert!(!Arc::ptr_eq(
-            tracked_http_gate(fleet.routing(), workers[0]),
-            tracked_http_gate(fleet.routing(), workers[1])
-        ));
-        fleet
-    };
-    let before = check([&first, &second]);
-    assert!(Arc::ptr_eq(
-        first_gate,
-        tracked_http_gate(before.routing(), &first)
-    ));
-    registry.batch_membership_atomic(2, || {
-        registry.remove(&first_id).unwrap();
-        registry.register(Arc::clone(&third)).unwrap();
-    });
-    let after = check([&second, &third]);
-    assert!(Arc::ptr_eq(
-        tracked_http_gate(before.routing(), &second),
-        tracked_http_gate(after.routing(), &second)
-    ));
-    assert!(!Arc::ptr_eq(
-        first_gate,
-        tracked_http_gate(after.routing(), &third)
-    ));
 }
 
 #[test]

@@ -722,12 +722,10 @@ async fn a_registration_under_the_release_keeps_the_entry() {
     let first = worker(&app_context, "http://w1:8000", "m", "/tok/m");
     worker_tokenizer(&app_context, "m", "/tok/m").await;
     let id = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
-    remove_from_registries(&app_context, first).await;
+    remove_from_registries(&app_context, Arc::clone(&first)).await;
 
-    assert_eq!(
-        ReleaseTokenizerStep::candidate_id(&app_context, "m"),
-        Some(id.clone())
-    );
+    let candidates = ReleaseTokenizerStep::candidates(&app_context, &[&first]);
+    assert_eq!(candidates, vec![("m".to_string(), id.clone())]);
     worker(&app_context, "http://w2:8000", "m", "/tok/m");
     worker_tokenizer(&app_context, "m", "/tok/m").await;
 
@@ -838,10 +836,10 @@ async fn a_fresh_load_under_the_put_back_drops_the_removed_entry_config() {
             None,
         )),
     );
-    remove_from_registries(&app_context, first).await;
+    remove_from_registries(&app_context, Arc::clone(&first)).await;
     assert_eq!(
-        ReleaseTokenizerStep::candidate_id(&app_context, "m"),
-        Some(old.clone())
+        ReleaseTokenizerStep::candidates(&app_context, &[&first]),
+        vec![("m".to_string(), old.clone())]
     );
 
     let removed = app_context.tokenizer_registry.remove("m").unwrap();
@@ -982,11 +980,9 @@ async fn a_replacement_registered_between_the_look_and_the_release_stays() {
     let only = worker(&app_context, "http://w1:8000", "m", "/tok/m");
     worker_tokenizer(&app_context, "m", "/tok/m").await;
     let id = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
-    remove_from_registries(&app_context, only).await;
-    assert_eq!(
-        ReleaseTokenizerStep::candidate_id(&app_context, "m"),
-        Some(id.clone())
-    );
+    remove_from_registries(&app_context, Arc::clone(&only)).await;
+    let candidates = ReleaseTokenizerStep::candidates(&app_context, &[&only]);
+    assert_eq!(candidates, vec![("m".to_string(), id.clone())]);
 
     app_context
         .tokenizer_registry
@@ -1008,11 +1004,9 @@ async fn a_release_under_a_put_backs_load_of_the_same_entry_takes_nothing() {
     let only = worker(&app_context, "http://w1:8000", "m", "/tok/m");
     worker_tokenizer(&app_context, "m", "/tok/m").await;
     let id = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
-    remove_from_registries(&app_context, only).await;
-    assert_eq!(
-        ReleaseTokenizerStep::candidate_id(&app_context, "m"),
-        Some(id.clone())
-    );
+    remove_from_registries(&app_context, Arc::clone(&only)).await;
+    let candidates = ReleaseTokenizerStep::candidates(&app_context, &[&only]);
+    assert_eq!(candidates, vec![("m".to_string(), id.clone())]);
 
     // The loader runs before both writes, so it cannot pause between storing the entry by id
     // and publishing its name. See `test_remove_if_id_leaves_an_entry_not_yet_published`.

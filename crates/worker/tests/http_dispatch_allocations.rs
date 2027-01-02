@@ -8,7 +8,7 @@ use std::{hint::black_box, sync::Arc};
 use counting_alloc::calls_of;
 use smg_worker::{
     connection::engine::NoConnector,
-    http_dispatch::{HttpDispatch, HttpDrainState},
+    http_dispatch::HttpDispatch,
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     registry::{RoutingPool, RoutingSnapshot, WorkerRegistry},
 };
@@ -18,7 +18,7 @@ fn http_dispatch_admission_ownership_and_refusal_do_not_allocate() {
     let registry = WorkerRegistry::<RoutingSnapshot>::new();
     let worker: Arc<dyn Worker> =
         Arc::new(BasicWorkerBuilder::<NoConnector>::new("http://dispatch:8000").build());
-    let id = registry.register(Arc::clone(&worker)).unwrap();
+    registry.register(Arc::clone(&worker)).unwrap();
     let snapshot = registry.global_generation();
     let pool = RoutingPool::HttpRegular;
     let selected = || {
@@ -41,7 +41,7 @@ fn http_dispatch_admission_ownership_and_refusal_do_not_allocate() {
     check("upload and both response owners", &|| {
         let gate = selected();
         let handoff = Arc::clone(&gate).try_reserve().unwrap();
-        let upload = handoff.fork_upload();
+        let upload = handoff.fork();
         let downstream = handoff.first_polled();
         let upstream = downstream.fork();
         drop(black_box((upload, downstream, upstream, gate)));
@@ -51,11 +51,17 @@ fn http_dispatch_admission_ownership_and_refusal_do_not_allocate() {
         let handoff = Arc::clone(&gate).try_reserve().unwrap();
         drop(black_box((handoff, gate)));
     });
-    registry.remove(&id).unwrap();
-    assert_eq!(selected().state(), HttpDrainState::Drained);
-    check("closed registration", &|| {
-        let gate = selected();
-        assert!(Arc::clone(&gate).try_reserve().is_none());
-        drop(gate);
-    });
+    #[cfg(feature = "test-util")]
+    {
+        smg_worker::test_support::fence_http(&registry, worker.url());
+        assert_eq!(
+            selected().state(),
+            smg_worker::dispatch::DrainState::Drained
+        );
+        check("closed registration", &|| {
+            let gate = selected();
+            assert!(Arc::clone(&gate).try_reserve().is_none());
+            drop(gate);
+        });
+    }
 }

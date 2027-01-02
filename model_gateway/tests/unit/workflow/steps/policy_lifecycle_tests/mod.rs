@@ -467,6 +467,7 @@ async fn detach_exact(
 #[tokio::test]
 async fn strict_cleanup_republishes_labels_only_after_the_last_worker_leaves() {
     let app = app_context();
+    assert_eq!(app.worker_registry.url_cleanup_wait(), None);
     let url = "http://labelled:8000";
     register(&app, worker(url, "m"), "random").await;
     assert_eq!(policy_of(&app, "m"), Some("random"));
@@ -493,6 +494,7 @@ async fn strict_cleanup_republishes_labels_only_after_the_last_worker_leaves() {
 #[tokio::test]
 async fn strict_cleanup_keeps_a_shadow_successor_but_releases_the_live_models_label() {
     let app = app_context();
+    assert_eq!(app.worker_registry.url_cleanup_wait(), None);
     let url = "http://shadow-rejoin:8000";
     register(&app, worker(url, "m"), "random").await;
     assert_eq!(policy_of(&app, "m"), Some("random"));
@@ -518,6 +520,29 @@ async fn strict_cleanup_keeps_a_shadow_successor_but_releases_the_live_models_la
     assert_eq!(policy_of(&app, "m"), None);
     register(&app, worker("http://live:8000", "m"), "power_of_two").await;
     assert_eq!(policy_of(&app, "m"), Some("power_of_two"));
+}
+
+#[tokio::test]
+async fn an_engine_retires_labels_without_waiting_for_a_shared_registrys_url_claim() {
+    use std::time::Duration;
+
+    let app = app_context();
+    let registry = &app.worker_registry;
+    // A classic owner sharing this registry still needs publication guards.
+    registry.enable_url_cleanup(Duration::from_secs(300));
+    let url = "http://shared-registry:8000";
+    register(&app, worker(url, "m"), "random").await;
+    assert_eq!(policy_of(&app, "m"), Some("random"));
+    let mut ctx = detach_exact(&app, url).await;
+    let _held = registry.claim_url_cleanup(url).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        RemoveFromPolicyRegistryStep.execute(&mut ctx),
+    )
+    .await
+    .expect("engine label retirement waited on a classic URL purge")
+    .unwrap();
+    assert_eq!(policy_of(&app, "m"), None);
 }
 
 #[tokio::test]
@@ -565,6 +590,8 @@ async fn exact_cleanup_retires_only_a_stream_with_no_current_owner() {
 
 #[test]
 fn classic_strict_cleanup_rechecks_publication_when_blocking_work_starts() {
+    use tokio::sync::oneshot;
+
     // Hold only this runtime's blocking thread, not the process-wide cache semaphore.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -575,6 +602,10 @@ fn classic_strict_cleanup_rechecks_publication_when_blocking_work_starts() {
         let url = "http://strict-cleanup:8000";
         for successor in [Some("m"), Some("other"), None] {
             let app = classic_app_context(RouterConfig::default());
+            assert_eq!(
+                app.worker_registry.url_cleanup_wait(),
+                Some(std::time::Duration::from_secs(300))
+            );
             register(&app, worker(url, "m"), "cache_aware").await;
             let mut ctx = detach_exact(&app, url).await;
             let policy = app.policy_registry.get_policy("m").unwrap();
@@ -584,7 +615,7 @@ fn classic_strict_cleanup_rechecks_publication_when_blocking_work_starts() {
                 .unwrap()
                 .string_tree("m")
                 .unwrap();
-            let (release, hold) = tokio::sync::oneshot::channel();
+            let (release, hold) = oneshot::channel();
             let held = tokio::task::spawn_blocking(move || hold.blocking_recv());
             let cleanup = RemoveFromPolicyRegistryStep.execute(&mut ctx);
             tokio::pin!(cleanup);

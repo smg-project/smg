@@ -121,9 +121,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tonic-prost.workspace = true
 tracing-test = "0.2"
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
-libc = "0.2"
-
 [[bench]]
 name = "kv_event_batch"
 harness = false

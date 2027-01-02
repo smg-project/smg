@@ -451,12 +451,13 @@ async fn a_cancel_asks_each_http_regular_and_decode_worker_and_no_other() {
         &hits_grpc,
         &hits_zmq,
     ];
-    for (meta, pause_regulars, expected) in [
+    for (meta, drain_regulars, expected) in [
         (&unscoped, false, [1, 1, 0, 1, 0, 0]),
         (&scoped, false, [2, 2, 0, 2, 0, 0]),
-        (&scoped, true, [2, 2, 0, 3, 0, 0]),
+        // Ordinary draining must not suppress cancellation of existing work.
+        (&scoped, true, [3, 3, 0, 3, 0, 0]),
     ] {
-        if pause_regulars {
+        if drain_regulars {
             for url in [&url_a, &url_b] {
                 let id = router.worker_registry.get_id_by_url(url).unwrap();
                 router
@@ -1170,16 +1171,7 @@ async fn a_scoped_handback_to_another_model_uses_indexed_pool_counts_without_sca
         InferencePoolKey::new("ml", "pool-a").unwrap(),
         None,
     ));
-    let placed = router
-        .select_worker_for_model(
-            placement::OwnPlacer(router.policy_registry.engine()),
-            None,
-            "m",
-            PlacementInputs::default(),
-            None,
-            placement::Stated::nothing,
-        )
-        .expect("placed on m");
+    let placed = selection::select(&router, "m", PlacementInputs::default());
     let mut req = streamed_request(&[b"{}"]);
     req.extensions_mut()
         .insert(meta_with_scope(Arc::clone(&scope_a)));

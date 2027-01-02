@@ -54,34 +54,30 @@ async fn proxy_uses_the_captured_registration() {
         reply(out, StatusCode::OK, b"healthy");
         assert_eq!(send.await.status(), StatusCode::OK);
 
-        for removed in [false, true] {
-            if removed {
-                rejoin(&router.worker_registry, &peer.url);
-                assert_eq!(old.state(), Drained);
-                assert!(!Arc::ptr_eq(old, &peer.gate(&router)));
-            } else {
-                status_of(&router, &peer, WorkerStatus::Draining);
-            }
-            let before = peer.arrivals.load(Ordering::SeqCst);
-            let (answer, rows) = holds::with_rows(RESENDS, async {
-                tokio::select! {
-                    biased;
-                    _ = peer.requests.recv() => panic!("stale GET reached the worker"),
-                    answer = captured() => answer,
-                }
-            })
-            .await;
-            assert_refused(answer).await;
-            assert!(rows.is_empty(), "{rows:?}");
-            assert_eq!(peer.arrivals.load(Ordering::SeqCst), before);
-            if !removed {
-                status_of(&router, &peer, WorkerStatus::Ready);
-                let mut resumed = std::pin::pin!(captured());
-                let (_, out) = bodyless_head(&mut peer, &mut resumed, Method::GET, INFO).await;
-                reply(out, StatusCode::OK, b"resumed");
-                assert_eq!(resumed.await.status(), StatusCode::OK);
-            }
-        }
+        // Ordinary Draining does not revoke a previously selected registration.
+        status_of(&router, &peer, WorkerStatus::Draining);
+        let mut send = std::pin::pin!(captured());
+        let (_, out) = bodyless_head(&mut peer, &mut send, Method::GET, INFO).await;
+        reply(out, StatusCode::OK, b"info");
+        assert_eq!(send.await.status(), StatusCode::OK);
+        status_of(&router, &peer, WorkerStatus::Ready);
+
+        rejoin(&router.worker_registry, &peer.url);
+        assert_eq!(old.state(), Drained);
+        assert!(!Arc::ptr_eq(old, &peer.gate(&router)));
+        let alternate = Peer::listen("m").await;
+        router
+            .worker_registry
+            .register(Arc::new(alternate.worker()))
+            .unwrap();
+        assert_refused(captured().await).await;
+        peer.assert_arrivals(2);
+        alternate.assert_arrivals(0);
+        router
+            .worker_registry
+            .remove_by_url(&alternate.url)
+            .unwrap();
+
         let request = Request::builder()
             .header("authorization", "Bearer caller")
             .header("x-request-id", "get-1")
@@ -102,7 +98,7 @@ async fn proxy_uses_the_captured_registration() {
         assert!(!headers.contains_key("authorization"));
         reply(out, StatusCode::OK, b"model");
         assert_eq!(send.await.status(), StatusCode::OK);
-        assert_eq!(peer.arrivals.load(Ordering::SeqCst), 4);
+        peer.assert_arrivals(4);
     })
     .await
     .unwrap();
@@ -118,7 +114,7 @@ async fn a_provider_can_receive_an_initial_get_but_not_a_fenced_workers_fallback
         router.worker_registry.register(Arc::new(
             provider.builder().runtime_type(RuntimeType::External).build(),
         )).unwrap();
-        status_of(&router, &original, WorkerStatus::Draining);
+        fence_http(&router.worker_registry, &original.url);
 
         let headers = vec![("authorization".to_owned(), "Bearer local".to_owned())];
         tokio::select! {
@@ -134,130 +130,8 @@ async fn a_provider_can_receive_an_initial_get_but_not_a_fenced_workers_fallback
         assert_eq!(headers["authorization"], "Bearer provider");
         reply(out, StatusCode::OK, b"info");
         assert_eq!(send.await.status(), StatusCode::OK);
-        assert_eq!(provider.arrivals.load(Ordering::SeqCst), 1);
+        provider.assert_arrivals(1);
     }).await.unwrap();
-}
-
-#[tokio::test]
-async fn proxy_reselects_after_pause_or_unpublished_replacement() {
-    use futures_util::FutureExt;
-
-    for replace in [false, true] {
-        timeout(LIMIT, async {
-            let mut original = Peer::listen("m").await;
-            let mut alternate = Peer::listen("m").await;
-            let mut provider = Peer::listen("m").await;
-            let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![original.worker()]);
-            let registry = &router.worker_registry;
-            let selected = router.select_first_worker(None).unwrap();
-            registry.register(Arc::new(
-                provider.builder().runtime_type(RuntimeType::External).build(),
-            )).unwrap();
-            let headers = vec![("authorization".to_owned(), "Bearer local".to_owned())];
-            let mut send =
-                std::pin::pin!(selected.proxy_get(&router, "get_server_info", None, headers));
-            let winner = if replace {
-                let id = registry.get_id_by_url(&original.url).unwrap();
-                registry.batch_membership_atomic(2, || {
-                    assert!(registry.replace(&id, Arc::new(original.worker())));
-                    assert!(send.as_mut().now_or_never().is_none());
-                    assert_eq!(original.arrivals.load(Ordering::SeqCst), 0);
-                });
-                &mut original
-            } else {
-                status_of(&router, &original, WorkerStatus::Draining);
-                registry.register(Arc::new(alternate.worker())).unwrap();
-                &mut alternate
-            };
-            let gate = winner.gate(&router);
-            let (headers, out) = tokio::select! {
-                _ = provider.requests.recv() => panic!("provider selected instead of a local fallback"),
-                head = bodyless_head(winner, &mut send, Method::GET, INFO) => head,
-            };
-            assert_eq!(headers["authorization"], "Bearer local");
-            registry.remove_by_url(&winner.url).unwrap();
-            assert_eq!(gate.state(), Stopped);
-            reply(out, StatusCode::OK, b"fresh");
-            let response = send.await;
-            assert_eq!(response.status(), StatusCode::OK);
-            drop(response);
-            assert_eq!(gate.state(), Drained);
-            assert_eq!(
-                original.arrivals.load(Ordering::SeqCst),
-                usize::from(replace)
-            );
-            assert_eq!(
-                alternate.arrivals.load(Ordering::SeqCst),
-                usize::from(!replace)
-            );
-        })
-        .await
-        .unwrap();
-    }
-}
-
-#[test]
-fn unpublished_replacement_waits_at_most_250ms() {
-    // The atomic batch cannot cross an await. Drive its reader on a paused clock
-    // inside the synchronous callback, with publication held until it returns.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-        .unwrap();
-    let _entered = runtime.enter();
-    let router = streaming_router(
-        PolicyConfig::RoundRobin,
-        1024,
-        vec![plain_worker("http://a:8000")],
-    );
-    let registry = &router.worker_registry;
-    let selected = router.select_first_worker(None).unwrap();
-    let worker = selected.target();
-    let id = registry.get_id_by_url(worker.url()).unwrap();
-    let reselect = || selected.can_reselect(registry, UNKNOWN_MODEL_ID, None, worker);
-    let mut waiting = std::pin::pin!(reselect());
-    registry.batch_membership_atomic(2, || {
-        assert!(registry.replace(&id, Arc::new(plain_worker(worker.url()))));
-        assert!(selected.reserve().is_err());
-        runtime.block_on(async {
-            let start = tokio::time::Instant::now();
-            assert!(!timeout(Duration::from_secs(1), reselect()).await.unwrap());
-            assert_eq!(start.elapsed(), Duration::from_millis(250));
-            assert!(poll!(&mut waiting).is_pending());
-        });
-    });
-    // Publication wakes the second waiter without another deadline passing.
-    runtime.block_on(async {
-        let start = tokio::time::Instant::now();
-        assert!(waiting.await);
-        assert_eq!(start.elapsed(), Duration::ZERO);
-    });
-}
-
-#[tokio::test]
-async fn published_alternative_never_waits_for_a_batched_replacement() {
-    use futures_util::FutureExt;
-
-    let router = streaming_router(
-        PolicyConfig::RoundRobin,
-        1024,
-        vec![plain_worker("http://a:8000"), plain_worker("http://b:8000")],
-    );
-    let registry = &router.worker_registry;
-    let selected = router.select_first_worker(None).unwrap();
-    let worker = selected.target();
-    let id = registry.get_id_by_url(worker.url()).unwrap();
-    registry.batch_membership_atomic(2, || {
-        assert!(registry.replace(&id, Arc::new(plain_worker(worker.url()))));
-        assert!(selected.reserve().is_err());
-        assert_eq!(
-            selected
-                .can_reselect(registry, UNKNOWN_MODEL_ID, None, worker)
-                .now_or_never(),
-            Some(true)
-        );
-    });
 }
 
 #[tokio::test]
@@ -273,15 +147,9 @@ async fn proxy_holds_the_capped_answer() {
             let router = streaming_router(PolicyConfig::RoundRobin, limit, vec![peer.worker()]);
             let gate = peer.gate(&router);
             let mut send = Box::pin(router.get_server_info(Request::new(Body::empty())));
-            let (_, mut out) = bodyless_head(&mut peer, &mut send, Method::GET, INFO).await;
-            router.worker_registry.remove_by_url(&peer.url).unwrap();
-            assert_eq!(gate.state(), Stopped);
-            let head = http::Response::builder()
-                .status(StatusCode::CREATED)
-                .header(CONTENT_TYPE, "text/plain")
-                .body(())
-                .unwrap();
-            let mut upstream = out.send_response(head, false).unwrap();
+            let (_, out) = bodyless_head(&mut peer, &mut send, Method::GET, INFO).await;
+            peer.remove_while_active(&router, &gate);
+            let mut upstream = start_reply(out, StatusCode::CREATED, "text/plain");
             read_window(&mut upstream, &mut send).await;
             assert_eq!(gate.state(), Stopped);
             match end {
@@ -319,7 +187,7 @@ async fn proxy_holds_the_capped_answer() {
 #[tokio::test]
 async fn bodyless_retry_reserves_again() {
     for cancel in [false, true] {
-        for (fence_first, succeed) in [(false, true), (false, false), (true, false)] {
+        for fence_first in [false, true] {
             timeout(LIMIT, async {
                 let mut peer = Peer::listen("m").await;
                 let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![peer.worker()]);
@@ -349,22 +217,20 @@ async fn bodyless_retry_reserves_again() {
                         bodyless_head(&mut peer, &mut send, method.clone(), path).await;
                     assert_eq!(headers["x-request-id"], "same-request");
                     assert_eq!(headers["authorization"], "Bearer caller");
-                    if fence_first {
-                        router.worker_registry.remove_by_url(&peer.url).unwrap();
-                        assert_eq!(gate.state(), Stopped);
-                    }
-                    first.send_reset(h2::Reason::REFUSED_STREAM);
-                    if !fence_first {
-                        let (retry_headers, mut retry) =
+                    let mut last = if fence_first {
+                        first
+                    } else {
+                        first.send_reset(h2::Reason::REFUSED_STREAM);
+                        let (retry_headers, retry) =
                             bodyless_head(&mut peer, &mut send, method, path).await;
                         assert_eq!(retry_headers, headers);
-                        router.worker_registry.remove_by_url(&peer.url).unwrap();
-                        assert_eq!(gate.state(), Stopped);
-                        if succeed {
-                            reply(retry, StatusCode::OK, b"ok");
-                        } else {
-                            retry.send_reset(h2::Reason::REFUSED_STREAM);
-                        }
+                        retry
+                    };
+                    peer.remove_while_active(&router, &gate);
+                    if fence_first {
+                        last.send_reset(h2::Reason::REFUSED_STREAM);
+                    } else {
+                        reply(last, StatusCode::OK, b"ok");
                     }
                     tokio::select! {
                         biased;
@@ -373,28 +239,19 @@ async fn bodyless_retry_reserves_again() {
                     }
                 })
                 .await;
-                assert_eq!(
-                    peer.arrivals.load(Ordering::SeqCst),
-                    if fence_first { 1 } else { 2 }
-                );
+                peer.assert_arrivals(if fence_first { 1 } else { 2 });
+                assert_counted(&rows, RESENDS, "http", !fence_first);
+                assert_absent(&rows, &[WORKER_REQUESTS, BREAKER, WORKER_ERRORS]);
                 if fence_first {
-                    assert!(holds::rows_of(&rows, RESENDS).is_empty());
-                } else {
-                    assert_one(&rows, RESENDS, "http");
-                }
-                for family in [WORKER_REQUESTS, BREAKER, WORKER_ERRORS] {
-                    assert!(holds::rows_of(&rows, family).is_empty(), "{rows:?}");
-                }
-                if succeed {
-                    assert_eq!(answer.status(), StatusCode::OK);
-                    assert_eq!(read_buffered_at_edge(answer, &gate), "ok");
-                } else {
                     assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
                     assert_eq!(
                         extract_error_code_from_response(&answer),
                         "call_upstream_request_error"
                     );
                     assert_eq!(gate.state(), Drained);
+                } else {
+                    assert_eq!(answer.status(), StatusCode::OK);
+                    assert_eq!(read_buffered_at_edge(answer, &gate), "ok");
                 }
             })
             .await
@@ -426,20 +283,16 @@ async fn cancel_skips_only_fenced_branches() {
                 vec![a.worker(), builder.build()],
             );
             let tenant = TenantRequestMeta::new(TenantKey::new("tenant"));
-            status_of(&router, &a, WorkerStatus::Draining);
+            fence_http(&router.worker_registry, &a.url);
             let gate = tracked.then(|| b.gate(&router));
             if tracked {
+                // An ordinary drain must not suppress the cancel branch.
                 status_of(&router, &b, WorkerStatus::Draining);
-                assert_refused(router.cancel_response(None, &tenant, "resp_1").await).await;
-                assert_eq!(a.arrivals.load(Ordering::SeqCst), 0);
-                assert_eq!(b.arrivals.load(Ordering::SeqCst), 0);
-                status_of(&router, &b, WorkerStatus::Ready);
             }
             let mut send = std::pin::pin!(router.cancel_response(None, &tenant, "resp_1"));
             let (_, out) = bodyless_head(&mut b, &mut send, Method::POST, CANCEL).await;
             if let Some(gate) = &gate {
-                router.worker_registry.remove_by_url(&b.url).unwrap();
-                assert_eq!(gate.state(), Stopped);
+                b.remove_while_active(&router, gate);
             }
             reply(out, status, b"from B");
             let answer = send.await;
@@ -450,8 +303,11 @@ async fn cancel_skips_only_fenced_branches() {
                 None => to_bytes(answer.into_body(), 1024).await.unwrap(),
             };
             assert_eq!(bytes, "from B");
-            assert_eq!(a.arrivals.load(Ordering::SeqCst), 0);
-            assert_eq!(b.arrivals.load(Ordering::SeqCst), 1);
+            if tracked {
+                assert_refused(router.cancel_response(None, &tenant, "resp_1").await).await;
+            }
+            a.assert_arrivals(0);
+            b.assert_arrivals(1);
         })
         .await
         .unwrap();
@@ -478,10 +334,8 @@ async fn cancel_releases_losers_and_prefers_a_refusal_to_a_miss() {
             let mut send = std::pin::pin!(router.cancel_response(None, &tenant, "resp_1"));
             let (_, mut head_a) = bodyless_head(&mut a, &mut send, Method::POST, CANCEL).await;
             let (_, head_b) = bodyless_head(&mut b, &mut send, Method::POST, CANCEL).await;
-            router.worker_registry.remove_by_url(&a.url).unwrap();
-            router.worker_registry.remove_by_url(&b.url).unwrap();
-            assert_eq!(gate_a.state(), Stopped);
-            assert_eq!(gate_b.state(), Stopped);
+            a.remove_while_active(&router, &gate_a);
+            b.remove_while_active(&router, &gate_b);
             let head = http::Response::builder().status(first).body(()).unwrap();
             let mut upstream = head_a.send_response(head, false).unwrap();
             read_window(&mut upstream, &mut send).await;

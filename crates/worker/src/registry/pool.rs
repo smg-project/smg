@@ -1,10 +1,59 @@
 use std::collections::HashMap;
 
 use crate::{
-    identity::basic::{ConnectionMode, ConnectionModeExt, Worker, WorkerType, WorkerTypeExt},
+    identity::basic::{
+        ConnectionMode, ConnectionModeExt, RuntimeType, Worker, WorkerType, WorkerTypeExt,
+    },
     labels::shadow_set,
     metrics::writers::Metrics,
 };
+
+/// A routing pool, set by a worker's transport and role, with external providers in a pool apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoutingPool {
+    HttpRegular,
+    GrpcPipelineRegular,
+    GrpcPrefill,
+    GrpcDecode,
+    GrpcEncode,
+    HttpPrefill,
+    HttpDecode,
+    External,
+}
+
+impl RoutingPool {
+    pub const COUNT: usize = Self::External as usize + 1;
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(super) fn of(worker: &dyn Worker, runtime: RuntimeType) -> Option<Self> {
+        use ConnectionMode::{Grpc, Http, Zmq};
+        use WorkerType::{Decode, Encode, Prefill, Regular};
+
+        Some(match (*worker.worker_type(), *worker.connection_mode()) {
+            (Regular, Http) => Self::HttpRegular,
+            (Regular, Grpc | Zmq) => Self::GrpcPipelineRegular,
+            (Prefill, Http) => Self::HttpPrefill,
+            (Decode, Http) => Self::HttpDecode,
+            (Encode, Http) => return None,
+            // Only TokenSpeed's ZMQ wire carries the disaggregation rendezvous.
+            (_, Zmq) if runtime != RuntimeType::TokenSpeed => return None,
+            (Prefill, Grpc | Zmq) => Self::GrpcPrefill,
+            (Decode, Grpc | Zmq) => Self::GrpcDecode,
+            (Encode, Grpc | Zmq) => Self::GrpcEncode,
+        })
+    }
+
+    pub fn matches(self, worker: &dyn Worker) -> bool {
+        let runtime = worker.metadata().spec.runtime_type;
+        match self {
+            Self::External => runtime == RuntimeType::External,
+            _ => Self::of(worker, runtime) == Some(self),
+        }
+    }
+}
 
 type PoolGroup = (WorkerType, ConnectionMode, String);
 

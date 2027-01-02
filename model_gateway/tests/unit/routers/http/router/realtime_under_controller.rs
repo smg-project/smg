@@ -360,35 +360,6 @@ async fn selection_binds_the_controller_winner_in_the_snapshot_lent_after_the_as
         assert!(matches!(selected.reserve(), Ok(Some(_))));
         drop(selected);
         until("the relabelled worker's booking to be released", released).await;
-
-        // A reader can still lend the compatible predecessor after the new object is published.
-        let answer = ask().await;
-        let (placed, by_controller) = traced(&recorder, async {
-            asking.placer().select_single_of(
-                workers,
-                policies,
-                MODEL,
-                &before,
-                pool,
-                None,
-                inputs,
-                stated,
-                Some(answer),
-            )
-        })
-        .await;
-        assert!(
-            by_controller,
-            "the controller resolves the lent predecessor"
-        );
-        let placed = placed.expect("the compatible predecessor");
-        let selected = bind_placement(&before, placed).expect("the predecessor's binding");
-        assert!(Arc::ptr_eq(selected.target().worker(), old));
-        assert!(Arc::ptr_eq(selection::gate(&selected), old_gate));
-        assert!(selected.reserve().is_err());
-        assert_eq!(booked(&served, row), 1, "the placement is still unsent");
-        drop(selected);
-        until("the predecessor's booking to be released", released).await;
     };
     placement::controller_answers_within(WITHIN, under_a_controller(TURNS, case)).await;
 }

@@ -23,19 +23,14 @@ use uuid::Uuid;
 
 pub use self::{
     alias_claims::PublishedModelAlias,
-    dispatch::Delivery,
-    publication::{Publication, Routed, RoutedGeneration},
-    registration::RegistrationTarget,
-    snapshot::{
-        url_fingerprint, InferencePoolCounts, PoolMemberIndex, RoutingPool, RoutingSnapshot,
-    },
+    pool::RoutingPool,
+    snapshot::{url_fingerprint, InferencePoolCounts, PoolMemberIndex, RoutingSnapshot},
     url_claims::{UrlCleanup, UrlPublications},
 };
 use self::{
     alias_claims::{is_self_hosted, registration_models, AliasClaims, ResolvedAlias},
-    dispatch::{BindingChange, Dispatch},
+    dispatch::DispatchGate,
     overload_edge::{CountedModels, EdgeHeld},
-    publication::{PendingModel, Projection},
     url_claims::UrlActivity,
 };
 use crate::{
@@ -61,8 +56,7 @@ mod alias_claims;
 pub(crate) mod dispatch;
 pub mod event;
 mod pool;
-mod publication;
-mod registration;
+pub(crate) mod registration;
 pub(crate) mod snapshot;
 mod url_claims;
 #[cfg(feature = "workflow")]
@@ -72,6 +66,31 @@ mod zmq_ranks;
 #[derive(Debug, Clone, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct WorkerId(String);
+
+/// Names one registration even across same-ID replacements and registry restarts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RegistrationTarget {
+    worker_id: WorkerId,
+    registration_revision: u64,
+    registry_instance_id: Uuid,
+}
+
+impl RegistrationTarget {
+    /// The registry row named by the request.
+    pub fn worker_id(&self) -> &WorkerId {
+        &self.worker_id
+    }
+
+    /// The immutable registration revision, not the mutable worker revision.
+    pub fn registration_revision(&self) -> u64 {
+        self.registration_revision
+    }
+
+    /// The instance that issued this revision.
+    pub fn registry_instance_id(&self) -> Uuid {
+        self.registry_instance_id
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -175,13 +194,9 @@ pub struct WorkerDescriptor {
 /// A superseded value can fall during a registry write: its destructor must take no registry lock
 /// and call nothing of the registry.
 pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
-    /// Hosts that publish routing snapshots return [`Routed`]. The default publishes
-    /// membership without allocating registration gates.
-    fn publication() -> impl Publication<Self>
-    where
-        Self: Sized,
-    {
-        publication::Membership
+    /// Routing hosts expose the completed pools for registration binding before publication.
+    fn routing_snapshot(&self) -> Option<&RoutingSnapshot> {
+        None
     }
 
     /// Fallback for [`Self::of_model`] under the model index guard (and for the fleet value
@@ -228,19 +243,19 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         Self::of(Arc::clone(self.members()))
     }
 
-    /// Refresh a model under the guard rules of [`Self::of`]. Membership defaults to
-    /// [`Self::of_model`]; routed generations rebuild with the previous registration bindings.
-    /// Return `None` to fall back to [`Self::again`].
+    /// Return `None` to fall back to [`Self::again`]; runs under the same guard rules as
+    /// [`Self::of`]. The default calls [`Self::of_model`].
     fn again_model(&self, model_id: &str) -> Option<Self>
     where
         Self: Sized,
     {
-        Self::publication().default_again_model(self, model_id)
+        Self::of_model(model_id, self.members())
     }
 
-    /// Rebuild after a card change under the same guard rules as [`Self::of`].
-    /// Keep spec-derived facts and registration bindings, but rebuild facts read
-    /// from cards. Return `None` for the normal model publication path.
+    /// Rebuild for [`WorkerRegistry::refresh_models`] over unchanged members whose cards changed,
+    /// under the model index guard (same rules as [`Self::of`]: no blocking lock, no registry
+    /// calls). Keep only spec-derived facts and rebuild anything read from cards; return `None` to
+    /// fall back to [`Self::of_model`], which staged refreshes always use.
     fn refreshed_model(&self, _model_id: &str) -> Option<Self>
     where
         Self: Sized,
@@ -248,14 +263,13 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         None
     }
 
-    /// Refresh the fleet under the guard rules of [`Self::of_fleet`]. Membership defaults to
-    /// [`Self::of_fleet`]; routed generations rebuild the fleet index with the previous bindings.
-    /// Return `None` to fall back to [`Self::again`].
+    /// Return `None` to fall back to [`Self::again`]; runs under the fleet publication guard: take
+    /// no blocking lock and call nothing of the registry.
     fn again_fleet(&self, aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self>
     where
         Self: Sized,
     {
-        Self::publication().default_again_fleet(self, aliases)
+        Self::of_fleet(self.members(), aliases)
     }
 
     /// The generation's members, as [`Self::of`] took them.
@@ -373,7 +387,8 @@ struct FleetUpdate {
     events: Vec<MonitorEvent>,
     held_aliases: Vec<String>,
     alias_claims: AliasClaims,
-    pending_models: FxHashMap<String, PendingModel>,
+    pending_models: FxHashMap<String, Vec<Arc<dyn Worker>>>,
+    gates: FxHashMap<usize, Arc<DispatchGate>>,
     pending_aliases: FxHashSet<String>,
     pending_ready_promotions: Vec<PendingReadyPromotion>,
     next_promotion_id: u64,
@@ -395,6 +410,35 @@ impl FleetUpdate {
             .checked_add(1)
             .expect("registration revision exhausted");
         self.last_registration_revision
+    }
+
+    // Addresses identify live members only under the fleet lock. A snapshot owns its
+    // binding, so rejoining with the very same Arc cannot rebind a previous selection.
+    // Return whether a published binding lost its live entry. Both removal and
+    // replacement must then keep their index edits retriable until publication.
+    fn change_registration(
+        &mut self,
+        old: Option<&Arc<dyn Worker>>,
+        new: Option<&Arc<dyn Worker>>,
+    ) -> bool {
+        if old.zip(new).is_some_and(|(a, b)| Arc::ptr_eq(a, b)) {
+            return false;
+        }
+        let retired = old.and_then(|worker| self.gates.remove(&snapshot::worker_address(worker)));
+        if let Some(gate) = &retired {
+            gate.retire();
+        }
+        if let Some(worker) = new.filter(|worker| dispatch::http::tracks(worker.as_ref())) {
+            let gate = DispatchGate::new(self.next_registration_revision());
+            self.gates.insert(snapshot::worker_address(worker), gate);
+        }
+        retired.is_some()
+    }
+
+    fn bind<G: Generation>(&self, generation: &G) {
+        if let Some(snapshot) = generation.routing_snapshot() {
+            snapshot.bind_dispatch(&self.gates);
+        }
     }
 
     fn batching_here(&self) -> bool {
@@ -574,6 +618,11 @@ impl<G: Generation> Drop for MembershipBatch<'_, G> {
         let _write = self.0.atomic_gate.enter_write();
         let mut update = self.0.global_routing_update.lock();
         update.batch = None;
+        // An inline model build may have just failed. Leave its staged edits
+        // for the next publication instead of risking a second panic in Drop.
+        if update.has_pending_index_work() && std::thread::panicking() {
+            return;
+        }
         if (update.changed || update.cards_changed || update.has_pending_index_work())
             && !update.atomic_batch
         {
@@ -791,27 +840,6 @@ pub(crate) struct ProbeSnapshot {
     pub(crate) origin: Option<WorkerOrigin>,
 }
 
-/// A live registry entry pairs the worker with the dispatch binding issued at registration.
-#[derive(Debug, Clone)]
-struct RegisteredWorker {
-    worker: Arc<dyn Worker>,
-    dispatch: Dispatch,
-}
-
-impl RegisteredWorker {
-    fn new<G: Generation>(worker: Arc<dyn Worker>, update: &mut FleetUpdate) -> Self {
-        let dispatch = Dispatch::for_worker::<G>(worker.as_ref(), update);
-        Self { worker, dispatch }
-    }
-
-    /// A metadata refresh may carry a reversible pause, but may not strand a
-    /// successor behind a permanent fence that belongs to the old registration.
-    fn allows_rebuild(&self, next: &Arc<dyn Worker>, refuse_draining: bool) -> bool {
-        (!refuse_draining || self.worker.status() != WorkerStatus::Draining)
-            && (Arc::ptr_eq(&self.worker, next) || !self.dispatch.is_fenced())
-    }
-}
-
 type ExternalUrls = [Arc<Vec<Arc<str>>>; UNREGISTERED_PROV];
 type PublishedExternalUrls = FxHashMap<Arc<str>, (Weak<dyn Worker>, usize)>;
 
@@ -820,7 +848,7 @@ pub type ShadowSets<G> = FxHashMap<Arc<str>, Arc<G>>;
 
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
-    workers: Arc<DashMap<WorkerId, RegisteredWorker>>,
+    workers: Arc<DashMap<WorkerId, Arc<dyn Worker>>>,
     registration_instance_id: Uuid,
 
     model_index: ModelIndex<G>,
@@ -1071,15 +1099,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Look up a worker by its ID.
     pub fn get(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
-        self.workers
-            .get(worker_id)
-            .map(|entry| Arc::clone(&entry.worker))
-    }
-
-    fn registration(&self, worker_id: &WorkerId) -> Option<RegisteredWorker> {
-        self.workers
-            .get(worker_id)
-            .map(|entry| entry.value().clone())
+        self.workers.get(worker_id).map(|entry| entry.clone())
     }
 
     /// Under the worker's mutation lock, which a replacement holds to change revision and status,
@@ -1444,34 +1464,21 @@ impl<G: Generation> WorkerRegistry<G> {
     /// whereas any registry rebuild (`PATCH /workers`, relabel, or mesh re-import) installs a new
     /// `Arc` and counts as a replacement.
     pub fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
-        self.is_matching_worker(worker, |_| true)
-    }
-
-    fn is_matching_worker(
-        &self,
-        worker: &Arc<dyn Worker>,
-        matches: impl FnOnce(&Dispatch) -> bool,
-    ) -> bool {
         let Some(worker_id) = self.url_to_id.get(worker.url()).map(|id| id.clone()) else {
             return false;
         };
-        self.matches_entry(&worker_id, worker, matches)
-    }
-
-    fn matches_entry(
-        &self,
-        id: &WorkerId,
-        worker: &Arc<dyn Worker>,
-        matches: impl FnOnce(&Dispatch) -> bool,
-    ) -> bool {
-        self.workers.get(id).is_some_and(|current| {
-            Arc::ptr_eq(&current.worker, worker) && matches(&current.dispatch)
-        })
+        self.workers
+            .get(&worker_id)
+            .is_some_and(|current| Arc::ptr_eq(current.value(), worker))
     }
 
     /// Lower the overload flag on every registered worker, returning how many were lowered.
     pub fn clear_all_overload_flags(&self) -> usize {
-        let workers = self.get_all();
+        let workers: Vec<Arc<dyn Worker>> = self
+            .workers
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
         workers
             .iter()
             .filter(|worker| self.set_worker_overloaded(worker, false))
@@ -1661,8 +1668,8 @@ impl<G: Generation> WorkerRegistry<G> {
         } else {
             self.workers
                 .iter()
-                .filter(|entry| matches(&entry.worker))
-                .map(|entry| Arc::clone(&entry.worker))
+                .filter(|entry| matches(entry.value()))
+                .map(|entry| entry.value().clone())
                 .collect()
         }
     }
@@ -1671,7 +1678,7 @@ impl<G: Generation> WorkerRegistry<G> {
     pub fn get_all(&self) -> Vec<Arc<dyn Worker>> {
         self.workers
             .iter()
-            .map(|entry| Arc::clone(&entry.worker))
+            .map(|entry| entry.value().clone())
             .collect()
     }
 
@@ -1679,7 +1686,7 @@ impl<G: Generation> WorkerRegistry<G> {
     pub fn get_all_with_ids(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
         self.workers
             .iter()
-            .map(|entry| (entry.key().clone(), Arc::clone(&entry.worker)))
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
             .collect()
     }
 
@@ -1687,7 +1694,7 @@ impl<G: Generation> WorkerRegistry<G> {
     pub fn get_all_urls(&self) -> Vec<String> {
         self.workers
             .iter()
-            .map(|entry| entry.worker.url().to_string())
+            .map(|entry| entry.value().url().to_string())
             .collect()
     }
 
@@ -1697,8 +1704,8 @@ impl<G: Generation> WorkerRegistry<G> {
             .iter()
             .map(|entry| {
                 (
-                    entry.worker.url().to_string(),
-                    entry.worker.api_key().cloned(),
+                    entry.value().url().to_string(),
+                    entry.value().api_key().cloned(),
                 )
             })
             .collect()
@@ -1710,7 +1717,7 @@ impl<G: Generation> WorkerRegistry<G> {
         self.workers
             .iter()
             .map(|entry| {
-                let worker = &entry.worker;
+                let worker = entry.value();
                 WorkerDescriptor {
                     worker_id: entry.key().clone(),
                     status: worker.status(),
@@ -1939,7 +1946,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
         let _defer = WorkerRuntime::defer_readiness_notifications();
         for entry in self.workers.iter() {
-            let worker = &entry.worker;
+            let worker = entry.value();
             if worker.is_healthy() {
                 healthy_count += 1;
             }
@@ -2059,7 +2066,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Register a worker or replace the worker at the same URL, keeping its ID and
-    /// inheriting its lifecycle status.
+    /// inheriting its lifecycle status unless the predecessor was strictly fenced.
     pub fn register_or_replace(&self, worker: Arc<dyn Worker>) -> WorkerId {
         self.upsert(worker, ReplacementStatus::Inherit)
     }
@@ -2067,7 +2074,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Like [`Self::register_or_replace`], but a replacement that inherits `Draining`
     /// starts in `Pending`. If the replacement leaves `Failed`, its probe counters reset.
     ///
-    /// An in-place refresh can clear a reversible pause, never a permanent fence.
+    /// An in-place refresh cannot clear a strict fence.
     pub fn register_or_replace_clearing_drain(&self, worker: Arc<dyn Worker>) -> WorkerId {
         self.upsert(
             worker,
@@ -2118,7 +2125,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 let another_url_stands = self
                     .workers
                     .get(&existing_id)
-                    .is_some_and(|standing| standing.worker.url() != worker.url());
+                    .is_some_and(|standing| standing.url() != worker.url());
                 if !another_url_stands {
                     return self.upsert(worker, status_policy);
                 }
@@ -2242,10 +2249,12 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
 
-        let Some(old) = self.registration(worker_id) else {
+        let Some(old_worker) = self.get(worker_id) else {
             return false;
         };
-        let old_worker = &old.worker;
+        let gate = self.dispatch_for(&old_worker);
+        let fenced = gate.as_ref().is_some_and(|gate| !gate.is_accepting());
+        let same_handle = Arc::ptr_eq(&old_worker, &new_worker);
 
         if let Some(Expected {
             revision: expected,
@@ -2263,7 +2272,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 );
                 return false;
             }
-            if !old.allows_rebuild(&new_worker, refuse_draining) {
+            if fenced || (refuse_draining && old_worker.status() == WorkerStatus::Draining) {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
@@ -2271,6 +2280,12 @@ impl<G: Generation> WorkerRegistry<G> {
                 );
                 return false;
             }
+        }
+
+        // An upsert of the standing handle is not a new registration. It may
+        // neither restart probes nor clear an exact removal's status.
+        if same_handle && fenced {
+            return true;
         }
 
         if old_worker.url() != new_worker.url() {
@@ -2284,7 +2299,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Capture before deindexing untracks `old_worker`, so the monitor
         // event names every group it leaves.
-        let old_indexed_models = self.indexed_model_ids(old_worker);
+        let old_indexed_models = self.indexed_model_ids(&old_worker);
 
         // Read before `new_worker` is current, so no refresh of its cards
         // falls between the fleet's read of them and the index's.
@@ -2298,13 +2313,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut promote_to_ready = false;
         self.record_registered_models(&new_worker, new_model_ids.iter().map(String::as_str));
         let new_models: HashSet<String> = new_model_ids.into_iter().collect();
-        let same_handle = Arc::ptr_eq(old_worker, &new_worker);
-        let mut binding_change = BindingChange::Unchanged;
         let prepare = || {
-            // Retire before a distinct successor can mutate the shared runtime.
-            binding_change = old
-                .dispatch
-                .prepare_replacement(same_handle, intended_status);
             if !same_handle && !new_worker.inherit_shared_state_from(old_worker.as_ref()) {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
@@ -2323,25 +2332,29 @@ impl<G: Generation> WorkerRegistry<G> {
             // failed predecessor as Ready under its old models.
             let set_status = |status| {
                 if same_handle {
-                    old.dispatch.apply_transition(status, || {
-                        // No inheritance bump on a refresh. Invalidate in-flight
-                        // probes only when admission actually restarts.
-                        if let Some(state) = new_worker.runtime_state() {
-                            state.bump_revision();
-                        }
-                        self.set_worker_status(new_worker.as_ref(), None, status);
-                    });
+                    // No inheritance bump on a refresh. Invalidate in-flight
+                    // probes only when admission actually restarts.
+                    if let Some(state) = new_worker.runtime_state() {
+                        state.bump_revision();
+                    }
+                    self.set_worker_status(new_worker.as_ref(), None, status);
                 } else {
                     self.set_worker_status(new_worker.as_ref(), Some(old_worker.as_ref()), status);
                 }
             };
+            // The predecessor's exact removal can never clear a drain on
+            // this successor. Restart admission instead of inheriting it.
+            if fenced && new_worker.status() == WorkerStatus::Draining {
+                reset_probes();
+                set_status(WorkerStatus::Pending);
+                promote_to_ready = health_check_disabled && intended_status == WorkerStatus::Ready;
+                return;
+            }
             match status_policy {
                 ReplacementStatus::Inherit => {}
                 ReplacementStatus::StartAnew { clear_drain } => {
-                    let restart_admission =
-                        clear_drain || new_worker.status() != WorkerStatus::Draining;
                     reset_probes();
-                    if restart_admission {
+                    if clear_drain || new_worker.status() != WorkerStatus::Draining {
                         set_status(WorkerStatus::Pending);
                     }
                 }
@@ -2372,11 +2385,15 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
         };
-        let (registered, mut update) =
-            self.replace_with_flag_lowered(worker_id, &old, &new_worker, prepare);
+        let (_, stage, mut update) = self.leave_with_flag_lowered(
+            worker_id,
+            Some(&old_worker),
+            Some(Arc::clone(&new_worker)),
+            prepare,
+        );
         self.note_entering(&mut update, new_worker.as_ref(), true);
 
-        Metrics::worker_replaced(old_worker.url(), Arc::downgrade(old_worker));
+        Metrics::worker_replaced(old_worker.url(), Arc::downgrade(&old_worker));
         self.pool_sizes
             .replaced(old_worker.as_ref(), new_worker.as_ref());
 
@@ -2395,12 +2412,12 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         let old_models: HashSet<String> = self
-            .models_left_by_in(&update, old_worker)
+            .indexed_under_in(&update, &old_worker)
             .into_iter()
             .collect();
 
         let carries_an_import = replacement == Replacement::Carry
-            && self.marked_as_import(&update, &old_models, old_worker);
+            && self.marked_as_import(&update, &old_models, &old_worker);
         let entered_origin = if carries_an_import {
             WorkerOrigin::Mesh
         } else {
@@ -2410,21 +2427,27 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.before_model_deindex);
-        // An irreversible retirement needs all affected models staged for retry.
-        if binding_change == BindingChange::Retired && !update.staging_indexes() {
-            for model_id in old_models.union(&new_models) {
-                self.pending_model_members(&mut update, model_id);
-            }
-        }
         for removed_model in old_models.difference(&new_models) {
-            self.unindex_model(&mut update, removed_model, old_worker);
+            self.unindex_model(&mut update, removed_model, &old_worker, stage);
         }
         for added_model in new_models.difference(&old_models) {
-            self.index_model(&mut update, added_model, &registered, entered_origin);
+            self.index_model(
+                &mut update,
+                added_model,
+                new_worker.clone(),
+                entered_origin,
+                stage,
+            );
             self.drop_alias_shadowed_by_model(&mut update, added_model);
         }
         for kept_model in old_models.intersection(&new_models) {
-            self.index_model(&mut update, kept_model, &registered, entered_origin);
+            self.index_model(
+                &mut update,
+                kept_model,
+                new_worker.clone(),
+                entered_origin,
+                stage,
+            );
             self.drop_alias_shadowed_by_model(&mut update, kept_model);
         }
 
@@ -2512,20 +2535,15 @@ impl<G: Generation> WorkerRegistry<G> {
             self.import_records.alter(worker_id, |_, _| record);
         }
 
-        if promote_to_ready
-            && registered
-                .dispatch
-                .apply_transition(WorkerStatus::Ready, || {
-                    self.set_worker_status(new_worker.as_ref(), None, WorkerStatus::Ready);
-                })
-        {
+        if promote_to_ready {
+            self.set_worker_status(new_worker.as_ref(), None, WorkerStatus::Ready);
             Self::on_status_changed(&new_worker, WorkerStatus::Ready);
         }
 
         self.announce_with_models(
             WorkerEvent::Replaced {
                 worker_id: worker_id.clone(),
-                old: old.worker,
+                old: old_worker,
                 new: new_worker,
             },
             old_indexed_models,
@@ -2536,8 +2554,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Set a worker's lifecycle status under its lock and announce `StatusChanged`; `Some((old,
     /// new))` only when the status changed. Writing the current status still cancels a deferred
-    /// Ready promotion. `Draining` pauses tracked dispatch until a later status change. A
-    /// permanently closed registration rejects recovery without emitting an event.
+    /// Ready promotion. A strictly fenced registration rejects recovery without an event.
     pub fn transition_status(
         &self,
         worker_id: &WorkerId,
@@ -2582,20 +2599,15 @@ impl<G: Generation> WorkerRegistry<G> {
         worker: &Arc<dyn Worker>,
         f: impl FnOnce() -> R,
     ) -> Option<R> {
-        self.with_matching_worker(worker, |_| true, f)
-    }
-
-    fn with_matching_worker<R>(
-        &self,
-        worker: &Arc<dyn Worker>,
-        matches: impl FnOnce(&Dispatch) -> bool,
-        f: impl FnOnce() -> R,
-    ) -> Option<R> {
         let worker_id = self.url_to_id.get(worker.url()).map(|id| id.clone())?;
         let mut drain = DrainPromotionsGuard::new(self);
         let lock = self.mutation_lock_for(&worker_id);
         let _guard = lock.lock();
-        if !self.matches_entry(&worker_id, worker, matches) {
+        let current = self
+            .workers
+            .get(&worker_id)
+            .is_some_and(|standing| Arc::ptr_eq(standing.value(), worker));
+        if !current {
             drain.disarm();
             drop(_guard);
             drop(lock);
@@ -2644,14 +2656,15 @@ impl<G: Generation> WorkerRegistry<G> {
         let (result, candidate_status) = f(&worker);
         let transition = match candidate_status {
             Some(new_status) if new_status != old_status => {
-                // Most probes leave status alone. Take a dispatch reference only on a change,
-                // and release the map guard before calling into the worker.
-                let dispatch = self.workers.get(worker_id)?.dispatch.clone();
-                if !dispatch.apply_transition(new_status, || {
-                    self.set_worker_status(worker.as_ref(), None, new_status);
-                }) {
+                // Ordinary probes that leave status alone need no fleet lock.
+                if new_status != WorkerStatus::Draining
+                    && self
+                        .dispatch_for(&worker)
+                        .is_some_and(|gate| !gate.is_accepting())
+                {
                     return Some((result, None));
                 }
+                self.set_worker_status(worker.as_ref(), None, new_status);
                 Self::on_status_changed(&worker, new_status);
                 self.announce(WorkerEvent::StatusChanged {
                     worker_id: worker_id.clone(),
@@ -2879,9 +2892,12 @@ impl<G: Generation> WorkerRegistry<G> {
             Self::pause_hook(pause);
         }
         let mut update = self.global_routing_update.lock();
+        let holding = self.indexed_under_in(&update, worker);
         if update.staging_indexes() {
-            for model_id in self.indexed_under_in(&update, worker) {
-                let _ = self.pending_model_members(&mut update, &model_id);
+            for model_id in holding {
+                if !update.pending_models.contains_key(&model_id) {
+                    self.pending_model_members(&mut update, &model_id);
+                }
             }
             if !update.atomic_batch {
                 self.publish_global(update);
@@ -2889,7 +2905,6 @@ impl<G: Generation> WorkerRegistry<G> {
             return true;
         }
         drop(update);
-        let holding = self.indexed_under(worker);
         let mut previous = Vec::with_capacity(holding.len());
         for model_id in &holding {
             if let Some(mut entry) = self.model_index.get_mut(model_id) {
@@ -2911,7 +2926,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 update
                     .pending_models
                     .entry(entry.key().clone())
-                    .or_insert_with(|| PendingModel::from_generation(entry.value().as_ref()));
+                    .or_insert_with(|| entry.members().to_vec());
             }
             update.cards_changed = true;
             if !update.atomic_batch {
@@ -2924,60 +2939,57 @@ impl<G: Generation> WorkerRegistry<G> {
         for mut entry in self.model_index.iter_mut() {
             let next = entry.again_model(entry.key());
             let next = Arc::new(next.unwrap_or_else(|| entry.again()));
+            Self::carry_bindings(&entry, &next);
             previous.push(std::mem::replace(&mut *entry, next));
         }
         drop(previous);
         self.publish_global_again(self.global_routing_update.lock());
     }
 
+    fn carry_bindings(previous: &G, next: &G) {
+        if let (Some(old), Some(new)) = (previous.routing_snapshot(), next.routing_snapshot()) {
+            new.inherit_dispatch(old);
+        }
+    }
+
+    fn model_value(
+        update: &FleetUpdate,
+        model_id: &str,
+        members: Arc<[Arc<dyn Worker>]>,
+    ) -> Arc<G> {
+        let next = G::of_model(model_id, &members).unwrap_or_else(|| G::of(members));
+        update.bind(&next);
+        Arc::new(next)
+    }
+
     fn published_again(model_id: &str, entry: &mut Arc<G>) -> Arc<G> {
         let next = entry
             .refreshed_model(model_id)
-            .map(Arc::new)
-            .unwrap_or_else(|| Projection::unchanged(entry.as_ref()).model(model_id));
+            .or_else(|| G::of_model(model_id, entry.members()))
+            .unwrap_or_else(|| G::of(Arc::clone(entry.members())));
+        Self::carry_bindings(entry, &next);
+        let next = Arc::new(next);
         std::mem::replace(entry, next)
     }
 
-    fn indexed_under(&self, worker: &Arc<dyn Worker>) -> Vec<String> {
-        self.model_index
-            .iter()
-            .filter(|entry| {
-                entry
-                    .members()
-                    .iter()
-                    .any(|member| Arc::ptr_eq(member, worker))
-            })
-            .map(|entry| entry.key().clone())
-            .collect()
-    }
-
+    /// Card refreshes change advertisements, not membership. A staged group
+    /// replaces the entire published group, including when it is empty.
     fn indexed_under_in(&self, update: &FleetUpdate, worker: &Arc<dyn Worker>) -> Vec<String> {
-        if update.pending_models.is_empty() {
-            return self.indexed_under(worker);
-        }
-        let has = |m: &[Arc<dyn Worker>]| m.iter().any(|w| Arc::ptr_eq(w, worker));
-        self.model_index
-            .iter()
-            .filter(|e| !update.pending_models.contains_key(e.key()) && has(e.members()))
-            .map(|e| e.key().clone())
-            .chain(
-                update
-                    .pending_models
+        let mut keys = self
+            .with_indexed_models(worker, |models| {
+                models
                     .iter()
-                    .filter(|(_, m)| has(m.members()))
-                    .map(|(id, _)| id.clone()),
-            )
-            .collect()
-    }
-
-    fn models_left_by_in(&self, update: &FleetUpdate, worker: &Arc<dyn Worker>) -> Vec<String> {
-        let mut model_ids = worker_model_ids(worker);
-        for held in self.indexed_under_in(update, worker) {
-            if !model_ids.contains(&held) {
-                model_ids.push(held);
+                    .filter(|id| !update.pending_models.contains_key(*id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for (id, pending) in &update.pending_models {
+            if pending.iter().any(|w| Arc::ptr_eq(w, worker)) {
+                keys.push(id.clone());
             }
         }
-        model_ids
+        keys
     }
 
     /// Reserve (or retrieve) a stable UUID for a worker URL.
@@ -3066,17 +3078,14 @@ impl<G: Generation> WorkerRegistry<G> {
         // Release the overload count and demote the worker before it leaves `self.workers`:
         // stale-handle writes are dropped after removal, so clearing afterwards would leak the
         // count.
-        let leaving = self.registration(worker_id).map(|registration| {
-            registration.dispatch.fence();
-            registration.worker
-        });
+        let leaving = self.get(worker_id);
         // Capture while `worker_id` is still in `self.workers` under its mutation lock, so
         // `release_reservation` and a same-URL registration cannot evict `leaving` first.
         let indexed_models = leaving
             .as_ref()
             .and_then(|worker| self.indexed_model_ids(worker));
-        let (removed, mut update) =
-            self.remove_with_flag_lowered(worker_id, leaving.as_ref(), || {
+        let (removed, stage, mut update) =
+            self.leave_with_flag_lowered(worker_id, leaving.as_ref(), None, || {
                 if let Some(worker) = &leaving {
                     self.demote_before_removal(worker);
                 }
@@ -3102,8 +3111,8 @@ impl<G: Generation> WorkerRegistry<G> {
 
             #[cfg(test)]
             self.pause_at_hook(|h| &mut h.before_model_deindex);
-            for model_id in self.models_left_by_in(&update, &worker) {
-                self.unindex_model(&mut update, &model_id, &worker);
+            for model_id in self.indexed_under_in(&update, &worker) {
+                self.unindex_model(&mut update, &model_id, &worker, stage);
             }
             for (alias, canonical_id) in update.alias_claims.remove_worker(worker_id) {
                 self.reconcile_alias_after_release(&mut update, &alias, &canonical_id);
@@ -3373,13 +3382,15 @@ impl<G: Generation> WorkerRegistry<G> {
         if let Some(state) = worker.runtime_state() {
             state.reactivate_routing_key_metrics();
         }
-        let registered = RegisteredWorker::new::<G>(Arc::clone(&worker), &mut update);
-        let left = self.workers.insert(worker_id.clone(), registered.clone());
+        let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        if self.empty_generation.routing_snapshot().is_some() {
+            update.change_registration(left.as_ref(), Some(&worker));
+        }
         drop(edge);
         self.forget_emptied_overload_counts(empty);
         if let Some(old) = &left {
-            if !Arc::ptr_eq(&old.worker, &worker) {
-                self.forget_registered_models(&old.worker);
+            if !Arc::ptr_eq(old, &worker) {
+                self.forget_registered_models(old);
             }
         }
         #[cfg(test)]
@@ -3395,8 +3406,9 @@ impl<G: Generation> WorkerRegistry<G> {
 
         Metrics::init_worker_requests(worker.url(), worker.model_id());
 
+        let stage = update.staging_indexes();
         for model_id in model_ids {
-            self.index_model(&mut update, &model_id, &registered, origin);
+            self.index_model(&mut update, &model_id, worker.clone(), origin, stage);
             // Run after the model index so alias checks below see the model IDs
             // this worker just contributed, and never while an index entry is held.
             self.drop_alias_shadowed_by_model(&mut update, &model_id);
@@ -3441,25 +3453,31 @@ impl<G: Generation> WorkerRegistry<G> {
 
     fn add_worker_to_model_index(
         &self,
+        update: &FleetUpdate,
         model_id: &str,
-        registered: &RegisteredWorker,
+        worker: Arc<dyn Worker>,
         origin: WorkerOrigin,
     ) {
-        let worker = &registered.worker;
         // The replaced snapshot (and its cached projections) must not drop under the shard write
         // guard.
         let mut previous = None;
         self.model_index
             .entry(model_id.to_string())
             .and_modify(|existing| {
-                let (projection, evicted) = Projection::edit(
-                    existing.as_ref(),
-                    |member| member.url() == worker.url(),
-                    Some(registered),
-                );
-                self.settle_model_retry(model_id, projection.members(), Some((worker, origin)));
-                let next = projection.model(model_id);
-                self.record_group_index_add(model_id, worker, evicted);
+                let mut evicted = Vec::new();
+                let mut new_workers = Vec::with_capacity(existing.members().len() + 1);
+                for member in existing.members().iter() {
+                    if member.url() == worker.url() {
+                        evicted.push(member);
+                    } else {
+                        new_workers.push(Arc::clone(member));
+                    }
+                }
+                new_workers.push(worker.clone());
+                self.settle_model_retry(model_id, &new_workers, Some((&worker, origin)));
+                let next =
+                    Self::model_value(update, model_id, Arc::from(new_workers.into_boxed_slice()));
+                self.record_group_index_add(model_id, &worker, &evicted);
                 // An entry a removal emptied and has not evicted yet takes its first worker again.
                 if existing.members().is_empty() {
                     self.indexed_models.fetch_add(1, Ordering::Relaxed);
@@ -3469,11 +3487,11 @@ impl<G: Generation> WorkerRegistry<G> {
             .or_insert_with(|| {
                 self.settle_model_retry(
                     model_id,
-                    std::slice::from_ref(worker),
-                    Some((worker, origin)),
+                    std::slice::from_ref(&worker),
+                    Some((&worker, origin)),
                 );
-                let first = Projection::first::<G>(registered).model(model_id);
-                self.record_group_index_add(model_id, worker, None);
+                let first = Self::model_value(update, model_id, Arc::from([Arc::clone(&worker)]));
+                self.record_group_index_add(model_id, &worker, &[]);
                 self.indexed_models.fetch_add(1, Ordering::Relaxed);
                 first
             });
@@ -3484,7 +3502,7 @@ impl<G: Generation> WorkerRegistry<G> {
         &self,
         model_id: &str,
         added: &Arc<dyn Worker>,
-        evicted: Option<&Arc<dyn Worker>>,
+        evicted: &[&Arc<dyn Worker>],
     ) {
         let added_group = (*added.worker_type(), *added.connection_mode());
         let added_override = added.metadata().spec.load_monitor_interval_secs;
@@ -3494,7 +3512,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 .entry(model_id.to_string())
                 .or_default();
             groups.entry(added_group).or_default().add(added_override);
-            if let Some(old) = evicted {
+            for old in evicted {
                 let old_group = (*old.worker_type(), *old.connection_mode());
                 let old_override = old.metadata().spec.load_monitor_interval_secs;
                 if let Some(entry) = groups.get_mut(&old_group) {
@@ -3504,7 +3522,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
         }
-        if let Some(old) = evicted {
+        for old in evicted {
             if !Arc::ptr_eq(old, added) {
                 self.untrack_worker_indexed_model(old, model_id);
             }
@@ -3512,13 +3530,13 @@ impl<G: Generation> WorkerRegistry<G> {
         self.track_worker_indexed_model(added, model_id);
     }
 
-    fn record_group_index_remove(&self, model_id: &str, worker: &Arc<dyn Worker>) {
+    fn record_group_index_remove(&self, model_id: &str, worker: &Arc<dyn Worker>, count: usize) {
         let group = (*worker.worker_type(), *worker.connection_mode());
         let override_secs = worker.metadata().spec.load_monitor_interval_secs;
         let mut remove_model = false;
         if let Some(mut groups) = self.model_group_summaries.get_mut(model_id) {
             if let Some(entry) = groups.get_mut(&group) {
-                if entry.remove(override_secs, 1) {
+                if entry.remove(override_secs, count) {
                     groups.remove(&group);
                 }
             }
@@ -3573,23 +3591,22 @@ impl<G: Generation> WorkerRegistry<G> {
         &self,
         update: &'a mut FleetUpdate,
         model_id: &str,
-    ) -> &'a mut PendingModel {
+    ) -> &'a mut Vec<Arc<dyn Worker>> {
+        let model_index = &self.model_index;
         update
             .pending_models
             .entry(model_id.to_owned())
             .or_insert_with(|| {
-                self.model_index
+                model_index
                     .get(model_id)
-                    .map_or_else(PendingModel::empty::<G>, |entry| {
-                        PendingModel::from_generation(entry.value().as_ref())
-                    })
+                    .map_or_else(Vec::new, |e| e.members().to_vec())
             })
     }
 
     fn has_effective_model(&self, update: &FleetUpdate, model_id: &str) -> bool {
         update.pending_models.get(model_id).map_or_else(
             || self.model_index.contains_key(model_id),
-            |m| !m.members().is_empty(),
+            |m| !m.is_empty(),
         )
     }
 
@@ -3597,34 +3614,38 @@ impl<G: Generation> WorkerRegistry<G> {
         &self,
         update: &mut FleetUpdate,
         model_id: &str,
-        registered: &RegisteredWorker,
+        worker: Arc<dyn Worker>,
         origin: WorkerOrigin,
+        stage: bool,
     ) {
-        if !update.staging_indexes() {
-            self.add_worker_to_model_index(model_id, registered, origin);
+        if !stage {
+            self.add_worker_to_model_index(update, model_id, worker, origin);
             return;
         }
-        let pending = self.pending_model_members(update, model_id);
-        pending.upsert(registered);
-        self.settle_model_retry(
-            model_id,
-            pending.members(),
-            Some((&registered.worker, origin)),
-        );
+        let members = self.pending_model_members(update, model_id);
+        members.retain(|member| member.url() != worker.url());
+        members.push(worker.clone());
+        self.settle_model_retry(model_id, members, Some((&worker, origin)));
     }
 
-    fn unindex_model(&self, update: &mut FleetUpdate, model_id: &str, worker: &Arc<dyn Worker>) {
-        if !update.staging_indexes() {
-            self.remove_worker_from_model_index(model_id, worker);
+    fn unindex_model(
+        &self,
+        update: &mut FleetUpdate,
+        model_id: &str,
+        worker: &Arc<dyn Worker>,
+        stage: bool,
+    ) {
+        if !stage {
+            self.remove_worker_from_model_index(update, model_id, worker);
             return;
         }
         if !update.pending_models.contains_key(model_id) && !self.model_index.contains_key(model_id)
         {
             return;
         }
-        let pending = self.pending_model_members(update, model_id);
-        pending.remove(|member| Arc::ptr_eq(member, worker));
-        self.settle_model_retry(model_id, pending.members(), None);
+        let members = self.pending_model_members(update, model_id);
+        members.retain(|member| !Arc::ptr_eq(member, worker));
+        self.settle_model_retry(model_id, members, None);
     }
 
     fn sync_group_index(
@@ -3788,11 +3809,12 @@ impl<G: Generation> WorkerRegistry<G> {
         // pending index work intact for the next publication.
         let mut built_models = Vec::with_capacity(update.pending_models.len());
         let mut emptied_models = FxHashSet::default();
-        for (model_id, pending) in &mut update.pending_models {
-            if pending.members().is_empty() {
+        for (model_id, members) in &update.pending_models {
+            if members.is_empty() {
                 emptied_models.insert(model_id.clone());
             } else {
-                built_models.push((model_id.clone(), pending.build::<G>(model_id)));
+                let next = Self::model_value(update, model_id, Arc::from(members.as_slice()));
+                built_models.push((model_id.clone(), next));
             }
         }
 
@@ -4054,8 +4076,17 @@ impl<G: Generation> WorkerRegistry<G> {
     fn membership_changed(&self, mut update: MutexGuard<'_, FleetUpdate>, replaced: bool) {
         update.changed = true;
         self.sync_pending_promotions_flag(&update);
-        if !update.atomic_batch && (replaced || !update.batching_here()) {
+        if update.atomic_batch {
+            return;
+        }
+        if replaced || !update.batching_here() {
             self.publish_global(update);
+        } else if update.has_pending_index_work() {
+            // A non-atomic batch defers the fleet, not the model edits. Keep
+            // alias promotions held for the fleet swap at the end of the batch.
+            let previous = self.flush_pending_model_indexes(&mut update, true);
+            drop(update);
+            drop(previous);
         }
     }
 
@@ -4069,9 +4100,11 @@ impl<G: Generation> WorkerRegistry<G> {
         }
         let next = {
             let current = self.global_routing_snapshot.load();
-            current
+            let next = current
                 .again_fleet(|| self.active_aliases(&update))
-                .unwrap_or_else(|| current.again())
+                .unwrap_or_else(|| current.again());
+            Self::carry_bindings(&current, &next);
+            next
         };
         let previous = self.global_routing_snapshot.swap(Arc::new(next));
         #[cfg(any(test, feature = "test-util"))]
@@ -4083,18 +4116,30 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn publish_global_snapshot(&self, update: &mut FleetUpdate) -> Arc<G> {
-        let projection = if update.changed {
-            self.fleet_members()
+        let members = if update.changed {
+            self.workers
+                .iter()
+                .filter(|entry| shadow_set(entry.value().as_ref()).is_none())
+                .map(|entry| Arc::clone(entry.value()))
+                .collect()
         } else {
-            Projection::unchanged(self.global_routing_snapshot.load().as_ref())
+            Arc::clone(self.global_routing_snapshot.load().members())
         };
-        self.publish_shadow_sets();
-        update.shown = models_shown_by(projection.members());
+        self.publish_shadow_sets(update);
+        update.shown = models_shown_by(&members);
         let models = update.shown.len();
         // Raised before the swap and lowered after, so a reader that loads the fleet and then
         // `model_count` is never told fewer models than the fleet shows.
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
-        let next = projection.fleet(|| self.active_aliases(update));
+        let next = match G::of_fleet(&members, || self.active_aliases(update)) {
+            Some(generation) => generation,
+            None => G::of(members),
+        };
+        if update.changed {
+            update.bind(&next);
+        } else {
+            Self::carry_bindings(&self.global_routing_snapshot.load(), &next);
+        }
         // Held from before the swap through the listing, so that no readiness update lists a URL
         // by the outgoing fleet's entry after the swap.
         let published = update.changed.then(|| self.external_urls_update.lock());
@@ -4117,23 +4162,22 @@ impl<G: Generation> WorkerRegistry<G> {
         previous
     }
 
-    fn publish_shadow_sets(&self) {
-        let mut sets = BTreeMap::<(String, Arc<str>), PendingModel>::new();
+    fn publish_shadow_sets(&self, update: &FleetUpdate) {
+        let mut sets = BTreeMap::<(String, Arc<str>), Vec<Arc<dyn Worker>>>::new();
         for entry in self.workers.iter() {
-            let worker = &entry.worker;
+            let worker = entry.value();
             // No set has an empty name, so a worker with one gets nothing.
             let name = shadow_set(worker.as_ref()).filter(|name| !name.is_empty());
             let Some(name) = name else { continue };
             for model in worker_model_ids(worker) {
-                sets.entry((model, Arc::from(name)))
-                    .or_insert_with(PendingModel::empty::<G>)
-                    .push(entry.value());
+                let members = sets.entry((model, Arc::from(name))).or_default();
+                members.push(Arc::clone(worker));
             }
         }
         let mut published = FxHashMap::<_, ShadowSets<G>>::default();
-        for ((model, name), projection) in sets {
-            let generation = projection.model(&model);
-            published.entry(model).or_default().insert(name, generation);
+        for ((model, name), members) in sets {
+            let members = Self::model_value(update, &model, members.into());
+            published.entry(model).or_default().insert(name, members);
         }
         let published = published.into_iter();
         let published = published.map(|(model, sets)| (model, Arc::new(sets)));
@@ -4261,36 +4305,34 @@ impl<G: Generation> WorkerRegistry<G> {
             for promo in to_promote.drain(..) {
                 let lock = self.mutation_lock_for(&promo.worker_id);
                 let _guard = lock.lock();
-                let still_pending = {
+                let gate = {
                     let mut update = self.global_routing_update.lock();
-                    let found = update
+                    let Some(pos) = update
                         .pending_ready_promotions
                         .iter()
                         .position(|p| p.id == promo.id)
-                        .map(|pos| {
-                            update.pending_ready_promotions.swap_remove(pos);
-                        })
-                        .is_some();
+                    else {
+                        continue;
+                    };
+                    update.pending_ready_promotions.swap_remove(pos);
                     self.sync_pending_promotions_flag(&update);
-                    found
+                    update
+                        .gates
+                        .get(&snapshot::worker_address(&promo.worker))
+                        .cloned()
                 };
-                if !still_pending {
-                    continue;
-                }
-                let Some(dispatch) = self
+                if !self
                     .workers
                     .get(&promo.worker_id)
-                    .filter(|current| Arc::ptr_eq(&current.worker, &promo.worker))
-                    .map(|current| current.dispatch.clone())
-                else {
+                    .is_some_and(|current| Arc::ptr_eq(current.value(), &promo.worker))
+                {
                     continue;
-                };
+                }
                 if promo.worker.status() == promo.expected_status
                     && promo.worker.runtime_state().map(|s| s.status_epoch()) == promo.status_epoch
-                    && dispatch.apply_transition(WorkerStatus::Ready, || {
-                        self.set_worker_status(promo.worker.as_ref(), None, WorkerStatus::Ready);
-                    })
+                    && gate.is_none_or(|gate| gate.is_accepting())
                 {
+                    self.set_worker_status(promo.worker.as_ref(), None, WorkerStatus::Ready);
                     Self::on_status_changed(&promo.worker, WorkerStatus::Ready);
                 }
             }
@@ -4373,20 +4415,6 @@ impl<G: Generation> WorkerRegistry<G> {
         self.global_routing_snapshot.load_full()
     }
 
-    /// Capacity left in the three ID-keyed maps after single-worker churn.
-    /// Only sample a quiescent, empty test registry.
-    #[cfg(feature = "test-util")]
-    pub fn idle_registration_capacities(&self) -> [usize; 3] {
-        assert!(self.workers.is_empty());
-        assert!(self.worker_origins.is_empty());
-        assert!(self.worker_mutation_locks.is_empty());
-        [
-            self.workers.capacity(),
-            self.worker_origins.capacity(),
-            self.worker_mutation_locks.capacity(),
-        ]
-    }
-
     /// How many fleet generations this registry has built.
     #[cfg(any(test, feature = "test-util"))]
     pub fn fleet_builds(&self) -> usize {
@@ -4395,21 +4423,37 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// By handle and not by URL: a registration of the same URL can stand in the slice already, and
     /// it keeps its place.
-    fn remove_worker_from_model_index(&self, model_id: &str, worker: &Arc<dyn Worker>) {
+    fn remove_worker_from_model_index(
+        &self,
+        update: &FleetUpdate,
+        model_id: &str,
+        worker: &Arc<dyn Worker>,
+    ) {
         let mut should_remove_entry = false;
         let mut previous = None;
 
         if let Some(mut entry) = self.model_index.get_mut(model_id) {
-            let (projection, removed) = Projection::edit(
-                entry.value().as_ref(),
-                |member| Arc::ptr_eq(member, worker),
-                None,
-            );
-            self.settle_model_retry(model_id, projection.members(), None);
-            let is_empty = projection.members().is_empty();
-            let next = projection.model(model_id);
-            if removed.is_some() {
-                self.record_group_index_remove(model_id, worker);
+            let mut removed_count = 0usize;
+            let new_workers: Vec<Arc<dyn Worker>> = entry
+                .members()
+                .iter()
+                .filter(|w| {
+                    if Arc::ptr_eq(w, worker) {
+                        removed_count += 1;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect();
+            self.settle_model_retry(model_id, &new_workers, None);
+
+            let is_empty = new_workers.is_empty();
+            let next =
+                Self::model_value(update, model_id, Arc::from(new_workers.into_boxed_slice()));
+            if removed_count > 0 {
+                self.record_group_index_remove(model_id, worker, removed_count);
             }
             let replaced = std::mem::replace(&mut *entry, next);
             if is_empty {
@@ -5186,16 +5230,16 @@ pub struct WorkerRegistryStats {
     pub circuit_breaker_half_open: usize,
 }
 
-/// Replacement and removal both write `workers` under the overload edge lock that
-/// lowered the departing worker's flag.
+/// A worker leaves `workers` only in [`WorkerRegistry::leave_with_flag_lowered`],
+/// under the hold of the overload edge lock that lowered its flag.
 mod overload_edge {
     use std::sync::{atomic::Ordering, Arc};
 
     use rustc_hash::{FxHashMap, FxHashSet};
 
     use super::{
-        shadow_set, worker_model_ids, FleetUpdate, Generation, Metrics, RegisteredWorker, Worker,
-        WorkerId, WorkerRegistry,
+        shadow_set, worker_model_ids, FleetUpdate, Generation, Metrics, Worker, WorkerId,
+        WorkerRegistry,
     };
 
     pub(super) type CountedModels = FxHashMap<String, FxHashSet<String>>;
@@ -5240,59 +5284,28 @@ mod overload_edge {
             empty
         }
 
-        /// The caller holds the ID lock from reading `old` through publication.
-        pub(super) fn replace_with_flag_lowered(
-            &self,
-            worker_id: &WorkerId,
-            old: &RegisteredWorker,
-            new: &Arc<dyn Worker>,
-            prepare: impl FnOnce(),
-        ) -> (RegisteredWorker, parking_lot::MutexGuard<'_, FleetUpdate>) {
-            self.leave_with_flag_lowered(Some(&old.worker), Some(new), prepare, |update| {
-                if Arc::ptr_eq(&old.worker, new) {
-                    return old.clone();
-                }
-                let registered = RegisteredWorker::new::<G>(Arc::clone(new), update);
-                self.workers.insert(worker_id.clone(), registered.clone());
-                self.forget_registered_models(&old.worker);
-                registered
-            })
-        }
-
-        pub(super) fn remove_with_flag_lowered(
+        pub(super) fn leave_with_flag_lowered(
             &self,
             worker_id: &WorkerId,
             leaving: Option<&Arc<dyn Worker>>,
+            entering: Option<Arc<dyn Worker>>,
             prepare: impl FnOnce(),
         ) -> (
             Option<Arc<dyn Worker>>,
+            bool,
             parking_lot::MutexGuard<'_, FleetUpdate>,
         ) {
-            self.leave_with_flag_lowered(leaving, None, prepare, |_| {
-                let (_, row) = self.workers.remove(worker_id)?;
-                self.forget_registered_models(&row.worker);
-                Some(row.worker)
-            })
-        }
-
-        fn leave_with_flag_lowered<T>(
-            &self,
-            leaving: Option<&Arc<dyn Worker>>,
-            entering: Option<&Arc<dyn Worker>>,
-            prepare: impl FnOnce(),
-            write: impl FnOnce(&mut FleetUpdate) -> T,
-        ) -> (T, parking_lot::MutexGuard<'_, FleetUpdate>) {
             let mut edge = self.hold_overload_edge();
             let veto = |w: &Arc<dyn Worker>| w.runtime_state().filter(|r| r.is_overloaded());
             let leaving_veto = leaving.and_then(veto);
-            let entering_veto = entering.and_then(veto);
+            let entering_veto = entering.as_ref().and_then(veto);
             let same = leaving_veto
                 .as_ref()
                 .zip(entering_veto.as_ref())
                 .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
             let (leaving_veto, entering_veto) =
                 (leaving_veto.is_some(), entering_veto.is_some() && !same);
-            let mut empty = match (entering, leaving_veto, entering_veto) {
+            let mut empty = match (&entering, leaving_veto, entering_veto) {
                 (Some(w), true, true) => Some(self.update_overload_counts(&mut edge, w, true)),
                 (_, _, true) => None,
                 _ => leaving.and_then(|w| self.apply_overload_edge(&mut edge, w, false)),
@@ -5300,39 +5313,62 @@ mod overload_edge {
             prepare();
             // After `prepare` swaps in the predecessor's clear runtime; `Worker::set_overloaded`
             // publishes the flag on it so its `available` code is not trusted.
-            if let Some(w) = entering.filter(|_| !leaving_veto && entering_veto) {
+            if let Some(w) = entering.as_ref().filter(|_| !leaving_veto && entering_veto) {
                 w.set_overloaded(true);
                 self.overload_edges.fetch_add(1, Ordering::Relaxed);
                 empty = Some(self.update_overload_counts(&mut edge, w, true));
             } else if empty.is_none() {
-                empty = match entering.filter(|w| veto(w).is_some()) {
+                empty = match entering.as_ref().filter(|w| veto(w).is_some()) {
                     Some(w) => Some(self.update_overload_counts(&mut edge, w, true)),
                     None => leaving
                         .filter(|w| edge.counted.contains_key(w.url()))
                         .map(|w| self.update_overload_counts(&mut edge, w, false)),
                 };
             }
+            let result = self.write_worker_entry(&edge, worker_id, entering);
+            drop(edge);
+            self.forget_emptied_overload_counts(empty);
+            result
+        }
 
+        fn write_worker_entry(
+            &self,
+            _edge: &EdgeHeld<'_>,
+            worker_id: &WorkerId,
+            entering: Option<Arc<dyn Worker>>,
+        ) -> (
+            Option<Arc<dyn Worker>>,
+            bool,
+            parking_lot::MutexGuard<'_, FleetUpdate>,
+        ) {
             let mut update = self.global_routing_update.lock();
-            let old_base = leaving.map(Arc::as_ref).and_then(Self::ranked_dp_base);
-            let new_base = entering.map(Arc::as_ref).and_then(Self::ranked_dp_base);
-            let base_changed = old_base != new_base;
+            let current = self.workers.get(worker_id).map(|e| Arc::clone(e.value()));
+            let old_base = current.as_deref().and_then(Self::ranked_dp_base);
+            let new_base = entering.as_deref().and_then(Self::ranked_dp_base);
             // Retire the old base before the entry changes and count the new one after it, so the
             // index never names a base no live rank carries; while it lags, a 404 only masks more.
-            if base_changed {
+            if old_base != new_base {
                 if let Some(base) = old_base {
                     self.decrement_ranked_dp_base(base);
                 }
             }
-            let result = write(&mut update);
-            if base_changed {
+            let left = match &entering {
+                Some(worker) => self.workers.insert(worker_id.clone(), Arc::clone(worker)),
+                None => self.workers.remove(worker_id).map(|(_, worker)| worker),
+            };
+            if old_base != new_base {
                 if let Some(base) = new_base {
                     self.increment_ranked_dp_base(base);
                 }
             }
-            drop(edge);
-            self.forget_emptied_overload_counts(empty);
-            (result, update)
+            let retired = self.empty_generation.routing_snapshot().is_some()
+                && update.change_registration(left.as_ref(), entering.as_ref());
+            if let Some(old) = &left {
+                if !entering.as_ref().is_some_and(|w| Arc::ptr_eq(old, w)) {
+                    self.forget_registered_models(old);
+                }
+            }
+            (left, retired || update.staging_indexes(), update)
         }
     }
 }

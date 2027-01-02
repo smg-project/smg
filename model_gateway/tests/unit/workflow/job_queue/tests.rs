@@ -4225,7 +4225,7 @@ async fn kept_removals_merge_only_identical_strict_jobs_in_place() {
 
 #[tokio::test]
 async fn strict_job_ignores_same_url_rejoin_and_detaches_with_live_work() {
-    use smg_worker::http_dispatch::HttpDrainState;
+    use smg_worker::dispatch::DrainState;
     let url = "http://rejoined:8000";
     let (app, _, registry, worker, id) = a_delete_setting(url);
     let old = registry.observe_http_drain(&id).unwrap();
@@ -4255,9 +4255,9 @@ async fn strict_job_ignores_same_url_rejoin_and_detaches_with_live_work() {
         .await
         .unwrap();
     assert!(registry.get_by_url(url).is_none());
-    assert_eq!(gate.state(), HttpDrainState::Stopped);
+    assert_eq!(gate.state(), DrainState::Stopped);
     drop(active);
-    assert_eq!(gate.state(), HttpDrainState::Drained);
+    assert_eq!(gate.state(), DrainState::Drained);
 }
 
 #[tokio::test]

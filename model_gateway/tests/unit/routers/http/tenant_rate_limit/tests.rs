@@ -72,7 +72,7 @@ async fn streaming_quota_drop_releases_the_worker() {
 
     use bytes::Bytes;
     use http_body_util::BodyExt;
-    use smg_worker::http_dispatch::HttpDrainState::{Drained, Stopped};
+    use smg_worker::dispatch::DrainState::{Drained, Stopped};
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
 

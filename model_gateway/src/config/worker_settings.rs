@@ -20,11 +20,15 @@ impl RouterConfig {
             && self.grand_central_address.is_none()
     }
 
-    /// Allow one policy cleanup (the removal workflow's default step timeout).
-    /// Only hosts that can remove an exact registration own a guarded URL purge.
+    /// Budget the registration step for the policy owner selected by configuration.
     pub(crate) fn worker_url_cleanup_wait(&self) -> Option<Duration> {
-        self.manages_regular_http_workers()
-            .then_some(Duration::from_secs(300))
+        self.worker_url_cleanup_wait_for(!self.engine_decides())
+    }
+
+    /// Only classic policies evict URL-keyed state. An injected policy registry
+    /// can differ from the configured one.
+    pub(crate) fn worker_url_cleanup_wait_for(&self, classic: bool) -> Option<Duration> {
+        (self.manages_regular_http_workers() && classic).then_some(Duration::from_secs(300))
     }
 
     /// `None` where Grand Central places the requests: the policy's load limits judge overload

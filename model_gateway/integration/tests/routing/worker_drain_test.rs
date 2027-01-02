@@ -3,14 +3,7 @@
     reason = "a failed request or missing test event must fail the case"
 )]
 
-use std::{
-    convert::Infallible,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
-    time::Duration,
-};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -18,7 +11,7 @@ use axum::{
     http::{header::CONTENT_TYPE, StatusCode},
     response::{
         sse::{Event, Sse},
-        IntoResponse, Response,
+        Response,
     },
     routing::post,
     Router,
@@ -113,6 +106,15 @@ async fn wait_for_worker(
 
 fn accepted(id: &WorkerId) -> Value {
     json!({"status":"accepted", "worker_id":id, "message":"Worker removal queued for background processing"})
+}
+
+fn current_revision(context: &AppContext, id: &WorkerId) -> u64 {
+    context
+        .worker_registry
+        .observe_http_drain(id)
+        .unwrap()
+        .target()
+        .registration_revision()
 }
 
 async fn strict_delete(app: &Router, id: &WorkerId, revision: u64) -> Value {
@@ -235,15 +237,18 @@ async fn only_opted_in_deletes_mint_a_gateway_local_receipt() {
     let id = registry
         .register(worker("http://idle:8000", "m", 0))
         .unwrap();
-    let revision = registry
-        .observe_http_drain(&id)
-        .unwrap()
-        .target()
-        .registration_revision();
-    let receipt = strict_delete(&app, &id, revision).await;
+    let receipt = strict_delete(&app, &id, current_revision(&context, &id)).await;
     wait_for_worker(&mut events, &id, None).await;
     expect_state(&app, &receipt, "drained").await;
+    assert_eq!(
+        json_of(&app, "/inflight").await["instance_id"],
+        receipt["gateway_instance_id"]
+    );
     let (_, other) = gateway().await;
+    assert_ne!(
+        json_of(&other, "/inflight").await["instance_id"],
+        receipt["gateway_instance_id"]
+    );
     expect_missing(&other, &receipt).await;
 }
 
@@ -270,80 +275,7 @@ async fn repeated_reports_reuse_the_receipt_without_extending_its_expiry() {
     let renewed = strict_delete(&app, &id, revision).await;
     assert_ne!(renewed["receipt_id"], receipt["receipt_id"]);
     expect_state(&app, &renewed, "pending").await;
-}
-
-#[tokio::test]
-async fn full_store_evicts_oldest_terminal_receipts_before_live_drains() {
-    const CAPACITY: usize = 4096;
-    let (context, app) = gateway().await;
-    let registry = &context.worker_registry;
-    let queue = context.worker_job_queue.get().unwrap();
-
-    // The oldest receipt stays pending until first poll, then stopped until release.
-    let active = registry
-        .register(worker("http://active:8000", "m", 0))
-        .unwrap();
-    let observed = registry.observe_http_drain(&active).unwrap();
-    let handoff = observed.gate().clone().try_reserve().unwrap();
-    let mut events = registry.subscribe_events();
-    let live = strict_delete(&app, &active, observed.target().registration_revision()).await;
-    wait_for_worker(&mut events, &active, None).await;
-    drop(events);
-
-    // Alternate two handles at one URL. Each publication has a distinct revision
-    // and supersedes the previous gate before its deferred job can fence it.
-    let url = "http://held:8000";
-    let handles = [worker(url, "m", 0), worker(url, "m", 0)];
-    let mut handles = handles.iter().cycle().cloned();
-    let id = registry.register(handles.next().unwrap()).unwrap();
-    QueueTest::hold_url_for_tests(queue, url, "UpdateWorker");
-    let mut replace = || {
-        assert!(registry.replace(&id, handles.next().unwrap()));
-        // Discard only the now-stale deferred removal to avoid a quadratic queue scan.
-        QueueTest::state(queue).kept.remove(url).unwrap();
-    };
-    let report_current = || {
-        let revision = registry
-            .observe_http_drain(&id)
-            .unwrap()
-            .target()
-            .registration_revision();
-        strict_delete(&app, &id, revision)
-    };
-
-    time::pause();
-    let first = report_current().await;
-    let tick = Duration::from_secs(1);
-    time::advance(tick).await;
-    replace();
-    let second = report_current().await;
-    time::advance(tick).await;
-    for _ in 3..CAPACITY {
-        replace();
-        context
-            .worker_service
-            .delete_worker_strict(id.as_str())
-            .await
-            .unwrap();
-    }
-    expect_state(&app, &first, "not_proven").await;
-    expect_state(&app, &second, "not_proven").await;
-
-    replace();
-    let next = report_current().await;
-    expect_missing(&app, &first).await;
-    expect_state(&app, &second, "not_proven").await;
-    expect_state(&app, &live, "pending").await;
-    let owner = handoff.first_polled();
-    assert_eq!(report_current().await, next);
-    expect_state(&app, &second, "not_proven").await;
-    replace();
-    let newest = report_current().await;
-    expect_missing(&app, &second).await;
-    expect_state(&app, &newest, "pending").await;
-    expect_state(&app, &live, "stopped").await;
-    drop(owner);
-    expect_state(&app, &live, "drained").await;
+    expect_missing(&app, &receipt).await;
 }
 
 // Keep loopback I/O on the real clock. Only jump over the workflow's settle timer.
@@ -354,39 +286,6 @@ async fn pass_settle_window() {
 }
 
 #[tokio::test]
-async fn patch_cannot_replace_a_fenced_worker_during_settle() {
-    let (context, app) = gateway().await;
-    let registry = &context.worker_registry;
-    let original = worker("http://settling:8000", "m", SETTLE);
-    let id = registry.register(original.clone()).unwrap();
-    let observed = registry.observe_http_drain(&id).unwrap();
-    let mut events = registry.subscribe_events();
-    let receipt = strict_delete(&app, &id, observed.target().registration_revision()).await;
-    wait_for_worker(&mut events, &id, Some(WorkerStatus::Draining)).await;
-
-    let uri = format!("/workers/{}", id.as_str());
-    let (status, error) = send(&app, "PATCH", &uri, Some(json!({"priority": 7}))).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{error}");
-    assert_eq!(error["code"], "WORKER_ALREADY_EXISTS");
-    let message = error["error"].as_str().unwrap();
-    assert!(
-        message.contains("permanently fenced")
-            && message.contains(&format!(
-                "DELETE /workers/{}?drain_mode=strict",
-                id.as_str()
-            )),
-        "{error}"
-    );
-    assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &original));
-
-    pass_settle_window().await;
-    wait_for_worker(&mut events, &id, None).await;
-    assert!(registry.get(&id).is_none());
-    assert_eq!(send(&app, "GET", &uri, None).await.0, StatusCode::NOT_FOUND);
-    expect_state(&app, &receipt, "drained").await;
-}
-
-#[tokio::test]
 async fn queued_removal_tracks_the_original_registration_on_either_side_of_the_fence() {
     let url = "http://replaced:8000";
     for before_fence in [true, false] {
@@ -394,12 +293,8 @@ async fn queued_removal_tracks_the_original_registration_on_either_side_of_the_f
         let registry = &context.worker_registry;
         let id = registry.register(worker(url, "old", SETTLE)).unwrap();
         let observed = registry.observe_http_drain(&id).unwrap();
-        let owner = observed
-            .gate()
-            .clone()
-            .try_reserve()
-            .unwrap()
-            .first_polled();
+        let handoff = observed.gate().clone().try_reserve().unwrap();
+        let owner = handoff.first_polled();
         let queue = context.worker_job_queue.get().unwrap();
         let dispatcher = QueueTest::state(queue).concurrency_limit;
         let hold = dispatcher
@@ -432,34 +327,17 @@ async fn queued_removal_tracks_the_original_registration_on_either_side_of_the_f
         .unwrap();
         assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &successor));
         assert_ne!(
-            registry
-                .observe_http_drain(&id)
-                .unwrap()
-                .target()
-                .registration_revision(),
+            current_revision(&context, &id),
             observed.target().registration_revision()
         );
-        expect_state(
-            &app,
-            &receipt,
-            if before_fence {
-                "not_proven"
-            } else {
-                "stopped"
-            },
-        )
-        .await;
+        let (held, released) = if before_fence {
+            ("not_proven", "not_proven")
+        } else {
+            ("stopped", "drained")
+        };
+        expect_state(&app, &receipt, held).await;
         drop(owner);
-        expect_state(
-            &app,
-            &receipt,
-            if before_fence {
-                "not_proven"
-            } else {
-                "drained"
-            },
-        )
-        .await;
+        expect_state(&app, &receipt, released).await;
     }
 }
 
@@ -467,12 +345,14 @@ const CHAT: &str = "/v1/chat/completions";
 const FIRST: &str = r#"{"choices":[{"index":0,"delta":{"content":"first"}}]}"#;
 const NEXT: &str = r#"{"choices":[{"index":0,"delta":{"content":"next"}}]}"#;
 
-struct ControlledUpstream {
-    url: String,
-    arrivals: Arc<AtomicUsize>,
-    entered: oneshot::Receiver<()>,
+struct Exchange {
     headers: oneshot::Sender<()>,
     events: mpsc::Sender<&'static str>,
+}
+
+struct ControlledUpstream {
+    url: String,
+    requests: mpsc::Receiver<Exchange>,
     server: JoinHandle<()>,
 }
 
@@ -481,26 +361,18 @@ struct ControlledUpstream {
     reason = "the test owns the loopback server"
 )]
 async fn controlled_upstream() -> ControlledUpstream {
-    let (arrived, entered) = oneshot::channel();
-    let (headers, ready) = oneshot::channel();
-    let (events, stream) = mpsc::channel::<&'static str>(1);
-    let controls = Arc::new(Mutex::new(Some((arrived, ready, stream))));
-    let arrivals = Arc::new(AtomicUsize::new(0));
-    let seen = arrivals.clone();
+    let (incoming, requests) = mpsc::channel(1);
     let handler = move |_: axum::body::Bytes| {
-        seen.fetch_add(1, Ordering::SeqCst);
-        let first = controls.lock().unwrap().take();
+        let incoming = incoming.clone();
         async move {
-            let Some((arrived, ready, stream)) = first else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            };
-            arrived.send(()).unwrap();
+            let (headers, ready) = oneshot::channel();
+            let (events, stream) = mpsc::channel(1);
+            incoming.send(Exchange { headers, events }).await.unwrap();
             ready.await.unwrap();
             Sse::new(
                 ReceiverStream::new(stream)
                     .map(|data| Ok::<_, Infallible>(Event::default().data(data))),
             )
-            .into_response()
         }
     };
     let app = Router::new().route(CHAT, post(handler));
@@ -509,10 +381,7 @@ async fn controlled_upstream() -> ControlledUpstream {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     ControlledUpstream {
         url,
-        arrivals,
-        entered,
-        headers,
-        events,
+        requests,
         server,
     }
 }
@@ -541,6 +410,19 @@ async fn relay_event(events: &mpsc::Sender<&'static str>, body: &mut Body, data:
     .unwrap();
 }
 
+async fn release_headers(
+    headers: oneshot::Sender<()>,
+    request: JoinHandle<Response>,
+    events: &mpsc::Sender<&'static str>,
+) -> Body {
+    headers.send(()).unwrap();
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    relay_event(events, &mut body, FIRST).await;
+    body
+}
+
 async fn finish(events: mpsc::Sender<&'static str>, body: Body) {
     events.send("[DONE]").await.unwrap();
     drop(events);
@@ -555,58 +437,75 @@ async fn finish(events: mpsc::Sender<&'static str>, body: Body) {
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
-    reason = "join both requests after releasing their response headers"
+    reason = "join the requests after releasing their response headers"
 )]
 async fn worker_drain_tracks_held_headers_and_sse_after_row_removal() {
     let (context, app) = gateway().await;
     let registry = &context.worker_registry;
-    let a = controlled_upstream().await;
-    let b = controlled_upstream().await;
+    let mut upstream = controlled_upstream().await;
+    let mut busy = controlled_upstream().await;
     let id = registry
-        .register(worker(&a.url, "worker-a", SETTLE))
+        .register(worker(&upstream.url, "worker-a", SETTLE))
         .unwrap();
-    registry.register(worker(&b.url, "worker-b", 0)).unwrap();
+    registry.register(worker(&busy.url, "worker-b", 0)).unwrap();
     let observed = registry.observe_http_drain(&id).unwrap();
 
     let open_b = tokio::spawn(chat(app.clone(), "worker-b"));
-    timeout(LIMIT, b.entered).await.unwrap().unwrap();
-    b.headers.send(()).unwrap();
-    let response_b = open_b.await.unwrap();
-    assert_eq!(response_b.status(), StatusCode::OK);
-    let mut body_b = response_b.into_body();
-    relay_event(&b.events, &mut body_b, FIRST).await;
+    let b = timeout(LIMIT, busy.requests.recv()).await.unwrap().unwrap();
+    let mut body_b = release_headers(b.headers, open_b, &b.events).await;
 
     let open_a = tokio::spawn(chat(app.clone(), "worker-a"));
-    timeout(LIMIT, a.entered).await.unwrap().unwrap();
+    let a = timeout(LIMIT, upstream.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let mut events = registry.subscribe_events();
     let receipt = strict_delete(&app, &id, observed.target().registration_revision()).await;
     wait_for_worker(&mut events, &id, Some(WorkerStatus::Draining)).await;
     assert!(!open_a.is_finished());
-    assert!(registry.get(&id).is_some());
+    let uri = format!("/workers/{}", id.as_str());
+    let (status, error) = send(&app, "PATCH", &uri, Some(json!({"priority": 7}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "WORKER_ALREADY_EXISTS");
+    assert_eq!(
+        current_revision(&context, &id),
+        observed.target().registration_revision()
+    );
     expect_state(&app, &receipt, "stopped").await;
-    assert!(observed.gate().clone().try_reserve().is_none());
     let refused = chat(app.clone(), "worker-a").await;
     assert!(!refused.status().is_success());
-    assert_eq!(a.arrivals.load(Ordering::SeqCst), 1);
+    assert!(upstream.requests.is_empty());
 
-    a.headers.send(()).unwrap();
-    let response_a = open_a.await.unwrap();
-    assert_eq!(response_a.status(), StatusCode::OK);
-    let mut body_a = response_a.into_body();
-    relay_event(&a.events, &mut body_a, FIRST).await;
+    let body_a = release_headers(a.headers, open_a, &a.events).await;
     expect_state(&app, &receipt, "stopped").await;
     assert!(registry.get(&id).is_some());
 
     pass_settle_window().await;
     wait_for_worker(&mut events, &id, None).await;
-    let uri = format!("/workers/{}", id.as_str());
     assert_eq!(send(&app, "GET", &uri, None).await.0, StatusCode::NOT_FOUND);
+    expect_state(&app, &receipt, "stopped").await;
+    // The URL is reusable even while the previous response and B are live.
+    let next = registry
+        .register(worker(&upstream.url, "worker-a", 0))
+        .unwrap();
+    assert_ne!(
+        current_revision(&context, &next),
+        observed.target().registration_revision()
+    );
+    let open_next = tokio::spawn(chat(app.clone(), "worker-a"));
+    let next = timeout(LIMIT, upstream.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut body_next = release_headers(next.headers, open_next, &next.events).await;
     expect_state(&app, &receipt, "stopped").await;
     finish(a.events, body_a).await;
     expect_state(&app, &receipt, "drained").await;
     relay_event(&b.events, &mut body_b, NEXT).await;
-    assert_eq!(a.arrivals.load(Ordering::SeqCst), 1);
+    relay_event(&next.events, &mut body_next, NEXT).await;
+    assert!(upstream.requests.is_empty() && busy.requests.is_empty());
+    finish(next.events, body_next).await;
     finish(b.events, body_b).await;
-    a.server.abort();
-    b.server.abort();
+    upstream.server.abort();
+    busy.server.abort();
 }

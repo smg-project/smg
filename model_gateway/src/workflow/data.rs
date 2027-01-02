@@ -41,7 +41,7 @@ pub trait WorkerRegistrationData: WorkflowData {
         None
     }
 
-    /// Queued registrations share their job's deadline with any wait for cleanup.
+    /// Absolute job deadline for waiting on URL cleanup and starting the registry write.
     fn registration_deadline(&self) -> Option<Instant> {
         None
     }

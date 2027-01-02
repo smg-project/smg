@@ -9,11 +9,11 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use openai_protocol::model_card::ModelCard;
 use smg_grpc_client::h2::{self, server::SendResponse, RecvStream, SendStream};
 use smg_worker::{
-    health::circuit_breaker::CircuitBreakerConfig,
-    http_dispatch::{
-        HttpDispatchGate,
-        HttpDrainState::{Drained, Stopped},
+    dispatch::{
+        DispatchGate,
+        DrainState::{Drained, Stopped},
     },
+    health::circuit_breaker::CircuitBreakerConfig,
     test_support::{no_health_check, tracked_http_gate, BasicWorkerBuilder, RefusedAddress},
 };
 use tokio::{net::TcpListener, time::timeout};
@@ -21,24 +21,32 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::{
-    middleware::{request_id::OWN_REQUEST_ID, HttpMetricsLayer},
+    middleware::HttpMetricsLayer,
     observability::inflight_tracker::InFlightRequestTracker,
-    routers::common::placement::tests::{
-        engine_registry, hearing_engine_on, hearing_session_engine,
-    },
+    routers::common::placement::tests::{engine_registry, hearing_engine_on},
     server::worker_client_builder,
-    tenant::TenantKey,
 };
 
 #[path = "bodyless.rs"]
 mod bodyless;
 
-const LIMIT: Duration = Duration::from_secs(10);
 const CHAT: &str = "/v1/chat/completions";
+const TARGET: &str = "x-smg-target-worker";
 const WINDOW: usize = 1024;
 const FIRST: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first\"}}]}\n\n";
-const NEXT: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"next\"}}]}\n\n";
 const DONE: &str = "data: [DONE]\n\n";
+
+fn worker_at(url: &str) -> BasicWorkerBuilder {
+    BasicWorkerBuilder::new(url)
+        .worker_type(WorkerType::Regular)
+        .health_config(no_health_check())
+}
+
+fn single_attempt(workers: Vec<BasicWorker>) -> Arc<Router> {
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, workers);
+    router.retry_config.max_retries = 1;
+    Arc::new(router)
+}
 
 struct Peer {
     url: String,
@@ -93,17 +101,30 @@ impl Peer {
             .http2_initial_stream_window_size(WINDOW as u32)
             .build()
             .unwrap();
-        BasicWorkerBuilder::new(&self.url)
-            .worker_type(WorkerType::Regular)
+        worker_at(&self.url)
             .model(ModelCard::new(self.model))
-            .health_config(no_health_check())
             .http_client(Arc::new(client))
     }
 
-    fn gate(&self, router: &Router) -> Arc<HttpDispatchGate> {
+    fn gate(&self, router: &Router) -> Arc<DispatchGate> {
         let worker = router.worker_registry.get_by_url(&self.url).unwrap();
         let snapshot = router.worker_registry.get_routing_snapshot(self.model);
         Arc::clone(tracked_http_gate(snapshot.routing(), &worker))
+    }
+
+    fn assert_arrivals(&self, expected: usize) {
+        assert_eq!(
+            self.arrivals.load(Ordering::SeqCst),
+            expected,
+            "{}",
+            self.url
+        );
+    }
+
+    fn remove_while_active(&self, router: &Router, gate: &DispatchGate) {
+        fence_http(&router.worker_registry, &self.url);
+        router.worker_registry.remove_by_url(&self.url).unwrap();
+        assert_eq!(gate.state(), Stopped, "{}", self.url);
     }
 
     async fn begin(
@@ -133,19 +154,31 @@ impl Peer {
         (head, reply)
     }
 
+    async fn receive_post(
+        &mut self,
+        response: &mut (impl Future<Output = Response> + Unpin),
+        path: &str,
+        mut capture: Option<&mut Vec<u8>>,
+    ) -> SendResponse<Bytes> {
+        let (head, reply) = self.receive_head(response, Method::POST, path).await;
+        let mut upload = head.into_body();
+        while let Some(chunk) = upload.data().await {
+            let chunk = chunk.unwrap();
+            upload.flow_control().release_capacity(chunk.len()).unwrap();
+            if let Some(bytes) = &mut capture {
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        reply
+    }
+
     async fn receive(
         &mut self,
         response: &mut BoxFuture<'static, Response>,
         streamed: bool,
     ) -> SendResponse<Bytes> {
-        let (head, reply) = self.receive_head(response, Method::POST, CHAT).await;
-        let mut upload = head.into_body();
         let mut bytes = Vec::new();
-        while let Some(chunk) = upload.data().await {
-            let chunk = chunk.unwrap();
-            upload.flow_control().release_capacity(chunk.len()).unwrap();
-            bytes.extend_from_slice(&chunk);
-        }
+        let reply = self.receive_post(response, CHAT, Some(&mut bytes)).await;
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["model"], self.model);
         assert_eq!(body["stream"], streamed);
@@ -153,12 +186,8 @@ impl Peer {
     }
 
     async fn open_sse(&mut self, app: &axum::Router) -> (SendStream<Bytes>, Body) {
-        let (mut reply, response) = self.begin(app, true).await;
-        let head = http::Response::builder()
-            .header(CONTENT_TYPE, "text/event-stream")
-            .body(())
-            .unwrap();
-        let mut upstream = reply.send_response(head, false).unwrap();
+        let (reply, response) = self.begin(app, true).await;
+        let mut upstream = start_reply(reply, StatusCode::OK, "text/event-stream");
         upstream
             .send_data(Bytes::from_static(FIRST.as_bytes()), false)
             .unwrap();
@@ -168,6 +197,26 @@ impl Peer {
         read_event(&mut body, FIRST).await;
         (upstream, body)
     }
+}
+
+fn start_reply(
+    mut reply: SendResponse<Bytes>,
+    status: StatusCode,
+    mime: &str,
+) -> SendStream<Bytes> {
+    let head = http::Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, mime)
+        .body(())
+        .unwrap();
+    reply.send_response(head, false).unwrap()
+}
+
+async fn assert_cancelled(stream: &mut SendStream<Bytes>) {
+    assert_eq!(
+        poll_fn(|cx| stream.poll_reset(cx)).await.unwrap(),
+        h2::Reason::CANCEL
+    );
 }
 
 fn answer_ok(mut reply: SendResponse<Bytes>, bytes: &'static [u8]) {
@@ -221,6 +270,43 @@ fn request(model: &str, streamed: bool) -> Request {
         .unwrap()
 }
 
+async fn replay(
+    router: &Arc<Router>,
+    route: &'static str,
+    polls: &Arc<AtomicUsize>,
+    numbered: bool,
+) -> Response {
+    let target = |headers: &mut HeaderMap| {
+        if numbered {
+            headers.insert(TARGET, HeaderValue::from_static("0"));
+        }
+    };
+    match route {
+        CHAT => {
+            let mut req = request("m", false);
+            target(req.headers_mut());
+            edge(router, &InFlightRequestTracker::new())
+                .oneshot(req)
+                .await
+                .unwrap()
+        }
+        AUDIO => {
+            let mut headers = audio_headers();
+            target(&mut headers);
+            transcribe(router, &headers, "m").await
+        }
+        GENERATE => {
+            let mut req = raw_request(polls);
+            target(req.headers_mut());
+            router
+                .route_streaming_request(req, route, false)
+                .await
+                .expect("the raw request stays unread until admitted")
+        }
+        _ => panic!("unsupported replay route: {route}"),
+    }
+}
+
 async fn read_event(body: &mut Body, expected: &str) {
     let mut event = Vec::new();
     while !event.ends_with(b"\n\n") {
@@ -257,27 +343,19 @@ async fn buffered(
     a: &mut Peer,
     app: &axum::Router,
     router: &Router,
-    gate: &HttpDispatchGate,
+    gate: &DispatchGate,
     end: End,
 ) {
-    let (mut reply, mut response) = a.begin(app, false).await;
-    router.worker_registry.remove_by_url(&a.url).unwrap();
-    assert_eq!(gate.state(), Stopped, "waiting for headers");
-    let head = http::Response::builder()
-        .header(CONTENT_TYPE, "application/json")
-        .body(())
-        .unwrap();
-    let mut upstream = reply.send_response(head, false).unwrap();
+    let (reply, mut response) = a.begin(app, false).await;
+    a.remove_while_active(router, gate);
+    let mut upstream = start_reply(reply, StatusCode::OK, "application/json");
     read_window(&mut upstream, &mut response).await;
     assert_eq!(gate.state(), Stopped, "reading a partial worker response");
     match end {
         End::Cancel => {
             drop(response);
             assert_eq!(gate.state(), Drained);
-            assert_eq!(
-                poll_fn(|cx| upstream.poll_reset(cx)).await.unwrap(),
-                h2::Reason::CANCEL
-            );
+            assert_cancelled(&mut upstream).await;
             return;
         }
         End::ReadError => upstream.send_reset(h2::Reason::INTERNAL_ERROR),
@@ -312,7 +390,7 @@ async fn sse(
     a: &mut Peer,
     app: &axum::Router,
     router: &Router,
-    gate: &HttpDispatchGate,
+    gate: &DispatchGate,
     tracker: &InFlightRequestTracker,
     end: End,
 ) {
@@ -320,8 +398,7 @@ async fn sse(
     let metrics = recorder.handle();
     let _scope = metrics::set_default_local_recorder(&recorder);
     let (mut upstream, body) = a.open_sse(app).await;
-    router.worker_registry.remove_by_url(&a.url).unwrap();
-    assert_eq!(gate.state(), Stopped);
+    a.remove_while_active(router, gate);
     let outcome = |kind: &str| {
         metrics.render().lines().any(|line| {
             line.starts_with(BREAKER)
@@ -332,16 +409,24 @@ async fn sse(
     };
     assert!(!outcome("success"));
     if matches!(end, End::Cancel) {
-        // This runtime is single-threaded. The relay cannot notice the closed receiver
-        // between the synchronous edge drop and the state read.
+        // Keep a same-URL successor active through disconnect of the old reader.
+        router
+            .worker_registry
+            .register(Arc::new(a.worker()))
+            .unwrap();
+        let fresh = a.gate(router);
+        assert_ne!(fresh.registration_revision(), gate.registration_revision());
+        let (mut successor, reader) = a.open_sse(app).await;
+        // No yield between dropping the edge and checking the independent relay.
         drop(body);
         assert_eq!(tracker.len(), 1);
         assert_eq!(gate.state(), Stopped, "the relay still owns the upstream");
-        assert_eq!(
-            poll_fn(|cx| upstream.poll_reset(cx)).await.unwrap(),
-            h2::Reason::CANCEL
-        );
+        assert_cancelled(&mut upstream).await;
         assert_eq!(gate.state(), Drained);
+        successor
+            .send_data(Bytes::from_static(DONE.as_bytes()), true)
+            .unwrap();
+        assert_eq!(reader.collect().await.unwrap().to_bytes(), DONE);
         return;
     }
     let failed = matches!(end, End::ReadError);
@@ -357,7 +442,7 @@ async fn sse(
     while !outcome(if failed { "failure" } else { "success" }) {
         tokio::task::yield_now().await;
     }
-    assert_eq!(tracker.len(), 2);
+    assert_eq!(tracker.len(), 1);
     assert_eq!(gate.state(), Stopped, "the answer is queued at the edge");
     let tail = body.collect().await.unwrap().to_bytes();
     let text = std::str::from_utf8(&tail).unwrap();
@@ -366,205 +451,70 @@ async fn sse(
     assert_eq!(gate.state(), Drained);
 }
 
-async fn two_workers(streamed: bool, end: End) {
-    let mut a = Peer::listen("model-a").await;
-    let mut b = Peer::listen("model-b").await;
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
-        1 << 20,
-        vec![a.worker(), b.worker()],
-    );
-    router.retry_config.max_retries = 1;
-    let router = Arc::new(router);
+async fn edge_lifetime(streamed: bool, end: End) {
+    let mut peer = Peer::listen("m").await;
+    let router = single_attempt(vec![peer.worker()]);
     let tracker = InFlightRequestTracker::new();
     let app = edge(&router, &tracker);
-    let gate = a.gate(&router);
-    let (mut other, mut reader) = b.open_sse(&app).await;
+    let gate = peer.gate(&router);
     if streamed {
-        sse(&mut a, &app, &router, &gate, &tracker, end).await;
+        sse(&mut peer, &app, &router, &gate, &tracker, end).await;
     } else {
-        buffered(&mut a, &app, &router, &gate, end).await;
+        buffered(&mut peer, &app, &router, &gate, end).await;
     }
     assert_eq!(gate.state(), Drained);
-    assert_eq!(tracker.len(), 1, "B is still active");
-    other
-        .send_data(Bytes::from_static(NEXT.as_bytes()), false)
-        .unwrap();
-    read_event(&mut reader, NEXT).await;
-    assert_eq!(a.arrivals.load(Ordering::SeqCst), 1);
-    assert_eq!(b.arrivals.load(Ordering::SeqCst), 1);
-    other
-        .send_data(Bytes::from_static(DONE.as_bytes()), true)
-        .unwrap();
-    assert_eq!(reader.collect().await.unwrap().to_bytes(), DONE);
     assert_eq!(tracker.len(), 0);
 }
 
-fn stale_handback(
-    router: &Router,
-    peer: &Peer,
-) -> (Request, Arc<dyn Worker>, Arc<HttpDispatchGate>, String) {
-    let mut req = request("m", false);
-    let winner = router
-        .select_worker_for_model(
-            placement::OwnPlacer(router.policy_registry.engine()),
-            None,
-            "m",
-            PlacementInputs {
-                headers: Some(req.headers()),
-                ..Default::default()
-            },
-            None,
-            placement::Stated::nothing,
-        )
-        .unwrap();
-    assert_eq!(winner.target().issued_session_header(), Some("x-talk"));
-    let session = winner.target().issued_session().unwrap().to_owned();
-    let old = Arc::clone(selection::gate(&winner));
-    let worker = Arc::clone(winner.target().worker());
-    HandedBack::carry(&mut req, "m", HandedBackOutcome::Placed(winner), None);
-    let registry = &router.worker_registry;
-    registry.remove_by_url(&peer.url).unwrap();
-    worker.set_status(WorkerStatus::Ready);
-    registry.register_or_replace(Arc::clone(&worker));
-    let fresh = peer.gate(router);
-    assert!(!Arc::ptr_eq(&old, &fresh));
-    assert_eq!(old.state(), Drained);
-    (req, worker, old, session)
+fn select_chat(router: &Router, req: &Request) -> HttpSelection<placement::Placed> {
+    selection::select(
+        router,
+        "m",
+        PlacementInputs {
+            headers: Some(req.headers()),
+            ..Default::default()
+        },
+    )
 }
 
 #[tokio::test]
-async fn fenced_handback_retries_on_b_and_counts_only_its_real_answer() {
-    for (tries, status, payload, completed) in [
-        (1, StatusCode::OK, "{}", "completed Ok 200"),
-        (2, StatusCode::OK, "{}", "completed Ok 200"),
-        (
-            2,
-            StatusCode::SERVICE_UNAVAILABLE,
-            r#"{"error":{"code":"worker_draining"}}"#,
-            "completed ServerError 503",
-        ),
-    ] {
-        timeout(LIMIT, async {
-            let mut a = Peer::listen("m").await;
-            let mut b = Peer::listen("m").await;
-            let (policies, heard) = hearing_session_engine();
-            let mut router =
-                streaming_router_with_registry(Arc::new(policies), 1 << 20, vec![a.worker()]);
-            router.retry_config = fast_retry_config(tries);
-            let router = Arc::new(router);
-            let (req, worker, old, session) = stale_handback(&router, &a);
-            router
-                .worker_registry
-                .register(Arc::new(b.worker()))
-                .unwrap();
-            let gate = b.gate(&router);
-            let app = edge(&router, &InFlightRequestTracker::new());
-            let (answer, rows) = holds::with_rows("smg_", async {
-                let mut response: BoxFuture<'static, Response> =
-                    Box::pin(async move { app.oneshot(req).await.unwrap() });
-                let mut reply = tokio::select! {
-                    _ = a.requests.recv() => panic!("the stale handback must not target A"),
-                    reply = b.receive(&mut response, false) => reply,
-                };
-                assert_eq!(
-                    *heard.lock().unwrap(),
-                    [
-                        "issued",
-                        "released Abandoned",
-                        "issued",
-                        "dispatched Single"
-                    ]
-                );
-                router.worker_registry.remove_by_url(&b.url).unwrap();
-                assert_eq!(gate.state(), Stopped);
-                let head = http::Response::builder()
-                    .status(status)
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(())
-                    .unwrap();
-                let mut send = reply.send_response(head, false).unwrap();
-                send.send_data(Bytes::from_static(payload.as_bytes()), true)
-                    .unwrap();
-                response.await
-            })
-            .await;
-            assert_eq!(answer.status(), status);
-            assert_eq!(answer.headers()["x-talk"], session);
-            assert_eq!(
-                answer.headers()[&header_utils::HEADER_ROUTED_WORKER_ID],
-                b.url
-            );
-            assert_eq!(a.arrivals.load(Ordering::SeqCst), 0);
-            assert_eq!(b.arrivals.load(Ordering::SeqCst), 1);
-            assert_eq!(worker.load(), 0);
-            assert_eq!(old.state(), Drained);
-            assert_one(&rows, WORKER_REQUESTS, &b.url);
-            assert_one(&rows, BREAKER, &b.url);
-            assert_one(&rows, UPSTREAM, status.as_str());
-            if tries == 1 {
-                assert!(holds::rows_of(&rows, RETRIES).is_empty());
-            } else {
-                assert_one(&rows, RETRIES, "regular");
-            }
-            assert!(holds::rows_of(&rows, RESENDS).is_empty());
-            if status.is_success() {
-                assert!(holds::rows_of(&rows, WORKER_ERRORS).is_empty());
-                assert!(holds::rows_of(&rows, EXHAUSTED).is_empty());
-            } else {
-                assert_one(&rows, WORKER_ERRORS, "regular");
-                assert_one(&rows, EXHAUSTED, "regular");
-            }
-            assert_eq!(
-                *heard.lock().unwrap(),
-                [
-                    "issued",
-                    "released Abandoned",
-                    "issued",
-                    "dispatched Single",
-                    completed
-                ]
-            );
-            assert_eq!(gate.state(), Stopped);
-            assert_eq!(
-                answer.into_body().collect().await.unwrap().to_bytes(),
-                payload
-            );
-            assert_eq!(gate.state(), Drained);
-        })
-        .await
-        .unwrap();
-    }
-}
-
-#[tokio::test]
-async fn typed_fenced_booking_is_released_without_a_worker_verdict() {
+async fn typed_fenced_handback_is_released_without_a_worker_verdict() {
     timeout(LIMIT, async {
         let mut peer = Peer::listen("m").await;
         let candidate = trips_on_first_failure(peer.builder());
-        let (policies, heard) = hearing_session_engine();
-        let mut router =
-            streaming_router_with_registry(Arc::new(policies), 1 << 20, vec![candidate]);
-        router.retry_config.max_retries = 1;
+        let (mut router, heard) = session_router(candidate, 1 << 20);
+        router.retry_config = fast_retry_config(3);
         let router = Arc::new(router);
         let tracker = InFlightRequestTracker::new();
         let app = edge(&router, &tracker);
-        let (req, worker, old, _) = stale_handback(&router, &peer);
-        let registry = &router.worker_registry;
+        let mut req = request("m", false);
+        let winner = select_chat(&router, &req);
+        assert_eq!(winner.target().issued_session_header(), Some("x-talk"));
+        let old = Arc::clone(selection::gate(&winner));
+        let worker = Arc::clone(winner.target().worker());
+        HandedBack::carry_placed(&mut req, "m", winner);
+        rejoin(&router.worker_registry, &peer.url);
         let fresh = peer.gate(&router);
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        let b = Peer::listen("m").await;
+        router
+            .worker_registry
+            .register(Arc::new(b.worker()))
+            .unwrap();
 
         let (response, rows) = holds::with_rows("smg_", app.clone().oneshot(req)).await;
         let response = response.unwrap();
-        assert_terminal_fence(&response, &rows, metrics_labels::ENDPOINT_CHAT, false);
-        assert_eq!(peer.arrivals.load(Ordering::SeqCst), 0);
+        assert_terminal_fence(&response, &rows, metrics_labels::ENDPOINT_CHAT);
+        b.assert_arrivals(0);
+        router.worker_registry.remove_by_url(&b.url).unwrap();
+        peer.assert_arrivals(0);
         assert_eq!(worker.load(), 0);
         assert_eq!(*heard.lock().unwrap(), ["issued", "released Abandoned"]);
         assert!(worker.circuit_breaker_can_execute());
         drop(response);
         let (response, rows) = holds::with_rows("smg_", async {
             let (reply, response) = peer.begin(&app, false).await;
-            registry.remove_by_url(&peer.url).unwrap();
-            assert_eq!(fresh.state(), Stopped);
+            peer.remove_while_active(&router, &fresh);
             assert_eq!(old.state(), Drained);
             answer_ok(reply, b"{}");
             response.await
@@ -572,7 +522,7 @@ async fn typed_fenced_booking_is_released_without_a_worker_verdict() {
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().contains_key("x-talk"));
-        assert_eq!(peer.arrivals.load(Ordering::SeqCst), 1);
+        peer.assert_arrivals(1);
         assert_one(&rows, WORKER_REQUESTS, &peer.url);
         assert_one(&rows, BREAKER, "success");
         assert_one(&rows, UPSTREAM, "200");
@@ -586,113 +536,144 @@ async fn typed_fenced_booking_is_released_without_a_worker_verdict() {
 }
 
 #[tokio::test]
-async fn last_attempt_stops_after_one_local_reselection() {
-    // Chat and retained audio spend one outer retry on A. On the last attempt
-    // (the only attempt for raw), fence both the pick and its local replacement.
-    for (route, endpoint, retried) in [
-        (CHAT, metrics_labels::ENDPOINT_CHAT, true),
-        (AUDIO, "transcriptions", true),
-        ("/generate", "generate", false),
+async fn strict_veto_is_terminal_before_dispatch_even_with_a_ready_alternate() {
+    for (route, endpoint) in [
+        (CHAT, metrics_labels::ENDPOINT_CHAT),
+        (AUDIO, "transcriptions"),
+        (GENERATE, "generate"),
     ] {
-        let (mut url, first) = counting_worker(route, StatusCode::OK).await;
-        let (policies, heard) = hearing_session_engine();
-        let mut router = streaming_router_with_registry(
-            Arc::new(policies),
-            1024,
-            vec![holds::worker_of(&url, "m")],
-        );
-        router.retry_config = fast_retry_config(2);
+        let (a, first) = tests::fixed_status_upstream(&[route], StatusCode::OK).await;
+        let (b, second) = tests::fixed_status_upstream(&[route], StatusCode::OK).await;
+        let (mut router, heard) = session_router(holds::worker_of(&a, "m"), 1024);
+        router.retry_config = fast_retry_config(3);
         if route == AUDIO {
             router.max_buffered_request_bytes = CLIP.len() as u64;
         }
         let router = Arc::new(router);
         let registry = Arc::clone(&router.worker_registry);
-        let picks = 2 + usize::from(retried);
-        let mut arrivals = Vec::with_capacity(picks + 1);
-        arrivals.push(first);
-        let mut alternatives = Vec::with_capacity(picks);
-        for _ in 0..picks {
-            let (next, hits) = counting_worker(route, StatusCode::OK).await;
-            arrivals.push(hits);
-            alternatives.push(next);
-        }
-        // Leave a healthy, untried alternative even at the final refusal.
-        let mut alternatives = alternatives.into_iter();
-        let fence = move || {
-            let next = alternatives.next().expect("extra local pick");
-            rejoin(&registry, &url);
-            registry
-                .register(Arc::new(holds::worker_of(&next, "m")))
-                .unwrap();
-            url = next;
-        };
+        let worker = registry.get_by_url(&a).unwrap();
         let polls = Arc::new(AtomicUsize::new(0));
-        let (answer, rows, sent) = observe_picks(fence, async {
-            match route {
-                CHAT => edge(&router, &InFlightRequestTracker::new())
-                    .oneshot(request("m", false))
-                    .await
-                    .unwrap(),
-                AUDIO => transcribe(&router).await,
-                _ => router
-                    .route_streaming_request(raw_request(&polls), route, false)
-                    .await
-                    .unwrap_or_else(|_| panic!("unexpected buffering")),
-            }
-        })
+        let sent = SentEvents::default();
+        let _subscriber = test_subscriber(sent.clone());
+        let (answer, rows) = dispatch_rows(binding::before_reserve(
+            move || {
+                rejoin(&registry, &a);
+                registry
+                    .register(Arc::new(holds::worker_of(&b, "m")))
+                    .unwrap();
+            },
+            Box::pin(replay(&router, route, &polls, false)),
+        ))
         .await;
-        assert_terminal_fence(&answer, &rows, endpoint, retried);
+        assert_terminal_fence(&answer, &rows, endpoint);
         assert_refused(answer).await;
-        assert_eq!(
-            *heard.lock().unwrap(),
-            ["issued", "released Abandoned"].repeat(picks)
-        );
-        assert_eq!(sent, 0);
-        assert_eq!(polls.load(Ordering::SeqCst), 0);
-        for hits in arrivals {
-            assert_eq!(hits.load(Ordering::SeqCst), 0, "{route}");
+        assert_eq!(*heard.lock().unwrap(), ["issued", "released Abandoned"]);
+        assert_eq!(worker.load(), 0);
+        for counter in [sent.0, polls, first, second] {
+            assert_eq!(counter.load(Ordering::SeqCst), 0, "{route}");
         }
     }
 }
 
 #[tokio::test]
-async fn typed_refused_stream_cannot_bypass_a_fence_on_either_attempt() {
-    for fence_at in [1, 2] {
-        timeout(LIMIT, async {
-            let mut peer = Peer::listen("m").await;
-            let mut router =
-                streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![peer.worker()]);
-            router.retry_config.max_retries = 1;
-            let router = Arc::new(router);
-            let gate = peer.gate(&router);
-            let app = edge(&router, &InFlightRequestTracker::new());
-            let (answer, rows) = holds::with_rows("smg_", async {
-                let (mut reply, mut response) = peer.begin(&app, false).await;
-                if fence_at == 2 {
-                    reply.send_reset(h2::Reason::REFUSED_STREAM);
-                    reply = peer.receive(&mut response, false).await;
-                }
-                router.worker_registry.remove_by_url(&peer.url).unwrap();
-                assert_eq!(gate.state(), Stopped);
-                reply.send_reset(h2::Reason::REFUSED_STREAM);
-                tokio::select! {
-                    biased;
-                    _ = peer.requests.recv() => panic!("fenced POST was replayed"),
-                    answer = response => answer,
-                }
-            })
-            .await;
-            assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
-            assert_eq!(peer.arrivals.load(Ordering::SeqCst), fence_at);
-            if fence_at == 1 {
-                assert!(holds::rows_of(&rows, RESENDS).is_empty());
-            } else {
-                assert_one(&rows, RESENDS, "http");
-            }
-            assert_eq!(gate.state(), Drained);
-        })
+async fn only_a_new_request_can_renumber_target_zero() {
+    let a = Peer::listen("m").await;
+    let (b, hits) = tests::fixed_status_upstream(&[CHAT], StatusCode::OK).await;
+    let mut router = streaming_router(PolicyConfig::ConsistentHashing, 1024, vec![a.worker()]);
+    router.retry_config = fast_retry_config(3);
+    let router = Arc::new(router);
+    let registry = Arc::clone(&router.worker_registry);
+    let url = a.url.clone();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let send = || Box::pin(replay(&router, CHAT, &polls, true));
+    let (answer, rows) = dispatch_rows(binding::before_reserve(
+        move || {
+            fence_http(&registry, &url);
+            registry.remove_by_url(&url).unwrap();
+            registry
+                .register(Arc::new(holds::worker_of(&b, "m")))
+                .unwrap();
+        },
+        send(),
+    ))
+    .await;
+    assert_terminal_fence(&answer, &rows, metrics_labels::ENDPOINT_CHAT);
+    a.assert_arrivals(0);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        timeout(LIMIT, send()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn strict_veto_does_not_forward_local_credentials_to_a_joining_provider() {
+    let a = Peer::listen("m").await;
+    let (url, hits) = tests::fixed_status_upstream(&[CHAT], StatusCode::OK).await;
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![a.worker()]);
+    router.retry_config = fast_retry_config(3);
+    let registry = Arc::clone(&router.worker_registry);
+    let provider = worker_at(&url)
+        .runtime_type(RuntimeType::External)
+        .model(ModelCard::new("m"))
+        .build();
+    let caller = test_tenant();
+    let mut chat = holds::asking("hello", false);
+    chat.model = "m".to_owned();
+    let chat = Arc::new(chat);
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", HeaderValue::from_static("Bearer local"));
+    let (answer, rows) = dispatch_rows(binding::before_reserve(
+        move || {
+            fence_http(&registry, &a.url);
+            registry.remove_by_url(&a.url).unwrap();
+            registry.register(Arc::new(provider)).unwrap();
+        },
+        router.route_chat(Some(&headers), &caller, Arc::clone(&chat), "m"),
+    ))
+    .await;
+    assert_terminal_fence(&answer, &rows, metrics_labels::ENDPOINT_CHAT);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    headers.insert("authorization", HeaderValue::from_static("Bearer provider"));
+    let answer = timeout(LIMIT, router.route_chat(Some(&headers), &caller, chat, "m"))
         .await
         .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_blocked_resend_keeps_the_first_transport_error_and_stops_outer_retry() {
+    for (route, numbered) in [(CHAT, false), (AUDIO, true)] {
+        let mut a = Peer::listen("m").await;
+        let (b, hits) = tests::fixed_status_upstream(&[route], StatusCode::OK).await;
+        let mut router =
+            streaming_router(PolicyConfig::ConsistentHashing, 1 << 20, vec![a.worker()]);
+        router.retry_config = fast_retry_config(3);
+        router.max_buffered_request_bytes = 1 << 20;
+        let router = Arc::new(router);
+        let gate = a.gate(&router);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (answer, rows) = dispatch_rows(async {
+            let mut work = Box::pin(replay(&router, route, &polls, numbered));
+            let mut reply = a.receive_post(&mut work, route, None).await;
+            a.remove_while_active(&router, &gate);
+            router
+                .worker_registry
+                .register(Arc::new(holds::worker_of(&b, "m")))
+                .unwrap();
+            reply.send_reset(h2::Reason::REFUSED_STREAM);
+            work.await
+        })
+        .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        assert!(!is_retryable_response(&answer));
+        a.assert_arrivals(1);
+        assert_eq!(gate.state(), Drained);
+        assert_one(&rows, UPSTREAM, "502");
+        assert_absent(&rows, &[RETRIES, EXHAUSTED, RESENDS]);
     }
 }
 
@@ -741,9 +722,7 @@ async fn typed_resend_keeps_the_original_validated_client() {
                 PoolTlsPolicyGuard::new(Arc::clone(&policies), key.clone(), digest)
             };
             let worker = peer.builder().http_client_policy_guard(guard).build();
-            let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![worker]);
-            router.retry_config.max_retries = 1;
-            let router = Arc::new(router);
+            let router = single_attempt(vec![worker]);
             let gate = peer.gate(&router);
             let app = edge(&router, &InFlightRequestTracker::new());
             let (answer, rows) = holds::with_rows("smg_", async {
@@ -752,7 +731,7 @@ async fn typed_resend_keeps_the_original_validated_client() {
                     Change::Unchanged => {}
                     Change::Remove => policies.replace(Default::default()),
                     Change::Rotate | Change::RequireTls => {
-                        policies.replace([(key, policy(b"ca-2"))].into())
+                        policies.replace([(key, policy(b"ca-2"))].into());
                     }
                 }
                 first.send_reset(h2::Reason::INTERNAL_ERROR);
@@ -768,9 +747,8 @@ async fn typed_resend_keeps_the_original_validated_client() {
             assert_one(&rows, WORKER_REQUESTS, &peer.url);
             assert_one(&rows, RESENDS, "http");
             assert_eq!(answer.status(), StatusCode::OK);
-            assert_eq!(peer.arrivals.load(Ordering::SeqCst), 2);
-            router.worker_registry.remove_by_url(&peer.url).unwrap();
-            assert_eq!(gate.state(), Stopped);
+            peer.assert_arrivals(2);
+            peer.remove_while_active(&router, &gate);
             drop(answer);
             assert_eq!(gate.state(), Drained);
         })
@@ -783,12 +761,7 @@ async fn typed_resend_keeps_the_original_validated_client() {
 async fn typed_connection_failure_counts_one_dispatch_and_no_response_owner() {
     let refused = RefusedAddress::reserve();
     let url = format!("http://{}", refused.addr());
-    let worker = trips_on_first_failure(
-        BasicWorkerBuilder::new(&url)
-            .worker_type(WorkerType::Regular)
-            .model(ModelCard::new("m"))
-            .health_config(no_health_check()),
-    );
+    let worker = trips_on_first_failure(worker_at(&url).model(ModelCard::new("m")));
     let mut router =
         streaming_router_with_registry(Arc::new(engine_registry()), 1 << 20, vec![worker]);
     router.retry_config.max_retries = 1;
@@ -820,7 +793,7 @@ async fn typed_connection_failure_counts_one_dispatch_and_no_response_owner() {
         ["issued", "dispatched Single", "completed ConnectFailed 502"]
     );
     assert!(!selected.target().circuit_breaker_can_execute());
-    router.worker_registry.remove_by_url(&url).unwrap();
+    fence_http(&router.worker_registry, &url);
     assert_eq!(tracker.len(), 1, "the local error is still at the edge");
     assert_eq!(
         gate.state(),
@@ -834,9 +807,7 @@ async fn typed_connection_failure_counts_one_dispatch_and_no_response_owner() {
 #[tokio::test]
 async fn typed_retry_preserves_the_original_builder_error_accounting() {
     const BAD: &str = "http://bad-worker:8000";
-    let bad = BasicWorkerBuilder::new(BAD)
-        .worker_type(WorkerType::Regular)
-        .health_config(no_health_check())
+    let bad = worker_at(BAD)
         .model(ModelCard::new("m"))
         .http_request_base_url("http://[invalid")
         .build();
@@ -856,20 +827,7 @@ async fn typed_retry_preserves_the_original_builder_error_accounting() {
     let pinned = (0..256).any(|n| {
         req.headers_mut()
             .insert("x-smg-routing-key", format!("session-{n}").parse().unwrap());
-        let winner = router
-            .select_worker_for_model(
-                placement::OwnPlacer(None),
-                None,
-                "m",
-                PlacementInputs {
-                    headers: Some(req.headers()),
-                    ..Default::default()
-                },
-                None,
-                placement::Stated::nothing,
-            )
-            .unwrap();
-        winner.target().url() == BAD
+        select_chat(&router, &req).target().url() == BAD
     });
     assert!(pinned, "no key belongs to the invalid worker");
 
@@ -886,32 +844,23 @@ async fn typed_retry_preserves_the_original_builder_error_accounting() {
     .await
     .unwrap();
     assert_eq!(answer.status(), StatusCode::OK);
-    assert_eq!(good.arrivals.load(Ordering::SeqCst), 1);
+    good.assert_arrivals(1);
     assert_one(&rows, RETRIES, "regular");
-    for family in [WORKER_REQUESTS, BREAKER] {
+    for (family, labels) in [
+        (WORKER_REQUESTS, [BAD, good.url.as_str()]),
+        (BREAKER, [BAD, &good.url]),
+        (UPSTREAM, ["500", "200"]),
+    ] {
         let samples = holds::rows_of(&rows, family);
-        for url in [BAD, &good.url] {
+        for label in labels {
             assert!(
                 samples
                     .iter()
-                    .any(|row| row.contains(url) && row.ends_with(" 1")),
+                    .any(|row| row.contains(label) && row.ends_with(" 1")),
                 "{samples:?}"
             );
         }
     }
-    let upstream = holds::rows_of(&rows, UPSTREAM);
-    assert!(
-        upstream
-            .iter()
-            .any(|row| row.contains("500") && row.ends_with(" 1")),
-        "{upstream:?}"
-    );
-    assert!(
-        upstream
-            .iter()
-            .any(|row| row.contains("200") && row.ends_with(" 1")),
-        "{upstream:?}"
-    );
     assert_one(&rows, WORKER_ERRORS, "regular");
     assert!(holds::rows_of(&rows, RESENDS).is_empty());
 }
@@ -939,24 +888,17 @@ async fn retry_after_discard(streamed: bool) {
     let tracker = InFlightRequestTracker::new();
     let app = edge(&router, &tracker);
     let gate = a.gate(&router);
-    let (mut reply, mut response) = a.begin(&app, streamed).await;
+    let (reply, mut response) = a.begin(&app, streamed).await;
     router
         .worker_registry
         .register(Arc::new(b.worker()))
         .unwrap();
-    let head = http::Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header(
-            CONTENT_TYPE,
-            if streamed {
-                "text/event-stream"
-            } else {
-                "application/json"
-            },
-        )
-        .body(())
-        .unwrap();
-    let mut loser = reply.send_response(head, false).unwrap();
+    let mime = if streamed {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    let mut loser = start_reply(reply, StatusCode::SERVICE_UNAVAILABLE, mime);
     // A real worker 503 is not a local refusal, even with the same error code.
     loser
         .send_data(
@@ -984,26 +926,23 @@ async fn retry_after_discard(streamed: bool) {
     let rows: Vec<_> = metrics.render().lines().map(str::to_owned).collect();
     assert_one(&rows, UPSTREAM, "503");
     assert_one(&rows, WORKER_ERRORS, "regular");
+    fence_http(&router.worker_registry, &a.url);
     router.worker_registry.remove_by_url(&a.url).unwrap();
     if streamed {
-        assert_eq!(
-            poll_fn(|cx| loser.poll_reset(cx)).await.unwrap(),
-            h2::Reason::CANCEL
-        );
+        assert_cancelled(&mut loser).await;
     }
     assert_eq!(
         gate.state(),
         Drained,
         "backoff must not own A's response or relay"
     );
-    assert_eq!(b.arrivals.load(Ordering::SeqCst), 0);
+    b.assert_arrivals(0);
     tokio::time::pause();
     tokio::time::advance(Duration::from_millis(BACKOFF_MS)).await;
     tokio::time::resume();
     let retry = b.receive(&mut response, streamed).await;
     let gate_b = b.gate(&router);
-    router.worker_registry.remove_by_url(&b.url).unwrap();
-    assert_eq!(gate_b.state(), Stopped);
+    b.remove_while_active(&router, &gate_b);
     assert_eq!(gate.state(), Drained);
     let bytes = if streamed { DONE } else { "{}" };
     answer_ok(retry, bytes.as_bytes());
@@ -1014,108 +953,16 @@ async fn retry_after_discard(streamed: bool) {
         bytes
     );
     assert_eq!(gate_b.state(), Drained);
-    assert_eq!(b.arrivals.load(Ordering::SeqCst), 1);
+    b.assert_arrivals(1);
 }
 
 #[tokio::test]
-async fn typed_buffered_edge_is_registration_local() {
-    for end in [End::Complete, End::Cancel, End::ReadError] {
-        timeout(LIMIT, two_workers(false, end))
-            .await
-            .unwrap_or_else(|_| panic!("buffered {end:?}"));
-    }
-}
-
-#[tokio::test]
-#[expect(
-    clippy::print_stderr,
-    reason = "report loopback teardown time, not a latency gate"
-)]
-async fn http_drain_disconnect_burst_spares_the_successor() {
-    const STREAMS: usize = 8;
-    timeout(LIMIT, async {
-        let mut a = Peer::listen("model-a").await;
-        let mut b = Peer::listen("model-b").await;
-        let mut router = streaming_router(
-            PolicyConfig::RoundRobin,
-            1 << 20,
-            vec![a.worker(), b.worker()],
-        );
-        router.retry_config.max_retries = 1;
-        let router = Arc::new(router);
-        let tracker = InFlightRequestTracker::new();
-        let app = edge(&router, &tracker);
-        let other = b.open_sse(&app).await;
-        let old = a.gate(&router);
-        let mut streams = Vec::with_capacity(STREAMS);
-        for _ in 0..STREAMS {
-            streams.push(a.open_sse(&app).await);
+async fn typed_edge_and_relay_end_independently() {
+    for streamed in [false, true] {
+        for end in [End::Complete, End::Cancel, End::ReadError] {
+            timeout(LIMIT, edge_lifetime(streamed, end))
+                .await
+                .unwrap_or_else(|_| panic!("streamed={streamed} {end:?}"));
         }
-        let (mut slow, mut reader) = streams.pop().unwrap();
-        router.worker_registry.remove_by_url(&a.url).unwrap();
-        assert_eq!(old.state(), Stopped);
-        slow.send_data(Bytes::from_static(NEXT.as_bytes()), false)
-            .unwrap();
-
-        router
-            .worker_registry
-            .register(Arc::new(a.worker()))
-            .unwrap();
-        let fresh = a.gate(&router);
-        assert!(!Arc::ptr_eq(&old, &fresh));
-        assert_ne!(old.registration_revision(), fresh.registration_revision());
-        let successor = a.open_sse(&app).await;
-        assert_eq!(tracker.len(), STREAMS + 2);
-
-        // No await between disconnects: all old readers except the slow one
-        // leave before the first relay can observe its closed receiver.
-        let (cancelled, bodies): (Vec<_>, Vec<_>) = streams.into_iter().unzip();
-        let start = Instant::now();
-        drop(bodies);
-        for mut upstream in cancelled {
-            assert_eq!(
-                poll_fn(|cx| upstream.poll_reset(cx)).await.unwrap(),
-                h2::Reason::CANCEL
-            );
-        }
-        let elapsed = start.elapsed();
-        assert_eq!(tracker.len(), 3);
-        assert_eq!(old.state(), Stopped);
-        read_event(&mut reader, NEXT).await;
-        slow.send_data(Bytes::from_static(DONE.as_bytes()), true)
-            .unwrap();
-        assert_eq!(reader.collect().await.unwrap().to_bytes(), DONE);
-        while old.state() != Drained {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(tracker.len(), 2);
-        for (mut upstream, mut body) in [other, successor] {
-            upstream
-                .send_data(Bytes::from_static(NEXT.as_bytes()), false)
-                .unwrap();
-            read_event(&mut body, NEXT).await;
-            upstream
-                .send_data(Bytes::from_static(DONE.as_bytes()), true)
-                .unwrap();
-            assert_eq!(body.collect().await.unwrap().to_bytes(), DONE);
-        }
-        assert_eq!(a.arrivals.load(Ordering::SeqCst), STREAMS + 1);
-        assert_eq!(b.arrivals.load(Ordering::SeqCst), 1);
-        assert_eq!(tracker.len(), 0);
-        eprintln!(
-            "HTTP/2 disconnect burst: {} resets in {elapsed:?}, {STREAMS} old streams",
-            STREAMS - 1
-        );
-    })
-    .await
-    .expect("old streams reset or finish while the successor and B stay live");
-}
-
-#[tokio::test]
-async fn typed_sse_edge_and_relay_end_independently() {
-    for end in [End::Complete, End::Cancel, End::ReadError] {
-        timeout(LIMIT, two_workers(true, end))
-            .await
-            .unwrap_or_else(|_| panic!("SSE {end:?}"));
     }
 }

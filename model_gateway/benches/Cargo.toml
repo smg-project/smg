@@ -189,12 +189,6 @@ path = "dispatch_tickets.rs"
 required-features = ["test-util"]
 
 [[bench]]
-name = "http_dispatch"
-harness = false
-path = "http_dispatch.rs"
-required-features = ["test-util"]
-
-[[bench]]
 name = "stream_state_machines"
 harness = false
 path = "stream_state_machines.rs"

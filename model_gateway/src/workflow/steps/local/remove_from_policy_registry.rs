@@ -14,6 +14,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 use super::forget_cache_events::forget_cache_events;
 use crate::{
     app_context::AppContext,
+    policies::PolicyRegistry,
     routers::common::snapshot::WorkerRegistry,
     workflow::{
         data::{require_app_context, WorkerRemovalWorkflowData},
@@ -46,20 +47,33 @@ impl RemoveFromPolicyRegistryStep {
 
     /// The exact lookup misses ranks registered under `url@rank`.
     pub(crate) fn forget_encode_pool_if_unserved(registry: &WorkerRegistry, url: &str) {
-        TokenSpeedEncoderClient::forget_cached_if(url, || registry.get_by_url(url).is_none());
+        if registry.get_by_url(url).is_none() {
+            TokenSpeedEncoderClient::forget_cached(url);
+        }
+    }
+
+    fn retire_labels(registry: &WorkerRegistry, policies: &PolicyRegistry, models: Vec<String>) {
+        for model in models {
+            policies.on_model_unserved_if(&model, || !registry.serves_model_locally(&model));
+        }
     }
 
     async fn forget_registration(app: &AppContext, worker: &Arc<dyn Worker>) {
         // The monitor checks the current stream owner under its slot lock.
         // Retire a stale stream, but never a same-URL successor's subscription.
         forget_cache_events(app, worker.url()).await;
+        let models = WorkerRegistry::policy_model_ids(worker);
+        if !app.policy_registry.keeps_classic_policies() {
+            Self::retire_labels(&app.worker_registry, &app.policy_registry, models);
+            return;
+        }
+
         // Recheck URL ownership separately when blocking policy eviction starts.
         let registry = Arc::clone(&app.worker_registry);
         let policies = Arc::clone(&app.policy_registry);
         let worker = Arc::clone(worker);
         Self::remove_cache_state(move || {
             let url = worker.url();
-            let models = WorkerRegistry::policy_model_ids(&worker);
             if let Some(_claim) = registry.claim_url_cleanup(url) {
                 policies.remove_worker_from_policies(url);
                 let urls = HashSet::from([url.to_owned()]);
@@ -67,10 +81,7 @@ impl RemoveFromPolicyRegistryStep {
                     policies.remove_workers_from_cache_aware(model, &urls);
                 }
             }
-            Self::forget_encode_pool_if_unserved(&registry, worker.base_url());
-            for model in models {
-                policies.on_model_unserved_if(&model, || !registry.serves_model_locally(&model));
-            }
+            Self::retire_labels(&registry, &policies, models);
         })
         .await;
     }

@@ -7,7 +7,7 @@ use std::{
     panic::panic_any,
     sync::{
         atomic::{AtomicU8, AtomicUsize, Ordering},
-        Arc, Condvar, Mutex as StdMutex, Weak,
+        Arc, Weak,
     },
     time::Duration,
 };
@@ -23,8 +23,9 @@ use crate::{
         AdminAnswer, EngineConnectError, EngineConnection, EngineConnector, HealthAnswer,
         LoadRecordStream, LoadSource, ZmqLink,
     },
+    dispatch::DispatchGate,
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
-    http_dispatch::{HttpDispatch, HttpDispatchGate},
+    http_dispatch::HttpDispatch,
     identity::{
         basic::{ConnectionMode, RoutingState, Worker, WorkerMetadata},
         builder,
@@ -32,7 +33,7 @@ use crate::{
     },
     load::monitor::{self, LoadConsumer},
     model_card::ModelCard,
-    registry::{self, Generation, RoutingPool, RoutingSnapshot},
+    registry::{self, Generation, RoutingSnapshot},
     runtime::{StallReason, WorkerRuntime},
     worker::{
         EngineDial, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse,
@@ -43,57 +44,7 @@ use crate::{
 mod scripted_engine;
 pub use scripted_engine::{Script, ScriptedEngine};
 
-/// A reusable rendezvous for scoped benchmark threads. An absent participant
-/// breaks the round instead of stranding the remaining threads at scope exit.
-/// Use the standard lock so synchronization doesn't warm parking_lot probes.
-pub struct TimedBarrier {
-    parties: usize,
-    state: StdMutex<(usize, usize)>,
-    wake: Condvar,
-}
-
-impl TimedBarrier {
-    pub fn new(parties: usize) -> Self {
-        assert!(parties > 0);
-        Self {
-            parties,
-            state: StdMutex::new((0, 0)),
-            wake: Condvar::new(),
-        }
-    }
-
-    pub fn wait(&self) {
-        self.wait_for(Duration::from_secs(10));
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "a broken benchmark round must fail every participant"
-    )]
-    fn wait_for(&self, limit: Duration) {
-        let mut state = self.state.lock().expect("broken benchmark barrier");
-        let (generation, arrived) = *state;
-        if arrived + 1 == self.parties {
-            *state = (generation + 1, 0);
-            self.wake.notify_all();
-            return;
-        }
-        state.1 += 1;
-        let (state, _) = self
-            .wake
-            .wait_timeout_while(state, limit, |s| s.0 == generation)
-            .expect("broken benchmark barrier");
-        // Panic with the lock held so late arrivals cannot complete a failed round.
-        assert_ne!(state.0, generation, "missing benchmark participant");
-    }
-}
-
-#[cfg(test)]
-#[test]
-#[should_panic(expected = "missing benchmark participant")]
-fn timed_barrier_bounds_a_missing_reader() {
-    TimedBarrier::new(2).wait_for(Duration::ZERO);
-}
+pub use crate::registry::registration::fence_http;
 
 #[derive(Debug)]
 pub struct Members(Arc<[Arc<dyn Worker>]>);
@@ -153,13 +104,8 @@ pub fn ready_worker(url: &str, model: &str) -> Arc<dyn Worker> {
 pub fn tracked_http_gate<'a>(
     snapshot: &'a RoutingSnapshot,
     worker: &Arc<dyn Worker>,
-) -> &'a Arc<HttpDispatchGate> {
-    let pool = RoutingPool::HttpRegular;
-    let binding = snapshot
-        .pool_member_index(pool)
-        .and_then(|index| index.position_of(snapshot.pool(pool), worker))
-        .map(|position| snapshot.http_dispatch_at(position));
-    let Some(Ok(HttpDispatch::Tracked(gate))) = binding else {
+) -> &'a Arc<DispatchGate> {
+    let Ok(HttpDispatch::Tracked(gate)) = snapshot.http_dispatch_for(worker) else {
         panic!("missing tracked binding for {}", worker.url());
     };
     gate

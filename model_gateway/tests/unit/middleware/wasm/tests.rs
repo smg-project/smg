@@ -7,7 +7,7 @@ use axum::{
     response::Response,
 };
 use openai_protocol::validated::{ValidatedJson, ValueBody};
-use smg_worker::http_dispatch::HttpDrainState::{Drained, Stopped};
+use smg_worker::dispatch::DrainState::{Drained, Stopped};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -261,14 +261,14 @@ async fn guest_rewrite_owns_the_dispatch_until_delivery_or_drop() {
     let guest = middleware::middleware_component(
         "",
         "(i32.const 0)",
-        r#"
+        r"
         (i32.store8 (i32.const 0) (i32.const 2))
         (i32.store8 (i32.const 4) (i32.const 1))
         (i32.store16 (i32.const 6) (i32.const 503))
         (i32.store8 (i32.const 32) (i32.const 1))
         (i32.store (i32.const 36) (local.get 3))
         (i32.store (i32.const 40) (i32.const 4))
-        (i32.const 0)"#,
+        (i32.const 0)",
     );
     let manager = manager_with_module(WasmRuntimeConfig::default(), "rewrite", guest);
     for deliver in [true, false] {

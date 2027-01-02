@@ -10,9 +10,9 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use smg_worker::{
-    http_dispatch::{
-        HttpDispatchGate,
-        HttpDrainState::{Drained, Stopped},
+    dispatch::{
+        DispatchGate,
+        DrainState::{Drained, Stopped},
     },
     test_support::{ready_worker, tracked_http_gate},
 };
@@ -47,7 +47,7 @@ async fn start_turn(
     arrivals: &mut mpsc::Receiver<Arrival>,
     registry: &WorkerRegistry,
     url: &str,
-) -> (Arc<HttpDispatchGate>, oneshot::Sender<Response>) {
+) -> (Arc<DispatchGate>, oneshot::Sender<Response>) {
     let worker = ready_worker(url, "m");
     registry.register(Arc::clone(&worker)).unwrap();
     let create = json!({"type":"response.create","model":"m","input":"hello","store":false});
@@ -62,6 +62,7 @@ async fn start_turn(
     assert!(arrivals.is_empty());
     let snapshot = registry.get_routing_snapshot("m");
     let gate = Arc::clone(tracked_http_gate(snapshot.routing(), &worker));
+    smg_worker::test_support::fence_http(registry, url);
     registry.remove_by_url(url).unwrap();
     assert_eq!(gate.state(), Stopped);
     (gate, head)
@@ -98,7 +99,7 @@ async fn created(
     tx
 }
 
-async fn drained(gate: &HttpDispatchGate) {
+async fn drained(gate: &DispatchGate) {
     while gate.state() != Drained {
         yield_now().await;
     }

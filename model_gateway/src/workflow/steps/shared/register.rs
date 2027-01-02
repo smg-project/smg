@@ -207,13 +207,13 @@ async fn claim_registration<'a>(
     registry: &'a WorkerRegistry,
     workers: &'a [Arc<dyn Worker>],
     job_deadline: Option<Instant>,
-) -> WorkflowResult<Option<UrlPublications<'a, ModelWorkerSnapshot>>> {
+) -> WorkflowResult<(Option<UrlPublications<'a, ModelWorkerSnapshot>>, bool)> {
     let Some(mut wait) = registry.url_cleanup_wait() else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let mut claim = pin!(registry.claim_registration_batch(workers));
     if let Poll::Ready(publication) = futures::poll!(&mut claim) {
-        return Ok(Some(publication));
+        return Ok((Some(publication), false));
     }
 
     let now = Instant::now();
@@ -226,7 +226,7 @@ async fn claim_registration<'a>(
     let deadline = now + wait;
     match timeout_at(deadline, claim).await {
         // timeout_at polls the claim first, even if the deadline also elapsed.
-        Ok(publication) if Instant::now() < deadline => Ok(Some(publication)),
+        Ok(publication) if Instant::now() < deadline => Ok((Some(publication), true)),
         _ => Err(step_failed(
             "Timed out waiting for same-URL cache cleanup; retry registration after cleanup finishes"
                 .to_string(),
@@ -260,8 +260,39 @@ fn write_batch(
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
     registered_ids: Option<&Arc<Mutex<Vec<WorkerId>>>>,
+    job_deadline: Option<Instant>,
+    cancellation: Option<(
+        &wfaas::InMemoryStore<crate::workflow::WorkerWorkflowData>,
+        wfaas::WorkflowInstanceId,
+    )>,
 ) -> WorkflowResult<HashSet<String>> {
-    let _writes = WRITES.lock();
+    let _writes = if let Some(end) = job_deadline {
+        let remaining = end.saturating_duration_since(Instant::now());
+        #[cfg(test)]
+        let _ = registration_hold::BEFORE_WRITE_LOCK.try_with(|ready| ready.send(()));
+        // A timed lock can still succeed at the deadline. Reject before
+        // validating or publishing any rank, never halfway through a batch.
+        WRITES
+            .try_lock_for(remaining)
+            .filter(|_| Instant::now() < end)
+            .ok_or_else(|| {
+                step_failed("Registration deadline elapsed before batch commit".to_owned())
+            })?
+    } else {
+        WRITES.lock()
+    };
+    // DELETE cancels the run, not the step future. Admit all ranks together
+    // after both waits; cancellation after this point uses the recorded IDs.
+    if let Some((store, id)) = cancellation {
+        if store.is_cancelled_now(id)? {
+            return Err(WorkflowError::Cancelled(id));
+        }
+        if job_deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(step_failed(
+                "Registration deadline elapsed before batch commit".to_owned(),
+            ));
+        }
+    }
     check_batch(
         registry,
         workers,
@@ -330,22 +361,40 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
 
         // No validation or partial write before a possible wait. A new cleanup
         // cannot start between this admission and the last registry insertion.
-        let publication = claim_registration(
-            &app_context.worker_registry,
-            workers,
-            context.data.registration_deadline(),
-        )
-        .await?;
+        let job_deadline = context.data.registration_deadline();
+        let (publication, contended) =
+            claim_registration(&app_context.worker_registry, workers, job_deadline).await?;
         let registration_mode = context.data.registration_mode();
 
-        let record_ids = matches!(registration_mode, WorkerRegistrationMode::CreateOnly)
-            && context.data.asker() == WorkerJobAsker::Api;
+        // Only a POST is cancelled when its waiter times out. Other runs can
+        // finish later unless cleanup and commit must share the job's budget.
+        let create_only = matches!(registration_mode, WorkerRegistrationMode::CreateOnly);
+        let commit_deadline = if create_only || contended {
+            job_deadline
+        } else {
+            None
+        };
+        let record_ids = create_only && context.data.asker() == WorkerJobAsker::Api;
+        let cancellation = if record_ids && contended && context.attempt() != 0 {
+            let engines = app_context
+                .workflow_engines
+                .get()
+                .ok_or_else(|| step_failed("Workflow engines not initialized".to_owned()))?;
+            Some((
+                engines.worker_registration.state_store(),
+                context.instance_id,
+            ))
+        } else {
+            None
+        };
         let left_models = write_batch(
             &app_context.worker_registry,
             workers,
             &registration_mode,
             context.data.expected_pool_tls_digest(),
             record_ids.then(|| context.data.registered_ids()).flatten(),
+            commit_deadline,
+            cancellation,
         )?;
         drop(publication);
         after_write(workers, context.data.symphony_table());

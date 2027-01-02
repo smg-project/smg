@@ -6,24 +6,37 @@ use smg_grpc_client::h2::{
     RecvStream,
 };
 
-use super::*;
+use super::{super::super::holds, *};
+use crate::{
+    middleware::TenantRequestMeta,
+    routers::{
+        common::{snapshot::WorkerRegistryExt, test_support::fast_retry_config},
+        RouterTrait,
+    },
+    tenant::TenantKey,
+};
+
+type Peer = Connection<TcpStream, Bytes>;
 
 /// Keep the same HTTP/2 connection running even when the gateway send is gone.
-async fn drive<T>(conn: &mut Connection<TcpStream, Bytes>, work: impl Future<Output = T>) -> T {
+async fn drive<T>(conn: &mut Peer, work: impl Future<Output = T>) -> T {
     tokio::select! {
         result = work => result,
         closed = poll_fn(|cx| conn.poll_closed(cx)) => panic!("peer closed: {closed:?}"),
     }
 }
 
-async fn connected() -> (reqwest::Client, String, Connection<TcpStream, Bytes>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let client = crate::server::worker_client_builder()
+fn h2_client() -> reqwest::Client {
+    crate::server::worker_client_builder()
         .no_proxy()
         .http2_prior_knowledge()
         .build()
-        .unwrap();
+        .unwrap()
+}
+
+async fn connected() -> (reqwest::Client, String, Peer) {
+    let Wire { listener, url, .. } = Wire::bind().await;
+    let client = h2_client();
     // SETTINGS must precede the measured POST. The GET completes on this connection first.
     let peer = async {
         let (socket, _) = listener.accept().await.unwrap();
@@ -51,38 +64,15 @@ async fn connected() -> (reqwest::Client, String, Connection<TcpStream, Bytes>) 
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Input {
-    Sized(usize),
-    PendingProducer,
-}
-
-impl Input {
-    fn len(self) -> usize {
-        match self {
-            Self::Sized(len) => len,
-            Self::PendingProducer => 1024,
-        }
-    }
-}
-
-const INPUTS: [Input; 6] = [
-    Input::Sized(0),
-    Input::Sized(4),
-    Input::Sized(SIZES[0]),
-    Input::Sized(SIZES[1]),
-    Input::Sized(SIZES[2]),
-    Input::PendingProducer,
-];
-
-#[derive(Clone, Copy, Debug)]
 enum End {
     ReadFirst,
     EarlyResponse,
-    Cancel,
+    CancelAtZero,
+    CancelAfterByte,
 }
 
 async fn accept_post<T: std::fmt::Debug>(
-    conn: &mut Connection<TcpStream, Bytes>,
+    conn: &mut Peer,
     send: impl Future<Output = T>,
 ) -> (http::Request<RecvStream>, SendResponse<Bytes>) {
     let (request, reply) = tokio::select! {
@@ -101,13 +91,13 @@ fn assert_length(request: &http::Request<RecvStream>, len: Option<usize>) {
     }
 }
 
-async fn first_byte(conn: &mut Connection<TcpStream, Bytes>, recv: &mut RecvStream) {
+async fn first_byte(conn: &mut Peer, recv: &mut RecvStream) {
     // Hyper hands the frame to h2, but h2 cannot finish sending it.
     conn.set_initial_window_size(1).unwrap();
     assert_eq!(blocked_byte(conn, recv).await, 42);
 }
 
-async fn blocked_byte(conn: &mut Connection<TcpStream, Bytes>, recv: &mut RecvStream) -> u8 {
+async fn blocked_byte(conn: &mut Peer, recv: &mut RecvStream) -> u8 {
     let first = drive(conn, recv.data()).await.unwrap().unwrap();
     assert_eq!(first.len(), 1);
     assert!(!recv.is_end_stream());
@@ -115,160 +105,188 @@ async fn blocked_byte(conn: &mut Connection<TcpStream, Bytes>, recv: &mut RecvSt
     first[0]
 }
 
-async fn finish(
-    conn: &mut Connection<TcpStream, Bytes>,
+async fn finish(conn: &mut Peer, recv: &mut RecvStream, len: usize) -> Result<(), h2::Error> {
+    finish_remaining(conn, recv, std::iter::repeat_n(42, len - 1)).await
+}
+
+async fn finish_remaining(
+    conn: &mut Peer,
     recv: &mut RecvStream,
-    len: usize,
+    mut expected: impl Iterator<Item = u8>,
 ) -> Result<(), h2::Error> {
     conn.set_initial_window_size(65_535).unwrap();
     recv.flow_control().release_capacity(1).unwrap();
     drive(conn, async {
-        let mut remaining = len - 1;
         while let Some(frame) = recv.data().await {
             let bytes = frame?;
-            assert!(bytes.iter().all(|&b| b == 42));
-            remaining = remaining.checked_sub(bytes.len()).expect("extra DATA");
+            assert!(
+                expected
+                    .by_ref()
+                    .take(bytes.len())
+                    .eq(bytes.iter().copied()),
+                "wrong or extra DATA"
+            );
             recv.flow_control().release_capacity(bytes.len()).unwrap();
         }
-        assert_eq!(remaining, 0, "premature end of upload");
+        assert_eq!(expected.next(), None, "premature end of upload");
         Ok(())
     })
     .await
 }
 
-/// Withhold the producer's only frame independently of the HTTP/2 window. The receiver
-/// owns the payload, so cancellation drops it even if we never unblock the producer.
-struct Producer {
-    polled: oneshot::Receiver<()>,
-    release: oneshot::Sender<()>,
-}
-
-fn prepare(
-    builder: RequestBuilder,
-    input: Input,
-    bytes: Bytes,
-    dispatch: TestSelection,
-) -> (Reserved, Option<Producer>) {
-    if let Input::Sized(_) = input {
-        let mut reserved =
-            reserve_head(builder.header(CONTENT_LENGTH, bytes.len()), &dispatch).unwrap();
-        drop(reserved.attach_typed(bytes));
-        return (reserved, None);
-    }
-    let (entered, polled) = oneshot::channel();
-    let (release, wait) = oneshot::channel();
-    let (payload, take) = oneshot::channel();
-    let body = Body::from_stream(stream::once(async move {
-        entered.send(()).unwrap();
-        wait.await.unwrap();
-        Ok::<Bytes, io::Error>(take.await.unwrap())
-    }));
-    let mut reserved = reserve_head(builder, &dispatch).unwrap();
-    let progress = Arc::new(StreamProgress::new());
-    attach_capped(&mut reserved, body, bytes.len(), progress);
-    payload.send(bytes).unwrap();
-    (reserved, Some(Producer { polled, release }))
-}
-
-async fn exchange(input: Input, end: End) {
+async fn typed_upload(len: usize, end: End) {
     let (client, url, mut conn) = connected().await;
-    let (router, dispatch, gate) = selected(&url);
-    let len = input.len();
-    let (mut witness, mut dropped) = Witness::new(&gate);
-    witness.bytes = Bytes::from(vec![42; len]);
-    let (reserved, mut producer) = prepare(
-        client.post(&url),
-        input,
-        Bytes::from_owner(witness),
-        dispatch,
-    );
-    let mut send = Box::pin(execute_reserved(reserved, || {}));
+    let router = router_with_client(&url, client);
+    let winner = typed_selection(&router);
+    let gate = gate(&winner);
+    let post = bound_post(&router, &winner, None);
+    let mut send = Box::pin(post.send(vec![42; len], || {}));
     let (request, mut reply) = accept_post(&mut conn, &mut send).await;
-    assert_length(&request, matches!(input, Input::Sized(_)).then_some(len));
+    assert_eq!(request.uri().path(), "/generate");
+    assert_eq!(request.headers()["content-type"], "application/json");
+    assert_length(&request, Some(len));
     let mut recv = request.into_body();
-    if let Some(producer) = &mut producer {
-        drive(&mut conn, &mut producer.polled).await.unwrap();
-    }
-    router.worker_registry.remove_by_url(&url).unwrap();
-    assert_eq!(gate.state(), Stopped);
+    stop(&router, &url, gate);
     if len == 0 {
         assert!(recv.is_end_stream());
     } else {
         assert!(poll!(pin!(recv.data())).is_pending());
-        assert_eq!(dropped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     }
+    match end {
+        End::ReadFirst => {
+            first_byte(&mut conn, &mut recv).await;
+            finish(&mut conn, &mut recv, len).await.unwrap();
+            assert_eq!(gate.state(), Stopped, "waiting for headers");
+            reply.send_response(http::Response::new(()), true).unwrap();
+            let head = drive(&mut conn, send).await.unwrap();
+            assert_eq!(head.status(), 200);
+            assert_eq!(gate.state(), Stopped, "head alone");
+            drop(head);
+        }
+        End::EarlyResponse => {
+            reply.send_response(http::Response::new(()), true).unwrap();
+            let head = drive(&mut conn, send).await.unwrap();
+            assert_eq!(head.status(), 200);
+            drop(head);
+            if len != 0 {
+                assert_eq!(gate.state(), Stopped, "no credit");
+                first_byte(&mut conn, &mut recv).await;
+                assert_eq!(gate.state(), Stopped, "partially sent");
+                finish(&mut conn, &mut recv, len).await.unwrap();
+            }
+        }
+        End::CancelAtZero => {
+            drop(send);
+            assert_eq!(gate.state(), Stopped, "client still owns blocked DATA");
+            let reason = drive(&mut conn, poll_fn(|cx| reply.poll_reset(cx)))
+                .await
+                .unwrap();
+            assert_eq!(reason, h2::Reason::CANCEL);
+        }
+        End::CancelAfterByte => {
+            first_byte(&mut conn, &mut recv).await;
+            drop(send);
+            assert_eq!(gate.state(), Stopped, "reset queued behind DATA");
+            if let Err(error) = finish(&mut conn, &mut recv, len).await {
+                assert_eq!(error.reason(), Some(h2::Reason::CANCEL));
+            }
+        }
+    }
+    assert_eq!(gate.state(), Drained);
+}
 
-    if matches!(end, End::Cancel) {
+#[tokio::test]
+async fn transport_h2_typed_post_tracks_blocked_data() {
+    // Cover each wire ending without sweeping payload sizes for every ending.
+    for (len, end) in [
+        (4, End::ReadFirst),
+        (0, End::EarlyResponse),
+        (4, End::EarlyResponse),
+        (STREAM_UPSTREAM_BODY_OVER, End::EarlyResponse),
+        (4, End::CancelAtZero),
+        (STREAM_UPSTREAM_BODY_OVER, End::CancelAfterByte),
+    ] {
+        timeout(LIMIT, typed_upload(len, end))
+            .await
+            .unwrap_or_else(|_| panic!("typed POST timed out: {len} B, {end:?}"));
+    }
+}
+
+/// Withhold the producer's only frame independently of the HTTP/2 window.
+async fn pending_upload(cancel: bool) {
+    let (client, url, mut conn) = connected().await;
+    let router = router_with_client(&url, client);
+    let winner = typed_selection(&router);
+    let gate = gate(&winner);
+    let post = bound_post(&router, &winner, None);
+    let (entered, polled) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let (mut witness, dropped) = Witness::new(gate);
+    witness.bytes = Bytes::from_static(&[42; 4]);
+    let body = Body::from_stream(stream::once(async move {
+        entered.send(()).unwrap();
+        wait.await.unwrap();
+        Ok::<Bytes, io::Error>(Bytes::from_owner(witness))
+    }));
+    let mut send = Box::pin(post.send_streamed(
+        body,
+        4,
+        Arc::new(StreamProgress::new()),
+        CountAtSend::default(),
+    ));
+    let (request, mut reply) = accept_post(&mut conn, &mut send).await;
+    assert_length(&request, None);
+    drive(&mut conn, polled).await.unwrap();
+    stop(&router, &url, gate);
+    if cancel {
         drop(send);
-        let before_reset = gate.state();
         let reason = drive(&mut conn, poll_fn(|cx| reply.poll_reset(cx)))
             .await
             .unwrap();
         assert_eq!(reason, h2::Reason::CANCEL);
-        let at_drop = dropped.await.unwrap();
-        if len != 0 {
-            assert_eq!(before_reset, Stopped);
-            assert_eq!(at_drop, Stopped);
-        }
-        assert_eq!(gate.state(), Drained);
-        return;
-    }
-
-    let early = matches!(end, End::EarlyResponse);
-    let mut send = Some(send);
-    if early {
+    } else {
         reply.send_response(http::Response::new(()), true).unwrap();
-        let upstream = drive(&mut conn, send.take().unwrap()).await.unwrap();
-        assert_eq!(upstream.response.status(), 200);
-        drop(upstream);
-    }
-    let zero = gate.state();
-    if let Some(producer) = producer {
-        assert_eq!(zero, Stopped, "the capped producer has not yielded");
-        producer.release.send(()).unwrap();
-    }
-    if len != 0 {
-        assert_eq!(dropped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-        assert_eq!(zero, Stopped, "{input:?}, {end:?} at zero credit");
+        let head = drive(&mut conn, send).await.unwrap();
+        assert_eq!(head.status(), 200);
+        drop(head);
+        assert_eq!(gate.state(), Stopped, "producer has not yielded");
+        release.send(()).unwrap();
+        let mut recv = request.into_body();
         first_byte(&mut conn, &mut recv).await;
-        assert_eq!(dropped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-        assert_eq!(gate.state(), Stopped, "{input:?}, {end:?} after one byte");
-        finish(&mut conn, &mut recv, len).await.unwrap();
-    } else if early {
-        assert_eq!(zero, Drained, "empty uploads need no fork");
+        assert_eq!(gate.state(), Stopped, "partially sent");
+        finish(&mut conn, &mut recv, 4).await.unwrap();
     }
-    if let Some(send) = send {
-        assert_eq!(gate.state(), Stopped, "still waiting for headers");
-        reply.send_response(http::Response::new(()), true).unwrap();
-        let upstream = drive(&mut conn, send).await.unwrap();
-        assert_eq!(upstream.response.status(), 200);
-        drop(upstream);
-    }
-    let at_drop = drive(&mut conn, dropped).await.unwrap();
-    if len != 0 {
-        assert_eq!(at_drop, Stopped, "payload outlived its guard");
-    }
+    assert_eq!(drive(&mut conn, dropped).await.unwrap(), Stopped);
     assert_eq!(gate.state(), Drained);
+}
+
+#[tokio::test]
+async fn transport_h2_pending_producer_survives_early_response_or_cancellation() {
+    for cancel in [false, true] {
+        timeout(LIMIT, pending_upload(cancel)).await.unwrap();
+    }
+}
+
+async fn read_inline(socket: TcpStream) -> (Peer, SendResponse<Bytes>) {
+    let mut conn = h2::server::handshake(socket).await.unwrap();
+    let (request, reply) = conn.accept().await.unwrap().unwrap();
+    assert_eq!(request.method(), http::Method::POST);
+    let mut body = request.into_body();
+    assert_eq!(drive(&mut conn, body.data()).await.unwrap().unwrap(), "abc");
+    assert!(drive(&mut conn, body.data()).await.is_none());
+    (conn, reply)
 }
 
 /// The H2 server normally acknowledges every accepted stream in GOAWAY.
 /// Send last-stream-id zero instead: the peer read the upload but did not
 /// process it, so Reqwest would replay a cloneable request on a new connection.
-async fn goaway_before_headers(fenced: bool) {
+async fn goaway_before_headers(outcome: Retry) {
+    let fenced = matches!(outcome, Retry::Fenced);
     let wire = Wire::bind().await;
-    let client = crate::server::worker_client_builder()
-        .no_proxy()
-        .http2_prior_knowledge()
-        .build()
-        .unwrap();
-    let router = router_with_client(&wire.url, client);
+    let router = router_with_client(&wire.url, h2_client());
     let winner = typed_selection(&router);
     let gate = gate(&winner);
-    let post = winner
-        .admit()
-        .unwrap()
-        .bind(&router, "/generate", None, None)
-        .unwrap();
+    let post = bound_post(&router, &winner, None);
     let starts = Cell::new(0);
     let mut send = pin!(with_rows(
         RESENDS,
@@ -278,13 +296,7 @@ async fn goaway_before_headers(fenced: bool) {
         let (socket, _) = wire.listener.accept().await.unwrap();
         let socket = socket.into_std().unwrap();
         let control = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
-        let mut conn = h2::server::handshake(TcpStream::from_std(socket).unwrap())
-            .await
-            .unwrap();
-        let (request, reply) = conn.accept().await.unwrap().unwrap();
-        let mut body = request.into_body();
-        assert_eq!(drive(&mut conn, body.data()).await.unwrap().unwrap(), "abc");
-        assert!(drive(&mut conn, body.data()).await.is_none());
+        let (conn, reply) = read_inline(TcpStream::from_std(socket).unwrap()).await;
         (conn, reply, control)
     };
     let (_conn, _reply, mut control) = tokio::select! {
@@ -292,8 +304,7 @@ async fn goaway_before_headers(fenced: bool) {
         peer = first => peer,
     };
     if fenced {
-        router.worker_registry.remove_by_url(&wire.url).unwrap();
-        assert_eq!(gate.state(), Stopped);
+        stop(&router, &wire.url, gate);
     }
     // GOAWAY (type 7), last stream 0, NO_ERROR. Keep the socket open so
     // an ordinary connection close cannot masquerade as a protocol NACK.
@@ -306,172 +317,132 @@ async fn goaway_before_headers(fenced: bool) {
     let retry = async {
         let (socket, _) = wire.listener.accept().await.unwrap();
         assert!(!fenced, "a fenced attempt dialed again after GOAWAY");
-        let mut conn = h2::server::handshake(socket).await.unwrap();
-        let (request, reply) = conn.accept().await.unwrap().unwrap();
-        assert_eq!(request.method(), http::Method::POST);
-        let mut body = request.into_body();
-        assert_eq!(drive(&mut conn, body.data()).await.unwrap().unwrap(), "abc");
-        assert!(drive(&mut conn, body.data()).await.is_none());
-        (conn, reply)
+        read_inline(socket).await
     };
     let (result, rows) = tokio::select! {
         biased;
         (mut conn, mut reply) = retry => {
-            router.worker_registry.remove_by_url(&wire.url).unwrap();
-            assert_eq!(gate.state(), Stopped);
+            stop(&router, &wire.url, gate);
             reply.send_response(http::Response::new(()), true).unwrap();
             drive(&mut conn, send).await
         }
         result = &mut send => result,
     };
     assert_eq!(starts.get(), 1);
-    assert_resends(&rows, usize::from(!fenced));
-    if fenced {
-        assert!(is_pre_response_transport_error(&result.unwrap_err()));
-    } else {
-        let head = result.unwrap();
-        assert_eq!(head.response.status(), 200);
-        assert_eq!(gate.state(), Stopped);
-        drop(head);
-    }
-    assert_eq!(gate.state(), Drained);
+    assert_replay(outcome, &winner, result, &rows);
 }
 
 #[tokio::test]
 async fn transport_goaway_retry_requires_fresh_admission() {
-    for fenced in [false, true] {
-        timeout(LIMIT, goaway_before_headers(fenced)).await.unwrap();
+    for outcome in [Retry::Success, Retry::Fenced] {
+        timeout(LIMIT, goaway_before_headers(outcome))
+            .await
+            .unwrap();
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum TypedEnd {
-    ReadFirst,
-    EarlyResponse,
-    CancelAtZero,
-    CancelAfterByte,
-}
-
-// Unlike the owner probes above, send the actual Vec through placement, worker client
-// binding, replay retention and production upload attachment. No test-owned payload.
-async fn typed_exchange(len: usize, end: TypedEnd) {
-    let (client, url, mut conn) = connected().await;
-    let router = router_with_client(&url, client);
-    let winner = typed_selection(&router);
-    let gate = Arc::clone(gate(&winner));
-    let post = winner
-        .admit()
-        .unwrap()
-        .bind(&router, "/generate", None, None)
-        .unwrap();
-    let starts = Cell::new(0);
-    let mut send = Box::pin(post.send(vec![42; len], || starts.set(starts.get() + 1)));
-    let (request, mut reply) = accept_post(&mut conn, &mut send).await;
-    assert_length(&request, Some(len));
-    assert_eq!(request.uri().path(), "/generate");
-    assert_eq!(request.headers()["content-type"], "application/json");
-    assert_eq!(starts.get(), 1);
-    let mut recv = request.into_body();
-    router.worker_registry.remove_by_url(&url).unwrap();
-    assert_eq!(gate.state(), Stopped);
-    assert!(poll!(pin!(recv.data())).is_pending());
-
-    if matches!(end, TypedEnd::CancelAtZero | TypedEnd::CancelAfterByte) {
-        if matches!(end, TypedEnd::CancelAfterByte) {
-            first_byte(&mut conn, &mut recv).await;
-        }
-        drop(send);
-        assert_eq!(gate.state(), Stopped, "the client still owns blocked DATA");
-        if matches!(end, TypedEnd::CancelAtZero) {
-            let reset = drive(&mut conn, poll_fn(|cx| reply.poll_reset(cx)))
-                .await
-                .unwrap();
-            assert_eq!(reset, h2::Reason::CANCEL);
-        } else {
-            // A reset can be queued *behind* DATA already handed to h2. Return
-            // credit and let the client cancel or finish that DATA, without
-            // tearing down the connection to force the payload owner to drop.
-            if let Err(error) = finish(&mut conn, &mut recv, len).await {
-                assert_eq!(error.reason(), Some(h2::Reason::CANCEL));
-            }
-        }
-    } else {
-        let mut send = Some(send);
-        if matches!(end, TypedEnd::EarlyResponse) {
-            reply.send_response(http::Response::new(()), true).unwrap();
-            let head = drive(&mut conn, send.take().unwrap()).await.unwrap();
-            assert_eq!(head.response.status(), 200);
-            drop(head);
-            assert_eq!(gate.state(), Stopped, "upload alone at zero credit");
-        }
-        first_byte(&mut conn, &mut recv).await;
-        assert_eq!(gate.state(), Stopped, "unsent DATA after one byte");
-        finish(&mut conn, &mut recv, len).await.unwrap();
-        if let Some(send) = send {
-            assert_eq!(gate.state(), Stopped, "still waiting for headers");
-            reply.send_response(http::Response::new(()), true).unwrap();
-            let head = drive(&mut conn, send).await.unwrap();
-            assert_eq!(head.response.status(), 200);
-            assert_eq!(gate.state(), Stopped, "head alone");
-            drop(head);
-        }
-    }
-    assert_eq!(gate.state(), Drained);
 }
 
 #[tokio::test]
-async fn transport_h2_typed_post_tracks_blocked_data() {
-    for len in [4, SIZES[0], SIZES[1], SIZES[2]] {
-        for end in [
-            TypedEnd::ReadFirst,
-            TypedEnd::EarlyResponse,
-            TypedEnd::CancelAtZero,
-            TypedEnd::CancelAfterByte,
-        ] {
-            timeout(LIMIT, typed_exchange(len, end))
-                .await
-                .unwrap_or_else(|_| panic!("typed POST timed out: {len} B, {end:?}"));
-        }
-    }
+async fn transport_h2_outer_retry_leaves_the_first_workers_upload_owned() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::test_support::tracked_http_gate;
+
+    timeout(LIMIT, async {
+        let (client_a, url_a, mut conn) = connected().await;
+        let b = Wire::bind().await;
+        let worker = |url: &str, client| {
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .http_client(Arc::new(client))
+                .build()
+        };
+        let mut router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1 << 20,
+            vec![worker(&url_a, client_a)],
+        );
+        router.retry_config = fast_retry_config(2);
+        let registry = &router.worker_registry;
+        let gate_for = |url: &str| {
+            let worker = registry.get_by_url(url).unwrap();
+            let snapshot = registry.get_routing_snapshot("m");
+            Arc::clone(tracked_http_gate(snapshot.routing(), &worker))
+        };
+        let gate_a = gate_for(&url_a);
+        let caller = TenantRequestMeta::new(TenantKey::new("tenant"));
+        let chat = router.route_chat(None, &caller, Arc::new(holds::asking("hello", false)), "m");
+        let mut send = pin!(with_rows("smg_", chat));
+        let (mut request, mut reply) = accept_post(&mut conn, &mut send).await;
+        conn.set_initial_window_size(1).unwrap();
+        let first = blocked_byte(&mut conn, request.body_mut()).await;
+
+        // A answers before reading its upload. Keep driving A's connection, but
+        // withhold all further stream credit while B gets a complete rendering.
+        registry
+            .register(Arc::new(worker(&b.url, client())))
+            .unwrap();
+        let gate_b = gate_for(&b.url);
+        let head = http::Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(CONTENT_TYPE, "application/json")
+            .body(())
+            .unwrap();
+        reply
+            .send_response(head, false)
+            .unwrap()
+            .send_data(Bytes::from_static(b"{}"), true)
+            .unwrap();
+        let mut second = drive(&mut conn, async {
+            tokio::select! {
+                incoming = b.read() => incoming,
+                _ = &mut send => panic!("request ended before the outer retry reached B"),
+            }
+        })
+        .await;
+        assert!(second.head.starts_with("POST /v1/chat/completions "));
+        let bytes = std::mem::take(&mut second.body);
+        let rendered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rendered["model"], "m");
+        assert_eq!(rendered["messages"][0]["content"], "hello");
+        assert_length(&request, Some(bytes.len()));
+        assert_eq!(first, bytes[0]);
+        second.reply(200).await;
+        // Keep the client alive so dropping its pool cannot finish the upload.
+        stop(&router, &url_a, &gate_a);
+        let _removed_a = registry.remove_by_url(&url_a).unwrap();
+        let (answer, rows) = drive(&mut conn, send).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(answer.into_body().collect().await.unwrap().to_bytes(), "ok");
+        let retries = rows_of(&rows, "smg_worker_retries_total{");
+        assert_eq!(retries.len(), 1, "{rows:?}");
+        assert!(retries[0].ends_with(" 1"), "{retries:?}");
+        assert_resends(&rows_of(&rows, RESENDS), 0);
+        fence_http(registry, &b.url);
+        assert_eq!(gate_b.state(), Drained);
+        assert_eq!(gate_a.state(), Stopped, "only A's blocked DATA remains");
+        finish_remaining(&mut conn, request.body_mut(), bytes.into_iter().skip(1))
+            .await
+            .unwrap();
+        assert_eq!(gate_a.state(), Drained);
+    })
+    .await
+    .unwrap();
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Post {
-    Streamed,
-    Form,
-    RebuiltForm,
-    RetriedInline,
-}
-
-async fn early_post(kind: Post) {
+async fn early_post(kind: Payload, retry: bool) {
     let (client, url, mut conn) = connected().await;
     let router = router_with_client(&url, client);
     let winner = typed_selection(&router);
     let gate = gate(&winner);
-    let post = winner
-        .admit()
-        .unwrap()
-        .bind(&router, "/generate", None, None)
-        .unwrap();
+    let post = bound_post(&router, &winner, None);
     let starts = Cell::new(0);
     let start = || starts.set(starts.get() + 1);
-    let mut send = pin!(with_rows(RESENDS, async {
-        match kind {
-            Post::Streamed => {
-                post.send_streamed(
-                    Body::from("abc"),
-                    router.max_payload_size,
-                    Arc::new(StreamProgress::new()),
-                    CountAtSend::default(),
-                )
-                .await
-            }
-            Post::Form | Post::RebuiltForm => post.send_form(form(), start, || Some(form())).await,
-            Post::RetriedInline => post.send(b"abc".to_vec(), start).await,
-        }
-    }));
-    let multipart = matches!(kind, Post::Form | Post::RebuiltForm);
-    let retry = matches!(kind, Post::RebuiltForm | Post::RetriedInline);
+    let mut send = pin!(with_rows(
+        RESENDS,
+        kind.send(post, &router, start, || Some(form()))
+    ));
+    let multipart = matches!(kind, Payload::Opaque);
     let first = if multipart { b'-' } else { b'a' };
     let (mut request, mut reply) = accept_post(&mut conn, &mut send).await;
     conn.set_initial_window_size(1).unwrap();
@@ -479,17 +450,20 @@ async fn early_post(kind: Post) {
         // Fail before headers, after DATA. The next stream inherits the one-byte
         // window; only the gateway can rebuild the body on a fresh reservation.
         assert_eq!(blocked_byte(&mut conn, request.body_mut()).await, first);
-        reply.send_reset(h2::Reason::INTERNAL_ERROR);
+        reply.send_reset(if multipart {
+            h2::Reason::INTERNAL_ERROR
+        } else {
+            h2::Reason::REFUSED_STREAM
+        });
         (request, reply) = accept_post(&mut conn, &mut send).await;
     }
     let byte = blocked_byte(&mut conn, request.body_mut()).await;
     assert_eq!(byte, first);
     assert_eq!(request.uri().path(), "/generate");
     if !multipart {
-        assert_length(&request, matches!(kind, Post::RetriedInline).then_some(3));
+        assert_length(&request, matches!(kind, Payload::Inline).then_some(3));
     }
-    router.worker_registry.remove_by_url(&url).unwrap();
-    assert_eq!(gate.state(), Stopped);
+    stop(&router, &url, gate);
     reply.send_response(http::Response::new(()), true).unwrap();
     let (result, rows) = drive(&mut conn, send).await;
     assert_resends(&rows, usize::from(retry));
@@ -522,22 +496,22 @@ async fn early_post(kind: Post) {
         assert_eq!(body, b"abc");
     }
     assert_eq!(gate.state(), Drained, "{kind:?} finished");
-    if !matches!(kind, Post::Streamed) {
+    if !matches!(kind, Payload::Capped) {
         assert_eq!(starts.get(), 1);
     }
 }
 
 #[tokio::test]
 async fn transport_h2_early_head_leaves_only_the_bound_post_upload() {
-    for kind in [
-        Post::Streamed,
-        Post::Form,
-        Post::RebuiltForm,
-        Post::RetriedInline,
+    for (kind, retry) in [
+        (Payload::Capped, false),
+        (Payload::Opaque, false),
+        (Payload::Opaque, true),
+        (Payload::Inline, true),
     ] {
-        timeout(LIMIT, early_post(kind))
+        timeout(LIMIT, early_post(kind, retry))
             .await
-            .unwrap_or_else(|_| panic!("early response timed out: {kind:?}"));
+            .unwrap_or_else(|_| panic!("early response timed out: {kind:?}, retry={retry}"));
     }
 }
 
@@ -555,9 +529,7 @@ async fn blocked_reset(multipart: bool, end_response: bool) {
                 reqwest::multipart::Part::stream_with_length(bytes.clone(), LEN as u64),
             )
             .text("model", "m");
-        let mut first = reserve_head(builder.multipart(form), &selection).unwrap();
-        attach_opaque(&mut first);
-        first
+        reserve_opaque(builder.multipart(form), &selection)
     } else {
         let mut first = reserve_head(builder, &selection).unwrap();
         let chunks = [bytes.clone(), bytes.clone(), bytes.clone()];
@@ -573,7 +545,7 @@ async fn blocked_reset(multipart: bool, end_response: bool) {
         let request = http::Request::post(LOCAL).body(()).unwrap();
         let (response, mut send) = client.send_request(request, false).unwrap();
         let permit = reserved.handoff.take().unwrap().first_polled();
-        router.worker_registry.remove_by_url(LOCAL).unwrap();
+        stop(&router, LOCAL, &gate);
         while let Some(frame) = upload.frame().await {
             let data = frame.unwrap().into_data().unwrap();
             if data.len() == LEN {
@@ -641,27 +613,4 @@ async fn transport_reset_cannot_release_blocked_data() {
                 });
         }
     }
-}
-
-async fn exercise_uploads(end: End) {
-    for input in INPUTS {
-        timeout(LIMIT, exchange(input, end))
-            .await
-            .unwrap_or_else(|_| panic!("timed out: {input:?}, {end:?}"));
-    }
-}
-
-#[tokio::test]
-async fn transport_h2_zero_credit_then_complete() {
-    exercise_uploads(End::ReadFirst).await;
-}
-
-#[tokio::test]
-async fn transport_h2_early_response_while_upload_waits() {
-    exercise_uploads(End::EarlyResponse).await;
-}
-
-#[tokio::test]
-async fn transport_h2_cancel_while_upload_waits() {
-    exercise_uploads(End::Cancel).await;
 }

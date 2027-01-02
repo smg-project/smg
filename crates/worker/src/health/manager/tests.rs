@@ -1546,7 +1546,7 @@ async fn http_dispatch_a_late_passing_probe_or_contact_cannot_readmit_a_closed_w
         test_support::tracked_http_gate,
     };
 
-    for draining in [true, false] {
+    for strict in [true, false] {
         let registry = Arc::new(RoutingRegistry::<RoutingSnapshot>::new());
         let worker = make_worker("http://late-probe:8000", 1, 1);
         worker.set_status(WorkerStatus::NotReady);
@@ -1555,23 +1555,20 @@ async fn http_dispatch_a_late_passing_probe_or_contact_cannot_readmit_a_closed_w
         let gate = tracked_http_gate(&selected, &worker);
         let completion = passing_probe(id.clone(), &worker);
         let revision = worker.revision();
-        let expected = if draining {
+        if strict {
+            crate::test_support::fence_http(&registry, worker.url());
+        } else {
             registry
                 .transition_status(&id, WorkerStatus::Draining)
                 .unwrap();
-            WorkerStatus::Draining
-        } else {
-            // Even a promotion from NotReady must check the gate, not just the status.
-            registry.fence_registration_for_test(&id);
-            WorkerStatus::NotReady
-        };
+        }
         assert_eq!(
             apply_probe_completion(&registry, &*registry, completion, None, None).await,
-            ProbeAnswer::Stood(expected)
+            ProbeAnswer::Stood(WorkerStatus::Draining)
         );
         assert!(registry.connected(&id, revision).is_none());
-        assert_eq!(worker.status(), expected);
-        assert!(Arc::clone(gate).try_reserve().is_none());
+        assert_eq!(worker.status(), WorkerStatus::Draining);
+        assert_eq!(Arc::clone(gate).try_reserve().is_none(), strict);
     }
 }
 
