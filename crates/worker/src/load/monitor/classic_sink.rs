@@ -434,6 +434,10 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
         self.load_consumer.polls(worker)
     }
 
+    fn worker_needs_loads(&self, worker: &dyn Worker) -> bool {
+        self.load_consumer.worker_needs_loads(worker)
+    }
+
     fn tick(&self, tick: &GroupTick<'_>) {
         for worker in tick.workers {
             if self

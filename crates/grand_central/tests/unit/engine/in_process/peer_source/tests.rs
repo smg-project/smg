@@ -655,7 +655,7 @@ fn a_worker_reads_in_a_group_for_each_way_its_models_tell_peers_apart() {
                 side: None,
                 shadow_set: None,
             },
-            None,
+            vec![None],
         )
     });
     assert_eq!(spec.peer_groups(&*in_rack), [plain.clone(), racked.clone()]);

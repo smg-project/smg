@@ -2445,7 +2445,7 @@ impl Table {
     }
 }
 
-fn is_set(mask: &[u64], at: usize) -> bool {
+pub(super) fn is_set(mask: &[u64], at: usize) -> bool {
     mask.get(at / 64)
         .is_some_and(|word| word & (1 << (at % 64)) != 0)
 }

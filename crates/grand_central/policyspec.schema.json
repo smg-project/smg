@@ -405,7 +405,7 @@
           "minLength": 1
         },
         "locality_label": {
-          "description": "A worker label to prefer same-node peers at equal depth; absent, compares host address.",
+          "description": "A worker label to prefer local peers at equal depth; absent, compares worker host address.",
           "type": [
             "string",
             "null"
@@ -420,13 +420,13 @@
           "maximum": 1000,
           "default": 900
         },
-        "when_prefill_queued": {
-          "description": "When `true`, skip peer reads while the reader's load report shows no running or queued work.",
+        "skip_when_idle": {
+          "description": "When `true`, skip peer reads while a complete, verified load report shows the reader idle.",
           "type": "boolean",
           "default": false
         },
         "idle_min_tokens": {
-          "description": "Higher token floor while the reader reports idle (`>= min_tokens`; unset with `when_prefill_queued`).",
+          "description": "Higher token floor while a complete, verified load report shows the reader idle (`>= min_tokens`; unset with `skip_when_idle`).",
           "type": [
             "integer",
             "null"

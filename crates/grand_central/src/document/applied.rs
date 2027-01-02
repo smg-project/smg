@@ -575,6 +575,20 @@ impl AppliedSpec {
             .unwrap_or(&DEFAULT)
     }
 
+    /// Every peer-reads rule in force across this spec's index patterns (plus default without `*`).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn peer_reads_all(&self) -> impl Iterator<Item = &PeerReadSpec> {
+        static DEFAULT: PeerReadSpec = PeerReadSpec::DEFAULT;
+        (!self.index.contains_key("*"))
+            .then_some(&DEFAULT)
+            .into_iter()
+            .chain(
+                self.index
+                    .values()
+                    .map(|spec| spec.peer_reads.as_ref().unwrap_or(&DEFAULT)),
+            )
+    }
+
     /// The most specific matching index settings, or the default.
     #[cfg(feature = "in-process")]
     pub(crate) fn index_for(&self, model: &str) -> IndexSpec {

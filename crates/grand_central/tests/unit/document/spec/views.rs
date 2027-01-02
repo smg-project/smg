@@ -460,7 +460,7 @@ fn the_index_map_is_per_model_glob_and_a_hash_index_needs_boundaries() {
             "index.*.peer_reads.idle_min_tokens",
         ),
         (
-            r#"{"when_prefill_queued":true,"idle_min_tokens":4096}"#,
+            r#"{"skip_when_idle":true,"idle_min_tokens":4096}"#,
             "index.*.peer_reads.idle_min_tokens",
         ),
     ] {

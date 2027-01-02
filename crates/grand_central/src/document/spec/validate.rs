@@ -321,9 +321,7 @@ fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(
             if let Some(idle) = reads.idle_min_tokens {
                 let reason = match () {
                     () if idle == 0 => Some("above zero"),
-                    () if reads.when_prefill_queued => {
-                        Some("unset when when_prefill_queued is true")
-                    }
+                    () if reads.skip_when_idle => Some("unset when skip_when_idle is true"),
                     () if idle < reads.min_tokens => Some("at least min_tokens"),
                     () => None,
                 };

@@ -311,7 +311,7 @@ Naming a peer moves no request.
 As the gateway sends a request to its worker, it looks for the worker that holds the most of the prompt.
 It names that worker when it holds at least 2048 tokens more than the request's own worker does.
 A busy holder counts too, but not one whose health check fails.
-Equally deep holders share the reads at random.
+Equally deep holders break ties by locality, KV occupancy band, and a per-reader deterministic draw.
 
 A draining worker takes no request and can still be read from.
 So the sessions of a worker that is removed take their cached prefixes with them while it drains.
@@ -335,22 +335,24 @@ Only gRPC workers stream them.
 | `enabled` | `false` names no peer. | `true` |
 | `min_tokens` | The fewest tokens a peer must hold past the request's own worker. | `2048` |
 | `domain_label` | A worker label: only workers with the same value of it read from each other. | Unset: grouped by `pairing_protocol` when set |
-| `locality_label` | A worker label used to prefer same-node peers when several holders match equally deeply. | Unset: compares the worker's host address |
+| `locality_label` | A worker label used to prefer local peers when several holders match equally deeply. | Unset: compares the worker's host address |
 | `max_source_kv_permille` | Active KV-cache occupancy ceiling (1 to 1000 permille): holders at or above it are skipped. | `900` |
-| `when_prefill_queued` | `true` skips peer reads while the reader's load report shows no running or queued requests. | `false` |
-| `idle_min_tokens` | Higher token floor applied while the reader reports no running or queued requests. | Unset: uses `min_tokens` |
+| `skip_when_idle` | `true` skips peer reads while a complete, verified load report shows the reader idle. | `false` |
+| `idle_min_tokens` | Higher token floor while a complete, verified load report shows the reader idle. | Unset: uses `min_tokens` |
 
 When `domain_label` is unset, workers that state a `pairing_protocol` read only within that protocol, and workers without one share a default group.
 Set `domain_label` to override `pairing_protocol` or isolate workers by another label where some cannot reach others over RDMA.
 A worker without the named label then takes no part.
 
-Among equally deep holders below `max_source_kv_permille`, Grand Central prefers same-node peers first (by `locality_label`, or the host address), then lower active KV occupancy, then lower active load.
+Among equally deep holders below `max_source_kv_permille`, Grand Central prefers peers with the same host address (or matching `locality_label`), then cooler quarter-ceiling KV bands, then unqueued peers.
+Holders with no load report enter the coolest band and are never skipped.
 Remaining ties break deterministically per reader so each worker reuses warm peer connections while distinct readers spread across holders.
 
 The default `min_tokens` suits a dense model, where a shorter read saves nothing.
 On an idle pool, a model with a small KV cache computes a short prompt faster than it fetches one.
 Set `idle_min_tokens` (such as `4096` or `8192`) to skip short reads only while idle.
-Set `when_prefill_queued: true` to read from peers only while the worker has running or queued work.
+Set `skip_when_idle: true` to read from peers only while the worker has running or queued work.
+Idle checks apply only when the reader's load report is complete and verified with no running requests, queued requests, or waiting uncached tokens.
 
 The name is advice.
 If the holder has lost the prefix since, the engine computes it, and the answer is the same.
