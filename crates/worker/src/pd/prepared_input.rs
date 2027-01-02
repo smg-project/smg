@@ -106,16 +106,28 @@ impl PreparedInputCapability {
         .unwrap_or_default()
     }
 
-    fn contracts_align(&self, other: &Self) -> bool {
-        self.version == VERSION
-            && other.version == VERSION
+    fn contract_key(&self) -> Option<(&str, &str, &str)> {
+        (self.version == VERSION
             && is_valid_topology(self.tp_size, &self.topology_contract)
-            && is_valid_topology(other.tp_size, &other.topology_contract)
-            && self.model_revision == other.model_revision
-            && self.processor_contract == other.processor_contract
-            && self.layout_contract == LAYOUT
-            && other.layout_contract == LAYOUT
-            && self.embedding_dtype == other.embedding_dtype
+            && self.layout_contract == LAYOUT)
+            .then_some((
+                &self.model_revision,
+                &self.processor_contract,
+                &self.embedding_dtype,
+            ))
+    }
+
+    fn contracts_align(&self, other: &Self) -> bool {
+        self.contract_key()
+            .zip(other.contract_key())
+            .is_some_and(|(a, b)| a == b)
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn decode_serve_key(&self, expected_role: &str) -> Option<(&str, &str, &str)> {
+        (self.role == expected_role)
+            .then(|| self.contract_key())
+            .flatten()
     }
 
     /// Whether this encoder capability serves `worker`'s on the side `expected_worker_role`: the
@@ -191,17 +203,26 @@ pub fn pipeline_ready(
     decodes: &[&dyn Worker],
     mode: PdPairingMode,
 ) -> bool {
-    encoders.iter().any(|e| {
-        prefills.iter().any(|p| {
-            decodes.iter().any(|d| {
-                pipeline_fits(*e, *p, *d) && p.pd_pairing().mismatch(d.pd_pairing(), mode).is_none()
+    if encoders.is_empty() {
+        return false;
+    }
+    if decodes.is_empty() {
+        return false;
+    }
+    // `pipeline_fits(e, p, d)` factors through `p` into `compatible(e, p) && pd_pair_fits(p, d)`.
+    prefills.iter().any(|&p| {
+        encoders.iter().any(|&e| compatible(e, p))
+            && decodes.iter().any(|&d| {
+                pd_pair_fits(p, d) && p.pd_pairing().mismatch(d.pd_pairing(), mode).is_none()
             })
-        })
     })
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "runtime")]
+    mod pipeline_ready_parity;
+
     use super::*;
 
     fn capability(role: &str) -> PreparedInputCapability {

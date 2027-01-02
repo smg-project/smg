@@ -1,0 +1,92 @@
+name: Gateway benchmarks
+
+on:
+  workflow_call:
+    inputs:
+      features:
+        type: string
+        required: true
+      gates:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: fromJSON(inputs.gates)[1] != null
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 100
+          persist-credentials: false
+      - uses: ./.github/actions/build-gateway-benches
+        timeout-minutes: 150
+        with:
+          features: ${{ inputs.features }}
+          gates: ${{ join(fromJSON(inputs.gates), ' ') }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gateway-benches-${{ inputs.features }}
+          path: ${{ runner.temp }}/gateway/*/*
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  measure:
+    name: ${{ matrix.gate }}
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ${{ fromJSON(inputs.gates) }}
+    env:
+      GATE: ${{ matrix.gate }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 100
+          persist-credentials: false
+      - uses: ./.github/actions/build-gateway-benches
+        if: needs.build.result == 'skipped'
+        timeout-minutes: 120
+        with:
+          features: ${{ inputs.features }}
+          gates: ${{ matrix.gate }}
+      - uses: actions/download-artifact@v8
+        if: needs.build.result == 'success'
+        with:
+          name: gateway-benches-${{ inputs.features }}
+          path: ${{ runner.temp }}/gateway
+      - name: Install valgrind for instruction counts
+        if: matrix.gate == 'policy-selection'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: bash scripts/ci_apt_install.sh sudo -y --no-install-recommends valgrind
+      - name: Run the benchmark gate
+        timeout-minutes: 40
+        run: |
+          set -o pipefail
+          pair="$RUNNER_TEMP/gateway/$GATE"
+          chmod +x "$pair/pr"
+          if [[ -f "$pair/no-base" ]]; then
+            cd model_gateway || exit 1
+            CRITERION_HOME="$GITHUB_WORKSPACE/target/criterion" "$pair/pr" --bench --noplot 2>&1 | tee ../benchmark_output.txt
+          else
+            chmod +x "$pair/base"
+            python3 scripts/bench_gate.py run --gates ".github/bench-gates/$GATE.toml" \
+              --base "$pair/base" --pr "$pair/pr" --cwd model_gateway --out bench-gate 2>&1 | tee benchmark_output.txt
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ matrix.gate }}-results-${{ github.sha }}
+          path: |
+            target/criterion/
+            benchmark_output.txt
+            bench-gate/
+          retention-days: 30

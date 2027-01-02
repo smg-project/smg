@@ -30,7 +30,10 @@ use crate::{
                 load_history_mapped,
                 streaming::OutputItemKind,
                 tool_call_limit,
-                utils::{add_model_call_usage, resolve_function_identity, tool_call_overflow},
+                utils::{
+                    add_model_call_usage, is_valid_json, resolve_function_identity,
+                    tool_call_overflow,
+                },
                 LoadedHistory, ResponsesContext,
             },
             context::SharedComponents,
@@ -301,10 +304,9 @@ pub(super) fn has_unfinished_mcp_call(
     calls: &[ExtractedToolCall],
     session: &McpToolSession<'_>,
 ) -> bool {
-    calls.iter().any(|call| {
-        session.has_exposed_tool(&call.name)
-            && serde_json::from_str::<Value>(&call.arguments).is_err()
-    })
+    calls
+        .iter()
+        .any(|call| session.has_exposed_tool(&call.name) && !is_valid_json(&call.arguments))
 }
 
 pub(super) fn extract_all_tool_calls_from_chat(
@@ -480,3 +482,7 @@ mod usage_tests;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/regular/responses/common/history_tests.rs"]
 mod history_tests;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/regular/responses/common/json_validation_tests.rs"]
+mod json_validation_tests;

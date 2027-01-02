@@ -21,7 +21,7 @@ An admission can also set rate limits: [Rate limit tenants](rate-limit-tenants.m
    A request can pass when each required pool has a worker under those limits and no request for its model waits ahead.
 6. Otherwise the gateway holds the request, and sends its client nothing yet.
 7. The queue with the higher priority goes first, then the earlier arrival under `fifo`, the default.
-   Once the first held request of a queue has waited the queue's `starvation_threshold_ms`, it goes ahead of that order.
+   Once a queue's first held request has waited `starvation_threshold_ms`, at most one aged turn per interval goes ahead of that order.
 8. When a worker has capacity again, the first held request is placed like any other.
    Under `order: first-fit`, if the first request does not fit that worker, the earliest requests in its queue that fit go ahead.
    Under `order: smallest-first`, that queue's smallest requests go first.
@@ -262,7 +262,7 @@ The scheduler's own `size` bounds every queue together.
 Left out, that cap is the sum of the queues' sizes.
 
 A queue can also state `starvation_threshold_ms`: the age at which its first waiting request is starved.
-Where a worker has capacity again, a starved request goes ahead of every higher band, and ahead of a request that arrives.
+Where a worker has capacity, at most one starved request per queue per `starvation_threshold_ms` goes ahead of higher bands and arrivals.
 A queue that states no threshold does not age.
 
 A queue's `order` says which of its waiting requests goes next: `fifo`, the default, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`.
@@ -334,7 +334,7 @@ A queue may also state `limit_percent`: the percent of each worker's ceiling und
 With a ceiling of 10 and `limit_percent: 80`, a request of that queue waits once every worker carries 8.
 A queue above it that leaves the word out passes its requests up to 10.
 No queue states more than the queue above it, so what a queue leaves over its part stays free for the bands above.
-A starved request is the exception: it is judged by each worker's whole ceiling.
+A starved bypass is the exception: when blocked by its mark or a higher band, it uses each worker's whole ceiling once per interval.
 
 A queue may also say `can_preempt: true`.
 A request of its bands that would wait then puts out one placed request of a lower queue, as far as that queue's `preemptible` reaches.
@@ -418,7 +418,7 @@ The cap of 100 keeps callers at or below band 100, so higher bands such as `syst
 | Field | Here | What it does |
 |---|---|---|
 | a queue's `limit_percent` | 80 | A request of the lower queue passes while a worker's load is under four fifths of its ceiling. A fifth stays free for the bands above. |
-| a queue's `starvation_threshold_ms` | 10000 | A request that has waited ten seconds is starved: it is tried ahead of every higher band. |
+| a queue's `starvation_threshold_ms` | 10000 | After ten seconds, at most one starved request per ten seconds is tried ahead of higher bands. |
 | a queue's `order` | `first-fit` | Where the first waiting request does not fit one worker's remaining capacity, the earliest of the queue's first 32 that fits goes. |
 | a queue's `can_preempt` | `true` | A request of bands 0 to 100 that would wait puts out one placed request of a band below 0. |
 | a queue's `preemptible` | `before_first_byte` | A placed request of a band below 0 can be put out until its first byte. |
@@ -750,7 +750,7 @@ It writes one warning for each worker that states no running window under `limit
 | A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag. |
 | `sent_report_delay_ms` is longer than that lag. | The load limit counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests wait needlessly. |
 | One worker fills while others have capacity. | A load limit says whether a request waits, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
-| Requests for higher queues keep arriving, and the lowest band never gets its turn. | The queue's `timeout_ms` bounds the wait; the counts by band show it. A `starvation_threshold_ms` in the band's queue lets the queue's first request go ahead. |
+| Requests for higher queues keep arriving, and the lowest band never gets its turn. | The queue's `timeout_ms` bounds the wait; the counts by band show it. A `starvation_threshold_ms` in the band's queue lets one starved request per interval go ahead. |
 | The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near its cap: the controller's series, where there is one. |
 | A queue reaches its `size`. | Its next request is refused the same way and counted as `band-full` under its band, while the other queues still take tickets. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep each queue's `timeout_ms` under that proxy's idle time. |

@@ -29,6 +29,39 @@ fn scores(index: &ChainIndex, query: &[ContentHash]) -> Vec<(u32, u32)> {
     v
 }
 
+impl RunSlab {
+    pub(super) fn set_next_for_test(&self, next: u32) {
+        self.next.store(next, Ordering::Relaxed);
+    }
+
+    pub(super) fn pop_any_free(&self) -> Option<u32> {
+        self.free.pop()
+    }
+
+    pub(super) fn free_count(&self) -> usize {
+        self.free.len()
+    }
+}
+
+impl WordArena {
+    pub(super) fn drain_tables_for_test(&self) {
+        for list in &*self.free_tables {
+            while list.pop().is_some() {}
+        }
+    }
+
+    pub(super) fn drain_free_for_test(&self) {
+        for list in self
+            .free_arrays
+            .iter()
+            .chain(&self.free_tables)
+            .chain(&self.free_partials)
+        {
+            while list.pop().is_some() {}
+        }
+    }
+}
+
 #[test]
 fn array_classes_round_up_and_back() {
     for capacity in [
@@ -7231,4 +7264,6 @@ fn plan_child_does_not_touch_slab_before_confirm_on_recycled_table() {
     ));
 }
 
+mod adversarial_fuzzer_tests;
+mod interleaving_tests;
 mod link_child_compaction_tests;

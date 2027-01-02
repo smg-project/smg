@@ -1878,3 +1878,632 @@ fn child_port_helper_wait_exit_kills_live_child_at_deadline() -> anyhow::Result<
     assert!(!alive, "wait_exit must kill and reap pid {pid}");
     Ok(())
 }
+
+#[test]
+fn leased_port_helper_skips_held_udp_lease_and_tcp_listener_and_never_repeats() -> anyhow::Result<()>
+{
+    use std::{
+        collections::BTreeSet,
+        net::UdpSocket,
+        sync::{atomic::AtomicU32, Barrier},
+    };
+
+    const TCP_BIND_TRIES: usize = 8;
+
+    let [a, b] = common::leased_non_ephemeral_ports::<2>()?;
+    let [c, d] = common::leased_non_ephemeral_ports::<2>()?;
+    let mut seen = BTreeSet::new();
+    let mut tcp_bound = false;
+    for port in [a, b, c, d] {
+        assert!(
+            (common::LEASED_PORT_BASE..common::LEASED_PORT_BASE + common::LEASED_PORT_WIDTH)
+                .contains(&port),
+            "port {port} outside non-ephemeral range"
+        );
+        assert!(seen.insert(port), "duplicate leased port {port}");
+        let err = UdpSocket::bind(("127.0.0.1", port))
+            .expect_err("leased port must hold a loopback UDP socket");
+        assert_eq!(err.kind(), ErrorKind::AddrInUse, "port {port}");
+        if !tcp_bound {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(_) => tcp_bound = true,
+                Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("UDP lease on {port} must not block loopback TCP bind")
+                    });
+                }
+            }
+        }
+    }
+    let mut extra_tcp_tries = 0usize;
+    while !tcp_bound && 4 + extra_tcp_tries < TCP_BIND_TRIES {
+        let [port] = common::leased_non_ephemeral_ports::<1>()?;
+        assert!(seen.insert(port), "duplicate leased port {port}");
+        assert_eq!(
+            UdpSocket::bind(("127.0.0.1", port))
+                .expect_err("leased port must hold a loopback UDP socket")
+                .kind(),
+            ErrorKind::AddrInUse,
+            "port {port}"
+        );
+        extra_tcp_tries += 1;
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(_) => tcp_bound = true,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("UDP lease on {port} must not block loopback TCP bind")
+                });
+            }
+        }
+    }
+    anyhow::ensure!(
+        tcp_bound,
+        "UDP lease must not block loopback TCP bind: all {TCP_BIND_TRIES} leased ports returned AddrInUse"
+    );
+
+    let barrier = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                common::leased_non_ephemeral_ports::<2>()
+            })
+        })
+        .collect();
+    for handle in handles {
+        for port in handle.join().expect("thread ok")? {
+            assert!(seen.insert(port), "concurrent leased port collided: {port}");
+            assert_eq!(
+                UdpSocket::bind(("127.0.0.1", port))
+                    .expect_err("concurrent leased port must stay leased")
+                    .kind(),
+                ErrorKind::AddrInUse
+            );
+        }
+    }
+    assert_eq!(seen.len(), 12 + extra_tcp_tries);
+
+    // Held UDP lease on the candidate port is skipped.
+    let local_leases = Mutex::new(Vec::new());
+    let probe_cursor = AtomicU32::new(0);
+    let probe_leases = Mutex::new(Vec::new());
+    let blocked = common::leased_port_from(
+        &probe_cursor,
+        &probe_leases,
+        common::LEASED_PORT_BASE,
+        common::LEASED_PORT_WIDTH,
+    )?;
+    let _held_udp = probe_leases
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop()
+        .expect("probe lease");
+    let cursor = AtomicU32::new(u32::from(blocked - common::LEASED_PORT_BASE));
+    let got = common::leased_port_from(
+        &cursor,
+        &local_leases,
+        common::LEASED_PORT_BASE,
+        common::LEASED_PORT_WIDTH,
+    )?;
+    assert_ne!(
+        got, blocked,
+        "allocator must skip UDP-leased port {blocked}"
+    );
+    assert_eq!(
+        UdpSocket::bind(("127.0.0.1", got))
+            .expect_err("returned port after UDP skip must be leased")
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(_held_udp);
+
+    // Held TCP listeners (loopback and wildcard, plus IPv6 when supported) are skipped.
+    let mut ips: Vec<(&str, bool)> = vec![("127.0.0.1", false), ("0.0.0.0", false)];
+    if cfg!(target_os = "linux") && TcpListener::bind(("127.0.0.2", 0)).is_ok() {
+        ips.push(("127.0.0.2", false));
+    }
+    if common::has_ipv6() {
+        if TcpListener::bind(("::1", 0)).is_ok() {
+            ips.push(("::1", true));
+        }
+        ips.push(("::", true));
+    }
+    for (ip, probe_ipv6) in ips {
+        let probe_cursor = AtomicU32::new(0);
+        let mut bound = None;
+        for _ in 0..TCP_BIND_TRIES {
+            let probe_leases = Mutex::new(Vec::new());
+            let candidate = common::leased_port_from(
+                &probe_cursor,
+                &probe_leases,
+                common::LEASED_PORT_BASE,
+                common::LEASED_PORT_WIDTH,
+            )?;
+            match TcpListener::bind((ip, candidate)) {
+                Ok(listener) => {
+                    bound = Some((candidate, listener, probe_leases));
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("hold TCP {ip}:{candidate}"));
+                }
+            }
+        }
+        let Some((blocked, _held_tcp, probe_leases)) = bound else {
+            anyhow::bail!(
+                "could not bind TCP {ip} on any of {TCP_BIND_TRIES} leased ports (all AddrInUse)"
+            );
+        };
+        assert!(
+            !common::probe_tcp_free(blocked, probe_ipv6)?,
+            "TCP probe must reject {ip}-bound port {blocked} (probe_ipv6={probe_ipv6})"
+        );
+        drop(probe_leases);
+        let cursor = AtomicU32::new(u32::from(blocked - common::LEASED_PORT_BASE));
+        let got = common::leased_port_from(
+            &cursor,
+            &local_leases,
+            common::LEASED_PORT_BASE,
+            common::LEASED_PORT_WIDTH,
+        )?;
+        assert_ne!(
+            got, blocked,
+            "allocator must skip {ip}-bound port {blocked}"
+        );
+        assert_eq!(
+            UdpSocket::bind(("127.0.0.1", got))
+                .expect_err("returned port after TCP skip must be leased")
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+    }
+    drop(local_leases);
+    Ok(())
+}
+
+#[test]
+fn leased_port_helper_reports_range_when_exhausted() -> anyhow::Result<()> {
+    use std::{io, sync::atomic::AtomicU32};
+
+    // Exhausting a width-2 range on the injected seam starting at offset 1 exercises wraparound.
+    let seam_cursor = AtomicU32::new(1);
+    let seam_leases = Mutex::new(vec![19_999u16]);
+    let mut probed_ports = Vec::new();
+    let seam_err = common::leased_ports_from_with::<1, u16, _, _>(
+        &seam_cursor,
+        &seam_leases,
+        20_000,
+        2,
+        |port| {
+            probed_ports.push(port);
+            Err(io::Error::new(ErrorKind::AddrInUse, "taken"))
+        },
+        |_| Ok(true),
+    )
+    .expect_err("exhausted seam range must fail");
+    assert_eq!(
+        probed_ports,
+        [20_001, 20_000],
+        "must probe every port in width-2 range once with wraparound"
+    );
+    assert_eq!(
+        format!("{seam_err:#}"),
+        "no free non-ephemeral port in 20000..20002"
+    );
+    assert_eq!(
+        *seam_leases.lock().unwrap_or_else(PoisonError::into_inner),
+        [19_999],
+        "exhausted seam range must preserve existing leases in shared vector"
+    );
+
+    // Real-socket 1-port exhaustion using a port held continuously by our own lease.
+    let probe_cursor = AtomicU32::new(0);
+    let held_lease = Mutex::new(Vec::new());
+    let blocked = common::leased_port_from(
+        &probe_cursor,
+        &held_lease,
+        common::LEASED_PORT_BASE,
+        common::LEASED_PORT_WIDTH,
+    )?;
+    let cursor = AtomicU32::new(0);
+    let local_leases = Mutex::new(Vec::new());
+    let err = common::leased_port_from(&cursor, &local_leases, blocked, 1)
+        .expect_err("exhausted 1-port real range must fail");
+    assert_eq!(
+        format!("{err:#}"),
+        format!(
+            "no free non-ephemeral port in {blocked}..{}",
+            u32::from(blocked) + 1
+        )
+    );
+    drop(held_lease);
+    Ok(())
+}
+
+#[test]
+fn leased_port_helper_propagates_unexpected_udp_and_tcp_errors() -> anyhow::Result<()> {
+    use std::{io, sync::atomic::AtomicU32};
+
+    let cursor = AtomicU32::new(0);
+    let leases = Mutex::new(vec![19_999u16]);
+    let mut udp_ports = Vec::new();
+    let mut udp_tcp_ports = Vec::new();
+    let udp_err = common::leased_ports_from_with::<1, u16, _, _>(
+        &cursor,
+        &leases,
+        20_000,
+        10,
+        |port| {
+            udp_ports.push(port);
+            Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "fd limit reached",
+            ))
+        },
+        |port| {
+            udp_tcp_ports.push(port);
+            Ok(true)
+        },
+    )
+    .expect_err("non-AddrInUse UDP error must not retry or report exhaustion");
+    assert_eq!(
+        udp_ports,
+        [20_000],
+        "must fail on first unexpected UDP error"
+    );
+    assert!(
+        udp_tcp_ports.is_empty(),
+        "must not run TCP probe after unexpected UDP error: {udp_tcp_ports:?}"
+    );
+    assert_eq!(
+        format!("{udp_err:#}"),
+        "lease UDP 127.0.0.1:20000: fd limit reached",
+        "unexpected UDP error must carry exact address and cause"
+    );
+    assert_eq!(
+        *leases.lock().unwrap_or_else(PoisonError::into_inner),
+        [19_999],
+        "failed UDP bind must preserve existing shared leases"
+    );
+
+    for (fail_ip, probe_ipv6, expected_addr, expected_probed) in [
+        ("127.0.0.1", false, "127.0.0.1:20001", &["127.0.0.1"][..]),
+        (
+            "0.0.0.0",
+            false,
+            "0.0.0.0:20001",
+            &["127.0.0.1", "0.0.0.0"][..],
+        ),
+        (
+            "::1",
+            true,
+            "[::1]:20001",
+            &["127.0.0.1", "0.0.0.0", "::1"][..],
+        ),
+        (
+            "::",
+            true,
+            "[::]:20001",
+            &["127.0.0.1", "0.0.0.0", "::1", "::"][..],
+        ),
+    ] {
+        let mut tcp_probed = Vec::new();
+        let tcp_err = common::probe_tcp_free_with(20_001, probe_ipv6, |ip, port| {
+            tcp_probed.push((ip.to_string(), port));
+            if ip == fail_ip {
+                Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "tcp bind fault",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("non-AddrInUse TCP error must propagate");
+        let expected_pairs: Vec<(String, u16)> = expected_probed
+            .iter()
+            .map(|ip| ((*ip).to_string(), 20_001))
+            .collect();
+        assert_eq!(
+            tcp_probed, expected_pairs,
+            "TCP probe must stop at failing {fail_ip} and pass exact port"
+        );
+        assert_eq!(
+            format!("{tcp_err:#}"),
+            format!("probe TCP {expected_addr}: tcp bind fault"),
+            "unexpected TCP error on {fail_ip} must carry exact address and cause"
+        );
+    }
+
+    let cursor = AtomicU32::new(0);
+    let mut tcp_udp_ports = Vec::new();
+    let tcp_prop_err = common::leased_ports_from_with::<1, u16, _, _>(
+        &cursor,
+        &leases,
+        20_002,
+        10,
+        |port| {
+            tcp_udp_ports.push(port);
+            Ok(port)
+        },
+        |port| {
+            common::probe_tcp_free_with(port, false, |ip, _| {
+                if ip == "0.0.0.0" {
+                    Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "tcp probe fault",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        },
+    )
+    .expect_err("unexpected TCP probe error must propagate out of allocator");
+    assert_eq!(
+        tcp_udp_ports,
+        [20_002],
+        "must fail on first unexpected TCP error"
+    );
+    assert_eq!(
+        format!("{tcp_prop_err:#}"),
+        "probe TCP 0.0.0.0:20002: tcp probe fault",
+        "allocator TCP error must carry exact address and cause"
+    );
+    assert_eq!(
+        *leases.lock().unwrap_or_else(PoisonError::into_inner),
+        [19_999],
+        "failed TCP probe must preserve existing shared leases"
+    );
+
+    // Unconfigured IPv6 loopback (AddrNotAvailable on ::1) falls through to the [::] probe.
+    let mut probed = Vec::new();
+    let v6_free = common::probe_tcp_free_with(20_003, true, |ip, port| {
+        probed.push((ip.to_string(), port));
+        if ip == "::1" {
+            Err(io::Error::new(ErrorKind::AddrNotAvailable, "no ::1"))
+        } else {
+            Ok(())
+        }
+    })?;
+    assert!(v6_free, "AddrNotAvailable on ::1 must not reject free port");
+    assert_eq!(
+        probed,
+        [
+            ("127.0.0.1".to_string(), 20_003),
+            ("0.0.0.0".to_string(), 20_003),
+            ("::1".to_string(), 20_003),
+            ("::".to_string(), 20_003),
+        ]
+    );
+
+    let mut v6_taken_probed = Vec::new();
+    let v6_taken = common::probe_tcp_free_with(20_003, true, |ip, port| {
+        v6_taken_probed.push((ip.to_string(), port));
+        match ip {
+            "::1" => Err(io::Error::new(ErrorKind::AddrNotAvailable, "no ::1")),
+            "::" => Err(io::Error::new(ErrorKind::AddrInUse, "taken on ::")),
+            _ => Ok(()),
+        }
+    })?;
+    assert!(
+        !v6_taken,
+        "AddrInUse on :: after AddrNotAvailable on ::1 must report not free"
+    );
+    assert_eq!(v6_taken_probed, probed);
+
+    // AddrInUse on UDP still retries and succeeds on the next port.
+    let retry_cursor = AtomicU32::new(0);
+    let mut retry_udp_ports = Vec::new();
+    let mut retry_tcp_ports = Vec::new();
+    let [picked] = common::leased_ports_from_with::<1, u16, _, _>(
+        &retry_cursor,
+        &leases,
+        20_004,
+        4,
+        |port| {
+            retry_udp_ports.push(port);
+            if port == 20_004 {
+                Err(io::Error::new(ErrorKind::AddrInUse, "taken"))
+            } else {
+                Ok(port)
+            }
+        },
+        |port| {
+            retry_tcp_ports.push(port);
+            Ok(true)
+        },
+    )?;
+    assert_eq!(picked, 20_005);
+    assert_eq!(retry_udp_ports, [20_004, 20_005]);
+    assert_eq!(retry_tcp_ports, [20_005]);
+    assert_eq!(
+        *leases.lock().unwrap_or_else(PoisonError::into_inner),
+        [19_999, 20_005]
+    );
+    Ok(())
+}
+
+#[test]
+fn leased_port_helper_releases_staged_leases_on_partial_failure() -> anyhow::Result<()> {
+    use std::{io, sync::atomic::AtomicU32};
+
+    struct TrackedLease {
+        port: u16,
+        dropped: Arc<Mutex<Vec<u16>>>,
+    }
+    impl Drop for TrackedLease {
+        fn drop(&mut self) {
+            self.dropped
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(self.port);
+        }
+    }
+
+    // Partial failure on exhaustion: 2 fake leases handed out, then AddrInUse until exhausted.
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let cursor = AtomicU32::new(0);
+    let shared_leases = Mutex::new(vec![TrackedLease {
+        port: 19_999,
+        dropped: Arc::clone(&dropped),
+    }]);
+    let mut attempted = Vec::new();
+    let mut issued = 0usize;
+    let err = common::leased_ports_from_with::<3, TrackedLease, _, _>(
+        &cursor,
+        &shared_leases,
+        20_000,
+        3,
+        |port| {
+            attempted.push(port);
+            if issued < 2 {
+                issued += 1;
+                Ok(TrackedLease {
+                    port,
+                    dropped: Arc::clone(&dropped),
+                })
+            } else {
+                Err(io::Error::new(ErrorKind::AddrInUse, "taken"))
+            }
+        },
+        |_| Ok(true),
+    )
+    .expect_err("3-port request with only 2 free ports must fail");
+    assert_eq!(
+        attempted,
+        [20_000, 20_001, 20_002, 20_000, 20_001],
+        "slot 3 must probe all 3 ports with wraparound before exhausting"
+    );
+    assert_eq!(
+        format!("{err:#}"),
+        "no free non-ephemeral port in 20000..20003"
+    );
+    {
+        let held = shared_leases.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            held.iter().map(|l| l.port).collect::<Vec<_>>(),
+            [19_999],
+            "failed multi-port request must preserve existing leases without adding staged ones"
+        );
+    }
+    let mut got_dropped = dropped
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    got_dropped.sort_unstable();
+    assert_eq!(
+        got_dropped,
+        vec![20_000, 20_001],
+        "both staged fake leases must be dropped while sentinel lease stays alive"
+    );
+
+    // Partial failure on an unexpected TCP probe error on slot 2 also drops slot 1's lease.
+    let err_dropped = Arc::new(Mutex::new(Vec::new()));
+    let err_cursor = AtomicU32::new(0);
+    let err_leases = Mutex::new(vec![TrackedLease {
+        port: 19_998,
+        dropped: Arc::clone(&err_dropped),
+    }]);
+    let mut err_udp_ports = Vec::new();
+    let mut err_tcp_ports = Vec::new();
+    let tcp_err = common::leased_ports_from_with::<2, TrackedLease, _, _>(
+        &err_cursor,
+        &err_leases,
+        20_010,
+        4,
+        |port| {
+            err_udp_ports.push(port);
+            Ok(TrackedLease {
+                port,
+                dropped: Arc::clone(&err_dropped),
+            })
+        },
+        |port| {
+            err_tcp_ports.push(port);
+            if port == 20_010 {
+                Ok(true)
+            } else {
+                Err(anyhow::anyhow!("injected probe error on {port}"))
+            }
+        },
+    )
+    .expect_err("slot-2 probe error must fail multi-port allocation");
+    assert_eq!(err_udp_ports, [20_010, 20_011]);
+    assert_eq!(err_tcp_ports, [20_010, 20_011]);
+    assert_eq!(
+        format!("{tcp_err:#}"),
+        "injected probe error on 20011",
+        "slot-2 probe error must propagate verbatim"
+    );
+    {
+        let held = err_leases.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            held.iter().map(|l| l.port).collect::<Vec<_>>(),
+            [19_998],
+            "slot-2 probe error must preserve existing leases without adding staged ones"
+        );
+    }
+    let mut got_err_dropped = err_dropped
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    got_err_dropped.sort_unstable();
+    assert_eq!(
+        got_err_dropped,
+        vec![20_010, 20_011],
+        "slot-2 lease and slot-1 staged lease must both be dropped while sentinel lease stays alive"
+    );
+
+    // Positive control: a succeeding 2-port request keeps both leases alive until ok_leases drops.
+    let ok_dropped = Arc::new(Mutex::new(Vec::new()));
+    let ok_cursor = AtomicU32::new(0);
+    let ok_leases = Mutex::new(Vec::<TrackedLease>::new());
+    let mut ok_udp_ports = Vec::new();
+    let got = common::leased_ports_from_with::<2, TrackedLease, _, _>(
+        &ok_cursor,
+        &ok_leases,
+        20_020,
+        4,
+        |port| {
+            ok_udp_ports.push(port);
+            Ok(TrackedLease {
+                port,
+                dropped: Arc::clone(&ok_dropped),
+            })
+        },
+        |_| Ok(true),
+    )?;
+    assert_eq!(got, [20_020, 20_021]);
+    assert_eq!(ok_udp_ports, [20_020, 20_021]);
+    assert_eq!(
+        ok_leases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len(),
+        2
+    );
+    assert!(
+        ok_dropped
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "acquired leases must stay alive while held in shared vector"
+    );
+    drop(ok_leases);
+    let mut got_ok_dropped = ok_dropped
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    got_ok_dropped.sort_unstable();
+    assert_eq!(
+        got_ok_dropped,
+        vec![20_020, 20_021],
+        "dropping shared vector must release both tracked leases"
+    );
+    Ok(())
+}

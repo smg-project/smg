@@ -1,0 +1,23 @@
+# Each side of a pair goes to its workers in turn. A low priority waits while every worker of a side is at its load limit.
+apiVersion: smg.policy/v1
+profiles:
+  side: { pick: round-robin }
+admissions:
+  gate:
+    load_limits:
+      prefill:
+        - limit: 4
+          metrics: [{ name: load.queued }, { name: sent.requests }]
+      decode:
+        - limit: 4
+          metrics: [{ name: load.queued }, { name: sent.requests }]
+    scheduler:
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 8
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: side, decode: side }
+    admission: gate

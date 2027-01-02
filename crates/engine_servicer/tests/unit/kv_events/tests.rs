@@ -6,7 +6,10 @@ use std::{
 use engine_zmq_client::mock_engine::MOCK_DEADLINE;
 use futures::{future::BoxFuture, StreamExt};
 use smg_grpc_client::common_proto::{kv_cache_event, KvCacheLocality, KvCacheTier};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
 
 use super::{golden, *};
@@ -5260,24 +5263,503 @@ async fn the_windows_since_a_snapshots_cut_are_marked_replayed() {
     wait_relayed(&lab.relay, 2 + 200 + 2).await;
     let mut late = lab.subscribe(0).expect("the same snapshot");
     assert_eq!(lab.relay.counts().snapshots_built, 1);
-    // The late joiner reads the batches since the cut from the window, so they come marked. The
-    // subscriber that started the build gets the same batches through the live channel, unmarked.
-    for (stream, marked) in [(&mut first, false), (&mut late, true)] {
-        loop {
-            let batch = read(stream).await;
-            assert!(!batch.replayed, "a chunk carries its own marker");
-            let chunk = batch.snapshot.expect("a chunk");
-            if chunk.index + 1 == chunk.count {
-                break;
-            }
+
+    loop {
+        let batch = read(&mut first).await;
+        assert!(!batch.replayed, "a chunk carries its own marker");
+        let chunk = batch.snapshot.expect("a chunk");
+        if chunk.index + 1 == chunk.count {
+            break;
         }
-        assert_eq!(marks(stream, 2).await, [(101, marked), (102, marked)]);
     }
+    // Relayed after `first` finished its chunks and after `late` joined, before `late`'s last chunk.
     lab.publish(0, 103, &store_payload(103.0, &[-103], None))
         .await;
-    for stream in [&mut first, &mut late] {
-        assert_eq!(marks(stream, 1).await, [(103, false)]);
+    wait_relayed(&lab.relay, 2 + 200 + 3).await;
+    loop {
+        let batch = read(&mut late).await;
+        assert!(!batch.replayed, "a chunk carries its own marker");
+        let chunk = batch.snapshot.expect("a chunk");
+        if chunk.index + 1 == chunk.count {
+            break;
+        }
     }
+    lab.publish(0, 104, &store_payload(104.0, &[-104], None))
+        .await;
+    wait_relayed(&lab.relay, 2 + 200 + 4).await;
+
+    assert_eq!(
+        marks(&mut first, 4).await,
+        [(101, true), (102, true), (103, false), (104, false)]
+    );
+    assert_eq!(
+        marks(&mut late, 4).await,
+        [(101, true), (102, true), (103, true), (104, false)]
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_starter_marks_batches_relayed_during_build_and_drain_without_affecting_live_subscribers(
+) {
+    let mut lab = start_rank_lab(2, 4).await;
+    lab.prime_then_preload(ranked_batches(2, 2, 4)).await;
+    let mut live = lab.subscribe(0).expect("history then live");
+    for _ in 0..6 {
+        assert!(read(&mut live).await.replayed);
+    }
+    let mut relayed = 6;
+    for seq in 3..=6 {
+        for rank in 0..2 {
+            lab.publish(
+                rank,
+                seq,
+                &store_payload(seq as f64, &[-(seq as i64) - rank as i64 * 100], None),
+            )
+            .await;
+            relayed += 1;
+            wait_relayed(&lab.relay, relayed).await;
+            let got = read(&mut live).await;
+            assert_eq!(
+                (got.dp_rank, got.sequence_number, got.replayed),
+                (Some(rank as i32), seq, false)
+            );
+        }
+    }
+
+    let mut starter = lab.subscribe(0).expect("a snapshot");
+    assert_eq!(lab.relay.counts().served_snapshots, 1);
+
+    for (rank, seq) in [(0, 7), (1, 7)] {
+        lab.publish(
+            rank,
+            seq,
+            &store_payload(seq as f64, &[-(seq as i64) - rank as i64 * 100], None),
+        )
+        .await;
+        relayed += 1;
+        wait_relayed(&lab.relay, relayed).await;
+        let got = read(&mut live).await;
+        assert_eq!(
+            (got.dp_rank, got.sequence_number, got.replayed),
+            (Some(rank as i32), seq, false),
+            "a concurrent live subscriber stays unmarked while another subscriber builds a snapshot"
+        );
+    }
+
+    let first_chunk = read(&mut starter).await;
+    assert!(!first_chunk.replayed);
+    let first_marker = first_chunk.snapshot.expect("first snapshot chunk");
+    assert_eq!(first_marker.index, 0);
+    assert!(
+        first_marker.count >= 2,
+        "two ranks produce at least two chunks"
+    );
+
+    // Published while starter is mid-drain, before its last chunk is served.
+    lab.publish(0, 8, &store_payload(8.0, &[-8], None)).await;
+    relayed += 1;
+    wait_relayed(&lab.relay, relayed).await;
+    let mid_live = read(&mut live).await;
+    assert_eq!(
+        (
+            mid_live.dp_rank,
+            mid_live.sequence_number,
+            mid_live.replayed
+        ),
+        (Some(0), 8, false)
+    );
+
+    loop {
+        let batch = read(&mut starter).await;
+        assert!(!batch.replayed);
+        let marker = batch.snapshot.expect("remaining snapshot chunk");
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+
+    for (rank, seq) in [(0, 9), (1, 8)] {
+        lab.publish(
+            rank,
+            seq,
+            &store_payload(seq as f64, &[-(seq as i64) - rank as i64 * 100], None),
+        )
+        .await;
+        relayed += 1;
+        wait_relayed(&lab.relay, relayed).await;
+        let got = read(&mut live).await;
+        assert_eq!(
+            (got.dp_rank, got.sequence_number, got.replayed),
+            (Some(rank as i32), seq, false)
+        );
+    }
+
+    let mut starter_seen = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let batch = read(&mut starter).await;
+        starter_seen.push((batch.dp_rank, batch.sequence_number, batch.replayed));
+    }
+    assert_eq!(
+        starter_seen,
+        vec![
+            (Some(0), 7, true),
+            (Some(1), 7, true),
+            (Some(0), 8, true),
+            (Some(0), 9, false),
+            (Some(1), 8, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_publisher_restart_during_a_snapshot_marks_pre_restart_batches_replayed_ahead_of_data_loss(
+) {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
+    let mut starter = lab.subscribe(0).expect("a snapshot");
+    let mut relayed = 2 + 200;
+    for (rank, seq) in [(0, 101), (0, 102), (1, 101)] {
+        lab.publish(
+            rank,
+            seq,
+            &store_payload(seq as f64, &[-(seq as i64) - rank as i64 * 1_000], None),
+        )
+        .await;
+        relayed += 1;
+        wait_relayed(&lab.relay, relayed).await;
+    }
+    for seq in 0..=1 {
+        lab.publish(
+            0,
+            seq,
+            &store_payload((200 + seq) as f64, &[seq as i64 + 10], None),
+        )
+        .await;
+        relayed += 1;
+        wait_relayed(&lab.relay, relayed).await;
+    }
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    loop {
+        let batch = read(&mut starter).await;
+        assert!(!batch.replayed);
+        let marker = batch.snapshot.expect("a chunk");
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    let mut seen = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let batch = read(&mut starter).await;
+        seen.push((batch.dp_rank, batch.sequence_number, batch.replayed));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (Some(0), 101, true),
+            (Some(0), 102, true),
+            (Some(1), 101, true)
+        ]
+    );
+    let status = read_error(&mut starter).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    read_end(&mut starter).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publisher_restart_broadcasts_before_releasing_the_generation_lock() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
+    let mut starter = lab.subscribe(0).expect("a snapshot");
+    let first_chunk = read(&mut starter).await;
+    assert!(!first_chunk.replayed);
+    let first_marker = first_chunk.snapshot.expect("first snapshot chunk");
+    assert!(
+        first_marker.count >= 2,
+        "two ranks produce at least two chunks"
+    );
+    let mut probe = lab.relay.live.subscribe();
+
+    let (locked_tx, locked_rx) = oneshot::channel();
+    let shared = Arc::clone(&lab.relay.shared);
+    let live = lab.relay.live.clone();
+    let holder = std::thread::spawn(move || {
+        let mut r1 = shared.rank(1);
+        let _ = locked_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let generation = loop {
+            let current = shared
+                .global
+                .0
+                .try_lock()
+                .map_or(0, |global| global.generation);
+            if current != 0 || Instant::now() >= deadline {
+                break current;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        if generation != 1 {
+            return (generation, false);
+        }
+        let saw_restart = matches!(probe.try_recv(), Ok(Live::Restart { generation: 1 }));
+        let batch = common::KvEventBatch {
+            dp_rank: Some(1),
+            ..synthetic_batch(101, 1)
+        };
+        let encoded = EncodedBatch::new(&batch);
+        r1.history.push(101, encoded.clone());
+        r1.cursor = Some(101);
+        r1.state.apply(&batch);
+        let _ = live.send(Live::Batch(encoded));
+        (generation, saw_restart)
+    });
+    locked_rx.await.expect("rank 1 locked");
+
+    lab.publish(0, 0, &store_payload(200.0, &[10], None)).await;
+    let (generation, saw_restart) =
+        tokio::task::spawn_blocking(move || holder.join().expect("rank 1 holder finishes"))
+            .await
+            .expect("join holder");
+    assert_eq!(generation, 1, "restart did not advance generation");
+
+    loop {
+        let batch = read(&mut starter).await;
+        assert!(!batch.replayed);
+        let marker = batch.snapshot.expect("a chunk");
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    let status = read_error(&mut starter).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    read_end(&mut starter).await;
+    assert!(
+        saw_restart,
+        "Live::Restart must be broadcast before releasing the generation lock"
+    );
+}
+
+#[tokio::test]
+async fn a_lag_refill_spanning_the_end_of_a_snapshot_marks_batches_through_the_last_chunk_only() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(2));
+    let lab = start_rank_lab(2, 50).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let mut starter = lab.subscribe(0).expect("a snapshot");
+
+    for (rank, seq) in [(0, 101), (0, 102), (0, 103), (1, 101), (1, 102)] {
+        emit_batch(
+            &lab.relay,
+            &common::KvEventBatch {
+                dp_rank: Some(rank),
+                ..synthetic_batch(seq, 1)
+            },
+        );
+    }
+
+    loop {
+        let batch = read(&mut starter).await;
+        assert!(!batch.replayed);
+        let marker = batch.snapshot.expect("a chunk");
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+
+    for (rank, seq, replayed) in [
+        (0, 104, false),
+        (0, 105, false),
+        (0, 106, true),
+        (1, 103, false),
+        (1, 104, false),
+    ] {
+        emit_batch(
+            &lab.relay,
+            &common::KvEventBatch {
+                dp_rank: Some(rank),
+                replayed,
+                ..synthetic_batch(seq, 1)
+            },
+        );
+    }
+
+    let mut seen = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let batch = read(&mut starter).await;
+        seen.push((batch.dp_rank, batch.sequence_number, batch.replayed));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (Some(0), 101, true),
+            (Some(0), 102, true),
+            (Some(0), 103, true),
+            (Some(0), 104, false),
+            (Some(0), 105, false),
+            (Some(0), 106, true),
+            (Some(1), 101, true),
+            (Some(1), 102, true),
+            (Some(1), 103, false),
+            (Some(1), 104, false),
+        ]
+    );
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+    assert!(futures::poll!(starter.next()).is_pending());
+
+    emit_batch(
+        &lab.relay,
+        &common::KvEventBatch {
+            dp_rank: Some(0),
+            ..synthetic_batch(107, 1)
+        },
+    );
+    let live = read(&mut starter).await;
+    assert_eq!(
+        (live.dp_rank, live.sequence_number, live.replayed),
+        (Some(0), 107, false)
+    );
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+}
+
+#[tokio::test]
+async fn a_rank_absent_from_the_snapshot_cut_marks_batches_relayed_before_the_last_chunk_only() {
+    let lab = start_rank_lab(2, 50).await;
+    lab.relay.preload((1..=100).map(|seq| common::KvEventBatch {
+        dp_rank: Some(0),
+        ..synthetic_batch(seq, 4)
+    }));
+    let mut starter = lab.subscribe(0).expect("a snapshot");
+    emit_batch(
+        &lab.relay,
+        &common::KvEventBatch {
+            dp_rank: Some(1),
+            ..synthetic_batch(0, 1)
+        },
+    );
+    loop {
+        let batch = read(&mut starter).await;
+        assert!(!batch.replayed);
+        let marker = batch.snapshot.expect("a chunk");
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    emit_batch(
+        &lab.relay,
+        &common::KvEventBatch {
+            dp_rank: Some(1),
+            ..synthetic_batch(1, 1)
+        },
+    );
+    let first = read(&mut starter).await;
+    let second = read(&mut starter).await;
+    assert_eq!(
+        [
+            (first.dp_rank, first.sequence_number, first.replayed),
+            (second.dp_rank, second.sequence_number, second.replayed),
+        ],
+        [(Some(1), 0, true), (Some(1), 1, false)]
+    );
+}
+
+#[tokio::test]
+async fn a_lost_sequence_at_the_snapshot_drain_cursor_does_not_mark_the_next_live_batch() {
+    let lab = start_rank_lab(1, 50).await;
+    lab.relay.preload(ranked_batches(1, 100, 4));
+    let mut starter = lab.subscribe(0).expect("a snapshot");
+    emit_batch(
+        &lab.relay,
+        &common::KvEventBatch {
+            dp_rank: Some(0),
+            ..synthetic_batch(101, 1)
+        },
+    );
+    {
+        let mut global = lab.relay.shared.global();
+        let mut record = lab.relay.shared.rank(0);
+        global.lose_range(&mut record, Some(0), 102, 103);
+    }
+    loop {
+        let batch = read(&mut starter).await;
+        assert!(!batch.replayed);
+        let marker = batch.snapshot.expect("a chunk");
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    emit_batch(
+        &lab.relay,
+        &common::KvEventBatch {
+            dp_rank: Some(0),
+            ..synthetic_batch(104, 1)
+        },
+    );
+    assert_eq!(marks(&mut starter, 2).await, [(101, true), (104, false)]);
+}
+
+#[tokio::test]
+async fn a_lost_sequence_overshoot_on_one_rank_keeps_other_ranks_drain_marks() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(2));
+    let lab = start_rank_lab(2, 50).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let mut starter = lab.subscribe(0).expect("a snapshot");
+
+    emit_batch(
+        &lab.relay,
+        &common::KvEventBatch {
+            dp_rank: Some(0),
+            ..synthetic_batch(101, 1)
+        },
+    );
+    {
+        let mut global = lab.relay.shared.global();
+        let mut record = lab.relay.shared.rank(0);
+        global.lose_range(&mut record, Some(0), 102, 103);
+    }
+    for seq in 101..=102 {
+        emit_batch(
+            &lab.relay,
+            &common::KvEventBatch {
+                dp_rank: Some(1),
+                ..synthetic_batch(seq, 1)
+            },
+        );
+    }
+    loop {
+        let batch = read(&mut starter).await;
+        assert!(!batch.replayed);
+        let marker = batch.snapshot.expect("a chunk");
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    for (rank, seq) in [(0, 104), (1, 103)] {
+        emit_batch(
+            &lab.relay,
+            &common::KvEventBatch {
+                dp_rank: Some(rank),
+                ..synthetic_batch(seq, 1)
+            },
+        );
+    }
+
+    let mut seen = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let batch = read(&mut starter).await;
+        seen.push((batch.dp_rank, batch.sequence_number, batch.replayed));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (Some(0), 101, true),
+            (Some(0), 104, false),
+            (Some(1), 101, true),
+            (Some(1), 102, true),
+            (Some(1), 103, false),
+        ]
+    );
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
 }
 
 /// A subscriber that goes away before its snapshot is ready leaves no work
@@ -5461,7 +5943,7 @@ async fn a_restart_since_the_cut_starts_a_new_snapshot() {
     let lab = start_rank_lab(2, 50).await;
     lab.relay.preload(ranked_batches(2, 100, 4));
     let _first = lab.subscribe(0).expect("a snapshot");
-    lab.relay.shared.restart_rank(1, Some(1));
+    lab.relay.shared.restart_rank(&lab.relay.live, 1, Some(1));
     lab.relay.preload((0..=110).map(|seq| common::KvEventBatch {
         dp_rank: Some(1),
         ..synthetic_batch(seq, 1)

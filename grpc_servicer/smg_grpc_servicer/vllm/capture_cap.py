@@ -24,7 +24,7 @@ operator's cap or size list (``--max-cudagraph-capture-size``,
 is kept as given, and the engine's default stays where it is the better one:
 ``--enforce-eager`` (no graphs), a ``cudagraph_mode`` of NONE, speculative
 decoding (the engine's default adds the uniform-decode sizes an explicit cap
-drops), or no ``--max-num-seqs`` (the engine's own window defaults reach the
+drops), non-generate runners, or no ``--max-num-seqs`` (the engine's own window defaults reach the
 512 ceiling already; 1024+ from the knob or single-node SM 9.0+ default still
 applies where it raises the engine's default, keeping SM 10.x split 8192).
 
@@ -52,6 +52,10 @@ import os
 import sys
 from collections.abc import Mapping
 from typing import Any
+
+from smg_grpc_servicer.vllm import has_handlers
+from smg_grpc_servicer.vllm import start_defaults as _sd
+from smg_grpc_servicer.vllm.start_defaults import RunnerLookup
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +147,7 @@ class CaptureCap:
     source: str
     """``derived``, or why the engine's default stays: ``engine`` (the
     opt-out), ``operator`` (an explicit cap or list), ``eager`` (no graphs),
-    ``speculative``, ``window`` (no ``--max-num-seqs``), ``default`` (the
+    ``speculative``, ``runner``, ``window`` (no ``--max-num-seqs``), ``default`` (the
     engine's default is not below the derived value)."""
     detail: str
     """The sentence the launch logs."""
@@ -182,6 +186,7 @@ def derive_capture_cap(
     enforce_eager: bool = False,
     cudagraph_mode: Any = None,
     speculative: bool = False,
+    runner: str | None = None,
     setting: str | None = None,
     compute_capability: tuple[int, int] | None = None,
     explicit_name: str | None = None,
@@ -222,6 +227,9 @@ def derive_capture_cap(
             "the engine's own default under speculative decoding (it adds the uniform-decode "
             "sizes an explicit cap drops)",
         )
+    if runner:
+        msg = f"the engine's own default for non-generate runner ({runner})"
+        return CaptureCap(None, "runner", msg)
     cap = ceiling if max_num_batched_tokens is None else min(max_num_batched_tokens, ceiling)
     step = "unset" if max_num_batched_tokens is None else str(max_num_batched_tokens)
     fallback = "non-CUDA platform" if non_cuda else "GPU capability undetected"
@@ -317,16 +325,34 @@ def _is_none_mode(mode: Any) -> bool:
     return str(mode).strip().upper() == "NONE"
 
 
-def _positive_int_from_text(value: Any) -> int | None:
+def _positive_int_from_text(value: Any, zero: bool = False) -> int | None:
     """``value`` (text or a number, as argparse hands it over) as a count above
-    zero, else ``None``; unlike :func:`config_view.positive_int`, text is read."""
+    zero (at or above zero with ``zero``), else ``None``; unlike :func:`config_view.positive_int`, text is read."""
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         return None
     try:
         number = int(value)
     except (TypeError, ValueError):
         return None
-    return number if number > 0 else None
+    return number if number >= (0 if zero else 1) else None
+
+
+def _other_runner(parsed: Any, runner_type: RunnerLookup | None = None) -> str | None:
+    for f, ok in (("runner", "generate"), ("task", "generate"), ("convert", "none")):
+        if (val := _sd._attr(parsed, f)) not in ("", "auto", ok):
+            return f"--{f} {val}"
+    rt = _sd._attr(parsed, "runner_type") or (runner_type if isinstance(runner_type, str) else "")
+    return rt if (rt := rt.strip().lower()) and rt != "generate" else None
+
+
+def detect_runner_type(parsed: Any) -> RunnerLookup:
+    """Resolve vLLM's ``runner_type`` for ``--runner auto``, or return :class:`RunnerProbeFailed`."""
+    try:
+        return _sd.resolve_runner_type(parsed)
+    except Exception as err:
+        (_sd.settle_logging if getattr(parsed, "headless", False) else _sd.attach_vllm_logging)()
+        logger.debug("Runner type probe failed (%s: %s)", type(err).__name__, err, exc_info=True)
+        return _sd.RunnerProbeFailed(err)
 
 
 def _compilation_config(parsed: Any) -> Any:
@@ -349,15 +375,16 @@ def _field(config: Any, name: str) -> Any:
     return getattr(config, name, None)
 
 
-def _is_multinode(p: Any) -> bool:
+def _is_multinode(p: Any, standalone_headless_ok: bool = False) -> bool:
     pos, g = _positive_int_from_text, getattr
-    dp, loc = pos(g(p, "data_parallel_size", None)), pos(g(p, "data_parallel_size_local", None))
-    if any(g(p, a, False) for a in _MN_FLAGS) or any(pos(g(p, a, None)) for a in _MN_RANKS):
+    dp, d = pos(g(p, "data_parallel_size", None)), pos(g(p, "data_parallel_size_local", None), True)
+    flags = _MN_FLAGS[1:] if standalone_headless_ok and _sd._headless_is_local(p) else _MN_FLAGS
+    if any(g(p, a, False) for a in flags) or any(pos(g(p, a, None)) for a in _MN_RANKS):
         return True
     if (pos(g(p, "nnodes", None)) or 1) > 1 or g(p, "data_parallel_rank", None) is not None:
         return True
     be = str(g(p, "distributed_executor_backend", None) or "").strip().lower()
-    return bool(loc and loc < (dp or 1)) or be == "external_launcher"
+    return (d is not None and d < (dp or 1)) or be == "external_launcher"
 
 
 def _split_target(parsed: Any, config: Any) -> Any:
@@ -368,7 +395,9 @@ def _split_target(parsed: Any, config: Any) -> Any:
     return None
 
 
-def launch_settings(parsed: Any, environ: Mapping[str, str] = os.environ) -> dict[str, Any]:
+def launch_settings(
+    parsed: Any, environ: Mapping[str, str] = os.environ, *, runner_type: RunnerLookup | None = None
+) -> dict[str, Any]:
     """The keyword arguments of :func:`derive_capture_cap`, read off a
     launcher's parsed namespace (the engine's flags: the scheduler's sizes,
     the capture settings at the top level and inside ``--compilation-config``,
@@ -403,6 +432,7 @@ def launch_settings(parsed: Any, environ: Mapping[str, str] = os.environ) -> dic
         "enforce_eager": bool(getattr(parsed, "enforce_eager", False)),
         "cudagraph_mode": _field(config, "cudagraph_mode"),
         "speculative": bool(getattr(parsed, "speculative_config", None)),
+        "runner": _other_runner(parsed, None if _is_multinode(parsed, True) else runner_type),
         "setting": environ.get(CAPTURE_CAP_ENV),
         "compute_capability": probe.capability,
         "capability_note": probe.note,
@@ -411,7 +441,9 @@ def launch_settings(parsed: Any, environ: Mapping[str, str] = os.environ) -> dic
     }
 
 
-def apply_capture_cap(parsed: Any, environ: Mapping[str, str] = os.environ) -> CaptureCap:
+def apply_capture_cap(
+    parsed: Any, environ: Mapping[str, str] = os.environ, *, runner_type: RunnerLookup | None = None
+) -> CaptureCap:
     """Derive the cap for a launcher's parsed namespace and put a derived one
     where the engine reads it: the top-level ``max_cudagraph_capture_size``
     the engine's own flag sets (the engine merges it into its compilation
@@ -419,9 +451,23 @@ def apply_capture_cap(parsed: Any, environ: Mapping[str, str] = os.environ) -> C
     default object is shared by every parse of the process, so it is never
     written). Returns what was decided; ``ValueError`` for a knob value the
     derivation does not take."""
-    cap = derive_capture_cap(**launch_settings(parsed, environ))
+    settings = launch_settings(parsed, environ, runner_type=runner_type)
+    cap = derive_capture_cap(**settings)
     if cap.cap is None:
         return cap
+    if not _is_multinode(parsed, True):
+        probed = runner_type.strip() or None if isinstance(runner_type, str) else runner_type
+        gen = "generate" in (_sd._attr(parsed, "runner"), _sd._attr(parsed, "runner_type"))
+        if probed is None and not gen:
+            probed = detect_runner_type(parsed)
+        if isinstance(probed, _sd.RunnerProbeFailed):
+            cap = dataclasses.replace(cap, detail=f"{cap.detail}; {probed.note}")
+            if getattr(parsed, "headless", False) and not (_sd.settle_logging() or has_handlers()):
+                if cap.detail not in _logged:
+                    _logged.add(cap.detail)
+                    logger.warning("CUDA-graph capture cap: %s", cap.detail)
+        elif probed and probed.lower() != "generate":
+            return derive_capture_cap(**{**settings, "runner": probed})
     if (target := _split_target(parsed, _compilation_config(parsed))) is not None:
         if target is not parsed and isinstance(target, Mapping):
             parsed.compilation_config = {**target, **{k: cap.cap for k in _SPLIT_CAP}}

@@ -123,7 +123,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         rank: i32,
         report: &WorkerLoadResponse,
         received_at: Instant,
-        version: Option<(u64, u64)>,
+        (version, demoted_survivors): (Option<(u64, u64)>, bool),
     ) {
         let url = worker.url();
         // The receipt proves the stream works regardless of the engine's clock.
@@ -139,28 +139,52 @@ impl<G: Generation> ClassicLoadSink<G> {
                 receipts.insert(url.to_string(), PushedReceipts::new(worker, rank, stamp));
             }
         }
+        if !report.loads.iter().any(|row| row.dp_rank == rank)
+            && (self.load_consumer.overload_writer().is_some()
+                || (demoted_survivors && worker.metadata().overload.is_overloaded(report)))
+        {
+            return;
+        }
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
     }
 
-    // A report made entirely of pushes already voted in `record_at`; a writer must not judge it
-    // again, as it would count one push twice.
+    // A writer counts each reading, so skip versioned polls unless a polled rank survives filtering.
+    // The default sink is idempotent and rejudges live reports whenever rank membership changes.
     pub(super) fn judge_poll(
         &self,
         worker: &Arc<dyn Worker>,
         report: &WorkerLoadResponse,
-        file: Option<&PushedFile>,
+        file: Option<&mut PushedFile>,
         merged: &MergedPoll,
-        version: Option<(u64, u64)>,
+        (version, remap_at, stays_demoted): (Option<(u64, u64)>, Option<Instant>, bool),
     ) {
-        let rejudge = version.is_none() && merged.dropped_from_verdict;
-        if merged.pushed == report.loads.len() && !rejudge {
+        let versioned = self.load_consumer.overload_writer().is_some();
+        let skip = versioned && (version.is_none() || merged.pushed == report.loads.len());
+        if !worker.metadata().overload.is_enabled() || skip {
             return;
         }
-        let reading = match file {
-            Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
+        let remap_stamp = remap_at.map(|asked| (version, asked));
+        let mut reading = match file.as_deref() {
+            Some(file) if merged.pushed > 0 => file.for_verdict(report, version, remap_stamp),
             _ => Cow::Borrowed(report),
         };
+        let pushed = &merged.pushed_ranks;
+        if versioned && reading.loads.iter().all(|r| pushed.contains(&r.dp_rank)) {
+            return;
+        }
+        let def = super::DEFER_VERDICT;
+        let unjudged = matches!(&file, Some(f) if f.has_deferred(&reading.loads, def));
+        let demoted = stays_demoted && merged.placeholder_preserved && !unjudged;
+        if !reading.loads.is_sorted_by_key(|row| row.dp_rank) {
+            reading.to_mut().loads.sort_by_key(|row| row.dp_rank);
+        }
+        if demoted && (versioned || worker.metadata().overload.is_overloaded(&reading)) {
+            return;
+        }
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);
+        if let Some(f) = file {
+            f.clear_deferred_for(&reading.loads, def);
+        }
     }
 
     /// A missing report clears the default sink's veto. A host that writes
@@ -216,11 +240,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         let Some(report) = on_file else {
             return;
         };
-        let lists_ranks = if load.loads.is_empty() {
-            load.dp_rank_count <= 0
-        } else {
-            load.has_absolute_token_data() && load.lists_every_rank()
-        };
+        let lists_ranks = super::confirms_complete_ranks(load);
         let pushed_at = self.pushed_at.lock();
         let receipts = pushed_at
             .get(worker.url())
@@ -357,7 +377,7 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
         received_at: Instant,
         _sampled_at: Instant,
     ) {
-        self.record_at(worker, rank, report, received_at, self.version());
+        self.record_at(worker, rank, report, received_at, (self.version(), false));
     }
 
     fn poll_mode(&self, worker: &Arc<dyn Worker>, now: Instant, interval: Duration) -> PollMode {

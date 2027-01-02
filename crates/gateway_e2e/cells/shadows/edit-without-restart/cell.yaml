@@ -1,0 +1,28 @@
+shows: A gateway adds a shadow, swaps its two sets, and removes the shadow by editing the policy spec file with no restart.
+
+workers:
+  - name: live
+    args: [--context-length, "65536"]
+  - name: trial
+    args: [--context-length, "32768"]
+
+script:
+  - send: { as: before, count: 2 }
+  - spec: { file: with.yaml }
+  - send: { as: added, count: 2 }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial}" }, is: 2 }
+  - spec: { file: swapped.yaml }
+  - send: { as: swapped, count: 2 }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${live}" }, is: 6 }
+  - spec: { file: spec.yaml }
+  - send: { as: removed, count: 2 }
+
+expect:
+  - answers: { of: before, status: 200, worker: { live: 2 } }
+  - answers: { of: added, status: 200, worker: { live: 2 } }
+  - answers: { of: swapped, status: 200, worker: { trial: 2 } }
+  - answers: { of: removed, status: 200, worker: { live: 2 } }
+  - received: { live: 8, trial: 4 }
+  - metric: { name: smg_policy_spec_apply_total, labels: { result: rejected }, is: 0 }

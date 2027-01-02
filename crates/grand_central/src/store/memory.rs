@@ -40,6 +40,7 @@ use crate::{
         workers::{same_worker, MembershipChange, WorkerFacts, WorkerRow, WorkerStatus},
         GatewayId, StaleGeneration,
     },
+    sync_barrier::SyncBox,
     tracking::{
         lease::{Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL},
         HostCount,
@@ -79,15 +80,15 @@ pub struct StoreStats {
 }
 
 pub struct MemoryStore {
-    workers: Mutex<Workers>,
-    health: Mutex<HealthTables>,
+    workers: SyncBox<Mutex<Workers>>,
+    health: SyncBox<Mutex<HealthTables>>,
     /// The world's write side: every world is built and published under it, so deciders see
     /// worlds in build order. Taken last: the workers lock, then health, then this.
-    loads: Mutex<Loads>,
-    files: turn::Files,
+    loads: SyncBox<Mutex<Loads>>,
+    files: SyncBox<turn::Files>,
     notifier: OnceLock<turn::Notifier<Self, StoreSnapshot>>,
-    blocks: Blocks,
-    world: ArcSwap<StoreSnapshot>,
+    blocks: SyncBox<Blocks>,
+    world: SyncBox<ArcSwap<StoreSnapshot>>,
     counted: OnceLock<CountOf>,
     origin: Instant,
     journal: Option<Arc<dyn Journal>>,
@@ -151,13 +152,13 @@ impl MemoryStore {
         let world = ArcSwap::new(writer.world());
         let leases = Leases::empty(0, origin);
         Self {
-            workers: Mutex::default(),
-            health: Mutex::default(),
-            loads: Mutex::new(Loads { writer }),
-            files: turn::Files::one(leases),
+            workers: SyncBox::new(Mutex::default()),
+            health: SyncBox::new(Mutex::default()),
+            loads: SyncBox::new(Mutex::new(Loads { writer })),
+            files: SyncBox::new(turn::Files::one(leases)),
             notifier: OnceLock::new(),
-            blocks: Blocks::default(),
-            world,
+            blocks: SyncBox::new(Blocks::default()),
+            world: SyncBox::new(world),
             counted: OnceLock::new(),
             origin,
             journal: None,
@@ -3211,7 +3212,7 @@ impl MemoryStore {
         assert!(empty, "a store's files are laid before a lease is filed");
         let term = self.files[0].take().term;
         let files = turn::Files::of(deciders, &self.files, || Leases::empty(term, self.origin));
-        self.files = files;
+        self.files = SyncBox::new(files);
         self
     }
 
