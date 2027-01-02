@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use openai_protocol::{model_card::ModelCard, worker::MmProcessingMode};
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{MmProcessingMode, RuntimeType},
+};
 use smg_worker::{
     identity::{
         basic::{ConnectionMode, Worker},
@@ -26,7 +29,7 @@ use crate::{
                 set_aside_by_the_registry, table_label_read, tables_by_alias, ByAlias,
             },
             utils::{ModelNames, Names, ParserResolver},
-            zmq_client::zmq_handshake_address,
+            zmq_client::{cache_session_config, zmq_handshake_address},
         },
     },
     workflow::data::WorkerWorkflowData,
@@ -110,6 +113,15 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             }
         }
 
+        // The background handshake retries on every probe, even for permanent config errors.
+        if *connection_mode == ConnectionMode::Zmq
+            && first.metadata().spec.runtime_type == RuntimeType::TokenSpeed
+        {
+            cache_session_config().map_err(|message| WorkflowError::StepFailed {
+                step_id: StepId::new("create_worker"),
+                message: message.to_owned(),
+            })?;
+        }
         validate_zmq_handshake_address(
             &app_context.worker_registry,
             first.metadata().base_url(),

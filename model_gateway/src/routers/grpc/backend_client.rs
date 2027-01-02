@@ -568,9 +568,11 @@ impl EngineConnector for BackendConnector {
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
-        if link.runtime == RuntimeType::TokenSpeed {
-            zmq_client::validate_cache_session_config()?;
-        }
+        let child_idle_timeout = if link.runtime == RuntimeType::TokenSpeed {
+            zmq_client::cache_session_config()?
+        } else {
+            None
+        };
         let client = zmq_client::connect_for_worker(
             &link.base_url,
             link.model_id,
@@ -585,6 +587,10 @@ impl EngineConnector for BackendConnector {
         )
         .await?;
         client.check_declared_role(link.worker_type)?;
+        let client = match child_idle_timeout {
+            Some(timeout) => client.with_tokenspeed_child_idle_timeout(timeout)?,
+            None => client,
+        };
         let client = BackendClient::Zmq(client);
         if link.pinned_by_rank {
             check_every_rank_is_pinnable(&client)?;
