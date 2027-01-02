@@ -570,7 +570,7 @@ impl InProcess {
         for model in &models {
             let _asked = self.held(|| {
                 lists.lists_of(model, &mut |lent| {
-                    let _filled = self.held(|| self.members_of(lent));
+                    let _filled = self.held(|| self.under(&self.in_force()).warm_members(lent));
                 });
             });
         }

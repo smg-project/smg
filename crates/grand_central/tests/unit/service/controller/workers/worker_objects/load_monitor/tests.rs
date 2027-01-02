@@ -1901,3 +1901,16 @@ async fn pushed_records_forwards_stream_retired_to_withdraw_pushed_load() {
     assert!(replica.stopped().await);
     replica.pushed.stream_retired(&worker);
 }
+
+impl LoadMonitor {
+    pub(in crate::service::controller) fn push_for_test(
+        &self,
+        worker: &Arc<dyn Worker>,
+        record: &EngineLoad,
+        received_at: Instant,
+    ) {
+        self.monitor
+            .apply_pushed_load(worker, 0, record, received_at);
+        self.monitor.flush_pushed_for_test();
+    }
+}

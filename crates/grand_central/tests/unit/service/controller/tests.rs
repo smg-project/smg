@@ -1551,3 +1551,205 @@ async fn a_standbys_word_follows_its_sync_with_no_step_of_the_election() {
     writer.applied(first + bound - Duration::from_millis(1));
     told(&mut teller, &service, Word::Serving).await;
 }
+
+#[tokio::test]
+async fn controller_loads_returns_the_gated_decider_channel_not_raw_monitor() {
+    use smg_worker::load::state::{one_rank_load, LoadSnapshot};
+
+    let controller = Controller::bind(valid()).await.expect("the listeners bind");
+    let mut loads = controller.loads();
+    assert!(
+        loads.same_channel(&controller.shared.loads),
+        "Controller::loads() must return the gated decider channel shared with DecisionSlots"
+    );
+    assert!(
+        !loads.same_channel(&controller.monitor.loads()),
+        "Controller::loads() must not expose the raw monitor channel ahead of tell_engine"
+    );
+    let snap = LoadSnapshot::from_loads_for_test(vec![(
+        "http://gated-load-0:8000".into(),
+        one_rank_load(7, 0.1, 1_000.0),
+    )]);
+    controller.decider_loads_tx.send_replace(Arc::clone(&snap));
+    assert_eq!(loads.has_changed().ok(), Some(true));
+    assert!(Arc::ptr_eq(&loads.borrow_and_update(), &snap));
+}
+
+#[tokio::test]
+async fn completion_credits_survive_monitor_publish_ahead_of_decider_channel() {
+    use smg_worker::common_proto::EngineLoad;
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::view::{Role, WireModes},
+        service::controller::{
+            decision_slots::Part,
+            frame_decision::{self, filing, FrameBuffers},
+            frame_loads, lifecycle,
+            wire::Checked,
+        },
+        store::{GatewayId, Hand, MemoryStore},
+    };
+
+    let controller = Controller::bind(valid()).await.expect("the listeners bind");
+    MemoryStore::set_term(&controller.store, 1);
+    let mut doc = PolicySpec::preset("least_load").expect("least_load preset");
+    doc.generation = 1;
+    let spec = AppliedSpec::validate(&doc).expect("valid preset");
+    controller.store.apply(spec).expect("apply spec");
+
+    let objects = controller.workers.holder();
+    let w0 = bed::written_ready(
+        &controller.store,
+        &objects,
+        WorkerFacts {
+            key: "http://credit-0:8000".into(),
+            engine: "http://credit-0:8000".into(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::HTTP,
+            models: vec!["m".into()],
+            ..WorkerFacts::default()
+        },
+    );
+    let obj0 = objects.object_of(w0).expect("worker 0 object");
+
+    let t0 = Instant::now();
+    let gateway = GatewayId(7);
+    let hand = Hand::new(gateway);
+    let req = Checked::new(bed::frame_for("m", 1, 42)).expect("valid frame");
+    let taken = bed::taken_at(&req, gateway, (t0, t0), None);
+    let mut frames = FrameBuffers::default();
+    let own = Part::default();
+    let initial_loads = Arc::clone(&controller.shared.loads.borrow());
+    let lease = controller.store.deciding(|world| {
+        let (decision, booked) = frame_decision::decide(
+            &controller.store,
+            world,
+            &objects,
+            &taken,
+            &mut frames,
+            &initial_loads,
+            &own,
+        )
+        .expect("engine decides");
+        filing::issue(
+            &controller.store,
+            world,
+            &objects,
+            &taken,
+            1,
+            &decision,
+            booked,
+        )
+        .expect("lease issues")
+        .expect("single lease")
+    });
+    let lease_id = lease.id.0;
+    lifecycle::dispatched(
+        &controller.store,
+        &hand,
+        &proto::Dispatched {
+            lease_id,
+            target_index: 0,
+            side: proto::Side::Single.into(),
+            since_decision_micros: 100,
+        },
+        t0 + Duration::from_millis(50),
+    )
+    .expect("dispatched");
+
+    let held = controller.store.deciding(|world| {
+        world
+            .spec()
+            .engine()
+            .counting_ended()
+            .next()
+            .expect("count")
+            .0
+            .credits()
+            .held(w0)
+    });
+    assert!(held >= 1, "dispatch must be recorded before load reports");
+
+    let push_running = |used_tokens, at| {
+        controller.monitor.push_for_test(
+            &obj0,
+            &EngineLoad {
+                running_requests: 1,
+                num_used_tokens: Some(used_tokens),
+                max_total_num_tokens: Some(1_000),
+                load_only: true,
+                ..EngineLoad::default()
+            },
+            at,
+        );
+        Arc::clone(&controller.monitor.loads().borrow())
+    };
+
+    // P1: monitor and decider both observe P1.
+    let t1 = t0 + Duration::from_secs(2);
+    let p1 = push_running(100, t1);
+    let (p1_pub, _, p1_complete) = p1
+        .scored_coverage_for(obj0.as_ref())
+        .expect("p1 scored coverage");
+    assert!(p1_complete.is_some(), "p1 must have complete ranks");
+    controller
+        .store
+        .deciding(|w| frame_loads::tell(w, &objects, &p1, t1));
+    controller.decider_loads_tx.send_replace(Arc::clone(&p1));
+
+    // P2: monitor publishes P2 while decider_loads_tx still holds P1.
+    let t2 = t0 + Duration::from_secs(4);
+    let p2 = push_running(200, t2);
+    let (p2_pub, _, p2_complete) = p2
+        .scored_coverage_for(obj0.as_ref())
+        .expect("p2 scored coverage");
+    assert!(p2_complete.is_some(), "p2 must have complete ranks");
+    assert!(p2_pub > p1_pub, "p2 publication must advance past p1");
+    assert!(Arc::ptr_eq(&controller.shared.loads.borrow(), &p1));
+    assert!(Arc::ptr_eq(&controller.monitor.loads().borrow(), &p2));
+
+    let mut own_failed = lifecycle::OwnFailed::default();
+    lifecycle::completed(
+        &controller.store,
+        &hand,
+        &objects,
+        &mut own_failed,
+        &proto::Completed {
+            lease_id,
+            side: proto::Side::Single.into(),
+            served: w0.0,
+            status: 200,
+            class: proto::completed::Class::Ok.into(),
+            ttft_micros: 15_000,
+            tokens_in: 64,
+            tokens_out: 16,
+            duration_micros: 5_000_000,
+            tokens_cached: 0,
+        },
+    )
+    .expect("completed");
+
+    // Now tell_engine catches up with P2.
+    controller
+        .store
+        .deciding(|w| frame_loads::tell(w, &objects, &p2, t2));
+    controller.decider_loads_tx.send_replace(Arc::clone(&p2));
+
+    let credited = controller.store.deciding(|world| {
+        let (count, delay) = world
+            .spec()
+            .engine()
+            .counting_ended()
+            .next()
+            .expect("count");
+        count.credits().tally.load().get(&(w0, 0)).map_or(0, |row| {
+            row.release_counting(world.micros(t2), p2_pub, delay)
+        })
+    });
+    assert_eq!(
+        credited, 1,
+        "completion arriving between monitor publish and tell_engine must not be dropped"
+    );
+}

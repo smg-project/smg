@@ -88,10 +88,10 @@ fn warm_generation(
             return;
         };
         if !lent.workers.is_empty() {
-            let _ = front.members_of(lent);
+            let _ = front.warm_members(lent);
             if role == Role::Single {
                 if let Some(copies) = world.copies_world() {
-                    let _ = copies.front().members_of(lent);
+                    let _ = copies.front().warm_members(lent);
                 }
             }
         }

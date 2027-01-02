@@ -26,9 +26,8 @@ enum ListMeta {
 /// ([`Self::with_summary`]); field 1 holds it, and with `follower` field 2 indexes its workers.
 #[derive(Default)]
 pub struct ListCell(
-    /// Boxed: a value is aligned to cache lines of its own for the word a
-    /// pick writes, which would otherwise pad every list's cell.
-    OnceLock<Box<Made>>,
+    /// Reference-counted so upkeep pre-converts live lists off-path with one heap indirection.
+    OnceLock<Arc<Made>>,
     Option<ListMeta>,
     #[cfg(feature = "follower")] OnceLock<Arc<PoolMemberIndex>>,
 );
@@ -36,7 +35,7 @@ pub struct ListCell(
 impl fmt::Debug for ListCell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut under = Vec::new();
-        let mut next = self.0.get().map(Box::as_ref);
+        let mut next = self.0.get().map(Arc::as_ref);
         while let Some(made) = next {
             under.push(made.under);
             next = made.next.get().map(|n| &**n);
@@ -47,15 +46,16 @@ impl fmt::Debug for ListCell {
     }
 }
 
-impl Drop for ListCell {
+impl Drop for Made {
     /// The values fall one behind the other, not nested, so a long chain takes no deeper a stack.
     fn drop(&mut self) {
-        if let Some(mut first) = self.0.take() {
-            let mut next = first.next.take();
-            while let Some(mut made) = next {
+        #[cold]
+        fn drain(mut next: Option<crate::sync_barrier::SyncArc<Made>>) {
+            while let Some(mut made) = next.and_then(|n| Arc::into_inner(n.into_arc())) {
                 next = made.next.take();
             }
         }
+        let _ = self.next.take().map(|n| drain(Some(n)));
     }
 }
 
@@ -141,15 +141,18 @@ impl ListCell {
         number: u64,
         base: u64,
         workers: &Arc<[Arc<dyn Worker>]>,
+        track: Option<&InProcess>,
         make: impl Fn(Option<&OnceLock<Arc<()>>>) -> PoolMembers,
     ) -> &'a PoolMembers {
         let first = self.0.get_or_init(|| {
-            Box::new(Made {
+            let made = Arc::new(Made {
                 under: number,
                 warned: false,
                 members: make(None),
                 next: OnceLock::new(),
-            })
+            });
+            let _ = track.map(|e| e.track_list(&made));
+            made
         });
         if first.under == number {
             return &first.members;
@@ -167,12 +170,14 @@ impl ListCell {
             let warn = !warned && older >= CHAIN_WARN_DEPTH;
             let next = made.next.get_or_init(|| {
                 filled = true;
-                crate::sync_barrier::SyncBox::new(Made {
+                let next = Arc::new(Made {
                     under: number,
                     warned: warn,
                     members: make(live),
                     next: OnceLock::new(),
-                })
+                });
+                let _ = track.map(|e| e.track_list(&next));
+                crate::sync_barrier::SyncArc::from_arc(next)
             });
             if filled && warn {
                 warn_chain_growth(older);
@@ -267,11 +272,11 @@ impl ListCell {
     }
 }
 
-struct Made {
-    under: u64,
+pub(super) struct Made {
+    pub(super) under: u64,
     warned: bool,
-    members: PoolMembers,
-    next: OnceLock<crate::sync_barrier::SyncBox<Made>>,
+    pub(super) members: PoolMembers,
+    next: OnceLock<crate::sync_barrier::SyncArc<Made>>,
 }
 
 #[cfg(feature = "follower")]
@@ -568,7 +573,7 @@ impl InProcess {
     #[must_use]
     pub fn conversions(&self, lent: LentList<'_>) -> u64 {
         let number = self.applied();
-        let mut next = lent.cell.0.get().map(Box::as_ref);
+        let mut next = lent.cell.0.get().map(Arc::as_ref);
         while let Some(made) = next {
             if made.under == number {
                 return made.members.conversions();

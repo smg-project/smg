@@ -68,6 +68,14 @@ async fn next_event(
     }
 }
 
+pub(crate) type Publish = watch::Sender<Arc<LoadSnapshot>>;
+pub(crate) struct LoadFeed(pub(crate) LoadReceiver, pub(crate) Option<Publish>);
+impl From<LoadReceiver> for LoadFeed {
+    fn from(rx: LoadReceiver) -> Self {
+        Self(rx, None)
+    }
+}
+
 /// Run one task per replica because the controller's engine lacks the gateway's channel reader.
 /// On each observed change, [`Applied::reported`](crate::store::applied::Applied::reported)
 /// lets active admission load limits reassess workers, and stages declaring
@@ -76,31 +84,42 @@ async fn next_event(
 pub(crate) async fn tell_engine(
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
-    mut channel: LoadReceiver,
+    channel: impl Into<LoadFeed>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let LoadFeed(mut channel, publish) = channel.into();
     let (mut told, mut gens) = (ToldLoads::default(), store.generations());
     let _ = *gens.borrow_and_update();
     let initial = Arc::clone(&channel.borrow_and_update());
     let mut retry = false;
+    let send = |s: &Arc<LoadSnapshot>| {
+        let t = Instant::now();
+        store.deciding(|w| w.applied().preconvert_loads(s, t, Some(false), |_| {}));
+        _ = publish.as_ref().map(|tx| tx.send_replace(Arc::clone(s)));
+    };
     if !initial.is_empty() {
         store.deciding(|w| tell(w, &objects, &initial, Instant::now()));
         retry = !told.tell_keepers((&store, &objects, &gens), &initial, Vec::new(), false);
+        send(&initial);
     }
+    let mut newest = initial;
     let mut open = [true; 2];
     loop {
         tokio::select! {
             ok = channel.changed(), if open[0] => if ok.is_ok() {
-                let newest = Arc::clone(&channel.borrow_and_update());
+                newest = Arc::clone(&channel.borrow_and_update());
                 store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
                 retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), retry);
+                send(&newest);
             } else {
                 open[0] = false;
             },
             ok = gens.changed(), if open[1] => if ok.is_ok() {
                 let _ = *gens.borrow_and_update();
-                let newest = Arc::clone(&channel.borrow());
+                newest = Arc::clone(&channel.borrow_and_update());
+                store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
                 retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), retry);
+                send(&newest);
             } else {
                 open[1] = false;
             },
@@ -108,19 +127,25 @@ pub(crate) async fn tell_engine(
                 let mut pending = Vec::new();
                 let (full, changed) = told.apply_event(ev, &objects, &mut pending);
                 if full || changed || !pending.is_empty() {
-                    let newest = Arc::clone(&channel.borrow());
+                    let fresh = channel.has_changed().unwrap_or(false);
+                    if fresh {
+                        newest = Arc::clone(&channel.borrow_and_update());
+                        store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
+                    }
                     retry = !told.tell_keepers(
                         (&store, &objects, &gens),
                         &newest,
                         pending,
                         full || retry,
                     );
+                    let _ = fresh.then(|| send(&newest));
                 } else {
                     told.maybe_shrink();
                 }
             }
             () = tokio::task::yield_now(), if retry => {
-                let newest = Arc::clone(&channel.borrow());
+                #[cfg(test)]
+                tests::before_retry(&store);
                 retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), true);
             }
             _ = stop.wait_for(|stop| *stop) => break,
@@ -374,8 +399,11 @@ impl ToldLoads {
                 if objects.list_revision() == rev_before {
                     self.maybe_shrink();
                     self.cursor = cursor;
-                    world.each_world(|w| {
-                        if w.spec().engine().keeps_loads() {
+                    let app = world.applied();
+                    app.preconvert_loads(newest, Instant::now(), Some(true), |c| {
+                        if let Some(w) = if c { world.copies_world() } else { Some(world) } {
+                            #[cfg(test)]
+                            tests::before_keep_loads(store, w, newest, c);
                             w.front().keep_loads_if_reads(newest, rev_before);
                         }
                     });

@@ -311,6 +311,10 @@ impl InForce {
         document
     }
 
+    pub(super) fn wants_preconvert(&self) -> bool {
+        self.spec.engine().preconvert_loads || self.named_documents().any(Self::wants_preconvert)
+    }
+
     fn build(mut spec: AppliedSpec, base: Option<u64>, collapses: &mut ProfileCollapses) -> Self {
         let applied = next_applied();
         let thread_keeps_under = base.unwrap_or(applied);
@@ -870,6 +874,7 @@ impl InProcess {
         if reads_in_flight {
             self.reads_in_flight.store(true, Ordering::Release);
         }
+        let clear_tracked = !next.wants_preconvert();
         self.keep_bookings(&next);
         self.document.store(next);
         // A case's step runs here, behind the store.
@@ -895,6 +900,7 @@ impl InProcess {
         let wakes = push.applied(&*self.document.load_full(), Instant::now());
         self.spec_applied();
         drop(held);
+        let _ = clear_tracked.then(|| self.collect_tracked(u64::MAX, None));
         drop(wakes);
         Ok(())
     }

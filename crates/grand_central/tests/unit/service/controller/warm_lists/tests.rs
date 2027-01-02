@@ -1970,3 +1970,559 @@ fn snapshot_restore_of_ring_policy_warms_rings_and_prefills_global_list_before_f
     );
     assert!(first_target(&decided).is_some());
 }
+
+fn take_on_path_conversions() -> (usize, usize) {
+    use crate::engine::records::ON_PATH_WORK;
+
+    ON_PATH_WORK.replace((0, 0))
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_controller_deciders_on_fresh_load_snapshot_pay_zero_on_path_conversions() {
+    use std::sync::Barrier;
+
+    use smg_worker::load::state::one_rank_load;
+
+    use crate::service::controller::frame_loads::{tell_engine, LoadFeed};
+
+    let store = Arc::new(MemoryStore::new());
+    store
+        .apply(preset("least_load", 1))
+        .expect("apply least-load spec");
+    let objects = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+    let mut urls = Vec::new();
+    for i in 0..16usize {
+        let name = format!("ll-red-{i}");
+        let id = ready(
+            &store,
+            &objects,
+            &name,
+            MODEL,
+            Role::Single,
+            WireModes::HTTP,
+        );
+        urls.push((format!("http://{name}:8000"), id));
+    }
+    super::warm_all(&store, &objects);
+
+    let (raw_tx, raw_rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (decider_tx, mut decider_rx) = watch::channel(Arc::clone(&raw_rx.borrow()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut teller = JoinSet::new();
+    teller.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        LoadFeed(raw_rx, Some(decider_tx)),
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let snap = LoadSnapshot::from_loads_for_test(
+        urls.iter()
+            .enumerate()
+            .map(|(i, (u, _))| {
+                let queued = if i == 9 { 0 } else { 5_000 + i as i32 * 100 };
+                (u.clone(), one_rank_load(queued, 0.1, 1_000.0))
+            })
+            .collect(),
+    );
+    raw_tx.send_replace(Arc::clone(&snap));
+    timeout(Duration::from_secs(5), decider_rx.changed())
+        .await
+        .expect("decider channel receives pre-converted snapshot")
+        .expect("decider channel open");
+    let published = Arc::clone(&decider_rx.borrow_and_update());
+    assert!(Arc::ptr_eq(&published, &snap));
+
+    let now = Instant::now();
+    let barrier = Arc::new(Barrier::new(4));
+    let on_path = Arc::new(AtomicUsize::new(0));
+    let fallbacks = Arc::new(AtomicUsize::new(0));
+    let expected = urls[9].1;
+    thread::scope(|scope| {
+        for caller in 0..4u8 {
+            let (store, objects, snap, barrier, on_path, fallbacks) = (
+                Arc::clone(&store),
+                Arc::clone(&objects),
+                Arc::clone(&published),
+                Arc::clone(&barrier),
+                Arc::clone(&on_path),
+                Arc::clone(&fallbacks),
+            );
+            scope.spawn(move || {
+                let _ = take_on_path_conversions();
+                let mut buffers = FrameBuffers::default();
+                let own = Part::default();
+                barrier.wait();
+                for turn in 0..8u8 {
+                    let frame = frame_for(MODEL, caller * 16 + turn, u64::from(turn));
+                    let request = Checked::new(frame).expect("valid frame");
+                    let taken = taken_at(&request, GATEWAY, (now, now), None);
+                    let decision = store
+                        .deciding(|w| {
+                            decide(&store, w, &objects, &taken, &mut buffers, &snap, &own)
+                        })
+                        .expect("engine decides")
+                        .0;
+                    assert_eq!(first_target(&decision), Some(expected));
+                }
+                let (c, f) = take_on_path_conversions();
+                on_path.fetch_add(c, Ordering::Relaxed);
+                fallbacks.fetch_add(f, Ordering::Relaxed);
+            });
+        }
+    });
+    let _ = stop_tx.send(true);
+    let _ = teller.join_next().await;
+    assert_eq!(
+        (
+            on_path.load(Ordering::Relaxed),
+            fallbacks.load(Ordering::Relaxed)
+        ),
+        (0, 0),
+        "concurrent controller deciders on a fresh LoadSnapshot must pay zero on-path conversions"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pd_epd_and_copies_preconvert_load_rows_off_path() {
+    use smg_worker::load::state::one_rank_load;
+
+    use crate::{
+        document::spec::CopySpec,
+        service::controller::frame_loads::{tell_engine, LoadFeed},
+    };
+
+    let epd_json = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" },
+            "ll": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
+        },
+        "bindings": [
+            { "plan": "epd", "profile": { "prefill": "rr", "decode": "ll", "encode": "ll" } }
+        ]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(epd_json).expect("valid epd spec");
+    let digest = document.digest().expect("digest");
+    let epd_spec =
+        AppliedSpec::validate_digested(&document, digest, &StageRegistry::builtin(), &[])
+            .expect("validate epd");
+
+    let store = Arc::new(MemoryStore::new());
+    store.apply(epd_spec).expect("apply epd");
+    let objects = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+    let p0 = ready(
+        &store,
+        &objects,
+        "epd-p0",
+        MODEL,
+        Role::Prefill,
+        WireModes::HTTP,
+    );
+    let d0 = ready(
+        &store,
+        &objects,
+        "epd-d0",
+        MODEL,
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let d1 = ready(
+        &store,
+        &objects,
+        "epd-d1",
+        MODEL,
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let _e0 = ready(
+        &store,
+        &objects,
+        "epd-e0",
+        MODEL,
+        Role::Encode,
+        WireModes::HTTP,
+    );
+    let _e1 = ready(
+        &store,
+        &objects,
+        "epd-e1",
+        MODEL,
+        Role::Encode,
+        WireModes::HTTP,
+    );
+    let _ = (p0, d0);
+    super::warm_all(&store, &objects);
+
+    let (raw_tx, raw_rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (dec_tx, mut dec_rx) = watch::channel(Arc::clone(&raw_rx.borrow()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut teller = JoinSet::new();
+    teller.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        LoadFeed(raw_rx, Some(dec_tx)),
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let snap = LoadSnapshot::from_loads_for_test(vec![
+        ("http://epd-p0:8000".into(), one_rank_load(10, 0.1, 1_000.0)),
+        (
+            "http://epd-d0:8000".into(),
+            one_rank_load(9_000, 0.1, 1_000.0),
+        ),
+        ("http://epd-d1:8000".into(), one_rank_load(0, 0.1, 1_000.0)),
+        (
+            "http://epd-e0:8000".into(),
+            one_rank_load(9_000, 0.1, 1_000.0),
+        ),
+        ("http://epd-e1:8000".into(), one_rank_load(0, 0.1, 1_000.0)),
+    ]);
+    raw_tx.send_replace(Arc::clone(&snap));
+    timeout(Duration::from_secs(5), dec_rx.changed())
+        .await
+        .expect("decider rx updates")
+        .expect("open");
+    let published = Arc::clone(&dec_rx.borrow_and_update());
+
+    let gen = model_gen(&objects, MODEL);
+    let counts = store.deciding(|w| {
+        [Role::Prefill, Role::Decode, Role::Encode].map(|role| {
+            let lent = objects.lent(&gen, role);
+            w.front().members_of(lent).conversions()
+        })
+    });
+    assert_eq!(
+        counts,
+        [1, 1, 1],
+        "pair and encode roles must all pre-convert so pair prepare_kept pays zero on-path work"
+    );
+
+    let now = Instant::now();
+    let _ = take_on_path_conversions();
+    let req = Checked::new(pair_frame(MODEL, 1)).expect("valid pair frame");
+    let taken = taken_at(&req, GATEWAY, (now, now), None);
+    let mut buffers = FrameBuffers::default();
+    let own = Part::default();
+    let (decision, _) = store
+        .deciding(|w| decide_pair(&store, w, &objects, &taken, &mut buffers, &published, &own))
+        .expect("decide pair");
+    let decode_picked = decision
+        .pick()
+        .and_then(|p| p.targets.first())
+        .and_then(|t| t.pair.map(|pair| pair.decode_id));
+    assert_eq!(decode_picked, Some(d1));
+    assert_eq!(take_on_path_conversions(), (0, 0));
+
+    let _ = stop_tx.send(true);
+    let _ = teller.join_next().await;
+
+    // Mirror copies_world also pre-converts off-path.
+    let mut copy_doc = PolicySpec::preset("least_load").expect("preset");
+    copy_doc.generation = 1;
+    copy_doc.view.labels = vec!["lane=live".into(), "lane=trial".into()];
+    copy_doc.bindings[0].labels = vec!["lane=live".into()];
+    copy_doc.bindings[0].shadow = Some(CopySpec {
+        labels: vec!["lane=trial".into()],
+        percent: Some(100),
+        live_workers: None,
+    });
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let copy_spec = AppliedSpec::validate_in(&copy_doc, &catalog, &[]).expect("copy spec");
+    let copy_store = Arc::new(MemoryStore::new());
+    copy_store.apply(copy_spec).expect("apply copy spec");
+    let copy_objects = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+    let mut f0 = WorkerFacts {
+        key: "http://cp-0:8000".into(),
+        engine: "http://cp-0:8000".into(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::HTTP,
+        models: vec![MODEL.into()],
+        dp_size: 1,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    };
+    f0.labels.insert("lane".into(), "trial".into());
+    let mut f1 = WorkerFacts {
+        key: "http://cp-1:8000".into(),
+        engine: "http://cp-1:8000".into(),
+        ..f0.clone()
+    };
+    f1.labels.insert("lane".into(), "trial".into());
+    let _c0 = written_ready(&copy_store, &copy_objects, f0);
+    let c1 = written_ready(&copy_store, &copy_objects, f1);
+    super::warm_all(&copy_store, &copy_objects);
+
+    let copy_snap = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://cp-0:8000".into(),
+            one_rank_load(9_000, 0.1, 1_000.0),
+        ),
+        ("http://cp-1:8000".into(), one_rank_load(0, 0.1, 1_000.0)),
+    ]);
+    copy_store.deciding(|w| {
+        w.applied().preconvert_loads(&copy_snap, now, None, |_| {});
+    });
+    let _ = take_on_path_conversions();
+    let req = Checked::new(frame_for(MODEL, 2, 2)).expect("valid frame");
+    let taken = taken_at(&req, GATEWAY, (now, now), None);
+    let mut buffers = FrameBuffers::default();
+    let own = Part::default();
+    let decision = copy_store
+        .deciding(|w| {
+            let cw = w.copies_world().expect("copies world");
+            decide(
+                &copy_store,
+                cw,
+                &copy_objects,
+                &taken,
+                &mut buffers,
+                &copy_snap,
+                &own,
+            )
+        })
+        .expect("copies decide")
+        .0;
+    assert_eq!(first_target(&decision), Some(c1));
+    assert_eq!(take_on_path_conversions(), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn preconvert_all_never_force_cuts_uncut_fleet_and_preconverts_cut_fleet() {
+    use smg_worker::load::state::one_rank_load;
+
+    use crate::service::controller::frame_loads::{tell_engine, LoadFeed};
+
+    let store = Arc::new(MemoryStore::new());
+    store.apply(preset("least_load", 1)).expect("apply");
+    let objects = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+    let _w0 = ready(
+        &store,
+        &objects,
+        "flt-0",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    super::warm_all(&store, &objects);
+    assert!(!objects.registry().global_generation().is_cut());
+    let _ = Members::take_cut_parts_calls();
+
+    let (raw_tx, raw_rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (dec_tx, mut dec_rx) = watch::channel(Arc::clone(&raw_rx.borrow()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut teller = JoinSet::new();
+    teller.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        LoadFeed(raw_rx, Some(dec_tx)),
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let snap1 = LoadSnapshot::from_loads_for_test(vec![(
+        "http://flt-0:8000".into(),
+        one_rank_load(100, 0.1, 1_000.0),
+    )]);
+    raw_tx.send_replace(Arc::clone(&snap1));
+    timeout(Duration::from_secs(5), dec_rx.changed())
+        .await
+        .expect("snap1 published")
+        .expect("open");
+    assert!(
+        !objects.registry().global_generation().is_cut(),
+        "preconvert must never force-cut an uncut lazy fleet"
+    );
+    assert_eq!(Members::take_cut_parts_calls(), 0);
+
+    // Registering a wildcard worker cuts and warms the fleet generation; the next snapshot
+    // pre-converts it off-path.
+    let w1 = ready(
+        &store,
+        &objects,
+        "flt-1",
+        UNKNOWN_MODEL_ID,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    super::warm_all(&store, &objects);
+    assert!(objects.registry().global_generation().is_cut());
+
+    let snap2 = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://flt-0:8000".into(),
+            one_rank_load(9_000, 0.1, 1_000.0),
+        ),
+        ("http://flt-1:8000".into(), one_rank_load(0, 0.1, 1_000.0)),
+    ]);
+    raw_tx.send_replace(Arc::clone(&snap2));
+    timeout(
+        Duration::from_secs(5),
+        dec_rx.wait_for(|s| Arc::ptr_eq(s, &snap2)),
+    )
+    .await
+    .expect("snap2 published")
+    .expect("open");
+    let published = Arc::clone(&dec_rx.borrow_and_update());
+
+    let now = Instant::now();
+    let _ = take_on_path_conversions();
+    let req = Checked::new(frame_for(UNKNOWN_MODEL_ID, 3, 3)).expect("valid wildcard frame");
+    let taken = taken_at(&req, GATEWAY, (now, now), None);
+    let mut buffers = FrameBuffers::default();
+    let own = Part::default();
+    let decision = store
+        .deciding(|w| decide(&store, w, &objects, &taken, &mut buffers, &published, &own))
+        .expect("wildcard decides")
+        .0;
+    assert_eq!(first_target(&decision), Some(w1));
+    assert_eq!(take_on_path_conversions(), (0, 0));
+
+    let _ = stop_tx.send(true);
+    let _ = teller.join_next().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spec_reload_and_membership_events_preconvert_new_generations_off_path() {
+    use smg_worker::load::state::one_rank_load;
+
+    use crate::service::controller::frame_loads::{tell_engine, LoadFeed};
+
+    let (store, objects, door) = stating_controller();
+    let _w0 = ready(
+        &store,
+        &objects,
+        "rel-0",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let w1 = ready(
+        &store,
+        &objects,
+        "rel-1",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    door.apply(LEAST_LOAD_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("gen 1 applies");
+    let mut warmer = ListWarmer::new(Arc::clone(&store), Arc::clone(&objects));
+
+    let (raw_tx, raw_rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (dec_tx, mut dec_rx) = watch::channel(Arc::clone(&raw_rx.borrow()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut teller = JoinSet::new();
+    teller.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        LoadFeed(raw_rx, Some(dec_tx)),
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let snap1 = LoadSnapshot::from_loads_for_test(vec![
+        (
+            "http://rel-0:8000".into(),
+            one_rank_load(8_000, 0.1, 1_000.0),
+        ),
+        ("http://rel-1:8000".into(), one_rank_load(500, 0.1, 1_000.0)),
+        ("http://rel-2:8000".into(), one_rank_load(0, 0.1, 1_000.0)),
+    ]);
+    raw_tx.send_replace(Arc::clone(&snap1));
+    timeout(Duration::from_secs(5), dec_rx.changed())
+        .await
+        .expect("snap1 published")
+        .expect("open");
+    let published = Arc::clone(&dec_rx.borrow_and_update());
+
+    // Membership join creates a new Members generation; ListWarmer warms and pre-converts it.
+    let w2 = ready(
+        &store,
+        &objects,
+        "rel-2",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    assert!(warmer.drain());
+    let now = Instant::now();
+    let _ = take_on_path_conversions();
+    let req = Checked::new(frame_for(MODEL, 1, 1)).expect("valid frame");
+    let taken = taken_at(&req, GATEWAY, (now, now), None);
+    let mut buffers = FrameBuffers::default();
+    let own = Part::default();
+    let decision = store
+        .deciding(|w| decide(&store, w, &objects, &taken, &mut buffers, &published, &own))
+        .expect("decides after join")
+        .0;
+    assert_eq!(first_target(&decision), Some(w2));
+    assert_eq!(
+        take_on_path_conversions(),
+        (0, 0),
+        "new generation warmed by ListWarmer must be pre-converted off-path"
+    );
+
+    // Spec reload creates fresh ListCells; states_on + warm_all pre-converts them off-path.
+    let gen2_yaml = LEAST_LOAD_YAML
+        .replace("ll:", "ll2:")
+        .replace("profile: ll", "profile: ll2");
+    door.apply(gen2_yaml.as_bytes().to_vec(), Format::Yaml)
+        .expect("gen 2 applies");
+    timeout(Duration::from_secs(5), dec_rx.changed())
+        .await
+        .expect("reload publishes pre-converted snapshot")
+        .expect("open");
+    let _ = dec_rx.borrow_and_update();
+    let _ = take_on_path_conversions();
+    let req2 = Checked::new(frame_for(MODEL, 2, 2)).expect("valid frame");
+    let taken2 = taken_at(&req2, GATEWAY, (now, now), None);
+    let decision2 = store
+        .deciding(|w| decide(&store, w, &objects, &taken2, &mut buffers, &published, &own))
+        .expect("decides after reload")
+        .0;
+    assert_eq!(first_target(&decision2), Some(w2));
+    assert_eq!(
+        take_on_path_conversions(),
+        (0, 0),
+        "reloaded spec generation must be pre-converted off-path"
+    );
+
+    // Reload to draw-only power-of-two must never pre-convert whole lists.
+    door.apply(POWER_OF_TWO_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("gen 3 applies");
+    let snap2 = LoadSnapshot::from_loads_for_test(vec![
+        ("http://rel-0:8000".into(), one_rank_load(10, 0.1, 1_000.0)),
+        ("http://rel-1:8000".into(), one_rank_load(0, 0.1, 1_000.0)),
+        ("http://rel-2:8000".into(), one_rank_load(20, 0.1, 1_000.0)),
+    ]);
+    raw_tx.send_replace(Arc::clone(&snap2));
+    timeout(
+        Duration::from_secs(5),
+        dec_rx.wait_for(|s| Arc::ptr_eq(s, &snap2)),
+    )
+    .await
+    .expect("snap2 published")
+    .expect("open");
+    let gen3 = model_gen(&objects, MODEL);
+    let convs = store.deciding(|w| {
+        w.front()
+            .members_of(objects.lent(&gen3, Role::Single))
+            .conversions()
+    });
+    assert_eq!(
+        convs, 0,
+        "draw-only power-of-two must perform zero pre-conversions"
+    );
+    let _ = w1;
+
+    let _ = stop_tx.send(true);
+    let _ = teller.join_next().await;
+}

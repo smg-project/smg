@@ -5976,6 +5976,8 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     rows_stand: bool,
     #[cfg(feature = "in-process")]
+    pub(crate) preconvert_loads: bool,
+    #[cfg(feature = "in-process")]
     reads_no_count: Box<[bool]>,
     #[cfg(feature = "in-process")]
     by_binding: ByBinding,
@@ -7400,6 +7402,9 @@ impl Engine {
         let plans = profiles.iter().map(StagePlan::of).collect();
         #[cfg(feature = "in-process")]
         let window = (profiles.iter().flat_map(|p| &p.filters)).any(|f| reads_running_window(&**f));
+        #[cfg(feature = "in-process")]
+        let preconvert_loads = (profile_needs.iter().zip(&marks))
+            .any(|(n, m)| n.signal_cells || (n.loads && m.ahead() != Marks::DRAWS_FIRST));
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
@@ -7475,6 +7480,8 @@ impl Engine {
             pairs_drawn_in,
             #[cfg(feature = "in-process")]
             rows_stand,
+            #[cfg(feature = "in-process")]
+            preconvert_loads,
             #[cfg(feature = "in-process")]
             reads_no_count,
             #[cfg(feature = "in-process")]

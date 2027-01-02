@@ -164,6 +164,13 @@ pub(crate) struct Shared {
     flushes: Arc<Semaphore>,
 }
 
+pub(crate) struct LoadChannels(pub(crate) LoadReceiver, pub(crate) LoadReceiver);
+impl From<LoadReceiver> for LoadChannels {
+    fn from(rx: LoadReceiver) -> Self {
+        Self(rx.clone(), rx)
+    }
+}
+
 impl Shared {
     pub(crate) fn new(
         controller_id: String,
@@ -180,11 +187,12 @@ impl Shared {
             Arc<Log>,
             Feed,
             Arc<Objects<Members>>,
-            LoadReceiver,
+            impl Into<LoadChannels>,
         ),
         (catalog, place): (Arc<StageRegistry>, &LeasePlace),
         deciders: usize,
     ) -> io::Result<Self> {
+        let LoadChannels(loads, lifecycle) = loads.into();
         if place.is_shared() {
             log.fenced_by(elector.fence());
         }
@@ -198,7 +206,7 @@ impl Shared {
         let gateways = Arc::new(gateways.reading(objects.kv_tables()));
         // Given ahead of the deciders' start and of any hand: a word the store was given before
         // fails a debug build.
-        let kept = lifecycle::tells(&store, &objects, loads.clone());
+        let kept = lifecycle::tells(&store, &objects, lifecycle);
         debug_assert!(
             kept,
             "the store held a word to the engine before its replica's"
