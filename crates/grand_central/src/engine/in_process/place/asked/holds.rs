@@ -344,15 +344,24 @@ pub(super) fn encode_holds<G: Generation>(
 }
 
 #[cfg(any(test, feature = "test-util"))]
-thread_local! {
-    static DECODE_PLACE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodePlaceSearches {
+    pub lookups: usize,
+    pub debug_checks: usize,
 }
 
-/// Reads and resets this thread's `PairLists::decode_places` binary-search counter.
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static DECODE_PLACE_SEARCHES: std::cell::Cell<DecodePlaceSearches> =
+        const { std::cell::Cell::new(DecodePlaceSearches { lookups: 0, debug_checks: 0 }) };
+}
+
+/// Reads and resets this thread's `PairLists::decode_places` binary-search counts.
 #[cfg(any(test, feature = "test-util"))]
 #[must_use]
-pub fn take_decode_place_searches() -> usize {
-    DECODE_PLACE_SEARCHES.with(|n| n.replace(0))
+pub fn take_decode_place_searches() -> DecodePlaceSearches {
+    DECODE_PLACE_SEARCHES.with(std::cell::Cell::take)
 }
 
 /// `stated` must list positions in ascending order.
@@ -365,22 +374,33 @@ pub(super) fn taken(places: Option<&[u32]>, place: usize) -> bool {
     places.is_none_or(|places| among(places, place))
 }
 
+fn decode_among(places: &[u32], place: usize, debug_check: bool) -> bool {
+    u32::try_from(place).is_ok_and(|place| {
+        #[cfg(any(test, feature = "test-util"))]
+        DECODE_PLACE_SEARCHES.with(|n| {
+            let mut c = n.get();
+            c.lookups += usize::from(!debug_check);
+            c.debug_checks += usize::from(debug_check);
+            n.set(c);
+        });
+        let _ = debug_check;
+        places.binary_search(&place).is_ok()
+    })
+}
+
 /// O(1) position check via `request.decode_place_flags` when lent, falling back to `decode_places`.
-pub(super) fn decode_taken(
-    request: &PlaceRequest<'_>,
-    lists: &PairLists<'_>,
-    place: usize,
-) -> bool {
-    if let Some(flags) = request.decode_place_flags {
+pub(super) fn decode_taken(req: &PlaceRequest<'_>, lists: &PairLists<'_>, place: usize) -> bool {
+    let has = |dbg| {
+        lists
+            .decode_places
+            .is_none_or(|p| decode_among(p, place, dbg))
+    };
+    if let Some(flags) = req.decode_place_flags {
         let open = flags.get(place).copied().unwrap_or(false);
-        debug_assert_eq!(open, taken(lists.decode_places, place));
+        debug_assert_eq!(open, has(true));
         return open;
     }
-    #[cfg(any(test, feature = "test-util"))]
-    if lists.decode_places.is_some() {
-        DECODE_PLACE_SEARCHES.with(|n| n.set(n.get() + 1));
-    }
-    taken(lists.decode_places, place)
+    has(false)
 }
 
 /// On a column mismatch the local engine declines by column name before any profile runs, so

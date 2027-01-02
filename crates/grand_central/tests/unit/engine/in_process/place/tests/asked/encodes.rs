@@ -666,7 +666,7 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
 
 #[tokio::test(start_paused = true)]
 async fn controller_encode_answer_validates_decode_membership_in_o1_with_place_flags() {
-    use crate::engine::take_decode_place_searches;
+    use crate::engine::{take_decode_place_searches, DecodePlaceSearches};
 
     let mut peer = Peer::new(8);
     peer.read_hello().await;
@@ -679,6 +679,7 @@ async fn controller_encode_answer_validates_decode_membership_in_o1_with_place_f
     };
     let stated_places: &'static [u32] = &[0, 2];
     let served_flags: &'static [bool] = &[true, false, true, false];
+    let debug_check = usize::from(cfg!(debug_assertions));
 
     let build = |id, places: Option<&'static [u32]>, flags: Option<&'static [bool]>| {
         let mut lists = pair.lists(&Open);
@@ -708,10 +709,16 @@ async fn controller_encode_answer_validates_decode_membership_in_o1_with_place_f
         placed.decode.as_ref().expect("decode"),
         pair.workers(2).1
     ));
-    assert_eq!(take_decode_place_searches(), 1);
+    assert_eq!(
+        take_decode_place_searches(),
+        DecodePlaceSearches {
+            lookups: 1,
+            debug_checks: 0,
+        }
+    );
     drop(placed);
 
-    // With flags lent, served decode 2 validates in O(1) with zero binary searches.
+    // With flags lent, served decode 2 validates in O(1) with zero production binary searches.
     let with_flags = build("\u{2}", Some(stated_places), Some(served_flags));
     let (_, asked) = host
         .asked_beside(
@@ -727,10 +734,16 @@ async fn controller_encode_answer_validates_decode_membership_in_o1_with_place_f
         placed.decode.as_ref().expect("decode"),
         pair.workers(2).1
     ));
-    assert_eq!(take_decode_place_searches(), 0);
+    assert_eq!(
+        take_decode_place_searches(),
+        DecodePlaceSearches {
+            lookups: 0,
+            debug_checks: debug_check,
+        }
+    );
     drop(placed);
 
-    // Unserved decode 1 is rejected without fallback and with zero binary searches.
+    // Unserved decode 1 is rejected without fallback and with zero production binary searches.
     let (_, asked) = host
         .asked_beside(
             &mut peer,
@@ -741,9 +754,15 @@ async fn controller_encode_answer_validates_decode_membership_in_o1_with_place_f
         .await;
     let _ = take_decode_place_searches();
     assert!(asked.place_saying_without_fallback(&with_flags).0.is_err());
-    assert_eq!(take_decode_place_searches(), 0);
+    assert_eq!(
+        take_decode_place_searches(),
+        DecodePlaceSearches {
+            lookups: 0,
+            debug_checks: debug_check,
+        }
+    );
 
-    // Empty flags reject every decode in O(1) with zero binary searches.
+    // Empty flags reject every decode in O(1) with zero production binary searches.
     let none_served = build("\u{3}", Some(&[]), Some(&[]));
     let (_, asked) = host
         .asked_beside(
@@ -755,5 +774,11 @@ async fn controller_encode_answer_validates_decode_membership_in_o1_with_place_f
         .await;
     let _ = take_decode_place_searches();
     assert!(asked.place_saying_without_fallback(&none_served).0.is_err());
-    assert_eq!(take_decode_place_searches(), 0);
+    assert_eq!(
+        take_decode_place_searches(),
+        DecodePlaceSearches {
+            lookups: 0,
+            debug_checks: debug_check,
+        }
+    );
 }

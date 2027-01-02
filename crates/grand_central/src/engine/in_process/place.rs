@@ -26,7 +26,7 @@ use std::{convert::Infallible, fmt, marker::PhantomData};
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
 #[cfg(all(feature = "follower", any(test, feature = "test-util")))]
-pub use self::asked::take_decode_place_searches;
+pub use self::asked::{take_decode_place_searches, DecodePlaceSearches};
 #[cfg(feature = "follower")]
 pub use self::asked::{Asked, DecodeAsked};
 use self::{

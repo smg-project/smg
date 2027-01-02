@@ -2,6 +2,7 @@
 //! of whose workers can be sent to.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     sync::{Arc, OnceLock},
     time::Instant,
@@ -400,18 +401,18 @@ pub(super) fn nobody_named(
 }
 
 #[derive(Default)]
-pub(super) struct Ahead {
-    prefills: Option<Vec<u32>>,
-    decodes: Option<Vec<u32>>,
+pub(super) struct Ahead<'a> {
+    prefills: Option<Cow<'a, [u32]>>,
+    decodes: Option<Cow<'a, [u32]>>,
     pub(super) takes_of_both: bool,
     pub(super) nobody: bool,
 }
 
-impl Ahead {
+impl<'a> Ahead<'a> {
     #[inline(always)]
     pub(super) fn of(
         engine: Loaded<'static, '_>,
-        request: &PlaceRequest<'_>,
+        request: &PlaceRequest<'a>,
         lists: &PairLists<'_>,
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
@@ -421,7 +422,7 @@ impl Ahead {
     #[inline(never)]
     pub(super) fn apart(
         engine: Loaded<'static, '_>,
-        request: &PlaceRequest<'_>,
+        request: &PlaceRequest<'a>,
         lists: &PairLists<'_>,
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
@@ -431,7 +432,7 @@ impl Ahead {
     #[inline(always)]
     fn either<const READ: bool>(
         engine: Loaded<'static, '_>,
-        request: &PlaceRequest<'_>,
+        request: &PlaceRequest<'a>,
         lists: &PairLists<'_>,
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
@@ -446,8 +447,8 @@ impl Ahead {
             }
         }
         call.begin(request);
-        let prefills = taken_ahead(request, lists.prefill, lists.prefill_places);
-        let decodes = || taken_ahead(request, lists.decode, lists.decode_places);
+        let prefills = taken_ahead(request, lists.prefill, lists.prefill_places).map(Cow::Owned);
+        let decodes = || taken_ahead(request, lists.decode, lists.decode_places).map(Cow::Owned);
         Ok(Self::kept(lists, prefills, decodes))
     }
 
@@ -455,7 +456,7 @@ impl Ahead {
     #[inline(never)]
     fn among(
         engine: Loaded<'static, '_>,
-        request: &PlaceRequest<'_>,
+        request: &PlaceRequest<'a>,
         lists: &PairLists<'_>,
         demands: Demands,
         call: &mut Call,
@@ -473,15 +474,20 @@ impl Ahead {
                 let taken = kept_ahead(request, (lists.prefill, None), &cell.prefills, call);
                 cut_by(request, lists.prefill, taken, among[0])
             }
-            None => taken_ahead(request, lists.prefill, among[0]),
+            None => taken_ahead(request, lists.prefill, among[0]).map(Cow::Owned),
         };
         let decodes = || match cell {
             Some(cell) => {
                 let list = (lists.decode, lists.decode_places);
                 let taken = kept_ahead(request, list, &cell.decodes, call);
-                cut_by(request, lists.decode, taken, among[1])
+                let cut =
+                    among[1].filter(|&a| lists.decode_places.is_none_or(|s| !std::ptr::eq(s, a)));
+                match cut {
+                    Some(a) => cut_by(request, lists.decode, taken, Some(a)),
+                    None => taken.map(Cow::Borrowed),
+                }
             }
-            None => taken_ahead(request, lists.decode, among[1]),
+            None => taken_ahead(request, lists.decode, among[1]).map(Cow::Owned),
         };
         Ok(Self::kept(lists, prefills, decodes))
     }
@@ -489,8 +495,8 @@ impl Ahead {
     #[inline(always)]
     fn kept(
         lists: &PairLists<'_>,
-        prefills: Option<Vec<u32>>,
-        decodes: impl FnOnce() -> Option<Vec<u32>>,
+        prefills: Option<Cow<'a, [u32]>>,
+        decodes: impl FnOnce() -> Option<Cow<'a, [u32]>>,
     ) -> Self {
         let pairs_nowhere = |taken: &[u32]| ruled(lists, taken).next().is_none();
         let nobody = || Self {
@@ -606,12 +612,8 @@ fn read_kept<'w>(
     if prefills.is_some_and(|taken| ruled(lists, taken).next().is_none()) {
         return nobody();
     }
-    let decodes = kept_ahead(
-        request,
-        (lists.decode, lists.decode_places),
-        &cell.decodes,
-        call,
-    );
+    let list = (lists.decode, lists.decode_places);
+    let decodes = kept_ahead(request, list, &cell.decodes, call);
     if decodes.is_some_and(<[u32]>::is_empty) {
         return nobody();
     }

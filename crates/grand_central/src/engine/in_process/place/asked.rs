@@ -17,7 +17,7 @@ use rustc_hash::FxHashSet;
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
 #[cfg(any(test, feature = "test-util"))]
-pub use self::holds::take_decode_place_searches;
+pub use self::holds::{take_decode_place_searches, DecodePlaceSearches};
 use self::{
     holds::{
         among, columns_fit, current_object_in, decode_taken, encode_holds, holds, on_held_runtime,
@@ -712,14 +712,8 @@ fn opens_without_room(
         && (behind || lists.admission.has_capacity(prefill))
 }
 
-fn opens(
-    request: &PlaceRequest<'_>,
-    lists: &PairLists<'_>,
-    prefill: usize,
-    decode: usize,
-    behind: bool,
-) -> bool {
-    opens_without_room(request, lists, prefill, decode, behind) && lists.admission.has_room(decode)
+fn opens(req: &PlaceRequest<'_>, lists: &PairLists<'_>, prefill: usize, decode: usize) -> bool {
+    opens_without_room(req, lists, prefill, decode, true) && lists.admission.has_room(decode)
 }
 
 impl<G: Generation> Asked<'_, G> {
@@ -1156,7 +1150,7 @@ fn decode_holds<G: Generation>(
         None => sendable(request, decode.as_ref()),
     };
     let held = || on_held_runtime(request, Role::Decode, at);
-    (opens(request, lists, prefill, at, true) && sent() && held()).then_some(decode)
+    (opens(request, lists, prefill, at) && sent() && held()).then_some(decode)
 }
 
 impl<G: Generation> DecodeAsked<'_, G> {

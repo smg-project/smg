@@ -436,3 +436,157 @@ fn a_cell_keeps_decode_places_when_marked_kept_for_the_generation() {
     assert!(engine.place(&empty_req).is_err());
     assert_eq!(kept(&empty_cell), keeps("Some(Some(2))", "Some(None)"));
 }
+
+#[test]
+fn a_mixed_demand_borrows_the_unchanged_side_from_the_rule_cell() {
+    use super::super::super::pair::{kept_held, Ahead};
+
+    let engine = turning();
+    let mut lists = Lists::of(4, 4);
+    let blind_prefill = Arc::clone(&lists.prefills[0]);
+    lists.published[0] = PublishedList::with_facts(Arc::clone(&lists.prefills), move |worker| {
+        let mut facts = FixedFacts {
+            vision: !Arc::ptr_eq(worker, &blind_prefill),
+            ..FixedFacts::default()
+        };
+        facts.demands.window = 2;
+        facts
+    });
+    let short_decode = Arc::clone(&lists.decodes[3]);
+    lists.published[1] = PublishedList::with_facts(Arc::clone(&lists.decodes), move |worker| {
+        let mut facts = FixedFacts::default();
+        facts.demands.window = if Arc::ptr_eq(worker, &short_decode) {
+            1
+        } else {
+            2
+        };
+        facts
+    });
+
+    let classes = lists.every();
+    let stated: &[u32] = &[0, 2, 3];
+    let (excluded_decode, refused_prefill, refused_decode) =
+        (lists.decode_id(1), lists.prefill_id(3), lists.decode_id(2));
+    let mut pair = lists.under(&classes, &Open);
+    pair.decode_places = Some(stated);
+
+    let cell = RuleCell::new();
+    let asked = RefCell::new(Vec::new());
+    let admits = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        asked.borrow_mut().push(id);
+        id != refused_prefill && id != refused_decode
+    };
+    let prefill_req = PlaceRequest {
+        admits: Some(&admits),
+        admits_kept: Some(&cell),
+        decode_places_kept: true,
+        demands: Demands {
+            prefill_vision: true,
+            ..Demands::default()
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    };
+
+    let first = engine.place(&prefill_req).expect("first mixed placement");
+    drop(first);
+    assert_eq!(kept(&cell), keeps("Some(Some(3))", "Some(Some(2))"));
+
+    let mut call = Call::default();
+    assert!(
+        kept_held(engine.loaded(), &prefill_req, &pair, &mut call).is_none(),
+        "blind prefill 0 must route prefill_vision through Ahead::among"
+    );
+    let mut call = Call::default();
+    let ahead = Ahead::apart(engine.loaded(), &prefill_req, &pair, &mut call).expect("ahead");
+    assert!(ahead.takes_of_both);
+    assert!(call.began.is_none(), "warm cell must not start call clock");
+    let held = ahead.held(&pair).expect("held lists");
+    assert_eq!(held.prefill_places, Some(&[1_u32, 2][..]));
+    assert_eq!(held.decode_places, Some(&[0_u32, 3][..]));
+    let cached_decodes = cell
+        .decodes
+        .get()
+        .and_then(|taken| taken.as_deref())
+        .expect("cached decode slice");
+    assert!(
+        ptr::eq(held.decode_places.expect("decode places"), cached_decodes),
+        "prefill-only demand must borrow cached decodes without rebuilding"
+    );
+
+    let four: Vec<[usize; 2]> = (0..4)
+        .map(|_| {
+            let placement = engine.place(&prefill_req).expect("warm mixed placement");
+            let (p, d) = lists.places(&placement);
+            [p, d]
+        })
+        .collect();
+    assert!(four.iter().all(|&[p, _]| p == 1 || p == 2), "{four:?}");
+    assert!(four.iter().all(|&[_, d]| d == 0 || d == 3), "{four:?}");
+    assert_ne!(four[0][0], four[1][0]);
+    assert_ne!(four[0][1], four[1][1]);
+    assert!(
+        !asked.borrow().contains(&excluded_decode),
+        "excluded decode 1 must never be visited by admits"
+    );
+
+    let decode_req = PlaceRequest {
+        admits: Some(&admits),
+        admits_kept: Some(&cell),
+        decode_places_kept: true,
+        demands: Demands {
+            output_window: 2,
+            ..Demands::default()
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    };
+    let mut call = Call::default();
+    assert!(kept_held(engine.loaded(), &decode_req, &pair, &mut call).is_none());
+    let mut call = Call::default();
+    let ahead = Ahead::apart(engine.loaded(), &decode_req, &pair, &mut call).expect("decode ahead");
+    assert!(ahead.takes_of_both);
+    assert!(call.began.is_none());
+    let held = ahead.held(&pair).expect("decode held");
+    assert_eq!(held.prefill_places, Some(&[0_u32, 1, 2][..]));
+    assert_eq!(held.decode_places, Some(&[0_u32][..]));
+    let cached_prefills = cell
+        .prefills
+        .get()
+        .and_then(|taken| taken.as_deref())
+        .expect("cached prefill slice");
+    assert!(
+        ptr::eq(
+            held.prefill_places.expect("prefill places"),
+            cached_prefills
+        ),
+        "decode-only demand must borrow cached prefills without rebuilding"
+    );
+    for _ in 0..2 {
+        let placement = engine.place(&decode_req).expect("decode-demand placement");
+        let (p, d) = lists.places(&placement);
+        assert!(p <= 2, "prefill {p}");
+        assert_eq!(d, 0, "only decode 0 passes rule and output_window");
+    }
+
+    let cell_all_stated = RuleCell::new();
+    let admits_prefills_only = |worker: &dyn Worker| worker_id(worker) != refused_prefill;
+    let all_stated_req = PlaceRequest {
+        admits: Some(&admits_prefills_only),
+        admits_kept: Some(&cell_all_stated),
+        decode_places_kept: true,
+        demands: Demands {
+            prefill_vision: true,
+            ..Demands::default()
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    };
+    let mut call = Call::default();
+    let ahead =
+        Ahead::apart(engine.loaded(), &all_stated_req, &pair, &mut call).expect("all stated");
+    let held = ahead.held(&pair).expect("all stated held");
+    assert_eq!(held.prefill_places, Some(&[1_u32, 2][..]));
+    assert!(
+        ptr::eq(held.decode_places.expect("stated decodes"), stated),
+        "when rule accepts all stated decodes, unchanged side must keep stated slice"
+    );
+}

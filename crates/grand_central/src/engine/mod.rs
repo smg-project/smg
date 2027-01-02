@@ -70,12 +70,12 @@ pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
 pub use in_process::peer_groups::{PeerGroup, PeerGroups};
 #[cfg(feature = "in-process")]
 pub use in_process::peer_source::PeerSource;
-#[cfg(all(feature = "follower", any(test, feature = "test-util")))]
-pub use in_process::place::take_decode_place_searches;
 #[cfg(feature = "in-process")]
 pub use in_process::place::Asked;
 #[cfg(feature = "follower")]
 pub use in_process::place::DecodeAsked;
+#[cfg(all(feature = "follower", any(test, feature = "test-util")))]
+pub use in_process::place::{take_decode_place_searches, DecodePlaceSearches};
 #[cfg(feature = "in-process")]
 pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
 #[cfg(feature = "in-process")]
