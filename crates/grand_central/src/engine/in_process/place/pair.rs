@@ -440,7 +440,7 @@ impl Ahead {
             return Ok(Self::default());
         }
         if demanding_alone(request) {
-            let sent_on = READ && lists.prefill_places.is_none() && lists.decode_places.is_none();
+            let sent_on = READ && keeps_cell(request, lists);
             if sent_on || !both_meet(engine, request, lists) {
                 return Self::among(engine, request, lists, request.demands, call);
             }
@@ -461,8 +461,7 @@ impl Ahead {
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
         let mut meets = [Vec::new(), Vec::new()];
-        let whole = lists.prefill_places.is_none() && lists.decode_places.is_none();
-        let cell = request.admits_kept.filter(|_| whole);
+        let cell = request.admits_kept.filter(|_| keeps_cell(request, lists));
         // Unless the cell holds the rule's word of both lists the rule may be asked, so the walk
         // ahead of it is the request's time too.
         if !cell.is_some_and(holds_both) {
@@ -471,14 +470,15 @@ impl Ahead {
         let among = meeting(engine, demands, lists, &mut meets)?;
         let prefills = match cell {
             Some(cell) => {
-                let taken = kept_ahead(request, lists.prefill, &cell.prefills, call);
+                let taken = kept_ahead(request, (lists.prefill, None), &cell.prefills, call);
                 cut_by(request, lists.prefill, taken, among[0])
             }
             None => taken_ahead(request, lists.prefill, among[0]),
         };
         let decodes = || match cell {
             Some(cell) => {
-                let taken = kept_ahead(request, lists.decode, &cell.decodes, call);
+                let list = (lists.decode, lists.decode_places);
+                let taken = kept_ahead(request, list, &cell.decodes, call);
                 cut_by(request, lists.decode, taken, among[1])
             }
             None => taken_ahead(request, lists.decode, among[1]),
@@ -528,6 +528,11 @@ impl Ahead {
     }
 }
 
+#[inline(always)]
+const fn keeps_cell(request: &PlaceRequest<'_>, lists: &PairLists<'_>) -> bool {
+    lists.prefill_places.is_none() && (lists.decode_places.is_none() || request.decode_places_kept)
+}
+
 #[derive(Default)]
 pub(super) struct Kept<'w> {
     pub(super) held: Option<PairLists<'w>>,
@@ -543,8 +548,7 @@ pub(super) fn kept_held<'w>(
     call: &mut Call,
 ) -> Option<Kept<'w>> {
     let cell = request.admits_kept?;
-    let whole = lists.prefill_places.is_none() && lists.decode_places.is_none();
-    if !whole {
+    if !keeps_cell(request, lists) {
         return None;
     }
     if demanding_alone(request) {
@@ -598,22 +602,28 @@ fn read_kept<'w>(
         nobody: true,
         ..Kept::default()
     };
-    let prefills = kept_ahead(request, lists.prefill, &cell.prefills, call);
+    let prefills = kept_ahead(request, (lists.prefill, None), &cell.prefills, call);
     if prefills.is_some_and(|taken| ruled(lists, taken).next().is_none()) {
         return nobody();
     }
-    let decodes = kept_ahead(request, lists.decode, &cell.decodes, call);
+    let decodes = kept_ahead(
+        request,
+        (lists.decode, lists.decode_places),
+        &cell.decodes,
+        call,
+    );
     if decodes.is_some_and(<[u32]>::is_empty) {
         return nobody();
     }
+    let held_to_none = lists.decode_places.is_some_and(<[u32]>::is_empty);
     let narrows = prefills.is_some() || decodes.is_some();
     Kept {
         held: narrows.then_some(PairLists {
             prefill_places: prefills,
-            decode_places: decodes,
+            decode_places: decodes.or(lists.decode_places),
             ..*lists
         }),
-        takes_of_both: true,
+        takes_of_both: !held_to_none,
         nobody: false,
     }
 }
@@ -622,21 +632,21 @@ fn read_kept<'w>(
 /// for the other.
 fn kept_ahead<'c>(
     request: &PlaceRequest<'_>,
-    list: LentList<'_>,
+    (list, stated): (LentList<'_>, Option<&[u32]>),
     kept: &'c OnceLock<Taken>,
     call: &mut Call,
 ) -> Option<&'c [u32]> {
     let taken = match kept.get() {
         Some(taken) => {
             debug_assert!(
-                taken.as_deref() == taken_ahead(request, list, None).as_deref(),
+                taken.as_deref() == taken_ahead(request, list, stated).as_deref(),
                 "a rule lent with a cell takes the places its cell keeps"
             );
             taken
         }
         None => {
             call.begin(request);
-            let asked = taken_ahead(request, list, None).map(Vec::into_boxed_slice);
+            let asked = taken_ahead(request, list, stated).map(Vec::into_boxed_slice);
             kept.get_or_init(|| asked)
         }
     };

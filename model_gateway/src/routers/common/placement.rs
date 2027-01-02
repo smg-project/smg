@@ -3789,6 +3789,9 @@ fn with_pair_request<'e, R>(
             if retained.is_some() {
                 request.pair_already_targeted = true;
                 request.admits = None;
+            } else {
+                request.decode_place_flags = pairs.generation().prepared_decode_served_flags();
+                request.decode_places_kept = true;
             }
             request.encode = Some(encode.items);
             request.media = encode.media;

@@ -278,7 +278,7 @@ pub(super) fn pair_holds<G: Generation>(
         let (prefill, at) = object_in(objects, lists.prefill, target.id, None)?;
         let decode_row = target.pair?.decode_id;
         let (decode, decode_at) = current_object_in(objects, lists.decode, decode_row, None)?;
-        if !opens_without_room(lists, at, decode_at, false) {
+        if !opens_without_room(request, lists, at, decode_at, false) {
             return None;
         }
         if !lists.admission.has_room(decode_at) {
@@ -343,6 +343,18 @@ pub(super) fn encode_holds<G: Generation>(
     Some((taken, encoders))
 }
 
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static DECODE_PLACE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reads and resets this thread's `PairLists::decode_places` binary-search counter.
+#[cfg(any(test, feature = "test-util"))]
+#[must_use]
+pub fn take_decode_place_searches() -> usize {
+    DECODE_PLACE_SEARCHES.with(|n| n.replace(0))
+}
+
 /// `stated` must list positions in ascending order.
 pub(super) fn among(stated: &[u32], place: usize) -> bool {
     u32::try_from(place).is_ok_and(|place| stated.binary_search(&place).is_ok())
@@ -351,6 +363,24 @@ pub(super) fn among(stated: &[u32], place: usize) -> bool {
 /// `None` allows any position in this list for this check.
 pub(super) fn taken(places: Option<&[u32]>, place: usize) -> bool {
     places.is_none_or(|places| among(places, place))
+}
+
+/// O(1) position check via `request.decode_place_flags` when lent, falling back to `decode_places`.
+pub(super) fn decode_taken(
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'_>,
+    place: usize,
+) -> bool {
+    if let Some(flags) = request.decode_place_flags {
+        let open = flags.get(place).copied().unwrap_or(false);
+        debug_assert_eq!(open, taken(lists.decode_places, place));
+        return open;
+    }
+    #[cfg(any(test, feature = "test-util"))]
+    if lists.decode_places.is_some() {
+        DECODE_PLACE_SEARCHES.with(|n| n.set(n.get() + 1));
+    }
+    taken(lists.decode_places, place)
 }
 
 /// On a column mismatch the local engine declines by column name before any profile runs, so

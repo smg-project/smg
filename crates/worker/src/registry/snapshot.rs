@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "test-util"))]
+use std::sync::atomic::AtomicUsize;
 use std::{
     fmt, ptr,
     sync::{
@@ -460,6 +462,8 @@ pub struct PoolMemberIndex {
     workers: Workers,
     by_url_fingerprint: OnceLock<FxHashMap<u64, usize>>,
     by_address: OnceLock<FxHashMap<usize, usize>>,
+    #[cfg(any(test, feature = "test-util"))]
+    address_probes: AtomicUsize,
 }
 
 impl fmt::Debug for PoolMemberIndex {
@@ -492,6 +496,8 @@ impl PoolMemberIndex {
             workers: Arc::clone(workers),
             by_url_fingerprint: OnceLock::from(by_url_fingerprint),
             by_address: OnceLock::from(by_address),
+            #[cfg(any(test, feature = "test-util"))]
+            address_probes: AtomicUsize::new(0),
         })
     }
 
@@ -502,6 +508,8 @@ impl PoolMemberIndex {
             workers: Arc::clone(workers),
             by_url_fingerprint: OnceLock::new(),
             by_address: OnceLock::new(),
+            #[cfg(any(test, feature = "test-util"))]
+            address_probes: AtomicUsize::new(0),
         })
     }
 
@@ -531,9 +539,18 @@ impl PoolMemberIndex {
 
     #[inline]
     fn position_of_ref(&self, workers: &[Arc<dyn Worker>], worker: &dyn Worker) -> Option<usize> {
+        #[cfg(any(test, feature = "test-util"))]
+        self.address_probes.fetch_add(1, Ordering::Relaxed);
         let addr = ptr::from_ref(worker).cast::<()>().addr();
         let &place = self.by_address().get(&addr)?;
         ptr::addr_eq(Arc::as_ptr(workers.get(place)?), ptr::from_ref(worker)).then_some(place)
+    }
+
+    /// Reads and resets the address-map membership probe count for this index.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn take_address_probes(&self) -> usize {
+        self.address_probes.swap(0, Ordering::Relaxed)
     }
 
     /// First worker in `workers` matching `fingerprint`, or `None` if absent or mismatched.
@@ -819,6 +836,16 @@ impl RoutingSnapshot {
             PreparedDecodeServed::All => None,
             PreparedDecodeServed::NoEncoders | PreparedDecodeServed::NoneInPool => Some(&[]),
             PreparedDecodeServed::Per { places, .. } => Some(places),
+        }
+    }
+
+    /// Position-indexed `GrpcDecode` flags for prepared-input encode serving; `None` means every
+    /// worker in `GrpcDecode` is admitted, and `Some(&[])` means none.
+    pub fn prepared_decode_served_flags(&self) -> Option<&[bool]> {
+        match &self.prepared_decode_served {
+            PreparedDecodeServed::All => None,
+            PreparedDecodeServed::NoEncoders | PreparedDecodeServed::NoneInPool => Some(&[]),
+            PreparedDecodeServed::Per { served, .. } => Some(served),
         }
     }
 
@@ -3616,6 +3643,14 @@ mod tests {
         enc_reads.store(0, Ordering::Relaxed);
         dec_reads.store(0, Ordering::Relaxed);
         assert_eq!(mixed.prepared_decode_places(), Some(&[0, 1][..]));
+        assert_eq!(
+            mixed.prepared_decode_served_flags(),
+            Some(&[true, true, false, false, false, false][..])
+        );
+        let decode_index = mixed
+            .pool_member_index(RoutingPool::GrpcDecode)
+            .expect("decode index");
+        let _ = decode_index.take_address_probes();
 
         for _ in 0..4 {
             assert!(mixed.prepared_decode_is_served(ok_dec.as_ref()));
@@ -3626,6 +3661,8 @@ mod tests {
             assert!(mixed.prepared_decode_is_served(vllm_dec.as_ref()));
             assert!(mixed.prepared_decode_is_served(prefill.as_ref()));
         }
+        assert_eq!(decode_index.take_address_probes(), 20);
+        assert_eq!(decode_index.take_address_probes(), 0);
         assert_eq!(enc_reads.load(Ordering::Relaxed), 0);
         assert_eq!(dec_reads.load(Ordering::Relaxed), 0);
 
@@ -3636,6 +3673,7 @@ mod tests {
         enc_reads.store(0, Ordering::Relaxed);
         dec_reads.store(0, Ordering::Relaxed);
         assert_eq!(all_served.prepared_decode_places(), None);
+        assert_eq!(all_served.prepared_decode_served_flags(), None);
         assert!(all_served.prepared_decode_is_served(ok_dec.as_ref()));
         assert_eq!(enc_reads.load(Ordering::Relaxed), 0);
         assert_eq!(dec_reads.load(Ordering::Relaxed), 0);
@@ -3646,6 +3684,7 @@ mod tests {
         registry.register(Arc::clone(&ok_dec)).expect("decode");
         let gen1 = registry.model_generation("m").expect("gen 1");
         assert_eq!(gen1.prepared_decode_places(), Some(&[][..]));
+        assert_eq!(gen1.prepared_decode_served_flags(), Some(&[][..]));
         assert!(!gen1.prepared_decode_is_served(ok_dec.as_ref()));
         let wrong_enc = make(
             "grpc://e-wrong:8000",
@@ -3667,6 +3706,7 @@ mod tests {
         registry.register(wrong_enc).expect("wrong encoder");
         let gen2 = registry.model_generation("m").expect("gen 2");
         assert_eq!(gen2.prepared_decode_places(), Some(&[][..]));
+        assert_eq!(gen2.prepared_decode_served_flags(), Some(&[][..]));
         assert!(!gen2.prepared_decode_is_served(ok_dec.as_ref()));
         let foreign_other = make(
             "grpc://d-foreign-other:8000",
@@ -3691,10 +3731,12 @@ mod tests {
             .expect("matching encoder");
         let gen3 = registry.model_generation("m").expect("gen 3");
         assert_eq!(gen3.prepared_decode_places(), None);
+        assert_eq!(gen3.prepared_decode_served_flags(), None);
         assert!(gen3.prepared_decode_is_served(ok_dec.as_ref()));
         registry.remove(&enc_id);
         let gen4 = registry.model_generation("m").expect("gen 4");
         assert_eq!(gen4.prepared_decode_places(), Some(&[][..]));
+        assert_eq!(gen4.prepared_decode_served_flags(), Some(&[][..]));
         assert!(!gen4.prepared_decode_is_served(ok_dec.as_ref()));
     }
 

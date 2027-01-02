@@ -16,10 +16,12 @@ use std::{
 use rustc_hash::FxHashSet;
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
+#[cfg(any(test, feature = "test-util"))]
+pub use self::holds::take_decode_place_searches;
 use self::{
     holds::{
-        among, columns_fit, current_object_in, encode_holds, holds, on_held_runtime, pair_holds,
-        sends, taken, Found,
+        among, columns_fit, current_object_in, decode_taken, encode_holds, holds, on_held_runtime,
+        pair_holds, sends, taken, Found,
     },
     round_trip::{answer, remember, Frame, Wait},
 };
@@ -694,18 +696,30 @@ fn tried_rows<'l, G: Generation>(
     rows
 }
 
-fn opens_without_room(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
+fn opens_without_room(
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'_>,
+    prefill: usize,
+    decode: usize,
+    behind: bool,
+) -> bool {
     let prefill_open =
         || taken(lists.prefill_places, prefill) && !among(lists.prefill_stalled, prefill);
     (behind || prefill_open())
-        && taken(lists.decode_places, decode)
+        && decode_taken(request, lists, decode)
         && !among(lists.decode_stalled, decode)
         && lists.classes.pairs(prefill, decode)
         && (behind || lists.admission.has_capacity(prefill))
 }
 
-fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
-    opens_without_room(lists, prefill, decode, behind) && lists.admission.has_room(decode)
+fn opens(
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'_>,
+    prefill: usize,
+    decode: usize,
+    behind: bool,
+) -> bool {
+    opens_without_room(request, lists, prefill, decode, behind) && lists.admission.has_room(decode)
 }
 
 impl<G: Generation> Asked<'_, G> {
@@ -1142,7 +1156,7 @@ fn decode_holds<G: Generation>(
         None => sendable(request, decode.as_ref()),
     };
     let held = || on_held_runtime(request, Role::Decode, at);
-    (opens(lists, prefill, at, true) && sent() && held()).then_some(decode)
+    (opens(request, lists, prefill, at, true) && sent() && held()).then_some(decode)
 }
 
 impl<G: Generation> DecodeAsked<'_, G> {

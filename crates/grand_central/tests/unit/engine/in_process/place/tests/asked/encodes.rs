@@ -663,3 +663,97 @@ async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
         "a tried worker outside the request's lists is omitted without scanning"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn controller_encode_answer_validates_decode_membership_in_o1_with_place_flags() {
+    use crate::engine::take_decode_place_searches;
+
+    let mut peer = Peer::new(8);
+    peer.read_hello().await;
+    let pair = PairHost::with_encoders(4, 2, &peer);
+    let host = &pair.host;
+    let keys = [Identity::NONE];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let stated_places: &'static [u32] = &[0, 2];
+    let served_flags: &'static [bool] = &[true, false, true, false];
+
+    let build = |id, places: Option<&'static [u32]>, flags: Option<&'static [bool]>| {
+        let mut lists = pair.lists(&Open);
+        lists.decode_places = places;
+        let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1; 4]);
+        PlaceRequest {
+            request_id: Some(id),
+            encode: Some(items),
+            decode_place_flags: flags,
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+        }
+    };
+
+    // Without flags, validation falls back to binary search over decode_places.
+    let without_flags = build("\u{1}", Some(stated_places), None);
+    let (_, asked) = host
+        .asked_beside(
+            &mut peer,
+            &without_flags,
+            pairs_of(&[pair.rows(2)]),
+            Some(placed_on(&[pair.encoder(0).0], false)),
+        )
+        .await;
+    let _ = take_decode_place_searches();
+    let placed = asked.place(&without_flags).expect("served decode 2");
+    assert!(Arc::ptr_eq(
+        placed.decode.as_ref().expect("decode"),
+        pair.workers(2).1
+    ));
+    assert_eq!(take_decode_place_searches(), 1);
+    drop(placed);
+
+    // With flags lent, served decode 2 validates in O(1) with zero binary searches.
+    let with_flags = build("\u{2}", Some(stated_places), Some(served_flags));
+    let (_, asked) = host
+        .asked_beside(
+            &mut peer,
+            &with_flags,
+            pairs_of(&[pair.rows(2)]),
+            Some(placed_on(&[pair.encoder(0).0], false)),
+        )
+        .await;
+    let _ = take_decode_place_searches();
+    let placed = asked.place(&with_flags).expect("served decode 2 via flags");
+    assert!(Arc::ptr_eq(
+        placed.decode.as_ref().expect("decode"),
+        pair.workers(2).1
+    ));
+    assert_eq!(take_decode_place_searches(), 0);
+    drop(placed);
+
+    // Unserved decode 1 is rejected without fallback and with zero binary searches.
+    let (_, asked) = host
+        .asked_beside(
+            &mut peer,
+            &with_flags,
+            pairs_of(&[pair.rows(1)]),
+            Some(placed_on(&[pair.encoder(0).0], false)),
+        )
+        .await;
+    let _ = take_decode_place_searches();
+    assert!(asked.place_saying_without_fallback(&with_flags).0.is_err());
+    assert_eq!(take_decode_place_searches(), 0);
+
+    // Empty flags reject every decode in O(1) with zero binary searches.
+    let none_served = build("\u{3}", Some(&[]), Some(&[]));
+    let (_, asked) = host
+        .asked_beside(
+            &mut peer,
+            &none_served,
+            pairs_of(&[pair.rows(0)]),
+            Some(placed_on(&[pair.encoder(0).0], false)),
+        )
+        .await;
+    let _ = take_decode_place_searches();
+    assert!(asked.place_saying_without_fallback(&none_served).0.is_err());
+    assert_eq!(take_decode_place_searches(), 0);
+}
