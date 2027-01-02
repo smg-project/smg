@@ -213,6 +213,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tools_name_and_an_arguments_key_read_unescaped_and_a_value_as_written() {
+        let output = concat!(
+            "<|close|>think<|sep|><|open|>tools<|sep|>",
+            "<|open|>call tool=\"a&amp;b\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"say &quot;hi&quot;\" type=\"string\"<|sep|>R&amp;D",
+            "<|close|>argument<|sep|>",
+            "<|open|>argument key=\"&amp;quot;\" type=\"number\"<|sep|>1<|close|>argument<|sep|>",
+            "<|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>"
+        );
+        let events = run(PROMPT, &[output]);
+        assert_eq!(bytes(&events), output);
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, Event::ToolCallStart { name, .. } if name == "a&b")));
+        assert_eq!(
+            arguments_of(&events, 0),
+            r#"{"say \"hi\"": "R&amp;D", "&quot;": 1}"#
+        );
+        the_same_at_every_cut(|pieces| run(PROMPT, pieces), output);
+    }
+
+    #[test]
     fn two_calls_in_one_block_take_their_own_indexes_and_only_the_call_tag_is_an_end() {
         // Three ways a call ends: its own closing tag, which the end carries; the next call's
         // opening and the block's close, which the engine drops as the region's.
