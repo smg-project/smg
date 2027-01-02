@@ -15,7 +15,7 @@ categories = ["api-bindings", "data-structures"]
 
 [features]
 default = []
-axum = ["dep:axum", "dep:flate2", "dep:http-body", "axum/multipart", "smg-worker-core/axum", "tokio/rt", "tokio/sync"]
+axum = ["dep:axum", "dep:flate2", "dep:http-body", "axum/multipart", "smg-worker/axum", "tokio/rt", "tokio/sync"]
 
 [dependencies]
 axum = { workspace = true, optional = true }
@@ -28,7 +28,7 @@ rand.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 serde_with.workspace = true
-smg-worker-core.workspace = true
+smg-worker.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 schemars.workspace = true

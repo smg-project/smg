@@ -103,7 +103,7 @@ class RustCli:
 CONST_SOURCES = (
     GATEWAY_SRC / "config" / "types.rs",
     GATEWAY_SRC / "server.rs",
-    ROOT / "crates" / "worker_core" / "src" / "settings.rs",
+    ROOT / "crates" / "worker" / "src" / "settings.rs",
 )
 
 

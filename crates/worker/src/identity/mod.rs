@@ -2,13 +2,13 @@
 pub mod basic;
 #[cfg(feature = "runtime")]
 pub mod builder;
-#[doc(inline)]
-pub use smg_worker_core::identity::{endpoint, sampling_defaults};
+pub mod endpoint;
 #[cfg(feature = "runtime")]
 pub mod error;
 #[cfg(feature = "runtime")]
 pub mod metadata;
 #[cfg(feature = "runtime")]
 pub mod running_window;
+pub mod sampling_defaults;
 #[cfg(feature = "runtime")]
 pub mod url_door;

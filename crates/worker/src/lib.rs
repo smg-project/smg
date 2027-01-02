@@ -1,12 +1,8 @@
 //! The worker's wire types: what a worker is on the gateway's admin API and in its registry, the
 //! model card a worker serves, and the entry a card becomes in a model listing.
 
-#[cfg(feature = "runtime")]
-pub(crate) use smg_worker_core::runtime_profile;
-#[doc(inline)]
-pub use smg_worker_core::{
-    metrics_labels, model_card, model_type, models, realtime, UNKNOWN_MODEL_ID,
-};
+/// Default model identifier used when no model is specified.
+pub const UNKNOWN_MODEL_ID: &str = "unknown";
 
 #[cfg(feature = "runtime")]
 pub mod connection;
@@ -23,13 +19,19 @@ pub mod load;
 mod load_record;
 #[cfg(feature = "metrics")]
 pub mod metrics;
+pub mod metrics_labels;
+pub mod model_card;
+pub mod model_type;
+pub mod models;
 pub mod pd;
 #[cfg(feature = "runtime")]
 pub mod periodic_task;
+pub mod realtime;
 #[cfg(feature = "runtime")]
 pub mod registry;
 #[cfg(feature = "runtime")]
 pub mod runtime;
+pub(crate) mod runtime_profile;
 pub mod settings;
 #[cfg(feature = "runtime")]
 pub(crate) mod sync_barrier;

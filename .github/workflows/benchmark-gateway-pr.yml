@@ -21,8 +21,6 @@ on:
       - 'model_gateway/src/routers/grpc/backend_client.rs'
       - 'model_gateway/src/observability/metrics.rs'
       - 'crates/external_router/src/header_utils.rs'
-      - 'crates/worker_core/Cargo.toml'
-      - 'crates/worker_core/src/**'
       - 'crates/worker/src/lib.rs'
       - 'crates/worker/src/identity/**'
       - 'crates/worker/src/periodic_task.rs'

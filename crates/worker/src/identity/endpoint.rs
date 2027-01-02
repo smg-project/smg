@@ -147,8 +147,7 @@ impl Endpoint {
 
     /// Nothing is split off the end of an unranked address; a worker's spec says which of its
     /// addresses carries a rank (`WorkerSpec::url_is_ranked`).
-    #[doc(hidden)]
-    pub fn parse_unranked(input: &str) -> Result<Self, EndpointError> {
+    pub(crate) fn parse_unranked(input: &str) -> Result<Self, EndpointError> {
         Self::parse_body(input.trim())
     }
 
@@ -281,8 +280,7 @@ impl Endpoint {
         }
     }
 
-    #[doc(hidden)]
-    pub fn redacted_str_unranked(input: &str) -> String {
+    pub(crate) fn redacted_str_unranked(input: &str) -> String {
         Self::parse_unranked(input).map_or_else(
             |_| "<unparsable address>".to_string(),
             |endpoint| endpoint.redacted(),
@@ -291,8 +289,8 @@ impl Endpoint {
 
     /// `redacted_str` for an unverified address whose trailing `@<digits>` may be either a DP rank
     /// or a numeric host behind userinfo: masks ambiguous authorities to their scheme alone.
-    #[doc(hidden)]
-    pub fn redacted_str_unmatched(input: &str) -> String {
+    #[cfg(any(feature = "runtime", test))]
+    pub(crate) fn redacted_str_unmatched(input: &str) -> String {
         let Ok(unranked) = Self::parse_unranked(input) else {
             return "<unparsable address>".to_string();
         };
@@ -316,8 +314,7 @@ impl Endpoint {
         }
     }
 
-    #[doc(hidden)]
-    pub fn redacted_url_unranked(input: &str) -> String {
+    pub(crate) fn redacted_url_unranked(input: &str) -> String {
         match Self::parse_unranked(input) {
             Ok(endpoint) if endpoint.shows_as_written(input) => input.to_string(),
             _ => Self::redacted_str_unranked(input),
