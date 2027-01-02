@@ -458,6 +458,481 @@ async fn a_cooled_stream_polls_ready_frames_without_extra_allocations() {
     }
 }
 
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[tokio::test]
+async fn a_reported_stream_polls_ready_frames_without_extra_allocations() {
+    use futures::FutureExt as _;
+    use smg_worker::identity::basic::{ConnectionMode, WorkerType};
+
+    use crate::routers::{
+        common::{
+            placement::{tests::heard_request, RequestEnd},
+            sse::sse_channel,
+        },
+        grpc::{
+            proto_wrapper::{PrefillCachedTokens, ProtoGenerateComplete},
+            regular::streaming::tests::eof::{chunk, scripted_stream},
+            testing::bytes_allocated_during,
+        },
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        Leaf,
+        CooledLeaf,
+        TrackedCooled,
+        WatchedTrackedCooled,
+        DecodeWatchedTrackedCooled,
+        DecodeTrackedCooled,
+        DoubleTrackedCooled,
+        AheadTrackedCooled,
+    }
+
+    const FRAMES: usize = 128;
+    let prefill_hit = || {
+        let mut prefill = PrefillCachedTokens::default();
+        prefill.note(&ProtoGenerateComplete::Vllm(Box::new(
+            vllm::GenerateComplete {
+                cached_tokens: 7,
+                ..Default::default()
+            },
+        )));
+        prefill
+    };
+
+    let measure = |shape: Shape, reported: bool| async move {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://alloc:30000")
+                .connection_mode(ConnectionMode::Grpc)
+                .worker_type(match shape {
+                    Shape::DecodeWatchedTrackedCooled | Shape::DecodeTrackedCooled => {
+                        WorkerType::Decode
+                    }
+                    _ => WorkerType::Regular,
+                })
+                .build(),
+        );
+        let frames = (0..FRAMES).map(|_| chunk(0, "a")).collect();
+        let (mut raw, server) = scripted_stream(frames, "0").await;
+        if !matches!(shape, Shape::Leaf) {
+            raw = raw.cool_on_disconnect(Arc::clone(&worker));
+        }
+        if matches!(shape, Shape::AheadTrackedCooled) {
+            assert!(raw.first_item_ahead().await.is_some_and(Result::is_ok));
+        }
+        let (client, _rx) = sse_channel();
+        let mut stream = match shape {
+            Shape::Leaf | Shape::CooledLeaf => {
+                if reported {
+                    raw.put_report_layer(RequestEnd::default(), None);
+                }
+                raw
+            }
+            Shape::TrackedCooled | Shape::AheadTrackedCooled => {
+                let mut s = raw.tracked(Arc::clone(&worker), 0, true);
+                if reported {
+                    s.put_report_layer(RequestEnd::default(), None);
+                }
+                s
+            }
+            Shape::WatchedTrackedCooled => {
+                let mut s = raw.tracked(Arc::clone(&worker), 0, true);
+                if reported {
+                    s.put_report_layer(RequestEnd::default(), None);
+                }
+                s.until_client_gone(&client, "req-alloc")
+            }
+            Shape::DecodeWatchedTrackedCooled => {
+                let mut s = raw.tracked_decode_side(Arc::clone(&worker), None);
+                if reported {
+                    s.put_report_layer(RequestEnd::default(), None);
+                }
+                s.until_client_gone(&client, "req-alloc")
+                    .decode_side(prefill_hit())
+            }
+            Shape::DecodeTrackedCooled => {
+                let mut s = raw
+                    .tracked_decode_side(Arc::clone(&worker), None)
+                    .decode_side(prefill_hit());
+                if reported {
+                    s.put_report_layer(RequestEnd::default(), None);
+                }
+                s
+            }
+            Shape::DoubleTrackedCooled => {
+                // The baseline stays single-tracked: an unreported Tracked(Tracked(..)) boxes
+                // every frame in `next_unwatched`; here Reported plus the second Tracked add 0 B.
+                let s = raw.tracked(Arc::clone(&worker), 0, false);
+                if reported {
+                    let mut s = s.tracked(Arc::clone(&worker), 0, false);
+                    s.put_report_layer(RequestEnd::default(), None);
+                    s
+                } else {
+                    s
+                }
+            }
+        };
+        let restamped = matches!(
+            shape,
+            Shape::DecodeWatchedTrackedCooled | Shape::DecodeTrackedCooled
+        );
+        let mut seen = 0usize;
+        let bytes = bytes_allocated_during(|| {
+            while let Some(item) = stream.next().now_or_never().expect("ready frame") {
+                let resp = item.expect("ready ok");
+                if restamped {
+                    assert_eq!(resp.cached_tokens(), 7);
+                }
+                seen += 1;
+            }
+        });
+        stream.mark_completed();
+        server.abort();
+        assert_eq!(seen, FRAMES);
+        bytes
+    };
+
+    for shape in [
+        Shape::Leaf,
+        Shape::CooledLeaf,
+        Shape::TrackedCooled,
+        Shape::WatchedTrackedCooled,
+        Shape::DecodeWatchedTrackedCooled,
+        Shape::DecodeTrackedCooled,
+        Shape::DoubleTrackedCooled,
+        Shape::AheadTrackedCooled,
+    ] {
+        let _ = measure(shape, false).await;
+        let _ = measure(shape, true).await;
+        let plain = measure(shape, false).await;
+        let reported = measure(shape, true).await;
+        assert_eq!(
+            reported, plain,
+            "{shape:?}: reported and plain arms allocated different bytes across {FRAMES} frames"
+        );
+    }
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://alloc:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let (client, _rx) = sse_channel();
+    let plain_chunks = {
+        let (raw, server) =
+            scripted_stream((0..FRAMES).map(|_| chunk(0, "a")).collect(), "0").await;
+        let mut stream = raw
+            .cool_on_disconnect(Arc::clone(&worker))
+            .tracked(Arc::clone(&worker), 0, true)
+            .until_client_gone(&client, "req-plain");
+        let bytes = bytes_allocated_during(|| {
+            for _ in 0..FRAMES {
+                let item = stream.next().now_or_never().expect("ready frame");
+                assert!(item.expect("chunk").is_ok());
+            }
+        });
+        stream.mark_completed();
+        server.abort();
+        bytes
+    };
+    let (heard, guard, end) = heard_request();
+    let (raw, server) = scripted_stream((0..FRAMES).map(|_| chunk(0, "a")).collect(), "0").await;
+    let mut stream =
+        raw.cool_on_disconnect(Arc::clone(&worker))
+            .tracked(Arc::clone(&worker), 0, true);
+    stream.report_through(end);
+    let mut stream = stream.until_client_gone(&client, "req-reported");
+    let reported_chunks = bytes_allocated_during(|| {
+        for _ in 0..FRAMES {
+            let item = stream.next().now_or_never().expect("ready frame");
+            assert!(item.expect("chunk").is_ok());
+        }
+    });
+    assert_eq!(
+        reported_chunks, plain_chunks,
+        "live RequestEnd and plain arms allocated different bytes across {FRAMES} chunk frames"
+    );
+    assert!(stream.next().await.is_none());
+    stream.mark_completed();
+    server.abort();
+    drop((stream, guard));
+    assert_eq!(
+        *heard.lock().expect("the stage heard"),
+        [
+            "issued",
+            "dispatched Single",
+            "completed Ok 200 in 0 out 128"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_reported_cooled_tracked_stream_preserves_reporting_errors_cooldown_and_drop() {
+    use std::{
+        future::{poll_fn, Future},
+        pin::pin,
+        task::Poll,
+        time::Duration,
+    };
+
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerType},
+        test_support::no_health_check,
+    };
+    use tokio::sync::oneshot;
+
+    use super::ENGINE_ERROR_MESSAGE;
+    use crate::routers::{
+        common::{placement::tests::heard_request, sse::sse_channel},
+        grpc::{
+            regular::streaming::tests::eof::{chunk, complete, gated_stream, scripted_stream},
+            testing::{call_ended, PeerEnd},
+        },
+    };
+
+    let make_worker = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("grpc://rep:30000")
+                .connection_mode(ConnectionMode::Grpc)
+                .worker_type(WorkerType::Regular)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let replay_leaf = |item: Result<ProtoGenerateResponse, tonic::Status>| -> ProtoStream {
+        let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e:30000").build());
+        let mut s = ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(engine, 0, false);
+        if let ProtoStream::Tracked(t) = &mut s {
+            t.replay = Some(Some(item));
+        }
+        s
+    };
+
+    let lost = call_ended(PeerEnd::Dies).await;
+
+    let worker = make_worker();
+    let (heard, guard, end) = heard_request();
+    let ok_leaf = replay_leaf(Ok(ProtoGenerateResponse::Vllm(Box::new(chunk(0, "ab")))));
+    let err_leaf = replay_leaf(Err(lost.clone()));
+    let mut stream = ProtoStream::Fanout(FanoutStream::new(vec![ok_leaf, err_leaf]))
+        .cool_on_disconnect(Arc::clone(&worker))
+        .tracked(Arc::clone(&worker), 0, true);
+    stream.report_through(end);
+    assert!(stream.next().await.is_some_and(|r| r.is_ok()));
+    assert!(worker.is_available());
+    assert!(worker.runtime_state().unwrap().output_silence().is_some());
+    assert!(stream.next().await.is_some_and(|r| r.is_err()));
+    assert!(!worker.is_available(), "disconnect cools worker once");
+    assert!(worker.runtime_state().unwrap().output_silence().is_none());
+    drop((stream, guard));
+    assert_eq!(
+        *heard.lock().expect("the stage heard"),
+        [
+            "issued",
+            "dispatched Single",
+            "completed ConnectFailed 502 in 0 out 2"
+        ]
+    );
+
+    let worker = make_worker();
+    let (heard, guard, end) = heard_request();
+    let error_complete = vllm::GenerateResponse {
+        response: Some(vllm::generate_response::Response::Complete(
+            vllm::GenerateComplete {
+                index: 0,
+                finish_reason: "error".to_owned(),
+                prompt_tokens: 12,
+                completion_tokens: 5,
+                ..Default::default()
+            },
+        )),
+    };
+    let (raw, server) = scripted_stream(vec![chunk(0, "ab"), error_complete], "0").await;
+    let mut stream =
+        raw.cool_on_disconnect(Arc::clone(&worker))
+            .tracked(Arc::clone(&worker), 0, true);
+    stream.report_through(end);
+    assert!(stream.next().await.is_some_and(|r| r.is_ok()));
+    let Err(err) = stream.next().await.expect("engine error") else {
+        panic!("expected engine error");
+    };
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert_eq!(err.message(), ENGINE_ERROR_MESSAGE);
+    assert!(worker.is_available(), "engine error must not cool worker");
+    stream.mark_completed();
+    server.abort();
+    drop((stream, guard));
+    assert_eq!(
+        *heard.lock().expect("the stage heard"),
+        [
+            "issued",
+            "dispatched Single",
+            "completed ServerError 500 in 12 out 5"
+        ]
+    );
+
+    let inner_worker = make_worker();
+    let outer_worker = make_worker();
+    let (heard, guard, end) = heard_request();
+    let (raw, server) = scripted_stream(vec![chunk(0, "ab"), chunk(0, "cde")], "0").await;
+    let inner_tracked = raw.cool_on_disconnect(Arc::clone(&inner_worker)).tracked(
+        Arc::clone(&inner_worker),
+        1_000,
+        false,
+    );
+    assert!(inner_worker.runtime_state().unwrap().prefill_backlog() > Duration::ZERO);
+    assert!(inner_worker
+        .runtime_state()
+        .unwrap()
+        .output_silence()
+        .is_none());
+    let mut double_tracked = inner_tracked.tracked(Arc::clone(&outer_worker), 0, false);
+    double_tracked.report_through(end);
+    assert!(double_tracked.next().await.is_some_and(|r| r.is_ok()));
+    assert_eq!(
+        inner_worker.runtime_state().unwrap().prefill_backlog(),
+        Duration::ZERO,
+        "inner Tracked settles prefill through next_unreported"
+    );
+    assert!(inner_worker
+        .runtime_state()
+        .unwrap()
+        .output_silence()
+        .is_some());
+    assert!(double_tracked.next().await.is_some_and(|r| r.is_ok()));
+    assert!(double_tracked.next().await.is_none());
+    assert!(inner_worker
+        .runtime_state()
+        .unwrap()
+        .output_silence()
+        .is_none());
+    double_tracked.mark_completed();
+    server.abort();
+    drop((double_tracked, guard));
+    assert_eq!(
+        *heard.lock().expect("the stage heard"),
+        ["issued", "dispatched Single", "completed Ok 200 in 0 out 5"]
+    );
+
+    let worker = make_worker();
+    let (heard, guard, end) = heard_request();
+    let (raw, server) = scripted_stream(vec![chunk(0, "ab"), chunk(0, "c")], "0").await;
+    let mut cooled = raw.cool_on_disconnect(Arc::clone(&worker));
+    assert!(cooled.first_item_ahead().await.is_some_and(Result::is_ok));
+    let mut ahead_reported = cooled.tracked(Arc::clone(&worker), 0, true);
+    ahead_reported.report_through(end);
+    assert!(ahead_reported.next().await.is_some_and(|r| r.is_ok()));
+    assert!(ahead_reported.next().await.is_some_and(|r| r.is_ok()));
+    assert!(ahead_reported.next().await.is_none());
+    ahead_reported.mark_completed();
+    server.abort();
+    drop((ahead_reported, guard));
+    assert_eq!(
+        *heard.lock().expect("the stage heard"),
+        ["issued", "dispatched Single", "completed Ok 200 in 0 out 3"]
+    );
+
+    let worker = make_worker();
+    let (heard, guard, end) = heard_request();
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    let (raw, server) = gated_stream(
+        vec![chunk(0, "ab"), chunk(0, "c")],
+        gate_rx,
+        vec![complete(0, "stop")],
+        "0",
+    )
+    .await;
+    let (client, rx) = sse_channel();
+    let mut watched =
+        raw.cool_on_disconnect(Arc::clone(&worker))
+            .tracked(Arc::clone(&worker), 0, true);
+    watched.report_through(end);
+    let mut watched = watched.until_client_gone(&client, "req-drop");
+    assert!(watched.next().await.is_some_and(|r| r.is_ok()));
+    assert!(watched.next().await.is_some_and(|r| r.is_ok()));
+    let item = {
+        let mut parked = pin!(watched.next());
+        assert!(
+            poll_fn(|cx| Poll::Ready(parked.as_mut().poll(cx)))
+                .await
+                .is_pending(),
+            "read is parked on gated stream"
+        );
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), parked)
+            .await
+            .expect("client departure ends parked read")
+    };
+    assert!(item.is_none());
+    assert!(watched.client_left());
+    assert_eq!(worker.runtime_state().unwrap().tracked_load(), 0);
+    server.abort();
+    drop((watched, guard));
+    assert_eq!(
+        *heard.lock().expect("the stage heard"),
+        [
+            "issued",
+            "dispatched Single",
+            "completed Cancelled in 0 out 3"
+        ]
+    );
+
+    // Arbitrary recursive nesting falls back to boxing cleanly.
+    let (heard_inner, guard_inner, end_inner) = heard_request();
+    let (heard_outer, guard_outer, end_outer) = heard_request();
+    let (mut nested, server) = scripted_stream(vec![chunk(0, "ab")], "0").await;
+    nested.report_through(end_inner);
+    nested.report_through(end_outer);
+    assert!(nested.next().await.is_some_and(|r| r.is_ok()));
+    assert!(nested.next().await.is_none());
+    nested.mark_completed();
+    server.abort();
+    drop((nested, guard_inner, guard_outer));
+    assert_eq!(
+        *heard_inner.lock().expect("inner heard"),
+        ["issued", "dispatched Single", "completed Ok 200 in 0 out 2"]
+    );
+    assert_eq!(
+        *heard_outer.lock().expect("outer heard"),
+        ["issued", "dispatched Single", "completed Ok 200 in 0 out 2"]
+    );
+
+    let worker = make_worker();
+    let (heard, guard, end) = heard_request();
+    let mut cooled_over_reported =
+        ProtoStream::Fanout(FanoutStream::new(vec![replay_leaf(Err(lost.clone()))]));
+    cooled_over_reported.report_through(end);
+    let mut cooled_over_reported = cooled_over_reported.cool_on_disconnect(Arc::clone(&worker));
+    assert!(cooled_over_reported
+        .next()
+        .await
+        .is_some_and(|r| r.is_err()));
+    assert!(!worker.is_available());
+    drop((cooled_over_reported, guard));
+    assert_eq!(
+        *heard.lock().expect("the stage heard"),
+        ["issued", "dispatched Single", "completed ConnectFailed 502"]
+    );
+
+    let worker = make_worker();
+    let (heard, guard, end) = heard_request();
+    let mut double_cooled = ProtoStream::Fanout(FanoutStream::new(vec![replay_leaf(Err(lost))]))
+        .cool_on_disconnect(Arc::clone(&worker))
+        .cool_on_disconnect(Arc::clone(&worker));
+    double_cooled.report_through(end);
+    assert!(double_cooled.next().await.is_some_and(|r| r.is_err()));
+    assert!(!worker.is_available());
+    drop((double_cooled, guard));
+    assert_eq!(
+        *heard.lock().expect("the stage heard"),
+        ["issued", "dispatched Single", "completed ConnectFailed 502"]
+    );
+}
+
 #[test]
 fn a_non_streaming_generation_joins_no_pile_but_keeps_its_prefill_and_its_progress() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
@@ -809,7 +1284,7 @@ async fn late_sglang_control_frame_leaves_prefill_ticket_open_for_real_output() 
     )));
 
     // Read-ahead control frame must not settle or release the ticket.
-    let ahead_control = ProtoStream::Ahead(Box::new(super::AheadStream {
+    let ahead_control = ProtoStream::Ahead(crate::sync_barrier::SyncBox::new(super::AheadStream {
         inner: ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new())),
         first: Some(control_item()),
         read_at: std::time::Instant::now(),

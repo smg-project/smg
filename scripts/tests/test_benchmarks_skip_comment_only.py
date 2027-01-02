@@ -1,8 +1,8 @@
-"""Every benchmark workflow skips a pull request that edits nothing but comments.
+"""Every PR benchmark workflow skips a pull request that edits nothing but comments.
 
 `.github/workflows/_comment-only.yml` gives the verdict, with PR Test's two steps, and each
-`benchmark-*.yml` reads it. Only the verdict `true` skips: a pull request whose verdict is
-missing, for whatever reason, is measured.
+`benchmark-*.yml` with a pull request trigger reads it. Only the verdict `true` skips. A missing
+verdict still runs the benchmarks.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ def starts(condition: str, *, verdict: str, cancelled: bool = False, fork: bool 
     for name, value in (
         ("!cancelled()", str(not cancelled)),
         ("needs.comment-only.outputs.comment-only", repr(verdict)),
+        ("needs.comment-only.outputs.plan", repr("")),
         ("github.repository", repr("someone/smg" if fork else "smg-project/smg")),
         ("vars.SMG_RUN_BENCHMARKS", repr("")),
         ("&&", "and"),
@@ -43,6 +44,14 @@ def test_there_are_benchmark_workflows_to_hold() -> None:
 
 @pytest.mark.parametrize("workflow", BENCHMARKS, ids=lambda path: path.name)
 def test_every_job_of_a_benchmark_waits_for_the_verdict(workflow: Path) -> None:
+    if "pull_request" not in yaml.safe_load(workflow.read_text())[True]:
+        assert workflow.stem in {
+            "benchmark-manual-policy",
+            "benchmark-request-processing",
+            "benchmark-policy-selection",
+            "benchmark-stream-state-machines",
+        }
+        return
     jobs = jobs_of(workflow)
     verdict = jobs.pop("comment-only")
     assert verdict["uses"] == VERDICT
@@ -50,7 +59,14 @@ def test_every_job_of_a_benchmark_waits_for_the_verdict(workflow: Path) -> None:
     assert gated
     for name in gated:
         # The verdict queues on the pool its benchmark uses, never on one the benchmark did not.
-        assert verdict.get("with", {}).get("runs-on", DEFAULT_RUNNER) == jobs[name]["runs-on"]
+        job = jobs[name]
+        if job.get("uses") == "./.github/workflows/_gateway-benches.yml":
+            runners = {
+                row["runs-on"] for row in jobs_of(WORKFLOWS / "_gateway-benches.yml").values()
+            }
+            assert runners == {DEFAULT_RUNNER}
+        else:
+            assert verdict.get("with", {}).get("runs-on", DEFAULT_RUNNER) == job["runs-on"]
         condition = jobs[name]["if"]
         assert not starts(condition, verdict="true")
         assert starts(condition, verdict="false")
@@ -75,12 +91,15 @@ def test_the_verdict_is_given_on_pull_requests_alone() -> None:
     classify = document["jobs"]["classify"]
     assert classify["runs-on"] == "${{ inputs.runs-on }}"
     assert classify["if"].startswith("github.event_name == 'pull_request' && (")
-    assert classify["outputs"] == {"comment-only": "${{ steps.comment-only.outputs.comment-only }}"}
+    assert classify["outputs"] == {
+        "comment-only": "${{ steps.comment-only.outputs.comment-only }}",
+        "plan": "${{ steps.gateway.outputs.plan }}",
+    }
 
 
 def test_the_verdicts_steps_are_the_ones_pr_test_runs() -> None:
     shared = ("change-base", "comment-only")
-    steps = [step for step in jobs_of(WORKFLOWS / "_comment-only.yml")["classify"]["steps"][1:]]
+    steps = jobs_of(WORKFLOWS / "_comment-only.yml")["classify"]["steps"][1:3]
     pr_test = jobs_of(WORKFLOWS / "pr-test-rust.yml")["detect-changes"]["steps"]
     assert steps == [step for step in pr_test if step.get("id") in shared]
     assert [step["id"] for step in steps] == list(shared)

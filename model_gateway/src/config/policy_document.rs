@@ -169,6 +169,30 @@ impl RouterConfig {
         self.routing_settings().left_out_in(document, stages)
     }
 
+    /// Whether `--grand-central off` can start this gateway: a supplied spec and a controller
+    /// each need Grand Central on.
+    pub(crate) fn classic_can_start(&self) -> bool {
+        self.policy_spec.is_none() && self.grand_central_address.is_none()
+    }
+
+    /// `refusal` as a start under `--grand-central on` says it: where `--grand-central off` can
+    /// start, it names that way back, which this release keeps.
+    pub(crate) fn with_classic_way_back(&self, refusal: impl std::fmt::Display) -> String {
+        if self.classic_can_start() {
+            format!("{refusal}; pass --grand-central off to keep the classic routing policies for this release")
+        } else {
+            refusal.to_string()
+        }
+    }
+
+    /// A setting with no Grand Central form names the way back; other refusals are said as they are.
+    pub(crate) fn settings_refusal(&self, refusal: &RoutingSettingsError) -> String {
+        match refusal {
+            RoutingSettingsError::UnsupportedSetting { .. } => self.with_classic_way_back(refusal),
+            _ => refusal.to_string(),
+        }
+    }
+
     /// Beside a supplied document the answer is yes under a provider's mode too, and the start then
     /// refuses the document by the mode's name, so a yes may still end in a refused start.
     pub(crate) fn engine_decides(&self) -> bool {
@@ -526,7 +550,8 @@ impl RouterConfig {
                 GroupedDpSticky::Off => None,
                 pin @ GroupedDpSticky::Hash => Some(pin.as_str()),
             },
-            dp_minimum_tokens_scheduler: self.dp_minimum_tokens_scheduler,
+            dp_minimum_tokens_scheduler: self.dp_minimum_tokens_scheduler
+                && (!self.prefill_dp_aware || !self.decode_dp_aware || !self.encode_dp_aware),
             pd_pairing_mode: match self.pd_pairing_mode {
                 PdPairingMode::Off => Pairing::Off,
                 PdPairingMode::Lenient => Pairing::Lenient,

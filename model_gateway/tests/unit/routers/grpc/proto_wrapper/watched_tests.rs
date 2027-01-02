@@ -277,7 +277,7 @@ fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
     let shapes: [(&str, &dyn Fn(RequestEnd) -> ProtoStream); 6] = [
         ("the layer alone", &layered),
         ("under an item pulled ahead", &|end| {
-            ProtoStream::Ahead(Box::new(AheadStream {
+            ProtoStream::Ahead(crate::sync_barrier::SyncBox::new(AheadStream {
                 inner: layered(end),
                 first: None,
                 read_at: Instant::now(),

@@ -44,7 +44,8 @@ use crate::{
     protocol::{
         cache_hits::CacheHits, kv_transfer::KvTransferStats, sglang::SglangProtocol,
         tokenspeed::TokenSpeedProtocol, trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch,
-        EngineLoad, EngineOutput, EngineProtocol, UtilityReply, WaveEvent,
+        EngineLoad, EngineOutput, EngineProtocol, StepMetrics, StepTelemetry, UtilityReply,
+        WaveEvent,
     },
     transport::{
         run_output_loop_stamped, send_message, ConnectedEngine, ConnectedTransport, EngineId,
@@ -72,8 +73,8 @@ pub type AtSend<'a> = &'a mut (dyn FnMut() + Send);
 /// Per-request channels are unbounded on purpose: the dispatcher fans out under the registry lock,
 /// so one slow consumer would stall every request and backpressure would wedge the engine. A queued
 /// output carries its request's own id ([`EngineOutput::own_request_id`]), not a step frame's view.
-type OutputSender<O> = mpsc::UnboundedSender<Result<O>>;
-type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<O>>;
+type OutputSender<O> = mpsc::UnboundedSender<Result<(O, Instant, Instant)>>;
+type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<(O, Instant, Instant)>>;
 
 struct RequestRegistry<O> {
     closed: Option<Arc<Error>>,
@@ -283,7 +284,8 @@ impl<O: EngineOutput> RequestRegistry<O> {
             }
             if let Some(entry) = self.retire(output.request_id()) {
                 output.own_request_id(entry.id);
-                let _ = entry.sender.send(Ok(output));
+                let at = entry.admitted_at.unwrap_or(received_at);
+                let _ = entry.sender.send(Ok((output, at, received_at)));
             }
             return;
         }
@@ -308,7 +310,8 @@ impl<O: EngineOutput> RequestRegistry<O> {
         output.own_request_id(entry.id.clone());
         // Keep the entry registered if the stream was dropped: `forward_abort` retires it
         // atomically, so a same-ID retry cannot register in the gap and suppress that abort.
-        let _ = entry.sender.send(Ok(output));
+        let at = entry.admitted_at.unwrap_or(received_at);
+        let _ = entry.sender.send(Ok((output, at, received_at)));
     }
 
     fn attempt_of(&self, request_id: &str) -> u64 {
@@ -819,6 +822,8 @@ struct RoutingState {
     kv_transfer: HashMap<u32, KvTransferStats>,
     /// Cached prompt tokens by source per rank since the last [`Client::take_cache_hits`].
     cache_hits: HashMap<u32, CacheHits>,
+    step_telemetry: HashMap<u32, StepTelemetry>,
+    step_metrics: HashMap<u32, StepMetrics>,
     /// Per-rank in-flight floor, abort tracking, and idle-KV state, keyed by
     /// engine index.
     ranks: HashMap<u32, RankAccounting>,
@@ -856,6 +861,8 @@ impl RoutingState {
 
 /// Beyond this limit a filter can fence id reuse but cannot prove completion.
 const MAX_PENDING_ABORTS_PER_RANK: usize = 512;
+/// Pending KV-transfer duration samples kept per rank between metric drains.
+const MAX_PENDING_TRANSFER_DURATIONS: usize = 8_192;
 
 enum InputAck {
     Add {
@@ -1039,7 +1046,7 @@ struct ClientInner<P: EngineProtocol> {
     /// none, so a client nobody drains (the gateway's direct lane) keeps no
     /// growing series. Read by the dispatcher on every batch.
     kv_transfer_wanted: AtomicBool,
-    /// Set by [`Client::keep_cache_hits`]; until then the dispatcher sums no cache hits.
+    /// Set by [`Client::keep_cache_hits`]; until then the dispatcher sums no cache hits or step metrics.
     cache_hits_wanted: AtomicBool,
     /// Told at every write that may move the figures a load reader reads
     /// ([`Client::signal_loads`]); unset until a reader hands one over.
@@ -1867,17 +1874,16 @@ fn connection_layout<P: EngineProtocol>(layouts: &[P::Layout]) -> P::Layout {
     let Some(first) = layouts.first() else {
         return P::Layout::default();
     };
-    if layouts.iter().all(|layout| layout == first) {
-        first.clone()
-    } else {
+    let shared = P::shared_layout(layouts);
+    if layouts.iter().any(|layout| layout != first) {
         warn!(
+            ?shared,
             "the engines of this connection declare different layouts: each is sent its \
-             requests in the form it declared, and every output is read in the default form, \
-             without the optional columns; an engine whose outputs are laid out otherwise is \
-             not read"
+             requests in the form it declared, and every output is read in the `shared` form \
+             logged here; an engine whose outputs are laid out otherwise is not read"
         );
-        P::Layout::default()
     }
+    shared
 }
 
 /// Direct ZMQ connection to a same-host engine (one or more DP ranks behind one shared transport),
@@ -2206,6 +2212,20 @@ impl<P: EngineProtocol> Client<P> {
         reports
     }
 
+    /// Pending per-rank step telemetry deltas and KV-transfer durations since the last call.
+    pub fn take_step_metrics(&self) -> Vec<(u32, StepMetrics)> {
+        let map = std::mem::take(&mut self.inner.routing.lock().step_metrics);
+        let mut out: Vec<_> = map.into_iter().collect();
+        out.sort_unstable_by_key(|(i, _)| *i);
+        out
+    }
+
+    /// Cumulative step telemetry for `engine_index`, if any has arrived.
+    pub fn step_telemetry(&self, engine_index: u32) -> Option<StepTelemetry> {
+        let routing = self.inner.routing.lock();
+        routing.step_telemetry.get(&engine_index).copied()
+    }
+
     /// How long the engine has produced nothing while this client holds
     /// requests in flight on it that the engine reports on every step
     /// ([`EngineProtocol::reported_every_step`]): the time since its last
@@ -2270,7 +2290,7 @@ impl<P: EngineProtocol> Client<P> {
         self.inner.kv_transfer_wanted.store(true, Ordering::Relaxed);
     }
 
-    /// Sum the cached prompt tokens by source from now on: a client nobody drains sums none.
+    /// Sum cached prompt tokens by source and buffer step-telemetry deltas from now on.
     pub fn keep_cache_hits(&self) {
         self.inner.cache_hits_wanted.store(true, Ordering::Relaxed);
     }
@@ -2522,6 +2542,7 @@ impl<P: EngineProtocol> Client<P> {
             attempt,
             receiver,
             abort_tx: self.inner.abort_tx.clone(),
+            last_output_window: None,
             finished: false,
         })
     }
@@ -2549,6 +2570,12 @@ impl<P: EngineProtocol> Client<P> {
             _ = rx => {}
             _ = closed.wait_for(|&stopped| stopped) => {}
         }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn hold_input_credit(&self) -> Arc<dyn Send + Sync> {
+        self.set_input_queue_limit(1, usize::MAX);
+        self.inner.reserve_input(1).await
     }
 
     /// Send one engine a message under the protocol's add frame that the engine consumes itself:
@@ -2805,9 +2832,8 @@ impl<P: EngineProtocol> Dispatcher<P> {
         {
             inner.steps_reported.store(true, Ordering::Relaxed);
         }
-        let kv_transfer = batch
-            .kv_transfer
-            .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
+        let has_step =
+            batch.preemptions > 0 || batch.eager_step.is_some() || batch.kv_transfer.is_some();
         let cache_hits = batch
             .cache_hits
             .filter(|_| inner.cache_hits_wanted.load(Ordering::Relaxed));
@@ -2825,7 +2851,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
             .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
         let keys = inner.admitted_load_keys.as_ref();
         let admitted = keys.map_or(held, |k| k.contains(&batch.engine_index));
-        if batch.load.is_some() || kv_transfer.is_some() || cache_hits.is_some() {
+        if batch.load.is_some() || has_step || cache_hits.is_some() {
             if admitted {
                 let mut routing = inner.routing.lock();
                 if routing.closed {
@@ -2851,6 +2877,35 @@ impl<P: EngineProtocol> Dispatcher<P> {
                         },
                     );
                 }
+                if has_step {
+                    let at = received_at.into_std();
+                    let mut step = StepTelemetry {
+                        preemptions: batch.preemptions,
+                        eager_steps: u64::from(batch.eager_step == Some(true)),
+                        last_step_eager: batch.eager_step.map(|e| (e, at)),
+                        ..StepTelemetry::default()
+                    };
+                    let kv = batch.kv_transfer.as_deref();
+                    if inner.cache_hits_wanted.load(Ordering::Relaxed) {
+                        let m = routing.step_metrics.entry(batch.engine_index).or_default();
+                        if let Some(stats) = kv {
+                            let cap = MAX_PENDING_TRANSFER_DURATIONS;
+                            let d = stats.fold_into(&mut step, at, Some((&mut m.durations, cap)));
+                            m.dropped_durations = m.dropped_durations.saturating_add(d);
+                        }
+                        m.telemetry.merge(step);
+                    } else if let Some(stats) = kv {
+                        stats.fold_into(&mut step, at, None);
+                    }
+                    let slot = routing
+                        .step_telemetry
+                        .entry(batch.engine_index)
+                        .or_default();
+                    slot.merge(step);
+                }
+                let kv_transfer = batch
+                    .kv_transfer
+                    .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
                 if let Some(transfers) = kv_transfer {
                     routing
                         .kv_transfer
@@ -3222,6 +3277,7 @@ pub struct RequestStream<P: EngineProtocol> {
     attempt: u64,
     receiver: OutputReceiver<P::Output>,
     abort_tx: mpsc::UnboundedSender<AbortWork>,
+    last_output_window: Option<(Instant, Instant)>,
     finished: bool,
 }
 
@@ -3241,6 +3297,11 @@ impl<P: EngineProtocol> RequestStream<P> {
     pub fn engine_id(&self) -> &EngineId {
         &self.engine_id
     }
+
+    /// `(admitted_at, received_at)` captured on the input writer and PULL socket for the last output.
+    pub fn output_window(&self) -> Option<(Instant, Instant)> {
+        self.last_output_window
+    }
 }
 
 impl<P: EngineProtocol> Stream for RequestStream<P> {
@@ -3255,7 +3316,8 @@ impl<P: EngineProtocol> Stream for RequestStream<P> {
             return Poll::Ready(None);
         }
         match self.receiver.poll_recv(cx) {
-            Poll::Ready(Some(Ok(output))) => {
+            Poll::Ready(Some(Ok((output, admitted_at, received_at)))) => {
+                self.last_output_window = Some((admitted_at, received_at));
                 if output.finished() {
                     self.finished = true;
                 }

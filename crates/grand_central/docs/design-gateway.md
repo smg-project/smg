@@ -5,7 +5,7 @@ Sections 9 and 11 of [the design](design.md), on a page of their own: sections 9
 ## 9. The gateway as a host **[partly]**
 
 After stage 0 the gateway did not call the engine.
-This section is the one change that brought it back, behind an option that is off by default (section 9.3).
+This section is the one change that brought it back, behind an option that is now on by default (section 9.3).
 
 ### 9.1 Where classic chooses a worker
 
@@ -424,7 +424,7 @@ request ──> route (HTTP or gRPC, any family)
   A rank is chosen behind the pick in two places, each by classic's own code, with the engine on as under classic, and each inside a worker registered once for all its ranks: on the HTTP pair route, under a connector that holds both sides of a pair to one rank, the route's own turn names the rank both sides are sent to; and under the gateway's `--grouped-dp-sticky hash`, the gRPC dispatch pins a single request that has a sticky key, and where the runtime allows it a pair's prefill side, to that key's rank.
   That option is refused beside a supplied document.
 
-  The gateway's rank option (`dp_minimum_tokens_scheduler`) is refused at the start beside the engine, under the settings' own document and under a supplied one.
+  The gateway's rank option (`dp_minimum_tokens_scheduler`) warns when every role is DP-aware, and refuses at the start for grouped roles (`*_dp_aware = false`) under either document.
   A worker object that stands for several ranks states no rank, and outside those two places its request is sent with none.
   A route that can name no rank to its worker, the multipart transcription, sends with none to the engine of the record picked, a rank's record included: the engine places the request among its ranks, and the record's count holds it.
 
@@ -466,7 +466,7 @@ The bar for that change:
 
 | Option | Meaning |
 |---|---|
-| `--grand-central on\|off` | who decides, for the whole process; default `off` |
+| `--grand-central on\|off` | who decides, for the whole process; default `on` |
 | `--policy-spec FILE` | run this document in place of the one the routing flags mean |
 | `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3) |
 | `--check-policy-spec` | Checks `--policy-spec FILE` as startup would, lists each profile's stages on success, then exits. |

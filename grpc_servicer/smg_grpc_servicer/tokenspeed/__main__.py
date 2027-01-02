@@ -38,6 +38,7 @@ from smg_grpc_servicer.tokenspeed.rust import (
     servicer_impl_source,
 )
 from smg_grpc_servicer.tokenspeed.server import serve_grpc
+from smg_grpc_servicer.tokenspeed.start_defaults import launch_context, start_defaults_enabled
 
 try:
     import uvloop
@@ -86,15 +87,18 @@ def main(argv: list[str] | None = None) -> None:
     try:
         impl, origin = servicer_impl_source(ours)
         announce_servicer_impl(impl, origin, SERVICER_IMPL_ENV, logger)
+        start_defaults_enabled()
         if impl == "rust":
-            raise SystemExit(asyncio.run(serve_rust(server_args)))
+            with launch_context(server_args, rest):
+                raise SystemExit(asyncio.run(serve_rust(server_args)))
         # A metrics port under the Python servicer is a port nobody serves.
         check_metrics_port_needs_rust(impl, ours, METRICS_PORT_ENV, flag=METRICS_PORT_FLAG)
     except ServicerConfigError as error:
         # A knob the servicer cannot use: one named ERROR line and exit code
         # 2, before any engine work, not a traceback.
         raise configuration_exit(error, logger) from None
-    asyncio.run(serve_grpc(server_args))
+    with launch_context(server_args, rest):
+        asyncio.run(serve_grpc(server_args))
 
 
 if __name__ == "__main__":

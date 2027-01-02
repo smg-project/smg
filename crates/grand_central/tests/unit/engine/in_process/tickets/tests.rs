@@ -137,6 +137,18 @@ impl Tickets {
         self.turned_charged(id, "", model, pools)
             .map(|(under, ..)| under)
     }
+
+    pub(crate) fn file_is_locked(&self) -> bool {
+        self.file.0.is_locked()
+    }
+
+    pub(crate) fn turn_is_aged(&self, id: u64) -> Option<bool> {
+        match self.file.lock().tickets.get(&id)?.stands {
+            Stands::Turned(_, TurnBooking::Aged(_)) => Some(true),
+            Stands::Turned(_, TurnBooking::Room(_)) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 thread_local! {
@@ -2130,7 +2142,7 @@ fn returning_sized_turn_waits_past_full_queue_while_new_arrivals_and_aged_turns_
             queue_timeout_ms: 60_000,
             starvation_threshold_ms: 5_000,
             queue_order: order,
-            ..Default::default()
+            limit_percent: 50,
         };
         let spec = Spec::default().with(
             ADMISSION,
@@ -2148,8 +2160,10 @@ fn returning_sized_turn_waits_past_full_queue_while_new_arrivals_and_aged_turns_
         let tickets = Tickets::default();
         let id_aged = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
         let past = now + Duration::from_secs(6);
-        spec.pool().free.set(1);
+        spec.pool().booked.set(1);
+        spec.pool().free.set(2);
         wake(&tickets, ADMISSION, MODEL, spec.pool(), past);
+        assert_eq!(tickets.turn_is_aged(id_aged), Some(true));
         spec.pool().free.set(0);
         let _id_fill = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, past));
         let aged_ret = tickets.admit(

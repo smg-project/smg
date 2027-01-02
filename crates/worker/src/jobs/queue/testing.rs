@@ -30,9 +30,9 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         let config = super::JobQueueConfig::default();
         let (tx, mut rx) = mpsc::channel::<Queued<H>>(config.queue_capacity);
         let queue = Arc::new_cyclic(|this| JobQueue {
-            this: this.clone(),
+            this: crate::sync_barrier::SyncWeak::from_weak(this.clone()),
             tx,
-            host: Arc::downgrade(host),
+            host: crate::sync_barrier::SyncWeak::from_weak(Arc::downgrade(host)),
             status_map: Arc::default(),
             active_registrations: Arc::default(),
             concurrency_limit: Arc::new(Semaphore::new(config.max_concurrent_jobs)),
@@ -104,7 +104,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         marks: &DashSet<WorkerId>,
     ) {
         let turn = &mut HeldCount {
-            queue: std::sync::Weak::new(),
+            queue: crate::sync_barrier::SyncWeak::default(),
             count: None,
         };
         JobQueue::<H>::run_kept(url, host, status_map, &Arc::default(), kept, marks, turn).await;

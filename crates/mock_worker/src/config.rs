@@ -884,16 +884,6 @@ impl Config {
                 role.as_str()
             ));
         }
-        if self.realistic
-            && (self.engine.request_overhead_ms > 0.0
-                || !self.engine.request_overhead_ms.is_finite())
-        {
-            return Err(
-                "--request-overhead-ms above 0 is not served yet on --zmq-wire tokenspeed \
-                 --engine realistic"
-                    .into(),
-            );
-        }
         Ok(())
     }
 
@@ -4085,15 +4075,19 @@ mod tests {
                 );
             }
         }
-        for overhead in ["5", "NaN", "inf"] {
+        let realistic_overhead =
+            parse(&[&ts_realistic[..], &["--request-overhead-ms", "5"]].concat())
+                .expect("realistic tokenspeed accepts --request-overhead-ms");
+        assert!(realistic_overhead.realistic);
+        assert_eq!(realistic_overhead.engine.request_overhead_ms, 5.0);
+        for bad_overhead in ["NaN", "inf", "-1"] {
             let overhead_err =
-                parse(&[&ts_realistic[..], &["--request-overhead-ms", overhead]].concat())
+                parse(&[&ts_realistic[..], &["--request-overhead-ms", bad_overhead]].concat())
                     .expect_err(&format!(
-                        "must refuse --request-overhead-ms {overhead} in realistic mode"
+                        "must refuse invalid --request-overhead-ms {bad_overhead}"
                     ));
             assert!(
-                overhead_err.contains("--request-overhead-ms")
-                    && overhead_err.contains("--zmq-wire tokenspeed"),
+                overhead_err.contains("--request-overhead-ms"),
                 "{overhead_err}"
             );
         }
@@ -4110,12 +4104,8 @@ mod tests {
         .expect("write timing file");
         let timing = format!("fit:{}", fit.display());
         let from_fit = parse(&[&ts_realistic[..], &["--timing", &timing]].concat())
-            .expect_err("must refuse timing file request_overhead_ms > 0 in realistic mode");
-        assert!(
-            from_fit.contains("--request-overhead-ms")
-                && from_fit.contains("--zmq-wire tokenspeed"),
-            "{from_fit}"
-        );
+            .expect("realistic tokenspeed accepts timing file request_overhead_ms > 0");
+        assert_eq!(from_fit.engine.request_overhead_ms, 5.0);
         let overridden = parse(
             &[
                 &ts_realistic[..],

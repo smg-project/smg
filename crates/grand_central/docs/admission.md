@@ -9,7 +9,7 @@ What the table still lists is not built.
 | Part of this page | What the target design does with it |
 |---|---|
 | [What a load limit is not](#what-a-load-limit-is-not) | When role limits take precedence over a worker's overload flag. |
-| [A scheduler by band](#a-scheduler-by-band), on preemption | The engine puts an evicted request whose client received nothing back in its queue, but an SMG gateway still answers 503. |
+| [A scheduler by band](#a-scheduler-by-band), on preemption | The engine puts an evicted victim back in its queue; on a `single` binding, over gRPC (without a client `rid`), a standalone gateway re-queues, while other paths answer 503. |
 | [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec, and under its own spec only with `--router-selector` or a mesh. |
 | [The SMG gateway](#the-smg-gateway) | Under any spec the gateway's own prefill admission and decode admission do not apply. Main refuses the prefill admission beside `--policy-spec` alone. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. Main refuses the three of row 42 beside `--policy-spec`. |
@@ -593,10 +593,12 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   Each pool that counts sends reserves one place for the ticket until placement.
   Limits that count sends decide how many workers have room for a turn.
   For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
-  On return, a non-starved `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
+  On return, a `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
+  An aged bypass skips that recheck, while a starved turn booked under its band's mark takes it too.
   An oversized part under `share` below 1 skips that recheck.
-  A refused non-starved `first-fit` or `best-fit` return waits again past the queue's and scheduler's `size`, keeping its deadline and order.
+  A refused `first-fit` or `best-fit` return that is not an aged bypass waits again past the queue's and scheduler's `size`, keeping its deadline and order.
   It releases its turn quietly and wakes the order off the request path.
+  Any other refused return waits again or is refused if the queue is full.
 
 - A turn puts nothing on a worker and names no worker.
 
@@ -944,7 +946,7 @@ Decision 57 gave the block these three parts.
 | `priority` | A table from a band to its queue, built where the spec is applied. | One lookup of its queue. | It reads the band on each ask. |
 | `size`, `timeout_ms` | A count of tickets by queue. A ticket states its wait already. | One compare where a ticket is issued. | It keeps one count for the fleet, and the wait runs on the gateway's clock. With no controller each gateway counts alone. |
 | `limit_percent` | One percent for each level, nine at the most, fixed where the spec is applied: no entry of the hold. A worker's word keeps one bit for each level. | One read of its band's level, in the latch and in each pool's count. Without the word, a passing request is tested for nothing. | A band's mark on a worker is one number for the fleet. With no controller each gateway takes it inside its `share`. |
-| `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | For each queue that ages: one read of the order and one compare of its first ticket's age, where an order is woken or a request arrives behind a ticket. | It ages a ticket by its own clock, from the ticket's filing. |
+| `starvation_threshold_ms` | A ticket keeps its arrival, and each waiting order keeps the last aged bypass's time per ageing queue. | For each queue that ages: one cooldown check, one read of the order and a compare of its first ticket's age. | It ages a ticket by its own clock from the filing, and paces one aged bypass per queue per interval. With no controller each gateway paces alone. |
 | `max_priority` | A cap by tenant. | One lookup to cut the requested band before matching. | It cuts the number its gateway sends. |
 | `can_preempt` | A list, by band, of the placed requests that may be put out, for the bands under a queue with the right. | One listing and one un-listing for a request that may be put out. An arrival that would wait reads the counts, and looks at 32 requests at the most. | It chooses among its leases, and tells the gateway that holds the one it names. |
 | `preemptible` | One word for each queue: how far a put-out reaches into its requests. | Nothing more. Under `before_first_byte` a request leaves the list at its first byte, and under `always` it stays listed. | It keeps `never`, and reads `always` as `before_first_byte`. |
@@ -984,16 +986,18 @@ Decision 57 gave the block these three parts.
 - **A queue's ceiling counts every band's use.**
   The priority scheduler holds back only a reserve's unused part: it counts each class's slots and can preempt.
   A pool's reports state no band, and only `can_preempt` puts a request out.
-  So a queue's bands stop at their ceiling whoever fills the load limit, but for a starved ticket.
+  So a queue's bands stop at their ceiling whoever fills the load limit, but for an eligible starved ticket.
 
 - **Ageing.**
   A queue's first ticket in the order is starved once it has waited the queue's threshold.
-  The scheduler tries starved tickets first, starting with the lowest band.
-  It checks each worker's whole ceiling and skips the queue's size test.
+  Each ageing queue gets at most one aged bypass per `starvation_threshold_ms`, lowest band first.
+  Without higher-band competition, a starved ticket tries its band's mark and size test first; an aged bypass uses each worker's whole ceiling and skips the size test.
 
-- **A starved ticket that finds a worker with capacity** goes ahead of every higher band, and ahead of an arriving request.
-  Where none does, the order goes on without them.
+- **Once per queue per `starvation_threshold_ms`, a starved ticket** that finds capacity goes ahead of higher bands and arrivals.
+  Where none does, or during cooldown, the order goes on without bypassing.
   Where a starved turn at an arrival leaves waiters in the order, `InProcess::run` or `Gateways::run` wakes that order off the request path.
+  Under `first-fit` and `best-fit` without a clean fit summary, an arrival leaves the starved ticket to that wake unless a full queue can hold it.
+  A full queue refreshes a dirty exact summary off the file lock to try normal fit first, and bypasses only when needed and allowed.
   Its turn counts as `aged` where an ask takes it up, in the place of `turn`.
 
 - **No timer ages a ticket.**
@@ -1032,10 +1036,10 @@ Decision 57 gave the block these three parts.
   It has waited its queue's threshold, and ageing gave it that turn.
 
 - **A starved ticket** that stands first in its order may put a request out too.
-  It looks as it takes its turn: at each worker's whole ceiling, whatever its queue's `limit_percent`, and with no test of its size.
+  When its queue's aged interval is open, it reads each worker's whole ceiling and skips the size test.
   So where a worker has capacity under its whole ceiling, it puts nobody out.
   Where a load limit reads `request.` metrics, `first-fit` and `best-fit` keep the size test for that look.
-  While another starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
+  While another eligible starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
 
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.
@@ -1165,7 +1169,8 @@ Decision 57 gave the block these three parts.
   Its host's wait ends with the refusal `preempted`, with a hint of one second, and the host ends the stream with an error.
   The wait ends so too where the engine can file no ticket for a put-back.
 
-- **An SMG gateway** answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under the code `policy_preempted`.
+- **An SMG gateway** re-queues a victim evicted before its first byte on a `single` binding, over gRPC, unless it names its own `rid` (for remaining `timeout_ms`).
+  HTTP, `pd-pair`, `epd`, client-`rid`, refused put-back, and controller paths answer 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under `policy_preempted`.
   It consents for a request's first placing call that places, under its handler's watch.
   A tool loop behind its first model call, and a request that it places again, are never put out.
 
