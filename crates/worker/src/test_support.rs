@@ -30,6 +30,7 @@ use crate::{
         error::WorkerResult,
     },
     load::monitor::{self, LoadConsumer},
+    metrics::local_model_labels,
     model_card::ModelCard,
     registry,
     registry::Generation,
@@ -211,6 +212,7 @@ pub fn held(url: &str) -> (Arc<dyn Worker>, Weak<dyn Worker>) {
 pub fn render_with_recorder(f: impl FnOnce()) -> String {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
+    let _model_labels = local_model_labels::isolate_on_this_thread();
     metrics::with_local_recorder(&recorder, f);
     handle.render()
 }
@@ -442,6 +444,28 @@ mod tests {
 
         mask.store(PANIC_ROUTING_STATE, Ordering::SeqCst);
         assert!(catch_unwind(AssertUnwindSafe(|| wrapped.routing_state())).is_err());
+    }
+
+    #[test]
+    fn render_with_recorder_isolates_model_labels_from_a_saturated_global_set() {
+        use super::{assert_metric, render_with_recorder};
+        use crate::metrics::{intern_model_label, labels_full, writers::Metrics};
+
+        let _full = labels_full::hold_on_this_thread();
+        assert_eq!(&*intern_model_label("saturated-outside-render"), "other");
+        let rendered = render_with_recorder(|| {
+            Metrics::set_workers_overloaded("isolated-inside-render", 1);
+        });
+        assert_metric(
+            &rendered,
+            "smg_workers_overloaded",
+            &["model=\"isolated-inside-render\""],
+            "1",
+        );
+        assert_eq!(
+            &*intern_model_label("still-saturated-outside-render"),
+            "other"
+        );
     }
 }
 
