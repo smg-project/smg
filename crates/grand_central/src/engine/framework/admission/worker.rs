@@ -191,26 +191,18 @@ impl WorkerVerdict for RequestVerdicts<'_> {
         let Ok((member, pool)) = self.0.standing(role, key)? else {
             return Some(true);
         };
-        let (lim, level, req) = (self.0.limits, self.0.level, (self.1, self.2));
-        let hit_req = |send: bool| {
-            lim.readings(&member.load).any(|(r, st)| {
-                if r.pool != pool || !r.reads_request() || lim.counts_nothing(r) {
-                    return false;
-                }
-                let room = st.room(level);
-                (!send || (r.reads_sends() && room.is_finite()))
-                    && r.request_terms.load_of(req.0, req.1) >= room
-            })
-        };
-        let over = lim.request_pools & (1 << pool) != 0 && hit_req(false);
-        if over
-            && lim.binding.is_some()
-            && member.load.over.load(Relaxed) & (RETIRED | NOT_READY) == 0
-            && hit_req(true)
-        {
-            lim.note_binding_hit();
+        let lim = self.0.limits;
+        if lim.request_pools & (1 << pool) != 0 && lim.binding.is_some() {
+            return Some(lim.overloaded_binding(member, pool, self.0.level, (self.1, self.2)));
         }
-        Some(over)
+        Some(
+            lim.request_pools & (1 << pool) != 0
+                && lim.readings(&member.load).any(|(rule, st)| {
+                    rule.pool == pool
+                        && !lim.counts_nothing(rule)
+                        && !rule.room_for(self.0.level, st, (self.1, self.2))
+                }),
+        )
     }
 }
 
@@ -403,7 +395,10 @@ impl LoadLimits {
     /// Apply the transition that actually won the exchange, even if another writer followed.
     /// Closes the latch where an enforced queue level lost room (which [`Since::crossed_in`]
     /// relies on), and returns whether an enforced queue pool gained free room past its turns out.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
+    pub(super) fn moved(&self, pool: usize, load: Option<&WorkerLoad>, was: u64, is: u64) -> bool {
+        if let Some(load) = load.filter(|_| self.binding.is_some()) {
+            return self.step_binding((pool, load, was, is), None);
+        }
         let mut gained = false;
         let mut lost = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
@@ -413,7 +408,7 @@ impl LoadLimits {
                 let free_at = |word| has_room(word & self.queue_rules, level);
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
-                    let prev = free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    let prev = free.fetch_add(if has { 1 } else { u64::MAX }, SeqCst) as i32;
                     if has {
                         if i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
                             gained = true;
@@ -422,9 +417,6 @@ impl LoadLimits {
                         lost = true;
                     }
                 }
-            }
-            if self.binding_levels.is_some() {
-                self.step_binding(pool, (was, is), None);
             }
         }
         if lost {
@@ -435,42 +427,58 @@ impl LoadLimits {
     }
 
     #[cold]
-    #[inline(never)]
     fn step_binding(
         &self,
-        pool: usize,
-        (was, is): (u64, u64),
-        mut pending: Option<(&mut PendingFree<'_>, bool)>,
-    ) {
-        let Some(slots) = self.binding_levels.as_deref() else {
-            return;
-        };
-        let (q, n) = (self.queue_rules, self.hold.entries.levels());
-        for (level, slot) in slots[pool][..n].iter().enumerate() {
-            let df = i32::from(has_room(is & q, level)) - i32::from(has_room(was & q, level));
-            let db = i32::from(self.binding_over_at(is, level))
-                - i32::from(self.binding_over_at(was, level));
-            let (rf, rb) = match pending.as_mut() {
-                None => (df, db),
-                Some((p, false)) => {
-                    p.binding_deltas[level].0 += df;
-                    p.binding_deltas[level].1 += db;
-                    p.any |= df != 0 || db != 0;
-                    continue;
-                }
-                Some((p, true)) => {
-                    let (f, b) = &mut p.binding_deltas[level];
+        (pool, l, was, is): (usize, &WorkerLoad, u64, u64),
+        mut pen: Option<&mut PendingFree<'_>>,
+    ) -> bool {
+        let (mut gained, mut lost, q) = (false, false, self.queue_rules);
+        if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & q != 0 {
+            let (room, pan) = (&self.pools[pool], l.load_panicked.load(SeqCst));
+            for (lv, slot) in room.free[..self.hold.entries.levels()].iter().enumerate() {
+                let df = i32::from(has_room(is & q, lv)) - i32::from(has_room(was & q, lv));
+                let had = i32::from((l.binding_bits.load(Relaxed) >> lv) & 1 != 0)
+                    + pen.as_deref().map_or(0, |p| p.binding[lv]);
+                let db = i32::from(self.binding_over_at(is, lv, pan)) - had;
+                let (mut rf, mut rb) = (df, db);
+                if let Some(p) = pen.as_deref_mut() {
+                    let (f, b) = (&mut p.deltas[lv], &mut p.binding[lv]);
                     let (cf, cb) = ((*f).min((-df).max(0)), (-*b).max(0).min(db.max(0)));
                     *f += if df < 0 { -cf } else { df };
                     *b += if db > 0 { cb } else { db };
                     p.any |= df > 0 || db < 0;
-                    (df.min(0) + cf, db.max(0) - cb)
+                    (rf, rb) = (df.min(0) + cf, db.max(0) - cb);
                 }
-            };
-            if rf != 0 || rb != 0 {
-                slot.fetch_add(Binding::delta(rf, rb), SeqCst);
+                if rf != 0 || rb != 0 {
+                    (rb != 0).then(|| l.binding_bits.fetch_xor(1 << lv, Relaxed));
+                    let prev = slot.fetch_add(Binding::delta(rf, rb), SeqCst) as i32;
+                    gained |= rf > 0 && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst));
+                    lost |= rf < 0;
+                }
             }
         }
+        if pen.is_none() {
+            lost.then(|| self.close(pool));
+            self.moved_counted(pool, was, is);
+        }
+        pen.map_or(gained, |_| lost)
+    }
+
+    #[cold]
+    fn overloaded_binding(&self, m: &Since, pool: usize, lvl: usize, req: (u32, u32)) -> bool {
+        let (mut over, mut hit) = (false, false);
+        for (r, st) in self.readings(&m.load) {
+            if r.pool == pool && r.reads_request() && !self.counts_nothing(r) {
+                let room = st.room(lvl);
+                #[cfg(test)]
+                super::tests::run_the_room_step();
+                let bad = r.request_terms.load_of(req.0, req.1) >= room;
+                bad.then(|| (over, hit) = (true, hit || (r.reads_sends() && room.is_finite())));
+            }
+        }
+        let ok = hit && m.load.over.load(Relaxed) & (RETIRED | NOT_READY) == 0;
+        ok.then(|| self.note_binding_hit());
+        over
     }
 
     /// The marks of `over` that a verdict reads: not readiness, and no report-only rule's on a
@@ -481,7 +489,7 @@ impl LoadLimits {
         over & !NOT_READY & if reported { !0 } else { !self.report_rules }
     }
 
-    pub(super) fn moved_over(&self, pool: usize, was: u64, is: u64) {
+    pub(super) fn moved_over(&self, pool: usize, load: Option<&WorkerLoad>, was: u64, is: u64) {
         if self.request_rules != 0 {
             let has = |w: u64, level| w & RETIRED == 0 && has_room(self.usable_word(w), level);
             for (level, usable) in self.pools[pool].usable.iter().enumerate() {
@@ -497,8 +505,8 @@ impl LoadLimits {
         if by != 0 {
             self.refused.fetch_add(by, SeqCst);
         }
-        if let Some(binding) = &self.binding {
-            self.moved_binding_over(binding, was, is);
+        if let (Some(b), Some(l)) = (&self.binding, load) {
+            self.sync_binding_over(b, l, is);
         }
         if !self.takes_ends {
             return;
@@ -510,14 +518,13 @@ impl LoadLimits {
     }
 
     #[cold]
-    #[inline(never)]
-    fn moved_binding_over(&self, binding: &Binding, was: u64, is: u64) {
-        match (self.binding_over_at(was, 0), self.binding_over_at(is, 0)) {
-            (false, true) => {
-                binding.hits.fetch_add(1, Relaxed);
-                binding.over.fetch_add(1, Release);
-            }
-            (true, false) => _ = binding.over.fetch_sub(1, AcqRel),
+    fn sync_binding_over(&self, b: &Binding, l: &WorkerLoad, is: u64) {
+        let had = l.binding_bits.load(Relaxed) & (1 << 15) != 0;
+        let want = self.binding_over_at(is, 0, l.load_panicked.load(SeqCst));
+        (had != want).then(|| l.binding_bits.fetch_xor(1_u16 << 15, Relaxed));
+        match (had, want) {
+            (false, true) => _ = (b.1.fetch_add(1, Relaxed), b.0.fetch_add(1, Release)),
+            (true, false) => _ = b.0.fetch_sub(1, AcqRel),
             _ => {}
         }
     }
@@ -527,7 +534,7 @@ impl LoadLimits {
         let was = load.over.fetch_or(marks, SeqCst);
         #[cfg(test)]
         super::tests::load_panics::run_the_mark_step(load, marks);
-        self.moved_over(pool, was, was | marks);
+        self.moved_over(pool, Some(load), was, was | marks);
         was
     }
 
@@ -584,14 +591,14 @@ impl LoadLimits {
         }
         if over & marks != marks {
             let was = self.mark_load(load, pool, marks);
-            (marks & !was != 0).then(|| self.moved(pool, was, was | marks));
+            (marks & !was != 0).then(|| self.moved(pool, Some(load), was, was | marks));
             fence(SeqCst);
         }
         true
     }
 
     fn add_free(&self, pool: usize, level: usize, by: i32) {
-        self.pools[pool].free[level].fetch_add(by, SeqCst);
+        self.pools[pool].free[level].fetch_add(i64::from(by) as u64, SeqCst);
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -622,33 +629,36 @@ impl LoadLimits {
 struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
+    load: &'a WorkerLoad,
     deltas: [i32; BandEntries::LEVELS],
-    binding_deltas: [(i32, i32); BandEntries::LEVELS],
+    binding: [i32; BandEntries::LEVELS],
     any: bool,
 }
 
 impl<'a> PendingFree<'a> {
     #[inline]
-    fn new(load_limits: &'a LoadLimits, pool: usize) -> Self {
+    fn new(load_limits: &'a LoadLimits, pool: usize, load: &'a WorkerLoad) -> Self {
         Self {
             load_limits,
             pool,
+            load,
             deltas: [0; BandEntries::LEVELS],
-            binding_deltas: [(0, 0); BandEntries::LEVELS],
+            binding: [0; BandEntries::LEVELS],
             any: false,
         }
     }
 
     fn defer(&mut self, mid: u64, next: u64) {
+        if self.load_limits.binding.is_some() {
+            let l = self.load_limits;
+            l.step_binding((self.pool, self.load, mid, next), Some(self));
+            return;
+        }
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
             || (mid ^ next) & queue_rules == 0
         {
             return;
-        }
-        if self.load_limits.binding_levels.is_some() {
-            self.load_limits
-                .step_binding(self.pool, (mid, next), Some((self, false)));
         }
         for level in 0..self.load_limits.hold.entries.levels() {
             let had = has_room(mid & queue_rules, level);
@@ -666,6 +676,12 @@ impl<'a> PendingFree<'a> {
     /// before touching `PoolRoom::free`. Returns whether any level's published
     /// `free` count actually decreased and needs [`LoadLimits::close`].
     fn apply_closing(&mut self, was: u64, is: u64) -> bool {
+        if self.load_limits.binding.is_some() {
+            let l = self.load_limits;
+            let dec = l.step_binding((self.pool, self.load, was, is), Some(self));
+            l.moved_counted(self.pool, was, is);
+            return dec;
+        }
         let mut decreased = false;
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
@@ -689,10 +705,6 @@ impl<'a> PendingFree<'a> {
                     self.any = true;
                 }
             }
-            if self.load_limits.binding_levels.is_some() {
-                self.load_limits
-                    .step_binding(self.pool, (was, is), Some((self, true)));
-            }
         }
         self.load_limits.moved_counted(self.pool, was, is);
         decreased
@@ -715,18 +727,13 @@ impl<'a> PendingFree<'a> {
             .take(self.load_limits.hold.entries.levels())
         {
             let amount = std::mem::replace(delta, 0);
-            if amount != 0 {
-                self.load_limits.add_free(self.pool, level, amount);
+            let bind = std::mem::take(&mut self.binding[level]);
+            if amount != 0 || bind != 0 {
+                (bind != 0).then(|| self.load.binding_bits.fetch_xor(1 << level, Relaxed));
+                let slot = &self.load_limits.pools[self.pool].free[level];
+                slot.fetch_add(Binding::delta(amount, bind), SeqCst);
                 if amount > 0 {
                     restored = true;
-                }
-            }
-        }
-        if let Some(slots) = self.load_limits.binding_levels.as_deref() {
-            for (slot, def) in slots[self.pool].iter().zip(&mut self.binding_deltas) {
-                let (df, db) = std::mem::take(def);
-                if df != 0 || db != 0 {
-                    slot.fetch_add(Binding::delta(df, db), SeqCst);
                 }
             }
         }
@@ -1011,9 +1018,9 @@ impl Since {
     /// Fails with the marks that stand where another write came first.
     #[inline]
     fn remark(&self, was: u64, next: u64) -> Result<u64, u64> {
-        let over = &self.load.over;
+        let (over, l) = (&self.load.over, &self.load_limits);
         over.compare_exchange(was, next, SeqCst, SeqCst)
-            .inspect(|_| self.load_limits.moved_over(self.pool, was, next))
+            .inspect(|_| l.moved_over(self.pool, Some(&self.load), was, next))
     }
 
     #[cold]
@@ -1069,7 +1076,7 @@ impl Since {
                 }
             }
             None => {
-                load_limits.moved(self.pool, was, was | marks);
+                load_limits.moved(self.pool, Some(&self.load), was, was | marks);
             }
         }
         // Full Dekker fence behind `Self::mark` (`SeqCst`) so any subsequent
@@ -1123,7 +1130,7 @@ impl Since {
         );
         let mut deferred = DeferredPanics::default();
         let _judging = self.load.judging.lock();
-        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+        let mut pending = PendingFree::new(&self.load_limits, self.pool, &self.load);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
@@ -1305,7 +1312,9 @@ impl Since {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     let mut gained = false;
                     if was != next {
-                        gained = self.load_limits.moved(self.pool, was, next);
+                        gained = self
+                            .load_limits
+                            .moved(self.pool, Some(&self.load), was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged_with(false);
@@ -1338,6 +1347,7 @@ impl Since {
         }
         self.load.report_at.store(0, SeqCst);
         self.load.load_panicked.store(false, SeqCst);
+        self.load.cached_guards.store(0, Release);
         self.last_unobservable_in_flight.store(0, SeqCst);
         self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
         self.memberships.store(2, SeqCst);
@@ -1357,7 +1367,8 @@ impl Since {
         let _turn = Turn::begin(&self.load.restating);
         let was = self.mark(UNCOUNTED | RETIRED);
         drop(_turn);
-        self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        self.load_limits
+            .moved(self.pool, Some(&self.load), was, was | UNCOUNTED);
     }
 }
 

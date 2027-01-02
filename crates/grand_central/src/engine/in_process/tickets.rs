@@ -3811,17 +3811,11 @@ impl Tickets {
     }
 
     #[cold]
-    #[inline(never)]
     fn arrives_binding(room: &dyn Room, asked: &Asked<'_>, f: [bool; 5]) -> bool {
         let [ahead, file_open, full, returned, owed] = f;
-        let own = asked
-            .ticket
-            .is_some_and(|id| unanswered(id) && asked.minted_under == LeaseId::OWN);
-        let counted = if full || !asked.holds {
-            !returned
-        } else {
-            !owed
-        };
+        let own = asked.minted_under == LeaseId::OWN && asked.ticket.is_some_and(unanswered);
+        let skip = full || !asked.holds;
+        let counted = !if skip { returned } else { owed };
         let rec = file_open && !own && counted;
         room.arrives_binding(asked.part, asked.pools, asked.band, (ahead, rec))
     }

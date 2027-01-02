@@ -35,7 +35,7 @@ pub(super) struct FoundShare {
     window: Option<Window>,
     prev_at: Option<Instant>,
     last_pub: u64,
-    last_binding: Option<(u64, u64)>,
+    last_binding: (u64, u64),
     last: Option<f64>,
     idle: Option<Instant>,
     low: Option<Instant>,
@@ -178,22 +178,16 @@ impl InProcess {
             reported = reported.saturating_add(in_flight);
         }
         self.found_seen.store(seen, Relaxed);
-        if latest_pub == 0 {
-            return;
-        }
-        let eng = document.spec.engine();
-        let (hits, over) = eng.admitted().map_or((0, false), |a| a.found_binding());
-        let generation = document.spec.generation();
         let mut found = self.found.lock();
         if latest_pub <= found.last_pub {
             return;
         }
         found.last_pub = latest_pub;
-        let prev = found
-            .last_binding
-            .filter(|(g, _)| *g == generation)
-            .map_or(0, |(_, h)| h);
-        found.last_binding = Some((generation, prev.max(hits)));
+        let (ver, eng) = (document.spec.generation(), document.spec.engine());
+        let (hits, over) = eng.admitted().map_or((0, false), |a| a.found_binding());
+        let (g, h) = found.last_binding;
+        let prev = if g == ver { h } else { 0 };
+        found.last_binding = (ver, prev.max(hits));
         let _ = found.read(own, reported, partial, over || hits > prev, now);
     }
 

@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering::SeqCst},
         Arc,
     },
 };
@@ -24,12 +24,14 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
         restating: AtomicU32::new(0),
         live_worker: None,
         unsent_in_flight: AtomicI64::new(0),
+        cached_guards: AtomicU32::new(0),
         tx_active: AtomicU32::new(0),
         tx_epoch: AtomicU64::new(0),
         rejudge: AtomicBool::new(false),
         worker: (WorkerId(id), 0, 1),
         report_at: AtomicU64::new(0),
         load_panicked: AtomicBool::new(false),
+        binding_bits: AtomicU16::new(0),
         judging: ReentrantMutex::new(()),
     })
 }

@@ -914,10 +914,9 @@ fn limited_at(
     asker: Option<&Asker>,
     at: u32,
 ) -> Decision {
-    if own.document.spec.engine().finds_share {
-        if let Some(admitted) = own.document.spec.engine().admitted() {
-            admitted.note_rate_limit_refusal(at);
-        }
+    let eng = own.document.spec.engine();
+    if let Some(a) = eng.finds_share.then(|| eng.admitted()).flatten() {
+        a.note_rate_limit_refusal(at);
     }
     if let Some(made) = late {
         made.refused_for(own, at, no_room.amount);

@@ -5517,6 +5517,339 @@ fn found_binding_acquires_over_before_hits() {
     );
 }
 
+#[test]
+fn arrives_binding_shares_authoritative_free_counter_with_bookings_and_latch() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use super::Binding;
+
+    for free in [-2, -1, 0, 1, 2, i32::MIN, i32::MAX] {
+        for binding in [-2, -1, 0, 1, 2] {
+            let word = Binding::delta(free, binding);
+            assert_eq!(Binding::unpack(word), (free, binding));
+            assert_eq!(word as i32, free);
+        }
+    }
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries: BandEntries::default(),
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.arm_found_binding();
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], hold, [0]);
+    admitted.mark_last_auto(false, true);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let w0 = ready_worker("http://w0:8000", MODEL);
+    let w1 = ready_worker("http://w1:8001", MODEL);
+    let ids = [worker_id(&*w0), worker_id(&*w1)];
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    admitted.staffed(&lim, 0, (&list, &ids, None), None, &clock, t0);
+    let since1 = admitted.member_of(&lim, 0, (ids[1], 0)).expect("member 1");
+
+    // w0 is free, w1 is overloaded, and one turn is out reserving the sole free worker.
+    since1.picked(Part::default(), 0);
+    assert!(lim.book(Part::default(), FIRST));
+    assert!(!lim.candidate(Part::default()));
+    assert_eq!(Binding::unpack(lim.pools[0].free[0].load(SeqCst)), (1, 1));
+
+    // w0 closes and w1 reopens via PendingFree::apply on the single authoritative PoolRoom::free.
+    lim.pools[0].free[0].fetch_add(Binding::delta(-1, 1), SeqCst);
+    since1.unpicked(Part::default(), 0, false);
+    assert_eq!(Binding::unpack(lim.pools[0].free[0].load(SeqCst)), (1, 1));
+    assert!(!lim.candidate(Part::default()));
+    assert!(!lim.open());
+    assert!(lim.turn_stands(Part::default(), FIRST, 0, false));
+    assert!(!lim.book(Part::default(), FIRST));
+    assert!(
+        !lim.arrives_binding(0, false, true),
+        "arrives_binding must share the authoritative free counter and must not admit past a reserved turn"
+    );
+    lim.unbook(FIRST);
+    assert!(lim.candidate(Part::default()));
+    assert!(lim.arrives_binding(0, false, true));
+}
+
+#[test]
+fn request_verdict_derives_binding_from_same_room_sample() {
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let sent = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: None,
+        report_delay_ms: Some(0),
+        ..SentSettings::default()
+    }));
+    let mut rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&sent));
+    rule.request_terms = super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let hold = Hold {
+        enforce: false,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries: BandEntries::default(),
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.arm_found_binding();
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], hold, [0]);
+    admitted.mark_last_auto(false, true);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let worker = ready_worker("http://w0:8000", MODEL);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, t0);
+    let since = admitted.member_of(&lim, 0, (id, 0)).expect("member");
+
+    let live_600 = Part {
+        tokens: 600,
+        uncached: 0,
+        output: 0,
+    };
+    since.picked(live_600, 0);
+    assert_eq!(admitted.found_binding(), (0, false));
+
+    let s_cb = Arc::clone(&since);
+    at_the_room_step(move || {
+        s_cb.unpicked(live_600, 0, false);
+    });
+    let verdict = admitted
+        .verdicts(&lim, None)
+        .for_request(500, 0)
+        .overloaded(Role::Single, (id, 0));
+    assert_eq!(
+        verdict,
+        Some(true),
+        "500-token prompt against 400 room must still be rejected"
+    );
+    assert_eq!(
+        admitted.found_binding(),
+        (1, false),
+        "concurrent completion between loads must not erase binding evidence for a rejected request"
+    );
+
+    // Report-only rule vetoes first; overloaded_binding must keep scanning to a finite send rule.
+    let mut rep = load_limit(&[(CostTerm::Load(LoadField::Running), 10.0)], 100.0, None);
+    rep.request_terms = super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut send = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&sent));
+    send.index = 1;
+    send.request_terms = super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut admitted2 = Admitted::new(1);
+    admitted2.arm_found_binding();
+    admitted2.admit("cap", (i32::MIN, -1), vec![rep, send], hold, [0]);
+    admitted2.mark_last_auto(false, true);
+    let lim2 = admitted2.load_limits(0, MODEL).expect("load limits");
+    let snap = LoadSnapshot::from_loads_for_test(vec![(
+        worker.url().to_owned(),
+        one_rank_load_reqs_only(5, 0.0, 0.0),
+    )]);
+    admitted2.staffed(&lim2, 0, (&list, &[id], None), Some(&snap), &clock, t0);
+    let since2 = admitted2.member_of(&lim2, 0, (id, 0)).expect("member 2");
+    since2.picked(live_600, 0);
+    assert_eq!(
+        admitted2
+            .verdicts(&lim2, None)
+            .for_request(100, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(true)
+    );
+    assert_eq!(
+        admitted2.found_binding(),
+        (0, false),
+        "report-only veto with send rule open (100 < 400) must not record a binding hit"
+    );
+    assert_eq!(
+        admitted2
+            .verdicts(&lim2, None)
+            .for_request(500, 0)
+            .overloaded(Role::Single, (id, 0)),
+        Some(true)
+    );
+    assert_eq!(
+        admitted2.found_binding(),
+        (1, false),
+        "overloaded_binding must continue past a report-only veto to record a finite send-rule refusal"
+    );
+}
+
+#[test]
+fn takes_preserves_live_in_flight_send_refusal_binding_hit() {
+    use super::BandTerms;
+    use crate::document::spec::QueueOrder;
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let mut rule = load_limit(&[(CostTerm::InFlight, 10.0)], 100.0, None);
+    rule.request_terms = super::RequestTerms {
+        prompt: 0.0,
+        output: 1.0,
+    };
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries: BandEntries::of([BandTerms {
+            bands: (i32::MIN, -1),
+            queue_timeout_ms: 1000,
+            queue_size: 4,
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        }]),
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.arm_found_binding();
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], hold, [0]);
+    admitted.mark_last_auto(false, true);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let worker = ready_worker("http://w0:8000", MODEL);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, t0);
+
+    for _ in 0..4 {
+        worker.increment_load();
+    }
+    admitted.swept(&clock, t0 + Duration::from_secs(1));
+    assert_eq!(admitted.found_binding(), (0, false));
+
+    // Increment from 4 to 5 ahead of observer room publication (room stays 60, live room is 50).
+    let _defer = super::defer_in_flight_observers();
+    worker.increment_load();
+    let part = Part {
+        tokens: 0,
+        uncached: 0,
+        output: 55,
+    };
+    assert!(
+        !lim.taken_on(0, (0, part), false),
+        "live in_flight=5 must reject 55 output tokens against ceiling 100"
+    );
+    assert_eq!(
+        admitted.found_binding(),
+        (1, false),
+        "live send-rule refusal in takes_rules must record a binding hit even when cached room is still 60"
+    );
+}
+
+#[test]
+fn invalidated_room_preserves_post_veto_in_flight_send_binding_without_worker_reads() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    use smg_worker::test_support::count_worker_reads;
+
+    use super::BandTerms;
+    use crate::document::spec::QueueOrder;
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let mut report_rule = load_limit(&[(CostTerm::Load(LoadField::Running), 10.0)], 100.0, None);
+    report_rule.request_terms = super::RequestTerms {
+        prompt: 0.0,
+        output: 1.0,
+    };
+    let mut send_rule = load_limit(
+        &[(CostTerm::InFlight, 10.0), (CostTerm::SentTokens, 1.0)],
+        1000.0,
+        None,
+    );
+    send_rule.index = 1;
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries: BandEntries::of([BandTerms {
+            bands: (i32::MIN, -1),
+            queue_timeout_ms: 1000,
+            queue_size: 4,
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        }]),
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.arm_found_binding();
+    admitted.admit(
+        "cap",
+        (i32::MIN, -1),
+        vec![report_rule, send_rule],
+        hold,
+        [0],
+    );
+    admitted.mark_last_auto(false, true);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let worker = count_worker_reads(ready_worker("http://w0:8000", MODEL), Arc::clone(&reads));
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let snap = LoadSnapshot::from_loads_for_test(vec![(
+        worker.url().to_owned(),
+        one_rank_load_reqs_only(5, 0.0, 0.0),
+    )]);
+    for _ in 0..70 {
+        worker.increment_load();
+    }
+    admitted.staffed(&lim, 0, (&list, &[id], None), Some(&snap), &clock, t0);
+    let since = admitted.member_of(&lim, 0, (id, 0)).expect("member");
+    assert_eq!(admitted.found_binding(), (0, false));
+
+    // Even-turn invalidation window: request rooms are -inf, but 70 * 10 + 410 > 1000 still binds.
+    since.invalidate_rooms();
+    reads.store(0, SeqCst);
+    let part = Part {
+        tokens: 400,
+        uncached: 0,
+        output: 60,
+    };
+    assert!(!lim.taken_on(0, (0, part), false));
+    assert_eq!(
+        reads.load(SeqCst),
+        0,
+        "post-veto binding check during room invalidation must not call Worker::load()"
+    );
+    assert_eq!(
+        admitted.found_binding(),
+        (1, false),
+        "invalidated request rooms must preserve cached candidate.in_flight load in post-veto send checks"
+    );
+
+    // Converse: drop in_flight to 10 (100 + 410 <= 1000) -> no binding hit under invalidated room.
+    for _ in 0..60 {
+        worker.decrement_load();
+    }
+    admitted.reported(&snap, &clock, t0 + Duration::from_secs(1));
+    since.invalidate_rooms();
+    reads.store(0, SeqCst);
+    assert!(!lim.taken_on(0, (0, part), false));
+    assert_eq!(reads.load(SeqCst), 0);
+    assert_eq!(
+        admitted.found_binding(),
+        (1, false),
+        "nonbinding candidate.in_flight + sent.tokens under invalidated room must not add a hit"
+    );
+}
+
 fn enforcing_spec(limit: u32) -> crate::document::AppliedSpec {
     use serde_json::json;
 

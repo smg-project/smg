@@ -4938,6 +4938,123 @@ fn gone_brackets_retirement_marks_with_odd_then_even_restating_generation() {
 }
 
 #[test]
+fn unbound_in_flight_load_panic_preserves_independent_send_limit_binding_hit() {
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries: BandEntries::of([BandTerms {
+            bands: (i32::MIN, -1),
+            queue_timeout_ms: 1000,
+            queue_size: 4,
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        }]),
+    };
+
+    for unbound_first in [false, true] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let mut tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+        let unbound = unbound_running_window(usize::from(!unbound_first));
+        tokens.index = usize::from(unbound_first);
+        let rules = if unbound_first {
+            vec![unbound, tokens]
+        } else {
+            vec![tokens, unbound]
+        };
+        let mut admitted = Admitted::new(1);
+        admitted.arm_found_binding();
+        admitted.admit("batch", (i32::MIN, -1), rules, hold, [0]);
+        admitted.mark_last_auto(false, true);
+        let lim = admitted.load_limits(0, MODEL).expect("admission on");
+        let w = ready_worker("http://w0:8000", MODEL);
+        let id = worker_id(&*w);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
+        let clock = DecisionClock::new();
+        let start = Instant::now();
+        let snap = LoadSnapshot::from_loads_for_test(vec![(
+            w.url().to_owned(),
+            one_rank_load_reqs_only(0, 0.0, 0.0),
+        )]);
+        admitted.staffed(&lim, 0, (&list, &[id], None), Some(&snap), &clock, start);
+        let member = admitted.member_of(&lim, 0, (id, 0)).expect("member");
+
+        let target = Target {
+            id,
+            ..Target::default()
+        };
+        assert!(admitted.record(Key::Seed(1), &lim, of(80), FIRST, &target));
+        let armed = Arc::new(AtomicBool::new(true));
+        let (calls, _hook) = panic_load_on_call(0, &armed);
+        assert!(admitted.sent_booked((0, Key::Seed(1)), FIRST, (id, 0), (of(40), None)));
+        assert_eq!(calls.load(SeqCst), 1);
+        assert!(member.load.load_panicked.load(SeqCst));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert_eq!(admitted.found_binding(), (0, false));
+
+        // 40 + 70 > 100 on the finite sent.tokens rule must still record a binding hit.
+        assert!(!lim.taken_on(0, (0, of(70)), false));
+        assert_eq!(
+            admitted.found_binding(),
+            (1, false),
+            "unbound_first={unbound_first}: latched load panic on an unbounded in-flight rule must not suppress independent send-limit binding evidence"
+        );
+        // Converse: 40 + 30 <= 100 still fits with no extra hit.
+        assert!(lim.taken_on(0, (0, of(30)), false));
+        assert_eq!(admitted.found_binding(), (1, false));
+        admitted.unbook(Key::Seed(1), FIRST);
+    }
+
+    // Converse: a finite candidate.in_flight panic closes the worker and records no binding hit.
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+    tokens.index = 0;
+    let finite = live(1, 10.0);
+    let mut admitted = Admitted::new(1);
+    admitted.arm_found_binding();
+    admitted.admit("batch", (i32::MIN, -1), vec![tokens, finite], hold, [0]);
+    admitted.mark_last_auto(false, true);
+    let lim = admitted.load_limits(0, MODEL).expect("admission on");
+    let w = ready_worker("http://w0:8000", MODEL);
+    let id = worker_id(&*w);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, start);
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = panic_load_while(&armed);
+    assert!(!lim.taken_on(0, (0, of(110)), false));
+    assert!(!lim.arrives_binding(0, false, true));
+    assert_eq!(
+        admitted.found_binding(),
+        (0, false),
+        "panic-caused closure on a finite candidate.in_flight rule must not record a binding hit"
+    );
+
+    // Recovery after panic must not underflow binding.over or suppress later real ceiling hits.
+    armed.store(false, SeqCst);
+    admitted.swept(&clock, start + Duration::from_secs(1));
+    assert_eq!(admitted.found_binding(), (0, false));
+    assert!(lim.arrives_binding(0, false, true));
+    let member = admitted.member_of(&lim, 0, (id, 0)).expect("member");
+    member.picked(of(100), 0);
+    assert_eq!(
+        admitted.found_binding(),
+        (1, true),
+        "genuine ceiling crossing after panic recovery must record a binding hit and over count"
+    );
+    member.unpicked(of(100), 0, false);
+    assert_eq!(admitted.found_binding(), (1, false));
+}
+
+#[test]
 fn room_on_closes_finite_in_flight_rule_on_load_panic() {
     use super::super::{booked::Measure, uncounted_bit, DeferredPayloads, LoadDefer};
     use crate::{

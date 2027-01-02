@@ -3016,15 +3016,24 @@ fn post_veto_binding_skips_worker_load_reads() {
         publish_reports_with_workers(engine, &workers, &reports_for(5));
         engine.sweep(start + Duration::from_secs(12));
 
+        let in_force = engine.in_force();
+        let admitted = in_force.spec.engine().admitted().expect("admitted");
+        let hits_before = admitted.found_binding().0;
         reads.store(0, SeqCst);
         let held = engine.place(&make_req(prompt_static, 60, None));
         let post_veto_reads = reads.load(SeqCst);
+        let hits_after = admitted.found_binding().0;
         let Err(Unplaced::Held(ticket2)) = held else {
             panic!("{label}: 60-token arrival must remain vetoed by report_rule, got {held:?}");
         };
         assert_eq!(
             post_veto_reads, 0,
             "{label}: post-veto binding check must not call Worker::load() under the ticket file lock"
+        );
+        assert_eq!(
+            hits_after > hits_before,
+            expect_share > 0.25,
+            "{label}: measured engine.place must produce the expected binding-hit delta before cleanup (before={hits_before}, after={hits_after})"
         );
         engine.give_up(ticket, ReleaseReason::ClientGone);
         engine.give_up(ticket2, ReleaseReason::ClientGone);
