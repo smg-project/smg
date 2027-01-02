@@ -18,10 +18,10 @@ use crate::engine::view::WorkerId;
 use crate::stages::cost_terms::Coefficients;
 #[cfg(feature = "in-process")]
 use crate::sync_barrier::SyncArc;
-#[cfg(feature = "in-process")]
-use crate::tracking::rank_credit::RankSend;
 #[cfg(all(test, feature = "in-process"))]
 use crate::tracking::rank_credit::SentCredit;
+#[cfg(feature = "in-process")]
+use crate::tracking::rank_credit::{EndCredit, RankSend};
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     sync_barrier::SyncBox,
@@ -505,6 +505,14 @@ impl DispatchCredit {
             };
             self.forward((teller, copied), rank, false, &word);
         }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn end_eligibility(&self, rank: (WorkerId, u16), at: (u64, u64, u64)) -> EndCredit {
+        if !self.takes_ends() || at.0 < self.ends_since() {
+            return EndCredit::default();
+        }
+        self.credits().end_eligibility(rank, at.1, at.2)
     }
 
     #[cfg(feature = "in-process")]

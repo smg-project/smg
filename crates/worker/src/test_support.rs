@@ -878,6 +878,7 @@ struct UnobservableWorker {
     noop_overload_setter: bool,
     panic_on: Option<Arc<AtomicU8>>,
     on_panic_drop: Option<PanicDropHook>,
+    runtime_state_hook: Option<PanicDropHook>,
 }
 
 impl UnobservableWorker {
@@ -910,6 +911,7 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         noop_overload_setter: false,
         panic_on: None,
         on_panic_drop: None,
+        runtime_state_hook: None,
     })
 }
 
@@ -925,6 +927,7 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         noop_overload_setter: false,
         panic_on: None,
         on_panic_drop: None,
+        runtime_state_hook: None,
     })
 }
 
@@ -944,6 +947,7 @@ pub fn counting_url_and_metadata_reads(
         noop_overload_setter: false,
         panic_on: None,
         on_panic_drop: None,
+        runtime_state_hook: None,
     })
 }
 
@@ -959,6 +963,7 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         noop_overload_setter: false,
         panic_on: None,
         on_panic_drop: None,
+        runtime_state_hook: None,
     })
 }
 
@@ -977,6 +982,7 @@ pub fn counting_overload_reads(
         noop_overload_setter: false,
         panic_on: None,
         on_panic_drop: None,
+        runtime_state_hook: None,
     })
 }
 
@@ -992,6 +998,7 @@ pub fn without_overload_setter(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         noop_overload_setter: true,
         panic_on: None,
         on_panic_drop: None,
+        runtime_state_hook: None,
     })
 }
 
@@ -1007,6 +1014,7 @@ pub fn panicking_reads(worker: Arc<dyn Worker>, mask: Arc<AtomicU8>) -> Arc<dyn 
         noop_overload_setter: false,
         panic_on: Some(mask),
         on_panic_drop: None,
+        runtime_state_hook: None,
     })
 }
 
@@ -1026,6 +1034,26 @@ pub fn panicking_reads_with(
         noop_overload_setter: false,
         panic_on: Some(mask),
         on_panic_drop: Some(PanicDropHook(on_drop)),
+        runtime_state_hook: None,
+    })
+}
+
+/// Runs `hook` on each `runtime_state` call before forwarding to the inner worker.
+pub fn on_runtime_state(
+    worker: Arc<dyn Worker>,
+    hook: Arc<dyn Fn() + Send + Sync>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        metadata_reads: None,
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
+        panic_on: None,
+        on_panic_drop: None,
+        runtime_state_hook: Some(PanicDropHook(hook)),
     })
 }
 
@@ -1085,6 +1113,9 @@ impl Worker for UnobservableWorker {
     }
 
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        if let Some(hook) = &self.runtime_state_hook {
+            (hook.0)();
+        }
         if self.hide_runtime {
             None
         } else {

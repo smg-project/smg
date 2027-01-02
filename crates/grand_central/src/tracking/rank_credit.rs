@@ -17,7 +17,7 @@ mod credits;
 mod table;
 
 #[cfg(feature = "in-process")]
-pub(crate) use self::credits::RankSend;
+pub(crate) use self::credits::{EndCredit, RankSend};
 pub(crate) use self::{
     credits::Credits,
     table::{RankRows, RankTable},

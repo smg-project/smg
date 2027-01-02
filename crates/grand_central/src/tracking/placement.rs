@@ -20,7 +20,7 @@ use crate::{
     engine::{
         decision::Share,
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
-        framework::admission::booked,
+        framework::admission::{booked, put_out::ListedAs},
         in_process::{InFlightDrop, InProcess, Loaded},
         records::{stated_rank, worker_id},
         view::{Session, WorkerId},
@@ -950,11 +950,13 @@ impl Placement<'_> {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn listed_as(&self) -> Option<(u64, u64, crate::engine::Target)> {
+    pub(crate) fn listed_as(&self) -> Option<ListedAs> {
         let held = self.held.guard()?;
         let leased = held.lease()?;
         let seed = held.decision().trace().seed;
-        Some((seed, leased.lease.id.0, *held.target()))
+        let u = held.decision().pick().is_some_and(|p| p.untold());
+        held.owes()
+            .then_some((seed, leased.lease, *held.target(), u, held.first_sent()))
     }
 
     #[cfg(feature = "follower")]

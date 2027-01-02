@@ -1347,6 +1347,14 @@ impl Admitted {
         booking
     }
 
+    pub(super) fn booked_on(&self, s: u64, l: &Lease) -> Option<[Option<Weak<WorkerLoad>>; 2]> {
+        let (a, b) = (Key::Seed(s), Key::Lease(l.id.0));
+        let k = if l.side == Side::Single { a } else { b };
+        let g = self.bookings.of(k).lock();
+        let on = &g.booked.get(&k)?.on;
+        Some([0, 1].map(|i| on[i].as_ref().map(|s| Arc::downgrade(&s.load))))
+    }
+
     pub(super) fn members_of(
         &self,
         load_limits: &Arc<LoadLimits>,

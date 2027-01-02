@@ -1237,6 +1237,7 @@ impl Since {
 
     pub(super) fn reactivate(&self) {
         let _judging = self.load.judging.lock();
+        let _turn = Turn::begin(&self.load.restating);
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         for stated in &self.load.stated {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
@@ -1248,11 +1249,17 @@ impl Since {
                     slot.store(f64::INFINITY.to_bits(), Release);
                 }
             }
+            if let Some(before) = stated.before_end.as_deref() {
+                before.state(0.0, [0; 3]);
+            }
         }
         self.load.report_at.store(0, SeqCst);
         self.load.load_panicked.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
-        self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
+        let mut was = self.load.over.load(SeqCst);
+        while let Err(now) = self.remark(was, (was & OVER_MASK) | UNCOUNTED | UNREPORTED) {
+            was = now;
+        }
         self.memberships.store(2, SeqCst);
     }
 

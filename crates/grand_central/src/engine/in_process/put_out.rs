@@ -248,7 +248,7 @@ impl Listings {
         Some((Arc::clone(&listing.room), Arc::clone(&listing.listed)))
     }
 
-    fn counted(&self, lease: u64, side: Side, tokens: impl FnOnce() -> (u32, u32)) {
+    fn counted(&self, lease: u64, side: Side, since: u32, tokens: impl FnOnce() -> (u32, u32)) {
         if self.kept.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -256,6 +256,7 @@ impl Listings {
             return;
         };
         if let Some(listing) = shard.lock().get(&lease) {
+            listing.listed.note_sent(side, true, since);
             listing
                 .room
                 .sent_listed(&listing.listed, side, Some(tokens()));
@@ -384,6 +385,7 @@ impl Loaded<'_, '_> {
     pub(crate) fn lease_said(
         self,
         (gateway, lease): (GatewayId, u64),
+        decided: (u64, u64, bool),
         said: &Said,
         went: impl FnOnce() -> Target,
         sent: impl FnOnce(Dispatch) -> (Side, Option<(u32, u32)>, bool),
@@ -412,9 +414,11 @@ impl Loaded<'_, '_> {
                         room.sent_listed(listed, ended, None);
                     }
                     let (side, held, _) = sent(*dispatch);
+                    listed.note_sent(side, held.is_some(), dispatch.since_decision_micros);
                     room.sent_listed(listed, side, held);
                 };
-                let listed = admitted.list_named(&room, (part, pools, band), &placed, waker, first);
+                let at = (&placed, Some(decided));
+                let listed = admitted.list_named(&room, (part, pools, band), at, waker, first);
                 if let Some(listed) = listed {
                     admitted.keep_out(lease, OfLease::Listed { room, listed });
                 }
@@ -422,6 +426,7 @@ impl Loaded<'_, '_> {
             (OfLease::Offered { .. }, _) => {}
             (OfLease::Listed { room, listed }, Said::Dispatched(dispatch, _)) => {
                 let (side, counted, rebind) = sent(*dispatch);
+                listed.note_sent(side, counted.is_some(), dispatch.since_decision_micros);
                 match (side, counted, rebind) {
                     (Side::Decode, Some((tokens, _)), true) => {
                         let placed = went();
@@ -640,11 +645,15 @@ impl InProcess {
         let own = placed.as_ref().ok().and_then(Placement::listed_as);
         let left = consent.left(own.map(|(seed, ..)| seed));
         let chosen = placed.as_ref().ok().is_some_and(Placement::decode_chosen);
-        let wait = left.zip(own).and_then(|(offer, (_, lease, on))| {
+        let wait = left.zip(own).and_then(|(offer, own)| {
             let rooms = self.in_force();
             let admitted = rooms.spec.engine().admitted()?;
             let stated = (offer.part, offer.pools, offer.band);
-            let listed = admitted.list_placed(&offer.room, stated, &on, offer.carried)?;
+            let w = &placed.as_ref().ok()?.worker;
+            let rt = || self.word_caught(|| w.runtime_state());
+            let (r, from) = (&offer.room, Some((&own, (w, &rt as _))));
+            let listed = admitted.list_placed_with(r, stated, &own.2, from, offer.carried)?;
+            let lease = own.1.id.0;
             // No lease's number is given twice: a listing that stood under this one is of a
             // lease that ended with no word.
             if let Some(before) = self.listings.keep(lease, &offer.room, &listed, !chosen) {
@@ -765,7 +774,8 @@ impl InProcess {
                     .then(|| lease_events::held_at_send(held, side, dispatch.target_index).0);
                 self.count_decode(lease, held.lease.generation, held.target, tokens);
             } else {
-                self.listings.counted(lease, side, || {
+                let at = dispatch.since_decision_micros;
+                self.listings.counted(lease, side, at, || {
                     lease_events::held_at_send(held, side, dispatch.target_index)
                 });
             }

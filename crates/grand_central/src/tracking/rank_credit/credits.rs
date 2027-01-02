@@ -31,6 +31,13 @@ impl Dropped {
 }
 
 #[cfg(feature = "in-process")]
+#[derive(Default)]
+pub(crate) struct EndCredit {
+    pub(crate) live: bool,
+    pub(crate) report: bool,
+}
+
+#[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RankSend {
     pub(in crate::tracking) rank: (WorkerId, u16),
@@ -269,6 +276,20 @@ impl Credits {
         takes: impl FnOnce() -> bool,
     ) -> u64 {
         row.send_ended(tokens, sent_micros, takes, &self.copied)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn end_eligibility(&self, rank: RankKey, issued: u64, sent: u64) -> EndCredit {
+        let (live, report) = match self.tally.load().get(&rank) {
+            Some(r) => {
+                let s = r.ended().since.load(Ordering::SeqCst);
+                let m = r.told().sends[1].load(Ordering::Relaxed) as u64;
+                let ok = (m == 0 || issued > m) && sent != u64::MAX && sent <= s;
+                (issued > s, issued > s || ok)
+            }
+            None => (issued > self.dropped.lock().behind(rank.0), false),
+        };
+        EndCredit { live, report }
     }
 
     #[cfg(feature = "in-process")]
