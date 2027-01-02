@@ -888,6 +888,7 @@ impl Config {
     }
 
     pub(crate) fn check_sglang_zmq_rank(&self) -> Result<(), String> {
+        self.check_realistic_limits()?;
         if self.zmq_count > 0 {
             let last = u64::from(self.zmq_start_index) + u64::from(self.zmq_count) - 1;
             if last > u64::from(u16::MAX) {
@@ -907,7 +908,6 @@ impl Config {
             );
         }
         for (bad, flag) in [
-            (self.realistic, "--engine realistic"),
             (self.zmq_step_ms > 0, "--zmq-step-ms"),
             (self.zmq_add_delay_ms > 0, "--zmq-add-delay-ms"),
             (self.replay.script.is_some(), "--script"),
@@ -4131,9 +4131,17 @@ mod tests {
             parse(&base).expect("canned sglang").zmq_wire,
             ZmqWire::Sglang
         );
+        let realistic_base = [&base[..], &["--engine", "realistic"]].concat();
+        let real_cfg = parse(&realistic_base).expect("realistic sglang");
+        assert_eq!(real_cfg.zmq_wire, ZmqWire::Sglang);
+        assert!(real_cfg.realistic);
+        let real_overhead =
+            parse(&[&realistic_base[..], &["--request-overhead-ms", "25"]].concat())
+                .expect("realistic sglang with request-overhead-ms");
+        assert_eq!(real_overhead.engine.request_overhead_ms, 25.0);
+
         let refused_cases: &[(&[&str], &str)] = &[
             (&["--zmq-lockstep"], "no lockstep waves"),
-            (&["--engine", "realistic"], "--engine realistic"),
             (&["--zmq-step-ms", "5"], "--zmq-step-ms"),
             (&["--zmq-add-delay-ms", "10"], "--zmq-add-delay-ms"),
             (
@@ -4148,13 +4156,15 @@ mod tests {
                 "--kv-events-zmq-base-port",
             ),
         ];
-        for (extra, needle) in refused_cases {
-            let args = [&base[..], extra].concat();
-            let err = parse(&args).expect_err(&format!("must refuse {extra:?}"));
-            assert!(
-                err.contains(needle) && err.contains("--zmq-wire sglang"),
-                "expected {needle:?} and --zmq-wire sglang in {err:?}"
-            );
+        for mode_base in [&base[..], &realistic_base[..]] {
+            for (extra, needle) in refused_cases {
+                let args = [mode_base, extra].concat();
+                let err = parse(&args).expect_err(&format!("must refuse {args:?}"));
+                assert!(
+                    err.contains(needle) && err.contains("--zmq-wire sglang"),
+                    "expected {needle:?} and --zmq-wire sglang in {err:?}"
+                );
+            }
         }
 
         // Last valid and first invalid (start_index, count) pairs against u16::MAX.
@@ -4222,6 +4232,16 @@ mod tests {
                 "--engine",
                 "realistic",
             ],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--zmq-wire",
+                "sglang",
+                "--engine",
+                "realistic",
+            ],
         ];
         for wire in realistic_wires {
             for (flag, needle) in [
@@ -4253,6 +4273,18 @@ mod tests {
                 "1",
                 "--zmq-wire",
                 "tokenspeed",
+                "--max-running",
+                "0",
+                "--max-batched-tokens",
+                "0",
+            ][..],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--zmq-wire",
+                "sglang",
                 "--max-running",
                 "0",
                 "--max-batched-tokens",
