@@ -80,7 +80,7 @@ use crate::{
             header_utils,
             kv_transfer::is_moriio_worker,
             overload,
-            pair_index::PdPairIndex,
+            pair_index::{LastList, PdPairIndex},
             pd_admission,
             place_request::{
                 attempt_number, named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER,
@@ -1979,10 +1979,12 @@ fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> O
     }
 }
 
+#[derive(Clone, Copy)]
 enum RelayOutcome {
     Pending(Option<DeferredOutcome>),
     Committed,
     Preempted,
+    Requeued,
 }
 
 #[derive(Clone, Copy)]
@@ -2045,7 +2047,10 @@ fn defer_outcome(outcome: DeferredOutcome) -> bool {
             let Some(mut r) = route.take() else {
                 return false;
             };
-            r.deferred = Some(outcome);
+            // First error wins: `watch_attempt` polls the first frame ahead of `record_duration`.
+            if !matches!(r.deferred, Some(DeferredOutcome::Error(..))) {
+                r.deferred = Some(outcome);
+            }
             route.set(Some(r));
             true
         })
@@ -2053,7 +2058,7 @@ fn defer_outcome(outcome: DeferredOutcome) -> bool {
     held || RELAY_OUTCOME
         .try_with(|slot| match &mut *slot.lock() {
             RelayOutcome::Committed => false,
-            RelayOutcome::Preempted => true,
+            RelayOutcome::Preempted | RelayOutcome::Requeued => true,
             RelayOutcome::Pending(deferred) => {
                 *deferred = Some(outcome);
                 true
@@ -2112,7 +2117,28 @@ fn record_preempted_error(answer: &Response) {
     }
 }
 
+fn settle_watched_relay(state: RelayOutcome) {
+    let _ = WATCHED_ROUTE.try_with(|route| {
+        let Some(mut r) = route.take() else { return };
+        let s = r.relay.take();
+        let prev = s.map(|s| std::mem::replace(&mut *s.lock(), state));
+        match (state, prev) {
+            (RelayOutcome::Committed, Some(RelayOutcome::Pending(Some(o)))) => r.deferred = Some(o),
+            (RelayOutcome::Committed, _) => {}
+            _ => r.deferred = None,
+        }
+        route.set(Some(r));
+    });
+}
+
+#[derive(Clone)]
 pub(crate) struct RelaySlot(Arc<parking_lot::Mutex<RelayOutcome>>);
+
+impl RelaySlot {
+    pub(crate) fn is_requeued(&self) -> bool {
+        matches!(*self.0.lock(), RelayOutcome::Requeued)
+    }
+}
 
 pub(crate) fn relay_slot() -> Option<RelaySlot> {
     WATCHED_ROUTE
@@ -2262,6 +2288,8 @@ impl PendingKeepAlive {
     }
 }
 
+type FirstFrame = Result<Response, Box<(Response, Preemptible, Option<Unplaced>)>>;
+
 struct PendingFirstFrame {
     pending: Option<(Response, Preemptible)>,
     keep_alive: Option<PendingKeepAlive>,
@@ -2281,8 +2309,9 @@ impl PendingFirstFrame {
         }
     }
 
-    fn preempted(response: Response, wait: Preemptible, refusal: Response) -> Response {
+    fn preempted(response: Response, wait: Preemptible, u: Option<Unplaced>) -> Response {
         drop((response, wait));
+        let refusal = u.map_or_else(|| preempted(Some(NonZeroU16::MIN)), preemption_answer);
         record_preempted_error(&refusal);
         refusal
     }
@@ -2292,27 +2321,25 @@ impl PendingFirstFrame {
         wait: Preemptible,
         wrap: impl FnOnce(Response) -> Response,
         cx: &mut std::task::Context<'_>,
-    ) -> Response {
+    ) -> FirstFrame {
         if wait.commit() {
-            emit_deferred_outcome();
-            return wrap(response);
+            return Ok(wrap(response));
         }
-        let refusal =
-            poll_preemptible(&wait, cx).unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
-        Self::preempted(response, wait, refusal)
+        let put_out = poll_put_out(&wait, cx);
+        Err(Box::new((response, wait, put_out)))
     }
 
     /// Races a body's first non-empty frame against preemption and SSE keep-alive before the head
-    /// leaves, so a preempted stream returns 503 instead of closing an empty 200 response.
-    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Response> {
+    /// leaves, returning `Err` on eviction so callers can re-queue or answer 503.
+    fn poll_eviction(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<FirstFrame> {
         use std::task::Poll;
 
         let pending = self.pending.take();
         #[expect(clippy::expect_used, reason = "polled only until Ready")]
         let (mut response, wait) = pending.expect("PendingFirstFrame polled after completion");
         let mut keep_alive = self.keep_alive.take();
-        if let Some(refusal) = poll_preemptible(&wait, cx) {
-            return Poll::Ready(Self::preempted(response, wait, refusal));
+        if let Some(put_out) = poll_put_out(&wait, cx) {
+            return Poll::Ready(Err(Box::new((response, wait, Some(put_out)))));
         }
         if response.body().is_end_stream() {
             return Poll::Ready(Self::commit(response, wait, |r| r, cx));
@@ -2328,8 +2355,8 @@ impl PendingFirstFrame {
                     return Poll::Ready(Self::commit(response, wait, wrap, cx));
                 }
                 Poll::Pending => {
-                    if let Some(refusal) = poll_preemptible(&wait, cx) {
-                        return Poll::Ready(Self::preempted(response, wait, refusal));
+                    if let Some(put_out) = poll_put_out(&wait, cx) {
+                        return Poll::Ready(Err(Box::new((response, wait, Some(put_out)))));
                     }
                     if let Some(frame) = keep_alive.as_mut().and_then(|ka| ka.poll_expired(cx)) {
                         let wrap = |r| prepend_frame(r, Ok(Frame::data(frame)));
@@ -2341,6 +2368,17 @@ impl PendingFirstFrame {
                 }
             }
         }
+    }
+
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Response> {
+        use std::task::Poll::Ready;
+        Ready(match std::task::ready!(self.poll_eviction(cx)) {
+            Ok(r) => {
+                emit_deferred_outcome();
+                r
+            }
+            Err(ev) => Self::preempted(ev.0, ev.1, ev.2),
+        })
     }
 }
 
@@ -2461,6 +2499,79 @@ pub(crate) fn poll_preemptible(
         std::task::Poll::Ready(put_out) => Some(preemption_answer(put_out)),
         std::task::Poll::Pending => None,
     }
+}
+
+fn poll_put_out(wait: &Preemptible, cx: &mut std::task::Context<'_>) -> Option<Unplaced> {
+    use std::task::Poll;
+    match std::pin::pin!(wait.preempted()).poll(cx) {
+        Poll::Ready(u) => Some(u),
+        Poll::Pending => None,
+    }
+}
+
+fn evict<D>(
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pool: RoutingPool,
+    dropped: D,
+    u: Option<Unplaced>,
+) -> Turning {
+    use RelayOutcome::{Preempted, Requeued};
+    let t = match (&u, policies.engine()) {
+        (Some(Unplaced::Held(t)), Some(e)) => {
+            let h = RequestHold::default();
+            RequestHold::keep(Some(&h), e, *t, None, (None, false));
+            drop(arm_pool_hold(Some(&h), policies, model_id, pool));
+            turn(h, policies)
+        }
+        _ => None,
+    };
+    settle_watched_relay(if t.is_some() { Requeued } else { Preempted });
+    drop(dropped);
+    t.unwrap_or_else(|| {
+        let ans = u.map_or_else(|| preempted(Some(NonZeroU16::MIN)), preemption_answer);
+        Box::pin(std::future::ready(Err(ans)))
+    })
+}
+
+pub(crate) async fn watch_attempt(
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pool: RoutingPool,
+    wait: Option<Preemptible>,
+    mut work: Pin<&mut impl Future<Output = Result<Option<Response>, Response>>>,
+) -> Result<Result<Option<Response>, Response>, Turning> {
+    use std::task::{Context, Poll, Waker};
+    let Some(wait) = wait else {
+        return Ok(work.await);
+    };
+    let out = std::future::poll_fn(|cx| {
+        if let Some(u) = poll_put_out(&wait, cx) {
+            return Poll::Ready(Err((None, u)));
+        }
+        match (work.as_mut().poll(cx), poll_put_out(&wait, cx)) {
+            (p, Some(u)) => Poll::Ready(Err((Some(p), u))),
+            (p, None) => p.map(Ok),
+        }
+    })
+    .await
+    .map_err(|(p, u)| evict(policies, model_id, pool, p, Some(u)))?;
+    let committed = match out {
+        Ok(Some(resp)) => {
+            let mut p = PendingFirstFrame::new(resp, wait);
+            let f = std::future::poll_fn(|cx| p.poll_eviction(cx)).await;
+            Ok(Some(f.map_err(|ev| {
+                evict(policies, model_id, pool, (ev.0, ev.1), ev.2)
+            })?))
+        }
+        other if wait.commit() => other,
+        other => {
+            let u = poll_put_out(&wait, &mut Context::from_waker(Waker::noop()));
+            return Err(evict(policies, model_id, pool, (other, wait), u));
+        }
+    };
+    settle_watched_relay(RelayOutcome::Committed);
+    Ok(committed)
 }
 
 /// Called ahead of work no later ask takes back. `false` where an arrival put the request out
@@ -4571,8 +4682,13 @@ fn pair_pass(
     let partner_open = |d: &Arc<dyn Worker>, runtime: Option<RuntimeType>| {
         eligible(d, lift_decode) && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
     };
-    let can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
-        pairs.partners[i].iter().any(|d| partner_open(d, runtime))
+    // Two caches: one prefill can ask for its own runtime and then for any.
+    let mut any_open = [LastList::new(), LastList::new()];
+    let mut can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
+        let partners = &pairs.partners[i];
+        any_open[usize::from(runtime.is_some())].get_or_ask(partners, runtime, || {
+            partners.iter().any(|d| partner_open(d, runtime))
+        })
     };
     if !pairs.prefill.iter().any(&prefill_eligible) {
         let admitted = admitted_pool(&pairs.prefill, wire, inputs);

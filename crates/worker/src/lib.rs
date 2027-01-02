@@ -31,6 +31,7 @@ pub mod realtime;
 pub mod registry;
 #[cfg(feature = "runtime")]
 pub mod runtime;
+pub(crate) mod runtime_profile;
 pub mod settings;
 #[cfg(all(feature = "runtime", any(test, feature = "test-util")))]
 pub mod test_support;
