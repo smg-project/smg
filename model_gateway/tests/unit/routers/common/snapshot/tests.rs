@@ -1352,3 +1352,8 @@ fn heterogeneous_grpc_windows_attach_no_per_tier_routing_summaries() {
     after.sort_unstable();
     assert_eq!(after, [8_192, 16_384, 24_576, 32_768, 65_536, 131_072]);
 }
+
+#[test]
+fn snapshot_keeps_cache_line_alignment() {
+    assert!(align_of::<ModelWorkerSnapshot>() >= 128);
+}

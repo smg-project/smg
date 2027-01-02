@@ -2150,7 +2150,7 @@
           "maximum": 100
         },
         "starvation_threshold_ms": {
-          "description": "After this many milliseconds, the first waiting ticket goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling,\nignoring `limit_percent`. From 1 to under the queue's `timeout_ms`; optional on every order.",
+          "description": "After this many milliseconds, at most one ticket per interval goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling,\nignoring `limit_percent`. From 1 to under the queue's `timeout_ms`; optional on every order.",
           "type": [
             "integer",
             "null"
@@ -2175,7 +2175,7 @@
           "type": "boolean"
         },
         "preemptible": {
-          "description": "When a higher queue may evict this queue's placed requests.\n`never` (the default) protects every request. Under `before_first_byte`\nor `always`, an embedded host can stop a request evicted before its\nfirst response byte and put it back at the front of this queue.\nA request put back cannot be evicted again. Under `always`, a host\nthat keeps watching for eviction can also end a stream with an error\nafter its first byte.\nThe standalone SMG gateway and the controller both treat `always`\nas `before_first_byte` and never requeue. On eviction the gateway\nreturns HTTP 503 before sending headers. If headers have already\ngone out, the body ends without a data frame.\nEnabling eviction in a bound admission without a higher queue that\nsets `can_preempt: true` gives a startup warning. The spec still loads.",
+          "description": "When a higher queue may evict this queue's placed requests.\n`never` (the default) protects every request. Under `before_first_byte`\nor `always`, an embedded host can stop a request evicted before its\nfirst response byte and put it back at the front of this queue.\nA request put back cannot be evicted again. Under `always`, a host\nthat keeps watching for eviction can also end a stream with an error\nafter its first byte.\nThe standalone SMG gateway and the controller both treat `always`\nas `before_first_byte`. On eviction before the first byte, a standalone\ngateway re-queues via `put_back` on a `single` binding over gRPC (when\naccepted and not carrying a client `rid`); other paths return HTTP 503.\nEnabling eviction in a bound admission without a higher queue that\nsets `can_preempt: true` gives a startup warning. The spec still loads.",
           "$ref": "#/$defs/QueuePreemptible"
         },
         "reserved_share": {

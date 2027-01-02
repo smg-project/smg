@@ -2,6 +2,7 @@
 //! `take_zeroed`, as any other take may hand back a previous request's bytes.
 
 use std::{
+    borrow::Cow,
     collections::TryReserveError,
     convert::Infallible,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -489,6 +490,23 @@ impl PooledFrame {
 impl Drop for PooledFrame {
     fn drop(&mut self) {
         recycle(std::mem::take(&mut self.0));
+    }
+}
+
+/// Borrowed-or-owned frame bytes or a pooled frame returned to the pool on drop.
+pub(crate) enum FrameBytes<'a> {
+    Unpooled(Cow<'a, [u8]>),
+    Pooled(PooledFrame),
+}
+
+impl std::ops::Deref for FrameBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Unpooled(bytes) => bytes,
+            Self::Pooled(frame) => &frame.0,
+        }
     }
 }
 

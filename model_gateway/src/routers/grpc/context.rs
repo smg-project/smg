@@ -58,7 +58,7 @@ use crate::{
             attempt_ledger::AttemptLedger,
             cache_namespace::{CacheNamespace, PrefillImagePrefix},
             pd_admission::PdAdmissionGuard,
-            placement::{CountAtSend, Placed, RequestEnd, SharedEnd, Stated},
+            placement::{CountAtSend, Placed, RequestEnd, RequestHold, SharedEnd, Stated},
             prefill_load::{PrefillAhead, PrefillLoadGuard},
             snapshot::WorkerRegistry,
             sse::SseSender,
@@ -376,6 +376,7 @@ pub(crate) struct DispatchContext {
     pub dispatch: Option<DispatchMetadata>,
     pub load_guards: Option<LoadGuards>,
     pub pd_prefill_guard: Option<PrefillAhead>,
+    pub requeue_hold: Option<RequestHold>,
     pub response: ResponseState,
 }
 
@@ -1189,6 +1190,7 @@ impl RequestContext {
             dispatch: None,
             load_guards: None,
             pd_prefill_guard: self.state.pd_prefill_guard,
+            requeue_hold: None,
             response: self.state.response,
         }))
     }

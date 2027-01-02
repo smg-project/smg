@@ -414,7 +414,7 @@ fn a_pair_whose_both_issued_sides_expire_together_drops_its_preemption_offer() {
 
         let sides = store.sides(GATEWAY, lease.id).expect("pair on file");
         if via_asked_again {
-            assert!(store.asked_again(GATEWAY, sides.record.request));
+            assert!(store.asked_again(GATEWAY, sides.record.request, sides.record.issued_at));
         } else {
             let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
             assert_eq!(store.expire(after_ttl).len(), 1);
