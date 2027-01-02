@@ -34,6 +34,8 @@ _DIRTY_ATTR = "_smg_start_defaults_dirty"
 class _Entry:
     stated: frozenset[str] | None = None
     decided: bool = False
+    active: bool = True
+    dispose_on_exit: bool = False
 
 
 class _DirtyMark(frozenset):
@@ -163,11 +165,16 @@ def launch_context(
                 weak.stated = prev_stated
         return
     owner = None if state is None else state._for_args(server_args)
-    token = _LAUNCH_STATE.set((*_LAUNCH_STATE.get(), (server_args, _Entry(stated=stated), owner)))
+    frame = _Entry(stated=stated)
+    token = _LAUNCH_STATE.set((*_LAUNCH_STATE.get(), (server_args, frame, owner)))
     try:
         yield
     finally:
         _LAUNCH_STATE.reset(token)
+        with _STATE_LOCK:
+            frame.active = False
+            if frame.dispose_on_exit:
+                discard_dirty_args(server_args)
 
 
 def start_defaults_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -327,16 +334,39 @@ def _mark_dirty(args: Any, attrs: Iterable[str]) -> None:
 
 
 def discard_dirty_args(args: Any) -> bool:
-    """Release process-global rollback-failure tracking for discarded slot-only ``args``."""
+    """Release process-global rollback-failure tracking for discarded slot-only ``args``.
+
+    Do not pass ``args`` to ``apply_start_defaults`` again after this call: a retry would commit
+    half-restored values (``prefill_decode_interval`` 2 with ``max_consecutive_prefill_rounds`` 0
+    and ``prefill_interval_min_decoding`` 48) without error.
+    """
     with _STATE_LOCK:
         rec = _DIRTY_ARGS.get(key := id(args))
         if not rec or rec[0] != "pin" or rec[1] is not args:
             return False
-        del _DIRTY_ARGS[key]
         for ref in tuple(_STATES.values()):
             if (st := ref()) is not None and st._entries.get(key, (None,))[0] is args:
                 del st._entries[key]
+        del _DIRTY_ARGS[key]
         return True
+
+
+@contextmanager
+def _terminal_launch_disposal(args: Any) -> Iterator[None]:
+    """Dispose newly pinned slot-only dirty args when a terminal launch fails."""
+    was_dirty = bool(_dirty_attrs(args))
+    try:
+        yield
+    except BaseException:
+        if not was_dirty:
+            with _STATE_LOCK:
+                if (rec := _DIRTY_ARGS.get(id(args))) and rec[0] == "pin" and rec[1] is args:
+                    frames = (f for o, f, _ in _LAUNCH_STATE.get() if o is args and f.active)
+                    if (outer := next(frames, None)) is not None:
+                        outer.dispose_on_exit = True
+                    else:
+                        discard_dirty_args(args)
+        raise
 
 
 def _restore_written(args: Any, entries: list[_Write], cause: Any, *, start: int = 0) -> None:

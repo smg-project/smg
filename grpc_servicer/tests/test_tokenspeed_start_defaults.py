@@ -5232,3 +5232,297 @@ def test_slotted_dirty_args_stay_rejected_after_owner_state_collected():
     assert marker_ref() is None
     assert args_id not in start_defaults._DIRTY_ARGS
     still_live_state.close()
+
+
+def test_failed_serve_launches_dispose_slotted_dirty_args_without_weakening_context_guard(
+    monkeypatch, tmp_path
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _Marker:
+        pass
+
+    class _SlottedFailedLaunchArgs:
+        __slots__ = (
+            "disaggregation_mode",
+            "prefill_decode_interval",
+            "max_consecutive_prefill_rounds",
+            "_min",
+            "fail_min_write",
+            "fail_min_restore",
+            "marker",
+        )
+
+        def __init__(self, marker: _Marker, *, initial: int | None) -> None:
+            self.disaggregation_mode = "null"
+            self.prefill_decode_interval = initial
+            self.max_consecutive_prefill_rounds = initial
+            self._min: int | None = initial
+            self.fail_min_write = True
+            self.fail_min_restore = True
+            self.marker = marker
+
+        @property
+        def prefill_interval_min_decoding(self) -> int | None:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int | None) -> None:
+            if value in (None, 0):
+                if self.fail_min_restore:
+                    raise RuntimeError("slotted launch restore failed")
+                self._min = value
+                return
+            self._min = value
+            if self.fail_min_write:
+                raise RuntimeError("slotted launch write failed")
+
+    monkeypatch.setitem(sys.modules, "smg", _mod("smg"))
+    monkeypatch.setitem(
+        sys.modules,
+        "smg.servicer",
+        _mod("smg.servicer", init_servicer_tracing=lambda: None),
+    )
+    monkeypatch.setattr(rust_lifecycle, "default_socket_dir", lambda: str(tmp_path / "sockets"))
+    monkeypatch.setenv(rust.WARMUP_ENV, "off")
+    monkeypatch.delenv(rust.HANDSHAKE_PORT_ENV, raising=False)
+
+    # 1. 128 failed isolated serve_rust launches leave 0 slot-only args retained after GC.
+    def _run_failed_serve_rust_isolated() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        for _ in range(128):
+            marker = _Marker()
+            refs.append(weakref.ref(marker))
+            args = _SlottedFailedLaunchArgs(marker, initial=None)
+            with pytest.raises(RuntimeError, match="slotted launch restore failed"):
+                asyncio.run(rust.serve_rust(args))
+        return refs
+
+    isolated_refs = _run_failed_serve_rust_isolated()
+    gc.collect()
+    assert sum(r() is not None for r in isolated_refs) == 0
+    assert start_defaults._DIRTY_ARGS == {}
+
+    # 2. 128 failed serve_rust launches inside launch_context (CLI shape) also leave 0 retained.
+    def _run_failed_serve_rust_in_context() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        for _ in range(128):
+            marker = _Marker()
+            refs.append(weakref.ref(marker))
+            args = _SlottedFailedLaunchArgs(marker, initial=0)
+            with (
+                start_defaults.launch_context(args, ["--model", "org/m"]),
+                pytest.raises(RuntimeError, match="slotted launch restore failed"),
+            ):
+                asyncio.run(rust.serve_rust(args))
+        return refs
+
+    ctx_refs = _run_failed_serve_rust_in_context()
+    gc.collect()
+    assert sum(r() is not None for r in ctx_refs) == 0
+    assert start_defaults._DIRTY_ARGS == {}
+
+    # 3. 128 failed Python servicer serve_grpc launches also leave 0 slot-only args retained.
+    scheduler_pb2 = SimpleNamespace(
+        DESCRIPTOR=SimpleNamespace(
+            services_by_name={"TokenSpeedScheduler": SimpleNamespace(full_name="test.Scheduler")}
+        ),
+        GenerateResponse=object,
+    )
+    for name, module in {
+        "grpc": _mod("grpc", aio=SimpleNamespace()),
+        "grpc_health": _mod("grpc_health"),
+        "grpc_health.v1": _mod("grpc_health.v1", health_pb2_grpc=SimpleNamespace()),
+        "grpc_reflection": _mod("grpc_reflection"),
+        "grpc_reflection.v1alpha": _mod("grpc_reflection.v1alpha", reflection=SimpleNamespace()),
+        "smg_grpc_proto": _mod("smg_grpc_proto", tokenspeed_scheduler_pb2_grpc=SimpleNamespace()),
+        "smg_grpc_proto.generated": _mod(
+            "smg_grpc_proto.generated", tokenspeed_scheduler_pb2=scheduler_pb2
+        ),
+        "tokenspeed": _mod("tokenspeed"),
+        "tokenspeed.runtime": _mod("tokenspeed.runtime"),
+        "tokenspeed.runtime.utils": _mod("tokenspeed.runtime.utils"),
+        "tokenspeed.runtime.utils.server_args": _mod(
+            "tokenspeed.runtime.utils.server_args", ServerArgs=_SlottedFailedLaunchArgs
+        ),
+        "smg_grpc_servicer.tokenspeed.health_servicer": _mod(
+            "smg_grpc_servicer.tokenspeed.health_servicer", TokenSpeedHealthServicer=object
+        ),
+        "smg_grpc_servicer.tokenspeed.scheduler_launcher": _mod(
+            "smg_grpc_servicer.tokenspeed.scheduler_launcher", launch_engine=Mock()
+        ),
+        "smg_grpc_servicer.tokenspeed.servicer": _mod(
+            "smg_grpc_servicer.tokenspeed.servicer", TokenSpeedSchedulerServicer=object
+        ),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    path = Path(rust.__file__).with_name("server.py")
+    spec = importlib.util.spec_from_file_location("test_tokenspeed_defaults_server_leak", path)
+    assert spec is not None and spec.loader is not None
+    server_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server_mod)
+
+    def _run_failed_serve_grpc() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        for _ in range(128):
+            marker = _Marker()
+            refs.append(weakref.ref(marker))
+            args = _SlottedFailedLaunchArgs(marker, initial=None)
+            with pytest.raises(RuntimeError, match="slotted launch restore failed"):
+                asyncio.run(server_mod.serve_grpc(args))
+        return refs
+
+    grpc_refs = _run_failed_serve_grpc()
+    gc.collect()
+    assert sum(r() is not None for r in grpc_refs) == 0
+    assert start_defaults._DIRTY_ARGS == {}
+
+    # 4. Retries inside the same launch_context before disposal remain rejected, then release on
+    # context exit; ordinary launcher/state collection does not clear the guard either.
+    ctx_marker = _Marker()
+    ctx_marker_ref = weakref.ref(ctx_marker)
+    ctx_args = _SlottedFailedLaunchArgs(ctx_marker, initial=0)
+    with start_defaults.launch_context(ctx_args, ["--model", "org/m"]):
+        with pytest.raises(RuntimeError, match="slotted launch restore failed"):
+            asyncio.run(rust.serve_rust(ctx_args))
+        ctx_args.fail_min_write = False
+        ctx_args.fail_min_restore = False
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(ctx_args)
+        with pytest.raises(RuntimeError, match="dirty"):
+            asyncio.run(rust.serve_rust(ctx_args))
+        assert (
+            ctx_args.prefill_decode_interval,
+            ctx_args.max_consecutive_prefill_rounds,
+            ctx_args.prefill_interval_min_decoding,
+        ) == (0, 0, 48)
+    del ctx_marker, ctx_args
+    gc.collect()
+    assert ctx_marker_ref() is None
+    assert start_defaults._DIRTY_ARGS == {}
+
+    prep_marker = _Marker()
+    prep_marker_ref = weakref.ref(prep_marker)
+    prep_args = _SlottedFailedLaunchArgs(prep_marker, initial=0)
+    launcher = rust.TokenSpeedLauncher()
+    launcher_ref = weakref.ref(launcher)
+    with start_defaults.launch_context(prep_args, ["--model", "org/m"]):
+        with pytest.raises(RuntimeError, match="slotted launch restore failed"):
+            launcher.prepare(prep_args)
+        del launcher
+        gc.collect()
+        assert launcher_ref() is None
+        prep_args.fail_min_write = False
+        prep_args.fail_min_restore = False
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(prep_args)
+        # Already-dirty args passed into serve_rust stay rejected without clearing the guard.
+        with pytest.raises(RuntimeError, match="dirty"):
+            asyncio.run(rust.serve_rust(prep_args))
+    with (
+        start_defaults.launch_context(prep_args, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(prep_args)
+    assert start_defaults.discard_dirty_args(prep_args) is True
+    del prep_marker, prep_args
+    gc.collect()
+    assert prep_marker_ref() is None
+    assert start_defaults._DIRTY_ARGS == {}
+
+
+def test_interrupted_discard_dirty_args_with_two_live_owners_can_be_retried():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _Marker:
+        pass
+
+    class _SlottedDirtyPayload:
+        __slots__ = (
+            "disaggregation_mode",
+            "prefill_decode_interval",
+            "max_consecutive_prefill_rounds",
+            "_min",
+            "fail_min_restore",
+            "marker",
+        )
+
+        def __init__(self, marker: _Marker) -> None:
+            self.disaggregation_mode = "null"
+            self.prefill_decode_interval = 0
+            self.max_consecutive_prefill_rounds = 0
+            self._min = 0
+            self.fail_min_restore = True
+            self.marker = marker
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail_min_restore:
+                raise RuntimeError("min restore failed")
+            self._min = value
+            if value != 0 and self.fail_min_restore:
+                raise RuntimeError("min write failed")
+
+    marker = _Marker()
+    marker_ref = weakref.ref(marker)
+    args = _SlottedDirtyPayload(marker)
+    owner1 = start_defaults.StartDefaultsState()
+    owner2 = start_defaults.StartDefaultsState()
+    with (
+        start_defaults.launch_context(args, ["--model", "org/m"], state=owner1),
+        start_defaults.launch_context(args, state=owner2),
+        pytest.raises(RuntimeError, match="min restore failed"),
+    ):
+        start_defaults.apply_start_defaults(args, state=owner1)
+
+    key = id(args)
+    assert key in owner1._entries and key in owner2._entries
+    assert key in start_defaults._DIRTY_ARGS
+
+    interrupted = False
+
+    def _trace(frame, event, _arg):
+        nonlocal interrupted
+        if (
+            not interrupted
+            and event == "line"
+            and frame.f_code is start_defaults.discard_dirty_args.__code__
+            and sum(key in st._entries for st in (owner1, owner2)) == 1
+        ):
+            interrupted = True
+            raise KeyboardInterrupt("interrupted mid-disposal")
+        return _trace
+
+    prev_trace = sys.gettrace()
+    sys.settrace(_trace)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="interrupted mid-disposal"):
+            start_defaults.discard_dirty_args(args)
+    finally:
+        sys.settrace(prev_trace)
+
+    assert interrupted
+    assert sum(key in st._entries for st in (owner1, owner2)) == 1
+    assert key in start_defaults._DIRTY_ARGS
+
+    args.fail_min_restore = False
+    with (
+        start_defaults.launch_context(args, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(args)
+
+    assert start_defaults.discard_dirty_args(args) is True
+    assert key not in owner1._entries and key not in owner2._entries
+    assert key not in start_defaults._DIRTY_ARGS
+    assert start_defaults.discard_dirty_args(args) is False
+
+    del marker, args
+    gc.collect()
+    assert marker_ref() is None
+    owner1.close()
+    owner2.close()

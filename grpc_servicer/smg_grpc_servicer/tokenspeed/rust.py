@@ -1249,10 +1249,13 @@ class TokenSpeedLauncher(RustLauncher):
 
     async def serve(self, args: Any) -> int:
         try:
-            return await super().serve(args)
+            with start_defaults._terminal_launch_disposal(args):
+                return await super().serve(args)
         finally:
             close_kv_bootstrap_server(self._bootstrap_server)
             self._bootstrap_server = None
+            if self._start_defaults_state is not None:
+                self._start_defaults_state.close()
 
     def warmup_inputs(self, args: Any, facts: Mapping[str, Any]) -> Any:
         return warmup_inputs(args, facts, remainders=self._remainders)
