@@ -985,8 +985,7 @@ async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnatio
     assert_eq!(resumed_refresh.sequence_number, 5);
     assert_eq!(resumed_refresh.publisher_incarnation, inc1);
 
-    let generation = lab.relay.shared.restart_rank(0, Some(0));
-    let _ = lab.relay.live.send(Live::Restart { generation });
+    lab.relay.shared.restart_rank(&lab.relay.live, 0, Some(0));
     let inc_after = lab.relay.incarnation();
     assert_ne!(inc_after, inc1);
     let restart_err = read_error(&mut initial).await;

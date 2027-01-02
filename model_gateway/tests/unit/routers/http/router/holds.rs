@@ -3954,7 +3954,10 @@ async fn select_transcription_worker_arms_single_pool_hold_while_ticket_waits() 
         streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
     let engine = engine_under(&router.worker_registry, &holding_spec(WAIT_MS, false));
     router.policy_registry.set_engine(engine);
-    router.policy_registry.single_pool_holds().set_enabled(true);
+    router
+        .policy_registry
+        .single_pool_holds()
+        .set_enabled(true, false);
     let own = placement::OwnPlacer(Some(engine));
 
     let full = router
