@@ -349,6 +349,12 @@ pub enum IndexedModelsSummary {
 }
 
 #[derive(Debug, Default)]
+struct IndexedModelKeys {
+    named: FxHashSet<Arc<str>>,
+    untagged: usize,
+}
+
+#[derive(Debug, Default)]
 struct FleetUpdate {
     batch: Option<ThreadId>,
     atomic_batch: bool,
@@ -360,6 +366,7 @@ struct FleetUpdate {
     events: Vec<MonitorEvent>,
     held_aliases: Vec<String>,
     alias_claims: AliasClaims,
+    indexed_model_keys: IndexedModelKeys,
     pending_models: FxHashMap<String, Vec<Arc<dyn Worker>>>,
     pending_aliases: FxHashSet<String>,
     pending_ready_promotions: Vec<PendingReadyPromotion>,
@@ -780,7 +787,6 @@ pub struct WorkerRegistry<G> {
     worker_registered_models: WorkerRegisteredModels,
 
     indexed_models: AtomicUsize,
-    indexed_model_keys: parking_lot::Mutex<(FxHashSet<Arc<str>>, usize)>,
     indexed_models_summary: ArcSwap<IndexedModelsSummary>,
     fleet_models: AtomicUsize,
     unpublished_body_edit: AtomicBool,
@@ -879,7 +885,6 @@ impl<G: Generation> WorkerRegistry<G> {
                 capped_shards,
             ),
             indexed_models: AtomicUsize::new(0),
-            indexed_model_keys: parking_lot::Mutex::default(),
             indexed_models_summary: ArcSwap::from_pointee(IndexedModelsSummary::Empty),
             fleet_models: AtomicUsize::new(0),
             unpublished_body_edit: AtomicBool::new(false),
@@ -3319,29 +3324,26 @@ impl<G: Generation> WorkerRegistry<G> {
         Some(worker_id)
     }
 
-    fn record_indexed_model(&self, model_id: &str, added: bool) {
+    fn record_indexed_model(&self, update: &mut FleetUpdate, model_id: &str, added: bool) {
+        let keys = &mut update.indexed_model_keys;
         if added {
             self.indexed_models.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.indexed_models.fetch_sub(1, Ordering::Relaxed);
-        }
-        let mut keys = self.indexed_model_keys.lock();
-        if model_id.is_empty() || model_id == UNKNOWN_MODEL_ID {
-            keys.1 = if added {
-                keys.1 + 1
-            } else {
-                keys.1.saturating_sub(1)
-            };
-        } else if added {
-            if !keys.0.contains(model_id) {
-                keys.0.insert(Arc::from(model_id));
+            if model_id.is_empty() || model_id == UNKNOWN_MODEL_ID {
+                keys.untagged += 1;
+            } else if !keys.named.contains(model_id) {
+                keys.named.insert(Arc::from(model_id));
             }
         } else {
-            keys.0.remove(model_id);
+            self.indexed_models.fetch_sub(1, Ordering::Relaxed);
+            if model_id.is_empty() || model_id == UNKNOWN_MODEL_ID {
+                keys.untagged = keys.untagged.saturating_sub(1);
+            } else {
+                keys.named.remove(model_id);
+            }
         }
-        let mut iter = keys.0.iter();
+        let mut iter = keys.named.iter();
         let summary = match (iter.next(), iter.next()) {
-            (None, _) if keys.1 > 0 => IndexedModelsSummary::OnlyUntagged,
+            (None, _) if keys.untagged > 0 => IndexedModelsSummary::OnlyUntagged,
             (None, _) => IndexedModelsSummary::Empty,
             (Some(only), None) => IndexedModelsSummary::One(Arc::clone(only)),
             (Some(_), Some(_)) => IndexedModelsSummary::Multiple,
@@ -3353,6 +3355,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     fn add_worker_to_model_index(
         &self,
+        update: &mut FleetUpdate,
         model_id: &str,
         worker: Arc<dyn Worker>,
         origin: WorkerOrigin,
@@ -3360,10 +3363,9 @@ impl<G: Generation> WorkerRegistry<G> {
         // The replaced snapshot (and its cached projections) must not drop under the shard write
         // guard.
         let mut previous = None;
-        let mut added_key = false;
-        self.model_index
-            .entry(model_id.to_string())
-            .and_modify(|existing| {
+        match self.model_index.entry(model_id.to_string()) {
+            Entry::Occupied(mut slot) => {
+                let existing = slot.get_mut();
                 let mut evicted = Vec::new();
                 let mut new_workers = Vec::with_capacity(existing.members().len() + 1);
                 for member in existing.members().iter() {
@@ -3378,12 +3380,13 @@ impl<G: Generation> WorkerRegistry<G> {
                 let next = Self::model_value(model_id, Arc::from(new_workers.into_boxed_slice()));
                 self.record_group_index_add(model_id, &worker, &evicted);
                 // An entry a removal emptied and has not evicted yet takes its first worker again.
-                if existing.members().is_empty() {
-                    added_key = true;
-                }
+                let was_empty = existing.members().is_empty();
                 previous = Some(std::mem::replace(existing, next));
-            })
-            .or_insert_with(|| {
+                if was_empty {
+                    self.record_indexed_model(update, model_id, true);
+                }
+            }
+            Entry::Vacant(slot) => {
                 self.settle_model_retry(
                     model_id,
                     std::slice::from_ref(&worker),
@@ -3391,13 +3394,11 @@ impl<G: Generation> WorkerRegistry<G> {
                 );
                 let first = Self::model_value(model_id, Arc::from([Arc::clone(&worker)]));
                 self.record_group_index_add(model_id, &worker, &[]);
-                added_key = true;
-                first
-            });
-        drop(previous);
-        if added_key {
-            self.record_indexed_model(model_id, true);
+                let _guard = slot.insert(first);
+                self.record_indexed_model(update, model_id, true);
+            }
         }
+        drop(previous);
     }
 
     fn record_group_index_add(
@@ -3520,7 +3521,7 @@ impl<G: Generation> WorkerRegistry<G> {
         origin: WorkerOrigin,
     ) {
         if !update.staging_indexes() {
-            self.add_worker_to_model_index(model_id, worker, origin);
+            self.add_worker_to_model_index(update, model_id, worker, origin);
             return;
         }
         let members = self.pending_model_members(update, model_id);
@@ -3531,7 +3532,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     fn unindex_model(&self, update: &mut FleetUpdate, model_id: &str, worker: &Arc<dyn Worker>) {
         if !update.staging_indexes() {
-            self.remove_worker_from_model_index(model_id, worker);
+            self.remove_worker_from_model_index(update, model_id, worker);
             return;
         }
         if !update.pending_models.contains_key(model_id) && !self.model_index.contains_key(model_id)
@@ -3751,12 +3752,25 @@ impl<G: Generation> WorkerRegistry<G> {
 
         let mut previous = Vec::with_capacity(built_models.len() + emptied_models.len());
         let mut deferred_models: FxHashMap<String, Arc<G>> = FxHashMap::default();
-        let mut install_model = |model_id: String, next: Arc<G>| {
-            let prev = self.model_index.insert(model_id.clone(), Arc::clone(&next));
+        let install_model = |update: &mut FleetUpdate,
+                             model_id: String,
+                             next: Arc<G>,
+                             previous: &mut Vec<Arc<G>>| {
+            let prev = match self.model_index.entry(model_id.clone()) {
+                Entry::Occupied(mut slot) => {
+                    let prev = std::mem::replace(slot.get_mut(), Arc::clone(&next));
+                    if prev.members().is_empty() {
+                        self.record_indexed_model(update, &model_id, true);
+                    }
+                    Some(prev)
+                }
+                Entry::Vacant(slot) => {
+                    let _guard = slot.insert(Arc::clone(&next));
+                    self.record_indexed_model(update, &model_id, true);
+                    None
+                }
+            };
             let old_members = prev.as_ref().map_or(&[][..], |g| g.members());
-            if old_members.is_empty() {
-                self.record_indexed_model(&model_id, true);
-            }
             self.sync_group_index(&model_id, old_members, next.members());
             if let Some(old) = prev {
                 previous.push(old);
@@ -3766,7 +3780,7 @@ impl<G: Generation> WorkerRegistry<G> {
             if deferred_keys.contains(&model_id) {
                 deferred_models.insert(model_id, next);
             } else {
-                install_model(model_id, next);
+                install_model(update, model_id, next, &mut previous);
             }
         }
 
@@ -3824,7 +3838,7 @@ impl<G: Generation> WorkerRegistry<G> {
         self.pause_at_hook(|h| &mut h.before_atomic_empty_remove);
 
         for (model_id, next) in deferred_models {
-            install_model(model_id, next);
+            install_model(update, model_id, next, &mut previous);
         }
         let no_deferred: FxHashMap<String, Arc<G>> = FxHashMap::default();
         let is_live_final =
@@ -3856,13 +3870,17 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(dropped);
         }
         for model_id in emptied_models {
-            if let Some((_, old)) = self.model_index.remove(&model_id) {
-                if !old.members().is_empty() {
-                    self.record_indexed_model(&model_id, false);
+            let old = match self.model_index.entry(model_id.clone()) {
+                Entry::Occupied(slot) => {
+                    if !slot.get().members().is_empty() {
+                        self.record_indexed_model(update, &model_id, false);
+                    }
+                    slot.remove()
                 }
-                self.sync_group_index(&model_id, old.members(), &[]);
-                previous.push(old);
-            }
+                Entry::Vacant(_) => continue,
+            };
+            self.sync_group_index(&model_id, old.members(), &[]);
+            previous.push(old);
         }
 
         previous
@@ -4296,9 +4314,13 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// By handle and not by URL: a registration of the same URL can stand in the slice already, and
     /// it keeps its place.
-    fn remove_worker_from_model_index(&self, model_id: &str, worker: &Arc<dyn Worker>) {
+    fn remove_worker_from_model_index(
+        &self,
+        update: &mut FleetUpdate,
+        model_id: &str,
+        worker: &Arc<dyn Worker>,
+    ) {
         let mut should_remove_entry = false;
-        let mut removed_key = false;
         let mut previous = None;
 
         if let Some(mut entry) = self.model_index.get_mut(model_id) {
@@ -4326,7 +4348,7 @@ impl<G: Generation> WorkerRegistry<G> {
             let replaced = std::mem::replace(&mut *entry, next);
             if is_empty {
                 if !replaced.members().is_empty() {
-                    removed_key = true;
+                    self.record_indexed_model(update, model_id, false);
                 }
                 should_remove_entry = true;
             }
@@ -4337,9 +4359,6 @@ impl<G: Generation> WorkerRegistry<G> {
         if should_remove_entry {
             self.model_index
                 .remove_if(model_id, |_, workers| workers.members().is_empty());
-        }
-        if removed_key {
-            self.record_indexed_model(model_id, false);
         }
     }
 
