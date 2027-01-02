@@ -300,6 +300,10 @@ impl<'a> WindowSource<'a> {
         self.0.record(load);
     }
 
+    pub(crate) fn record_window(self, window: u32) {
+        self.0.set(saturated(u64::from(window)));
+    }
+
     pub(crate) fn attach(self, bucket: &Arc<DecodeWindowBucket>) {
         self.0.attach(bucket);
     }

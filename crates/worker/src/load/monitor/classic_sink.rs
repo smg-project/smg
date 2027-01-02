@@ -170,17 +170,14 @@ impl<G: Generation> ClassicLoadSink<G> {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version, remap_stamp),
             _ => Cow::Borrowed(report),
         };
-        if versioned
-            && reading
-                .loads
-                .iter()
-                .all(|r| merged.pushed_ranks.contains(&r.dp_rank))
-        {
+        let pushed = &merged.pushed_ranks;
+        if versioned && reading.loads.iter().all(|r| pushed.contains(&r.dp_rank)) {
             return;
         }
+        let def = super::DEFER_VERDICT;
         let unjudged = file
             .as_deref()
-            .is_some_and(|f| f.has_deferred(&reading.loads, super::DEFER_VERDICT));
+            .is_some_and(|f| f.has_deferred(&reading.loads, def));
         let demoted = stays_demoted && merged.placeholder_preserved && !unjudged;
         if !reading.loads.is_sorted_by_key(|row| row.dp_rank) {
             reading.to_mut().loads.sort_by_key(|row| row.dp_rank);

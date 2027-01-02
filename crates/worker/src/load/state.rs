@@ -138,9 +138,16 @@ impl LoadOutcome {
         self
     }
 
-    pub(super) fn keep_demoted(mut self, keep: bool) -> Self {
+    pub(super) fn with_poll_context(mut self, keep: bool, queued: Option<StatedWindow>) -> Self {
         if let Self::Report(sample, _) = &mut self {
             sample.keep_demoted = keep;
+            if sample.window_transient || sample.running_window.is_none() {
+                sample.retained_window_pushed =
+                    matches!(queued, Some(StatedWindow::Known(_) | StatedWindow::None));
+                if let Some(StatedWindow::Known(n)) = queued {
+                    sample.retained_window = NonZeroU32::new(n);
+                }
+            }
         }
         self
     }
@@ -2269,8 +2276,8 @@ impl<G: Generation> LoadState<G> {
 
     /// Only the current registration may change a URL's load, and only while Ready unless it
     /// withdraws its own sample, checked under the writer lock; mirror scored changes to the
-    /// engine gauges once the watch lock is released. Returns the rank rows it left unpublished:
-    /// exact push replays, and placeholder-only replays over a withdrawn sample.
+    /// engine gauges once the watch lock is released. Returns the rank rows of exact push replays
+    /// or withdrawn placeholder-only replays it left unpublished.
     pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
         if outcomes.is_empty() {
             return 0;
@@ -2355,23 +2362,20 @@ impl<G: Generation> LoadState<G> {
                     } else {
                         None
                     };
-                    let earlier_entry = snapshot
+                    let entry = snapshot
                         .entries
                         .get(url)
                         .filter(|old| old.came_from(&worker));
-                    let earlier = earlier_entry.and_then(|old| old.sample.as_ref());
-                    if report.keep_demoted {
-                        match earlier_entry.map(|old| &old.sample) {
-                            Some(None) => {
+                    let earlier = entry.and_then(|old| old.sample.as_ref());
+                    if report.keep_demoted && entry.is_some() {
+                        use SampleState as S;
+                        match earlier.map(|s| s.state) {
+                            None => {
                                 skipped += report.load.loads.len();
                                 continue;
                             }
-                            Some(Some(old)) if old.state == SampleState::AdmissionOnly => {
-                                report.state = SampleState::AdmissionOnly;
-                            }
-                            Some(Some(old)) if old.state == SampleState::KeptForScoring => {
-                                report.retain(Some(now));
-                            }
+                            Some(S::AdmissionOnly) => report.state = S::AdmissionOnly,
+                            Some(S::KeptForScoring) => _ = report.retain(Some(now)),
                             _ => {}
                         }
                     }
@@ -2393,10 +2397,17 @@ impl<G: Generation> LoadState<G> {
                             None => continue,
                         }
                     }
-                    if !report.window_transient {
+                    if !report.window_transient && report.running_window.is_some() {
                         worker.record_running_window(&report.load);
-                    }
-                    if let Some(old) = earlier {
+                    } else if report.retained_window_pushed {
+                        report.retained_window_pushed = false;
+                        let win = report.retained_window.take();
+                        let ok = worker.metadata().running_window.is_none();
+                        if let (Some(w), Some(s)) = (win, worker.reported_window().filter(|_| ok)) {
+                            s.record_window(w.get());
+                        }
+                        report.inherit_window(win.map(|w| (w, true)));
+                    } else if let Some(old) = earlier {
                         report.inherit_window(old.retained_window_origin());
                     }
                     let prev_slot = earlier.and_then(|old| old.baseline_slot);
@@ -2842,8 +2853,8 @@ fn same_overlap(old: Option<&[OverlapRank]>, new: Option<&[OverlapRank]>) -> boo
     }
 }
 
-/// Whether a replayed push repeats the current report (live, or demoted under keep_demoted):
-/// rows pair one-to-one by `dp_rank` in any order, so a rank listed twice on file never matches.
+/// Whether a replayed push repeats the live or kept-demoted report: rows pair one-to-one by
+/// `dp_rank` in any order, so a rank listed twice on file never matches.
 fn same_published_push(old: &Reading, new: &Reading) -> bool {
     let (ol, nl) = (&old.load, &new.load);
     old.state == new.state
