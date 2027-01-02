@@ -71,6 +71,22 @@ impl Drop for ResetWalkHookOnDrop {
     }
 }
 
+fn gated_hash<'a>(
+    calls: &'a AtomicUsize,
+    paused: &'a AtomicBool,
+    at: usize,
+    gates: [&'a SyncGate; 2],
+) -> impl Fn(&ContentHash) -> u64 + 'a {
+    move |c| {
+        let call = calls.fetch_add(1, Ordering::AcqRel);
+        if call == at && !paused.swap(true, Ordering::AcqRel) {
+            assert!(gates[0].wait(), "enter gate aborted before pause");
+            assert!(gates[1].wait(), "release gate aborted before completion");
+        }
+        c.0
+    }
+}
+
 fn assert_live_scores_valid(
     got: &[(u32, u32)],
     prompt_len: usize,
@@ -274,14 +290,12 @@ fn walk_readers_pinned_across_split_locked_reallocation() {
             let mut out = Vec::new();
             index.score_into(
                 &long_chain,
-                |c| {
-                    let call = score_calls.fetch_add(1, Ordering::AcqRel);
-                    if call == 2 && !score_paused.swap(true, Ordering::AcqRel) {
-                        readers_in_hop.wait();
-                        split_done.wait();
-                    }
-                    c.0
-                },
+                gated_hash(
+                    &score_calls,
+                    &score_paused,
+                    2,
+                    [&readers_in_hop, &split_done],
+                ),
                 false,
                 |w, s| out.push((w, s)),
             );
@@ -298,14 +312,12 @@ fn walk_readers_pinned_across_split_locked_reallocation() {
             let within = [u64::MAX];
             index.deepest_into(
                 &long_chain,
-                |c| {
-                    let call = deepest_calls.fetch_add(1, Ordering::AcqRel);
-                    if call == 2 && !deepest_paused.swap(true, Ordering::AcqRel) {
-                        readers_in_hop.wait();
-                        split_done.wait();
-                    }
-                    c.0
-                },
+                gated_hash(
+                    &deepest_calls,
+                    &deepest_paused,
+                    2,
+                    [&readers_in_hop, &split_done],
+                ),
                 &within,
                 2,
                 |_| 0,
@@ -319,7 +331,7 @@ fn walk_readers_pinned_across_split_locked_reallocation() {
         });
 
         assert!(readers_in_hop.wait());
-        // Removing block 3 creates a hole (`end = 4 < held = 12`), triggering `split_locked` at 4.
+        // Removing block 3 creates a hole (`end = 4 < held = 8`), triggering `split_locked` at 4.
         remove_both(
             &index,
             &mut reference,
@@ -337,7 +349,7 @@ fn walk_readers_pinned_across_split_locked_reallocation() {
             .scores
             .into_iter()
             .collect();
-        split_done.wait();
+        assert!(split_done.wait());
 
         (
             r_score.join().expect("score_into reader"),
@@ -398,12 +410,12 @@ fn walk_readers_pinned_across_split_locked_reallocation() {
         let _gates = AbortUnfinishedGatesOnDrop(&[&start]);
         let w_thread = scope.spawn(|| {
             let _g = AbortUnfinishedGatesOnDrop(&[&start]);
-            start.wait();
+            assert!(start.wait());
             index.apply_removed(w0, &[long_blocks[1].seq_hash], &mut map0);
         });
         let r_thread = scope.spawn(|| {
             let _g = AbortUnfinishedGatesOnDrop(&[&start]);
-            start.wait();
+            assert!(start.wait());
             let a: Vec<(u32, u32)> = index
                 .find_matches(&long_chain, false)
                 .scores
@@ -495,14 +507,12 @@ fn walk_readers_pinned_across_append_reallocation_and_array_reuse() {
             let mut out = Vec::new();
             index.score_into(
                 &full_chain,
-                |c| {
-                    let call = score_calls.fetch_add(1, Ordering::AcqRel);
-                    if call == 2 && !score_paused.swap(true, Ordering::AcqRel) {
-                        readers_in_hop.wait();
-                        realloc_done.wait();
-                    }
-                    c.0
-                },
+                gated_hash(
+                    &score_calls,
+                    &score_paused,
+                    2,
+                    [&readers_in_hop, &realloc_done],
+                ),
                 false,
                 |w, s| out.push((w, s)),
             );
@@ -519,14 +529,12 @@ fn walk_readers_pinned_across_append_reallocation_and_array_reuse() {
             let within = [u64::MAX];
             index.deepest_into(
                 &full_chain,
-                |c| {
-                    let call = deepest_calls.fetch_add(1, Ordering::AcqRel);
-                    if call == 2 && !deepest_paused.swap(true, Ordering::AcqRel) {
-                        readers_in_hop.wait();
-                        realloc_done.wait();
-                    }
-                    c.0
-                },
+                gated_hash(
+                    &deepest_calls,
+                    &deepest_paused,
+                    2,
+                    [&readers_in_hop, &realloc_done],
+                ),
                 &within,
                 2,
                 |_| 0,
@@ -571,7 +579,7 @@ fn walk_readers_pinned_across_append_reallocation_and_array_reuse() {
             reused_block, block_before,
             "unrelated 8-block chain must reuse the released 12-word hash array"
         );
-        realloc_done.wait();
+        assert!(realloc_done.wait());
 
         (
             r_score.join().expect("score_into reader"),
@@ -618,7 +626,7 @@ fn walk_readers_pinned_across_append_reallocation_and_array_reuse() {
         let _gates = AbortUnfinishedGatesOnDrop(&[&start]);
         let writer_t = scope.spawn(|| {
             let _g = AbortUnfinishedGatesOnDrop(&[&start]);
-            start.wait();
+            assert!(start.wait());
             index
                 .apply_stored(
                     w0,
@@ -630,7 +638,7 @@ fn walk_readers_pinned_across_append_reallocation_and_array_reuse() {
         });
         let reader_t = scope.spawn(|| {
             let _g = AbortUnfinishedGatesOnDrop(&[&start]);
-            start.wait();
+            assert!(start.wait());
             index
                 .find_matches(&ext_chain, false)
                 .scores
@@ -717,14 +725,12 @@ fn walk_readers_pinned_across_unlink_child_compaction_and_table_free() {
             let mut out = Vec::new();
             index.score_into(
                 survivor,
-                |c| {
-                    let call = score_calls.fetch_add(1, Ordering::AcqRel);
-                    if call == 4 && !score_paused.swap(true, Ordering::AcqRel) {
-                        readers_at_table.wait();
-                        compact_done.wait();
-                    }
-                    c.0
-                },
+                gated_hash(
+                    &score_calls,
+                    &score_paused,
+                    4,
+                    [&readers_at_table, &compact_done],
+                ),
                 false,
                 |w, s| out.push((w, s)),
             );
@@ -741,14 +747,12 @@ fn walk_readers_pinned_across_unlink_child_compaction_and_table_free() {
             let within = [u64::MAX];
             index.deepest_into(
                 survivor,
-                |c| {
-                    let call = deepest_calls.fetch_add(1, Ordering::AcqRel);
-                    if call == 4 && !deepest_paused.swap(true, Ordering::AcqRel) {
-                        readers_at_table.wait();
-                        compact_done.wait();
-                    }
-                    c.0
-                },
+                gated_hash(
+                    &deepest_calls,
+                    &deepest_paused,
+                    4,
+                    [&readers_at_table, &compact_done],
+                ),
                 &within,
                 2,
                 |_| 0,
@@ -812,7 +816,7 @@ fn walk_readers_pinned_across_unlink_child_compaction_and_table_free() {
             other_table, table_before,
             "unrelated branching tree must reuse the freed 8-slot child table"
         );
-        compact_done.wait();
+        assert!(compact_done.wait());
 
         (
             r_score.join().expect("score_into reader"),
@@ -846,12 +850,12 @@ fn walk_readers_pinned_across_unlink_child_compaction_and_table_free() {
         let _gates = AbortUnfinishedGatesOnDrop(&[&start]);
         let remover = scope.spawn(|| {
             let _g = AbortUnfinishedGatesOnDrop(&[&start]);
-            start.wait();
+            assert!(start.wait());
             index.apply_removed(w0, &[all_blocks[6][2].seq_hash], &mut map0);
         });
         let reader = scope.spawn(|| {
             let _g = AbortUnfinishedGatesOnDrop(&[&start]);
-            start.wait();
+            assert!(start.wait());
             index
                 .find_matches(survivor, false)
                 .scores
@@ -950,14 +954,12 @@ fn walk_readers_pinned_across_apply_cleared() {
                 let mut out = Vec::new();
                 index.score_into(
                     &only_clear,
-                    |c| {
-                        let call = score_calls.fetch_add(1, Ordering::AcqRel);
-                        if call == pause_call && !score_paused.swap(true, Ordering::AcqRel) {
-                            readers_paused.wait();
-                            cleared_done.wait();
-                        }
-                        c.0
-                    },
+                    gated_hash(
+                        &score_calls,
+                        &score_paused,
+                        pause_call,
+                        [&readers_paused, &cleared_done],
+                    ),
                     false,
                     |w, s| out.push((w, s)),
                 );
@@ -974,14 +976,12 @@ fn walk_readers_pinned_across_apply_cleared() {
                 let within = [u64::MAX];
                 index.deepest_into(
                     &only_clear,
-                    |c| {
-                        let call = deepest_calls.fetch_add(1, Ordering::AcqRel);
-                        if call == pause_call && !deepest_paused.swap(true, Ordering::AcqRel) {
-                            readers_paused.wait();
-                            cleared_done.wait();
-                        }
-                        c.0
-                    },
+                    gated_hash(
+                        &deepest_calls,
+                        &deepest_paused,
+                        pause_call,
+                        [&readers_paused, &cleared_done],
+                    ),
                     &within,
                     2,
                     |_| 0,
@@ -1013,7 +1013,7 @@ fn walk_readers_pinned_across_apply_cleared() {
                 .scores
                 .into_iter()
                 .collect();
-            cleared_done.wait();
+            assert!(cleared_done.wait());
 
             (
                 r_score.join().expect("score reader"),
@@ -1049,20 +1049,20 @@ fn walk_readers_pinned_across_apply_cleared() {
         );
         assert_eq!(find_out, vec![(w_keep, 3)]);
         if pause_in_child_run {
-            // Hop 0 confirmed `w_clear` at prefix 3 before hop 1 saw the killed child run.
+            // Hop 0 confirmed `w_clear` and `w_keep` at prefix 3 before hop 1 saw the killed child.
             let mut both_at_3 = vec![(w_clear, 3), (w_keep, 3)];
             both_at_3.sort_unstable();
             let mut score_sorted = score_out;
             score_sorted.sort_unstable();
-            assert!(
-                score_sorted == vec![(w_keep, 3)] || score_sorted == both_at_3,
-                "score_into must return exact prefix-3 state, got {score_sorted:?}"
+            assert_eq!(
+                score_sorted, both_at_3,
+                "score_into must retain both hop-0 prefix-3 holders when hop 1 retries killed child"
             );
             let mut deepest_sorted = deepest_out;
             deepest_sorted.sort_unstable();
-            assert!(
-                deepest_sorted == vec![(w_keep, 3)] || deepest_sorted == both_at_3,
-                "deepest_into must return exact prefix-3 state, got {deepest_sorted:?}"
+            assert_eq!(
+                deepest_sorted, both_at_3,
+                "deepest_into must retain both hop-0 prefix-3 holders when hop 1 retries killed child"
             );
         } else {
             assert_eq!(score_out, vec![(w_keep, 3)]);
@@ -1166,8 +1166,11 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
                         |w, s| {
                             out.push((w, s));
                             if w == w_partial && !score_paused.swap(true, Ordering::AcqRel) {
-                                reader_paused.wait();
-                                reuse_done.wait();
+                                assert!(
+                                    reader_paused.wait(),
+                                    "reader_paused aborted in report callback"
+                                );
+                                assert!(reuse_done.wait(), "reuse_done aborted in report callback");
                             }
                         },
                     )
@@ -1175,14 +1178,7 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
                     // Pause inside hop-1 `matched_blocks` (`call == 4`: 1 head + 2 hop0 + 1 child_key).
                     index.score_into(
                         &query,
-                        |c| {
-                            let call = hash_calls.fetch_add(1, Ordering::AcqRel);
-                            if call == 4 && !score_paused.swap(true, Ordering::AcqRel) {
-                                reader_paused.wait();
-                                reuse_done.wait();
-                            }
-                            c.0
-                        },
+                        gated_hash(&hash_calls, &score_paused, 4, [&reader_paused, &reuse_done]),
                         false,
                         |w, s| out.push((w, s)),
                     )
@@ -1201,14 +1197,12 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
                 // Pause `deepest_into` inside hop-1 `matched_blocks` across the exact same reuse.
                 let walked = index.deepest_into(
                     &query,
-                    |c| {
-                        let call = deepest_calls.fetch_add(1, Ordering::AcqRel);
-                        if call == 4 && !deepest_paused.swap(true, Ordering::AcqRel) {
-                            reader_paused.wait();
-                            reuse_done.wait();
-                        }
-                        c.0
-                    },
+                    gated_hash(
+                        &deepest_calls,
+                        &deepest_paused,
+                        4,
+                        [&reader_paused, &reuse_done],
+                    ),
                     &within,
                     3,
                     |_| 0,
@@ -1247,7 +1241,7 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
                 child_gen_before + 1,
                 "reincarnated run must advance generation"
             );
-            reuse_done.wait();
+            assert!(reuse_done.wait());
 
             (
                 r_score.join().expect("score reader thread"),
@@ -1344,19 +1338,23 @@ fn chain_index_three_thread_combined_schedule_with_reference_parity() {
 
     let round_start = SyncGate::new(3);
     let hook_hits = Arc::new(AtomicUsize::new(0));
+    let pinned_calls = AtomicUsize::new(0);
+    let pinned_paused = AtomicBool::new(false);
     let reads_checked = AtomicUsize::new(0);
 
     store_both(&index, &mut reference, w0, &base_blocks, None, &mut map0);
     store_both(&index, &mut reference, w2, &solo_blocks, None, &mut map2);
 
-    let w1_at_hook = Arc::new(SyncGate::new(2));
-    let w0_done_phase1 = Arc::new(SyncGate::new(2));
+    let w1_at_hook = Arc::new(SyncGate::new(3));
+    let w0_done_phase1 = SyncGate::new(2);
+    let mid_checked = Arc::new(SyncGate::new(2));
 
     thread::scope(|scope| {
-        let _gates = AbortUnfinishedGatesOnDrop(&[&round_start, &w1_at_hook, &w0_done_phase1]);
+        let _gates =
+            AbortUnfinishedGatesOnDrop(&[&round_start, &w1_at_hook, &w0_done_phase1, &mid_checked]);
         let writer0 = scope.spawn(|| {
             let _g = AbortUnfinishedGatesOnDrop(&[&round_start, &w1_at_hook, &w0_done_phase1]);
-            round_start.wait();
+            assert!(round_start.wait());
             assert!(w1_at_hook.wait());
             index
                 .apply_stored(
@@ -1368,26 +1366,26 @@ fn chain_index_three_thread_combined_schedule_with_reference_parity() {
                 .expect("w0 split branch_a");
             let rm: Vec<SequenceHash> = base_blocks[6..].iter().map(|b| b.seq_hash).collect();
             index.apply_removed(w0, &rm, &mut map0);
-            w0_done_phase1.wait();
+            assert!(w0_done_phase1.wait());
         });
 
         let writer1 = scope.spawn(|| {
-            let _g = AbortUnfinishedGatesOnDrop(&[&round_start, &w1_at_hook, &w0_done_phase1]);
+            let _g = AbortUnfinishedGatesOnDrop(&[&round_start, &w1_at_hook, &mid_checked]);
             let _reset = ResetWalkHookOnDrop;
             let h_at = Arc::clone(&w1_at_hook);
-            let h_done = Arc::clone(&w0_done_phase1);
+            let h_mid = Arc::clone(&mid_checked);
             let hits = Arc::clone(&hook_hits);
             let fired = AtomicBool::new(false);
             WALK_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move |point| {
                     if point == WalkPoint::BeforeConfirm && !fired.swap(true, Ordering::AcqRel) {
                         hits.fetch_add(1, Ordering::AcqRel);
-                        h_at.wait();
-                        h_done.wait();
+                        assert!(h_at.wait(), "w1_at_hook aborted");
+                        assert!(h_mid.wait(), "mid_checked aborted");
                     }
                 }));
             });
-            round_start.wait();
+            assert!(round_start.wait());
             index
                 .apply_stored(w1, &branch_b_blocks, None, &mut map1)
                 .expect("w1 store branch_b");
@@ -1403,8 +1401,47 @@ fn chain_index_three_thread_combined_schedule_with_reference_parity() {
         });
 
         let reader = scope.spawn(|| {
-            let _g = AbortUnfinishedGatesOnDrop(&[&round_start]);
-            round_start.wait();
+            let _g = AbortUnfinishedGatesOnDrop(&[
+                &round_start,
+                &w1_at_hook,
+                &w0_done_phase1,
+                &mid_checked,
+            ]);
+            assert!(round_start.wait());
+            // Phase 1: hold a lock-free `run.snapshot()` on `base` across `writer0`'s split+remove
+            // while `writer1` is parked at `WalkPoint::BeforeConfirm`, forcing a retry to `w0 == 6`.
+            let mut pinned_out = Vec::new();
+            index.score_into(
+                &base,
+                gated_hash(
+                    &pinned_calls,
+                    &pinned_paused,
+                    2,
+                    [w1_at_hook.as_ref(), &w0_done_phase1],
+                ),
+                false,
+                |w, s| pinned_out.push((w, s)),
+            );
+            assert!(pinned_paused.load(Ordering::Acquire));
+            assert!(
+                pinned_calls.load(Ordering::Acquire) > base.len() + 1,
+                "pinned reader must retry across writer0 split+remove"
+            );
+            assert_eq!(pinned_out, vec![(w0, 6)]);
+
+            // Assert exact deterministic middle state across all 4 queries before releasing `writer1`.
+            let mid_expected = [vec![(w0, 6)], vec![(w0, 12)], vec![(w0, 4)], vec![(w2, 9)]];
+            for (q, expected) in queries.iter().zip(&mid_expected) {
+                let got: Vec<(u32, u32)> =
+                    index.find_matches(q, false).scores.into_iter().collect();
+                assert_eq!(
+                    &got, expected,
+                    "middle state mismatch before writer1 resumes"
+                );
+            }
+            assert!(mid_checked.wait());
+
+            // Phase 2: concurrent reader lookups across `writer1`'s `branch_b` store + `w2` clear/re-store.
             let within = [u64::MAX];
             let mut kept = Vec::new();
             for _ in 0..8 {
@@ -1425,13 +1462,22 @@ fn chain_index_three_thread_combined_schedule_with_reference_parity() {
                     index.deepest_into(q, |c| c.0, &within, 2, |_| 0, &mut kept);
                     assert_deepest_valid(&kept, q.len(), valid, u64::MAX, 2, "combined/deepest");
                     if qi < 3 {
-                        // `w0` keeps `base[0..6]` (sharing 4 with `branch_b`); `w1` shares 4 with `base`/`branch_a`.
-                        let check_shared = |scores: &[(u32, u32)]| {
-                            assert!(scores
-                                .iter()
-                                .any(|&(w, s)| w == w0 && if qi == 2 { s == 4 } else { s >= 4 }));
-                            if qi < 2 {
+                        let check_shared = |scores: &[(u32, u32)]| match qi {
+                            0 => {
+                                assert!(scores
+                                    .iter()
+                                    .any(|&(w, s)| w == w0 && (s == 6 || s == 10)));
                                 assert!(scores.iter().all(|&(w, s)| w != w1 || s == 4));
+                            }
+                            1 => {
+                                assert!(scores
+                                    .iter()
+                                    .any(|&(w, s)| w == w0 && (s == 4 || s == 12)));
+                                assert!(scores.iter().all(|&(w, s)| w != w1 || s == 4));
+                            }
+                            _ => {
+                                assert!(scores.contains(&(w0, 4)));
+                                assert!(scores.iter().all(|&(w, s)| w != w1 || s == 4 || s == 10));
                             }
                         };
                         check_shared(&fm);
