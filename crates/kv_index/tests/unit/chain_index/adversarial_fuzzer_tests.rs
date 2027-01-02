@@ -23,6 +23,27 @@ impl fmt::Display for Trace {
     }
 }
 
+fn sim_bump_even(next: &mut usize, count: usize) -> bool {
+    let mut start = (*next + 1) & !1;
+    if start >> WORD_CHUNK_BITS != (start + count - 1) >> WORD_CHUNK_BITS {
+        start = ((start >> WORD_CHUNK_BITS) + 1) << WORD_CHUNK_BITS;
+    }
+    let end = start + count;
+    if end > WORD_DIR * WORD_CHUNK {
+        return false;
+    }
+    *next = end;
+    true
+}
+
+struct RunCarry {
+    held: usize,
+    kind: u8,
+    pstate: u8,
+    spare: usize,
+    live: usize,
+}
+
 fn invert_child_key(idx: &ChainIndex, off: usize, target: u64) -> u64 {
     let s = (off as u64 + 1)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -284,13 +305,62 @@ impl Env {
         found.map(|(child, _)| child)
     }
 
+    fn can_append_in_place(
+        &self,
+        w: u32,
+        run_id: u32,
+        claimed_full: bool,
+        prev_name: Option<SequenceHash>,
+        extra_len: usize,
+    ) -> bool {
+        if is_root(run_id) || extra_len == 0 {
+            return false;
+        }
+        let (run, writer, Some(cov)) = self.idx.run_writer_and_coverage(run_id) else {
+            return false;
+        };
+        let len = run.len();
+        if run.children.load(Ordering::Relaxed) != NONE
+            || writer.forwards.load(Ordering::Relaxed) != NONE
+        {
+            return false;
+        }
+        let sole = if claimed_full {
+            (0..self.idx.coverage_words()).all(|i| {
+                let mask = if i == w as usize / 64 {
+                    1u64 << (w % 64)
+                } else {
+                    0
+                };
+                cov.word(i) & !mask == 0
+            })
+        } else {
+            covered_only_by(cov, w, self.idx.coverage_words())
+        };
+        if !sole {
+            return false;
+        }
+        let base = run.base.load(Ordering::Relaxed) as usize;
+        let last_eng = writer.engine.load(Ordering::Relaxed) + (base + len - 1) as u32;
+        if !prev_name.is_some_and(|n| n.0 == self.idx.arena.word(last_eng).load(Ordering::Relaxed))
+        {
+            return false;
+        }
+        let block = run.block.load(Ordering::Relaxed);
+        let (used, class) =
+            unpack_array(self.idx.arena.array_header(block).load(Ordering::Acquire));
+        let end = base + len;
+        used as usize == end && end + extra_len <= class_capacity(class)
+    }
+
     fn alloc_free_prefix(
         &self,
         w: u32,
         s: usize,
         p: Option<SequenceHash>,
         bs: &[StoredBlock],
-    ) -> usize {
+    ) -> (usize, BTreeMap<u32, usize>) {
+        let mut extended = BTreeMap::new();
         let (mut run_id, mut offset) = match p {
             None => (root_id(self.idx.root_for(bs[0].content_hash.0)), 0usize),
             Some(ph) => {
@@ -298,7 +368,7 @@ impl Env {
                     .find(ph)
                     .and_then(|(a, g)| self.idx.resolve_from(a, g))
                 else {
-                    return 0;
+                    return (0, extended);
                 };
                 (at.run, at.offset as usize + 1)
             }
@@ -309,6 +379,17 @@ impl Env {
             let len = run.len();
             if is_root(run_id) || offset >= len {
                 let Some(ch) = self.child_of(run_id, offset, bs[placed].content_hash.0) else {
+                    if !is_root(run_id) && offset == len {
+                        let prev = if placed == 0 {
+                            p
+                        } else {
+                            Some(bs[placed - 1].seq_hash)
+                        };
+                        if self.can_append_in_place(w, run_id, false, prev, bs.len() - placed) {
+                            extended.insert(run_id, len + bs.len() - placed);
+                            return (bs.len(), extended);
+                        }
+                    }
                     break;
                 };
                 (run_id, offset) = (ch, 0);
@@ -347,23 +428,120 @@ impl Env {
             if partial_alloc {
                 break;
             }
+            if reach > held {
+                extended.insert(run_id, reach);
+            }
             placed += matched;
             if placed < bs.len() {
                 let Some(ch) = self.child_of(run_id, reach, bs[placed].content_hash.0) else {
+                    if reach == state.len
+                        && self.can_append_in_place(
+                            w,
+                            run_id,
+                            true,
+                            Some(bs[placed - 1].seq_hash),
+                            bs.len() - placed,
+                        )
+                    {
+                        extended.insert(run_id, state.len + bs.len() - placed);
+                        return (bs.len(), extended);
+                    }
                     break;
                 };
                 (run_id, offset) = (ch, 0);
             }
         }
-        placed
+        (placed, extended)
     }
 
-    fn can_remove_clear(&self, w: u32, s: usize, uniq: &FxHashSet<SequenceHash>) -> bool {
+    fn resolve_path(&self, path: &[ContentHash]) -> Option<BlockRef> {
+        let (&first, _) = path.split_first()?;
+        let mut run_id = self.child_of(root_id(self.idx.root_for(first.0)), 0, first.0)?;
+        let mut at = 0usize;
+        loop {
+            let (run, _, _) = self.idx.run_writer_and_coverage(run_id);
+            let len = run.len();
+            let base = run.block.load(Ordering::Relaxed) + run.base.load(Ordering::Relaxed);
+            let matched = path[at..]
+                .iter()
+                .zip(self.idx.arena.words(base, len))
+                .take_while(|(c, slot)| c.0 == slot.load(Ordering::Relaxed))
+                .count();
+            if matched == 0 {
+                return None;
+            }
+            if at + matched == path.len() {
+                return Some(BlockRef {
+                    run: run_id,
+                    offset: (matched - 1) as u32,
+                });
+            }
+            run_id = self.child_of(run_id, matched, path[at + matched].0)?;
+            at += matched;
+        }
+    }
+
+    fn verify_exact_ledger(&self, s: usize, ledger: &Ledger) {
+        let (w, map) = (self.ws[s], &self.maps[s]);
+        assert_eq!(map.len(), ledger.len(), "ledger len({w})\n{}", self.tr);
+        for (h, path) in ledger {
+            let got = map
+                .find(*h)
+                .filter(|&(_, g)| g.is_none())
+                .and_then(|(at, _)| self.idx.resolve_from(at, None))
+                .map(|(res, _)| res);
+            let want = self.resolve_path(path);
+            assert!(
+                want.is_some() && got == want,
+                "ledger mismatch {h:?}: got={got:?} want={want:?}\n{}",
+                self.tr
+            );
+            if let Some(res) = got {
+                let (run, _, cov) = self.idx.run_writer_and_coverage(res.run);
+                let held = cov.map_or(0, |c| {
+                    let st = RunState::read(run, c);
+                    self.idx.holding_of(st, w).held(st.len)
+                });
+                assert!((res.offset as usize) < held, "unheld {h:?}\n{}", self.tr);
+            }
+        }
+    }
+
+    fn can_remove_clear(
+        &self,
+        w: u32,
+        s: usize,
+        uniq: &FxHashSet<SequenceHash>,
+        extended: Option<&BTreeMap<u32, usize>>,
+    ) -> bool {
+        let assume_tight_slab = extended.is_some();
         let mut refs: Vec<u64> = uniq
             .iter()
             .filter_map(|&h| self.maps[s].find(h).map(|(at, _)| packed(at)))
             .collect();
         refs.sort_unstable();
+        if refs.is_empty() {
+            return false;
+        }
+        let mut arena_next = self.idx.arena.next.load(Ordering::Relaxed) as usize;
+        let arena_room = (WORD_DIR * WORD_CHUNK).saturating_sub(arena_next);
+        let free_runs = self.idx.slab.free.len()
+            + (RUN_DIR * RUN_CHUNK)
+                .saturating_sub(self.idx.slab.next.load(Ordering::Relaxed) as usize);
+        if !assume_tight_slab
+            && self.idx.arena.largest_table_slots() >= WORD_CHUNK / 4
+            && free_runs >= refs.len()
+            && arena_room >= refs.len() * 64 + WORD_CHUNK
+        {
+            return false;
+        }
+        let mut free_part: Vec<usize> = self
+            .idx
+            .arena
+            .free_partials
+            .iter()
+            .map(|q| q.len())
+            .collect();
         let mut todo: Vec<(u32, u32, usize, usize)> = Vec::new();
         let mut pos = 0;
         while pos < refs.len() {
@@ -377,8 +555,7 @@ impl Env {
             }
             pos = end;
         }
-        // `(held, holding_kind[0=None,1=Part,2=Full], pstate[0=None,1=Inline,2=Spare,3=Full], spare)`.
-        let mut carried: BTreeMap<u32, (usize, u8, u8, usize)> = BTreeMap::new();
+        let mut carried: BTreeMap<u32, RunCarry> = BTreeMap::new();
         while let Some((run_id, base, lo, mut hi)) = todo.pop() {
             let (run, writer, Some(coverage)) = self.idx.run_writer_and_coverage(run_id) else {
                 continue;
@@ -409,29 +586,41 @@ impl Env {
             let c = carried.entry(run_id).or_insert_with(|| {
                 let state = RunState::read(run, coverage);
                 let current = self.idx.holding_of(state, w);
-                let kind = match current {
-                    Holding::None => 0,
-                    Holding::Inline(_) | Holding::Partial { .. } => 1,
-                    Holding::Full => 2,
+                let pre_held = current.held(state.len);
+                let ext = extended.and_then(|m| m.get(&run_id).copied()).unwrap_or(0);
+                let held = pre_held.max(ext);
+                let kind = if held == 0 {
+                    0
+                } else if held >= state.len {
+                    2
+                } else {
+                    1
                 };
-                let (ps, spare) = if state.partials == NONE {
-                    (0, 0)
+                let (pstate, spare, live) = if state.partials == NONE {
+                    (0, 0, 0)
                 } else if is_inline_partial(state.partials) {
-                    (1, 0)
+                    (1, 0, 1)
                 } else {
                     let (slots, used) = self.idx.arena.partials_shape(state.partials);
+                    let live = self.idx.arena.partial_live(state.partials);
                     if used < slots {
-                        (2, slots - used)
+                        (2, slots - used, live)
                     } else {
-                        (3, 0)
+                        (3, 0, live)
                     }
                 };
-                (current.held(state.len), kind, ps, spare)
+                RunCarry {
+                    held,
+                    kind,
+                    pstate,
+                    spare,
+                    live,
+                }
             });
             let mut offs: Vec<usize> = refs[lo..hi]
                 .iter()
                 .map(|&at| (unpacked(at).offset - base) as usize)
-                .filter(|&o| o < c.0)
+                .filter(|&o| o < c.held)
                 .collect();
             offs.dedup();
             let mut i = offs.len();
@@ -443,30 +632,54 @@ impl Env {
                     low -= 1;
                     i -= 1;
                 }
-                if high + 1 < c.0 {
+                if high + 1 < c.held {
                     return true;
                 }
                 if low > 0 {
-                    if c.1 == 2 {
-                        if c.2 == 1 || c.2 == 3 {
-                            return true;
-                        }
-                        if c.2 == 0 {
-                            c.2 = 1;
+                    if c.kind == 2 {
+                        if c.pstate == 1 || c.pstate == 3 {
+                            let needed = c.live + 1;
+                            let mut slots = MIN_TABLE_SLOTS;
+                            while c.pstate == 3 && slots < 2 * needed {
+                                slots *= 2;
+                            }
+                            let class = table_class(slots);
+                            let tight_pre_store = assume_tight_slab && arena_room <= 256;
+                            let ok = if !tight_pre_store && free_part[class] > 0 {
+                                free_part[class] -= 1;
+                                true
+                            } else if tight_pre_store {
+                                false
+                            } else {
+                                sim_bump_even(&mut arena_next, 2 + slots)
+                            };
+                            if !ok {
+                                return true;
+                            }
+                            c.live = needed;
+                            c.spare = slots - needed;
+                            c.pstate = if c.spare > 0 { 2 } else { 3 };
+                        } else if c.pstate == 0 {
+                            c.pstate = 1;
+                            c.live = 1;
                         } else {
-                            c.3 -= 1;
-                            if c.3 == 0 {
-                                c.2 = 3;
+                            c.live += 1;
+                            c.spare -= 1;
+                            if c.spare == 0 {
+                                c.pstate = 3;
                             }
                         }
-                        c.1 = 1;
+                        c.kind = 1;
                     }
-                    c.0 = low;
+                    c.held = low;
                 } else {
-                    if c.1 == 1 && c.2 == 1 {
-                        c.2 = 0;
+                    if c.kind == 1 {
+                        c.live = c.live.saturating_sub(1);
+                        if c.live == 0 {
+                            (c.pstate, c.spare) = (0, 0);
+                        }
                     }
-                    (c.0, c.1) = (0, 0);
+                    (c.held, c.kind) = (0, 0);
                     break;
                 }
             }
@@ -614,18 +827,25 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                 if bs.is_empty() {
                     continue;
                 }
-                let mut walk_path = pp.clone();
-                let has_moved = bs.iter().any(|b| {
-                    walk_path.push(b.content_hash);
-                    ledgers[s]
-                        .iter()
-                        .any(|(h, old)| *h == b.seq_hash && old != &walk_path)
-                });
-                let alloc_free = if cap {
+                let (alloc_free, extended) = if cap {
                     env.alloc_free_prefix(w, s, p, &bs)
                 } else {
-                    0
+                    (0, BTreeMap::new())
                 };
+                let mut walk_path = pp.clone();
+                let mut moved_hs = FxHashSet::default();
+                let mut store_can_clear = false;
+                for b in &bs {
+                    walk_path.push(b.content_hash);
+                    if ledgers[s]
+                        .iter()
+                        .any(|(h, old)| *h == b.seq_hash && old != &walk_path)
+                        && moved_hs.insert(b.seq_hash)
+                        && cap
+                    {
+                        store_can_clear |= env.can_remove_clear(w, s, &moved_hs, Some(&extended));
+                    }
+                }
                 let moved_before = env.idx.moved_hashes.load(Ordering::Relaxed);
                 let was_empty = env.maps[s].is_empty();
                 let tag = match env.idx.apply_stored(w, &bs, p, &mut env.maps[s]) {
@@ -642,8 +862,8 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                         let moved_ran = env.idx.moved_hashes.load(Ordering::Relaxed) > moved_before;
                         if !was_empty && env.maps[s].is_empty() {
                             assert!(
-                                has_moved && moved_ran && placed == 0,
-                                "store clear has_moved={has_moved} moved_ran={moved_ran} placed={placed}\n{}",
+                                store_can_clear && moved_ran && placed == 0,
+                                "store clear can={store_can_clear} moved_ran={moved_ran} placed={placed}\n{}",
                                 env.tr
                             );
                             env.clears += 1;
@@ -681,7 +901,7 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                 let mut uniq = FxHashSet::default();
                 uniq.extend(hs.iter().copied().filter(|&h| env.maps[s].contains_key(h)));
                 let want_left = env.maps[s].len() - uniq.len();
-                let can_clear = cap && env.can_remove_clear(w, s, &uniq);
+                let can_clear = cap && env.can_remove_clear(w, s, &uniq, None);
                 env.idx.apply_removed(w, &hs, &mut env.maps[s]);
                 let clr = env.maps[s].len() != want_left;
                 if clr {
@@ -718,6 +938,9 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
         }
         env.canonicalize_free();
         env.verify(&pool.queries(&held, r));
+        for (i, l) in ledgers.iter().enumerate() {
+            env.verify_exact_ledger(i, l);
+        }
     }
     env.drain(&[pool.pick(r)], r);
 }
@@ -1088,6 +1311,11 @@ fn adversarial_four_slot_compaction_with_bucket_collisions_never_refuses_below_c
             }
             env.canonicalize_free();
             env.verify(&qs);
+            for (i, lv) in live.iter().enumerate() {
+                let mut l: Ledger = vec![(SequenceHash(p_seq[i]), vec![parent])];
+                l.extend(lv.iter().map(|&(c, h)| (h, vec![parent, c])));
+                env.verify_exact_ledger(i, &l);
+            }
         }
         env.drain(&[parent, children[0]], &mut r);
     }
@@ -1106,18 +1334,58 @@ fn can_remove_clear_pins_split_batches_partial_promotion_and_non_alloc_cases() {
         let v: Vec<_> = hs.iter().map(|&h| SequenceHash(h)).collect();
         e.idx.apply_removed(e.ws[s], &v, &mut e.maps[s]);
     };
-    let can = |e: &Env, s: usize, hs: &[u64]| {
+    let can = |e: &Env, s: usize, hs: &[u64], tight: bool| {
         let u: FxHashSet<_> = hs.iter().map(|&h| SequenceHash(h)).collect();
-        e.can_remove_clear(e.ws[s], s, &u)
+        let empty = BTreeMap::new();
+        e.can_remove_clear(e.ws[s], s, &u, tight.then_some(&empty))
     };
     let end_runs = (RUN_DIR * RUN_CHUNK) as u32;
 
-    // Negative: tail removal of full [A, B] (`partials == NONE`) and 1 of 2 singleton roots.
+    // Negative: tail removal of full [A, B] (`partials == NONE`), 1 of 2 singleton roots, and
+    // moving singleton 1:A -> B under slab cap (must keep B with placed == 1, never clear w0).
     let mut e0 = Env::new(8, &[0, 1], false);
     put(&mut e0, 0, &[(1, 1), (2, 2)], None);
     put(&mut e0, 1, &[(3, 3)], None);
     put(&mut e0, 1, &[(4, 4)], None);
-    assert!(!can(&e0, 0, &[2]) && !can(&e0, 1, &[3]));
+    assert!(!can(&e0, 0, &[2], false) && !can(&e0, 1, &[3], false));
+    drop(e0);
+
+    let mut em = Env::new(8, &[0, 1], false);
+    put(&mut em, 0, &[(1, 1)], None);
+    put(&mut em, 1, &[(2, 2)], None);
+    em.idx.slab.next.store(end_runs, Ordering::Relaxed);
+    while em.idx.slab.free.pop().is_some() {}
+    assert!(!can(&em, 0, &[1], true));
+    let mv_bs = [blk(1, content(2, 0)), blk(3, content(3, 0))];
+    let res = em.idx.apply_stored(em.ws[0], &mv_bs, None, &mut em.maps[0]);
+    assert!(matches!(
+        res,
+        Err(ApplyError::ArenaCapReached { placed: 1 })
+    ));
+    assert!(em.maps[0].contains_key(SequenceHash(1)));
+    drop(em);
+
+    // Non-exhausted negatives: (a) slab exhausted but arena NOT exhausted on inline promotion;
+    // (b) 1 free run ID + ample arena + full cap_words on hole split of [A, B, C] -> keeps A.
+    let mut en1 = Env::new(8, &[0, 1], false);
+    put(&mut en1, 0, &[(1, 1), (2, 2)], None);
+    put(&mut en1, 1, &[(3, 1)], None);
+    en1.idx.slab.next.store(end_runs, Ordering::Relaxed);
+    while en1.idx.slab.free.pop().is_some() {}
+    assert!(!can(&en1, 0, &[2], false));
+    rem(&mut en1, 0, &[2]);
+    assert!(en1.maps[0].contains_key(SequenceHash(1)));
+    drop(en1);
+
+    let mut en2 = Env::new(8, &[0], false);
+    put(&mut en2, 0, &[(1, 1), (2, 2), (3, 3)], None);
+    put(&mut en2, 0, &[(99, 99)], None);
+    rem(&mut en2, 0, &[99]);
+    en2.idx.slab.next.store(end_runs, Ordering::Relaxed);
+    assert!(!can(&en2, 0, &[2], false));
+    rem(&mut en2, 0, &[2]);
+    assert!(en2.maps[0].contains_key(SequenceHash(1)));
+    drop(en2);
 
     // Positive 1: split-batch hole clear at slab cap (2 runs: r0=[A], r1=[B, C]).
     let mut e1 = Env::new(8, &[0, 1], false);
@@ -1128,9 +1396,10 @@ fn can_remove_clear_pins_split_batches_partial_promotion_and_non_alloc_cases() {
     e1.idx.slab.next.store(end_runs, Ordering::Relaxed);
     rem(&mut e1, 0, &[1]);
     put(&mut e1, 0, &[(4, 10), (2, 11)], None);
-    assert!(can(&e1, 0, &[2, 3]));
+    assert!(can(&e1, 0, &[2, 3], false));
     rem(&mut e1, 0, &[2, 3]);
     assert!(e1.maps[0].is_empty());
+    drop(e1);
 
     // Positive 2 & carried-state negative: same split without w2 uses allocation-free inline
     // partial (keeps block 21); with w2's inline partial, &[24, 25] and &[23, 24, 25] both clear.
@@ -1150,9 +1419,10 @@ fn can_remove_clear_pins_split_batches_partial_promotion_and_non_alloc_cases() {
     rem(&mut e2a, 0, &[22]);
     put(&mut e2a, 0, &[(25, 24)], Some(24));
     exhaust(&mut e2a);
-    assert!(!can(&e2a, 0, &[23, 24, 25]));
+    assert!(!can(&e2a, 0, &[23, 24, 25], false));
     rem(&mut e2a, 0, &[23, 24, 25]);
     assert!(e2a.maps[0].contains_key(SequenceHash(21)));
+    drop(e2a);
 
     let mut e2 = Env::new(8, &[0, 1, 2], false);
     put(&mut e2, 0, &[(21, 20), (22, 21), (23, 22), (24, 23)], None);
@@ -1160,7 +1430,7 @@ fn can_remove_clear_pins_split_batches_partial_promotion_and_non_alloc_cases() {
     put(&mut e2, 2, &[(31, 20), (32, 21), (33, 22)], None);
     put(&mut e2, 0, &[(25, 24)], Some(24));
     exhaust(&mut e2);
-    assert!(can(&e2, 0, &[24, 25]) && can(&e2, 0, &[23, 24, 25]));
+    assert!(can(&e2, 0, &[24, 25], false) && can(&e2, 0, &[23, 24, 25], false));
     rem(&mut e2, 0, &[23, 24, 25]);
     assert!(e2.maps[0].is_empty());
 }
