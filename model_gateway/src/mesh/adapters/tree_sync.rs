@@ -9,15 +9,13 @@ use std::{
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use kv_index::TenantId;
+use kv_index::{StampKind, TenantId};
 use rand::seq::IndexedRandom;
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use smg_mesh::{DrainHandle, StreamNamespace, MAX_STREAM_CHUNK_BYTES};
 use smg_worker::identity::endpoint::Endpoint;
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
-
-use crate::policies::{TreeHandle, TreeKind};
 
 const PREFIX: &str = "td:";
 pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
@@ -47,6 +45,46 @@ const REPAIR_ENTRY_HARD_CEILING: usize =
 pub trait PeerList: Send + Sync + std::fmt::Debug {
     /// Currently ALIVE peers in any order, excluding the local node.
     fn alive_peers(&self) -> Vec<String>;
+}
+
+/// Which local tree, string or token, a hash query targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TreeKind {
+    String,
+    Token,
+}
+
+impl TreeKind {
+    pub(crate) fn stamp_kind(self) -> StampKind {
+        match self {
+            Self::String => StampKind::String,
+            Self::Token => StampKind::Token,
+        }
+    }
+}
+
+/// What the policy exposes to the mesh for applying remote tenant inserts to its local trees.
+pub trait TreeHandle: Send + Sync + std::fmt::Debug {
+    /// Returns `false` when the path was evicted or never seen; the caller is expected to request
+    /// repair from a peer.
+    fn apply_known_remote_insert(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+        worker_url: &str,
+    ) -> bool;
+
+    /// Returns `None` if no tree exists locally for that model.
+    fn open_repair_stream(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>>;
+
+    /// Returns the number of entries applied (mismatched variants are skipped); idempotent for the
+    /// same page.
+    fn apply_repair_page(&self, page: &TreeRepairPage) -> usize;
 }
 
 /// `node_hash` identifies a path by its eight-byte BLAKE3 hash within a model and tree kind.

@@ -358,8 +358,8 @@ fn the_owners_other_words_are_this_gateways_lines_at_their_levels() {
     drop(owner(document(1_000, 0)));
     Host::<true>.says(TreeWord::PurgePanicked);
     const LINES: [&str; 2] = [
-        "DEBUG smg::policies::lent_trees: No runtime is entered: no task takes a worker that leaves out of the lent trees and placement maps",
-        "ERROR smg::policies::lent_trees: A purge of the lent trees and placement maps panicked: no worker that leaves is taken out of them from here on",
+        "DEBUG smg::engine_host::lent_trees: No runtime is entered: no task takes a worker that leaves out of the lent trees and placement maps",
+        "ERROR smg::engine_host::lent_trees: A purge of the lent trees and placement maps panicked: no worker that leaves is taken out of them from here on",
     ];
     logs.assert(|lines: &[&str]| {
         let said = |words: &&str| lines.iter().filter(|line| line.ends_with(words)).count();
@@ -393,7 +393,7 @@ fn events_that_went_unheard_are_this_gateways_line_with_their_count() {
         let Err(TryRecvError::Lagged(unheard)) = witness.try_recv() else {
             panic!("the burst must overflow the channel, or this case holds nothing");
         };
-        let said = format!(" WARN smg::policies::lent_trees: {unheard} events of the worker registry went unheard: the lent trees are emptied and the placement maps lose every holder touched before this purge, and cache_aware fills them again from the requests that follow");
+        let said = format!(" WARN smg::engine_host::lent_trees: {unheard} events of the worker registry went unheard: the lent trees are emptied and the placement maps lose every holder touched before this purge, and cache_aware fills them again from the requests that follow");
         let bound = Instant::now() + Duration::from_secs(30);
         while !logs.contain(&said) {
             assert!(Instant::now() < bound, "the owner's task never said its line");
@@ -408,4 +408,44 @@ fn events_that_went_unheard_are_this_gateways_line_with_their_count() {
             count => Err(format!("one line, read {count}: {lines:?}")),
         },
     );
+}
+
+#[test]
+fn string_tree_totals_sums_tenant_chars() {
+    let tree = Tree::new();
+    assert_eq!(string_tree_totals(&tree), (0, 0));
+
+    tree.insert_text("", "http://w1:8000");
+    assert_eq!(string_tree_totals(&tree), (0, 1));
+
+    // A node counts 1024 beside its chars, for every tenant on it.
+    tree.insert_text("hello", "http://w1:8000");
+    assert_eq!(string_tree_totals(&tree), (5 + 1024, 1));
+
+    tree.insert_text("hello", "http://w2:8000");
+    assert_eq!(string_tree_totals(&tree), (10 + 2 * 1024, 2));
+
+    tree.insert_text("help!", "http://w1:8000");
+    assert_eq!(string_tree_totals(&tree), (12 + 5 * 1024, 2));
+}
+
+#[test]
+fn token_tree_totals_sums_tenant_tokens() {
+    let tree = TokenTree::new();
+    assert_eq!(token_tree_totals(&tree), (0, 0));
+
+    tree.insert_tokens(&[], "http://w1:8000");
+    assert_eq!(token_tree_totals(&tree), (0, 0));
+
+    let page = tree.page_size();
+    let page_a: Vec<u32> = (0..page as u32).collect();
+    tree.insert_tokens(&page_a, "http://w1:8000");
+    assert_eq!(token_tree_totals(&tree), (page, 1));
+
+    tree.insert_tokens(&page_a, "http://w2:8000");
+    assert_eq!(token_tree_totals(&tree), (2 * page, 2));
+
+    let page_b: Vec<u32> = (1000..1000 + page as u32).collect();
+    tree.insert_tokens(&page_b, "http://w1:8000");
+    assert_eq!(token_tree_totals(&tree), (3 * page, 2));
 }
