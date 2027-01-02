@@ -344,7 +344,7 @@ Under `before_first_byte` a request is put out while it has sent no data frame o
 The engine puts a request back where it is put out before its first data frame.
 Its host's wait ends with a ticket, first among the waiting requests of its queue.
 A program that links the library takes that ticket, and places the request again at its turn.
-An SMG gateway takes no such ticket yet: [What the client sees](#what-the-client-sees) has its answer.
+On a `single` binding, over gRPC, a standalone gateway re-queues unless the request names its own `rid`; other paths answer 503: [What the client sees](#what-the-client-sees) lists each answer.
 
 Only a request whose host waits for that word can be put out.
 An SMG gateway waits for it, alone and under a controller, until the first data frame of a request's answer: [What the client sees](#what-the-client-sees) has its answer.
@@ -536,7 +536,7 @@ A failed HTTP poll preserves the previous report.
 A successful response omitting a virtual worker's rank withdraws its report.
 Until the rank reports again, it adds no measured capacity, treats absent report metrics as zero, and still enforces local sends.
 Only a limit that also counts sends can hold a request.
-No request of another band is held, but each held request uses one of the `--max-concurrent-requests` places: a hold that fills leaves fewer places for every other request.
+No request of another band is held, and default `--max-concurrent-requests -1` disables that outer bound beside a `scheduler` (an explicit positive bound still counts each held request).
 
 ## A prefill-decode pair
 
@@ -613,7 +613,7 @@ So as many held requests as the scheduler's cap allows are placed together, and 
 |---|---|
 | The hold is full, or the request's queue is at its `size`. | 429, code `policy_hold_full`, with `Retry-After`. |
 | The request waited past its queue's `timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
-| A request of a queue with `can_preempt` put this placed request out, before its first data frame (including on a stream). | 503, code `policy_preempted`, with `X-SMG-Preempted: true` and a `Retry-After` of 1 second. |
+| A request of a queue with `can_preempt` put this placed request out, before its first data frame (including on a stream). | Re-queued on a `single` binding, over gRPC, when put-back succeeds without a client `rid` (429 `policy_hold_timeout` at `timeout_ms`); 503 `policy_preempted` (`X-SMG-Preempted: true`, `Retry-After: 1`) otherwise. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
 | Under a controller, over gRPC: the request gets no worker within `--queue-timeout-secs` of the request queue's permit. The wait for its turn between two asks does not count. | 503, code `selection_queue_timeout`, with a `Retry-After` of 2 seconds: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 
@@ -635,16 +635,15 @@ They work with a hold like this:
 | The gateway's mechanism | With a hold |
 |---|---|
 | The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
-| The request queue, `--queue-size` and `--queue-timeout-secs` | It stays, ahead of the hold; the time a request is held does not count toward its timeout. |
+| The request queue, `--queue-size` and `--queue-timeout-secs` | Bypassed under default `--max-concurrent-requests -1` unless `--rate-limit-tokens-per-second` is set; otherwise stays ahead of the hold, excluding ticket wait time from its timeout. |
 | The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
 | The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | Beside `--policy-spec` the gateway refuses it, with its two queue flags. Under a controller with no `--policy-spec` it stays, after the hold. |
 | The decode admission, `--pd-admission-wait-secs` and `--disable-pd-admission` | It stays, after the hold: over gRPC or ZMQ a pair can wait a second time, for a free place on its decode worker. |
 
-A gateway alone refuses a spec whose schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
-That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
-Under a controller a scheduler's cap counts for all the gateways, so no gateway refuses a spec by it.
-Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
-It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
+Under default `--max-concurrent-requests -1`, the gateway disables its outer concurrency bound process-wide while any bound `scheduler` holds requests.
+With an explicit positive `--max-concurrent-requests`, a gateway alone refuses a spec whose schedulers' caps reach that bound.
+Under a controller a scheduler's cap is fleet-wide, so no gateway refuses a spec by it.
+With an explicit positive bound there, each gateway keeps fewer held requests than that limit, refusing the next with 429 `policy_hold_full` and `Retry-After: 1`.
 
 Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
 It refuses them under a controller too, where the gateway states `--policy-spec`.

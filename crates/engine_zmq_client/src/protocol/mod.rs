@@ -25,6 +25,9 @@ pub mod vllm;
 pub struct EngineLoad {
     pub num_running: u64,
     pub num_waiting: u64,
+    /// Deferred waiting requests (such as vLLM `WAITING_FOR_REMOTE_KVS`) kept out of
+    /// `num_waiting` while still counting as engine-side work for idle checks and DP routing.
+    pub num_skipped_waiting: u64,
     /// A ratio: `1.0` is a full cache, not 100.
     pub kv_cache_usage: f64,
     pub active_kv_usage: Option<f64>,
@@ -203,6 +206,13 @@ pub trait EngineProtocol: Send + Sync + 'static {
     /// column the engine does not declare stays unset.
     fn read_layout(_ready: &EngineCoreReadyResponse) -> Self::Layout {
         Self::Layout::default()
+    }
+    /// Negotiates the shared output layout across connected ranks; defaults to requiring equality.
+    fn shared_layout(layouts: &[Self::Layout]) -> Self::Layout {
+        match layouts.first() {
+            Some(first) if layouts.iter().all(|layout| layout == first) => first.clone(),
+            _ => Self::Layout::default(),
+        }
     }
     /// Decode one output message (frame 0 plus ordered aux frames) into a batch, reading the
     /// optional output columns where `layout` puts them.

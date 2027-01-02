@@ -397,7 +397,7 @@
           "default": 2048
         },
         "domain_label": {
-          "description": "A worker label: only workers of one value of it read from each other.\nAbsent, all workers of one cache identity and one `InferencePool` do.",
+          "description": "A worker label: only workers of one value of it read from each other.\nAbsent, workers with a `pairing_protocol` read within their own protocol,\nand workers without one share a group.",
           "type": [
             "string",
             "null"
@@ -2175,7 +2175,7 @@
           "type": "boolean"
         },
         "preemptible": {
-          "description": "When a higher queue may evict this queue's placed requests.\n`never` (the default) protects every request. Under `before_first_byte`\nor `always`, an embedded host can stop a request evicted before its\nfirst response byte and put it back at the front of this queue.\nA request put back cannot be evicted again. Under `always`, a host\nthat keeps watching for eviction can also end a stream with an error\nafter its first byte.\nThe standalone SMG gateway and the controller both treat `always`\nas `before_first_byte` and never requeue. On eviction the gateway\nreturns HTTP 503 before sending headers. If headers have already\ngone out, the body ends without a data frame.\nEnabling eviction in a bound admission without a higher queue that\nsets `can_preempt: true` gives a startup warning. The spec still loads.",
+          "description": "When a higher queue may evict this queue's placed requests.\n`never` (the default) protects every request. Under `before_first_byte`\nor `always`, an embedded host can stop a request evicted before its\nfirst response byte and put it back at the front of this queue.\nA request put back cannot be evicted again. Under `always`, a host\nthat keeps watching for eviction can also end a stream with an error\nafter its first byte.\nThe standalone SMG gateway and the controller both treat `always`\nas `before_first_byte`. On eviction before the first byte, a standalone\ngateway re-queues via `put_back` on a `single` binding over gRPC (when\naccepted and not carrying a client `rid`); other paths return HTTP 503.\nEnabling eviction in a bound admission without a higher queue that\nsets `can_preempt: true` gives a startup warning. The spec still loads.",
           "$ref": "#/$defs/QueuePreemptible"
         },
         "reserved_share": {

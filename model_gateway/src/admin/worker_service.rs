@@ -24,7 +24,7 @@ use smg_worker::{
         has_control_character, validate_mamba_cache_labels, DECLARED_PROVIDER_LABEL, SHADOW_LABEL,
         USES_MAMBA_RADIX_CACHE_LABEL,
     },
-    registry::WorkerId,
+    registry::{WorkerId, WorkerOrigin},
     worker::JobStatus,
     workflow::{find_workers_by_url, WorkerRemovalRequest},
 };
@@ -42,6 +42,7 @@ use crate::{
         provider_support,
     },
     workflow::{
+        engines::AcquisitionWatch,
         job_queue::{add_worker_in_flight, cancel_registration},
         Job, JobQueue, WorkerRegistrationMode,
     },
@@ -967,7 +968,23 @@ impl WorkerService {
         // An id with no worker is a group's, or a POST's still in flight: removing that cancels its
         // job, which releases the id and the URL when it ends.
         let mut in_flight = false;
-        if self.worker_registry.get(&worker_id).is_none() {
+        // Watch before the worker lookup so a registration acquiring this id and ending mid-read
+        // is not missed, without mistaking a later worker adopting a reserved id for it.
+        let active = job_queue.active_registration_ids(&url);
+        let acquisition_watch = (!active.is_empty())
+            .then_some(active)
+            .and_then(|admissions| {
+                job_queue.host().and_then(|context| {
+                    context
+                        .workflow_engines
+                        .get()
+                        .map(|engines| engines.watch_acquisition(&worker_id, admissions))
+                })
+            });
+        let mut has_worker = self.worker_registry.get(&worker_id).is_some();
+        if !has_worker {
+            #[cfg(test)]
+            registration_hold::honour(&format!("cancel:{}", worker_id.as_str())).await;
             let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
@@ -977,7 +994,16 @@ impl WorkerService {
                 });
             }
             in_flight = job_queue.has_registration_in_flight(&url);
+            if !in_flight
+                && acquisition_watch
+                    .as_ref()
+                    .is_some_and(AcquisitionWatch::acquired)
+            {
+                has_worker =
+                    self.worker_registry.origin_of(&worker_id) == Some(WorkerOrigin::Local);
+            }
         }
+        drop(acquisition_watch);
 
         #[cfg(test)]
         registration_hold::honour(worker_id.as_str()).await;
@@ -1003,9 +1029,14 @@ impl WorkerService {
             entries.clear();
         }
         entries.extend(in_flight.then(|| (WorkerRemovalRequest::group_pin(&worker_id), None)));
-        // The named worker's own id, not one read back through the URL: a registration landing at
-        // the URL between the two reads is not this request's to remove.
-        entries.insert(worker_id.as_str().to_string(), None);
+        // An id with no live worker and no registration in flight pins only its reservation so a
+        // later registration that adopts the reserved id stays alive.
+        if has_worker || in_flight {
+            entries.insert(worker_id.as_str().to_string(), None);
+        } else {
+            entries.remove(worker_id.as_str());
+            entries.insert(WorkerRemovalRequest::reservation_pin(&worker_id), None);
+        }
         let job = Job::RemoveWorker {
             url: url.clone(),
             expected_revisions: Some(entries),

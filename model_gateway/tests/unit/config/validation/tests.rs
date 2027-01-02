@@ -2373,6 +2373,14 @@ fn prefill_admission_rejects_priority_scheduler() {
     config.prefill_max_inflight_requests_per_worker = 1;
     config.priority_scheduler_enabled = true;
 
+    let gc_err = ConfigValidator::validate(&config).expect_err("refused under Grand Central");
+    assert!(
+        matches!(gc_err, ConfigError::InvalidValue { ref field, ref reason, .. }
+            if field == "priority_scheduler_enabled" && reason.contains("--grand-central off")),
+        "{gc_err:?}"
+    );
+
+    config.grand_central = false;
     assert!(matches!(
         ConfigValidator::validate(&config),
         Err(ConfigError::IncompatibleConfig { .. })

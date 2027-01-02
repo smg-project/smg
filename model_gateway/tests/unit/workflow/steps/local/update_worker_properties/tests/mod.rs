@@ -1199,8 +1199,10 @@ async fn zmq_update_preserves_transport_state_and_the_live_client() {
         Some(handshake.as_str())
     );
     assert_eq!(new.metadata().zmq_engine_count(), Some(2));
-    assert_eq!(new.metadata().spec.overload.waiting_requests, Some(8));
-    assert_eq!(new.metadata().overload.waiting_requests, Some(8));
+    // Under Grand Central (on by default), per-worker overload thresholds are ignored in favor
+    // of admission load_limits.
+    assert_eq!(new.metadata().spec.overload.waiting_requests, None);
+    assert_eq!(new.metadata().overload.waiting_requests, None);
     assert!(
         new.connect_signal_tx.is_some(),
         "ZMQ promotion stays event-driven after an update"
