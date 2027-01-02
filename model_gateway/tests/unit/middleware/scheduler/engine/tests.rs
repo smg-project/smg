@@ -3,6 +3,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use super::*;
 use crate::middleware::scheduler::{ClassConfig, PrioritySchedulerYaml};
 
+mod fast_path_alloc_tests;
+
 fn default_settings() -> SchedulerSettings {
     SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, None).unwrap()
 }

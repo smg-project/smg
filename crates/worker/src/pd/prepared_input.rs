@@ -191,17 +191,26 @@ pub fn pipeline_ready(
     decodes: &[&dyn Worker],
     mode: PdPairingMode,
 ) -> bool {
-    encoders.iter().any(|e| {
-        prefills.iter().any(|p| {
-            decodes.iter().any(|d| {
-                pipeline_fits(*e, *p, *d) && p.pd_pairing().mismatch(d.pd_pairing(), mode).is_none()
+    if encoders.is_empty() {
+        return false;
+    }
+    if decodes.is_empty() {
+        return false;
+    }
+    // `pipeline_fits(e, p, d)` factors through `p` into `compatible(e, p) && pd_pair_fits(p, d)`.
+    prefills.iter().any(|&p| {
+        encoders.iter().any(|&e| compatible(e, p))
+            && decodes.iter().any(|&d| {
+                pd_pair_fits(p, d) && p.pd_pairing().mismatch(d.pd_pairing(), mode).is_none()
             })
-        })
     })
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "runtime")]
+    mod pipeline_ready_parity;
+
     use super::*;
 
     fn capability(role: &str) -> PreparedInputCapability {

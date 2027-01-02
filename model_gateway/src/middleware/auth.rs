@@ -3,8 +3,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     fmt::Write as _,
+    future::{ready, Ready},
     sync::Arc,
+    task::{Context, Poll},
 };
 
 use arc_swap::ArcSwap;
@@ -16,9 +19,11 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use futures_util::future::Either;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use smg_auth::bearer_token;
+use tower::{Layer, Service};
 
 use super::logging::AccessLogRecord;
 use crate::{
@@ -155,13 +160,10 @@ pub(crate) fn fingerprint_of(key_hash: &[u8; 32]) -> String {
 /// SDKs may repeat the gateway key in `x-api-key` (Messages) or `x-goog-api-key` (Gemini).
 const PROVIDER_KEY_HEADERS: [&str; 2] = ["x-api-key", "x-goog-api-key"];
 
-/// On success, remove `Authorization` and store [`DataPlaneCaller`]; remove a provider header in
-/// full if any trimmed value matches a gateway key, which must never reach an upstream.
-pub async fn auth_middleware(
-    State(auth_config): State<AuthConfig>,
-    mut request: Request<Body>,
-    next: Next,
-) -> Response {
+fn apply_serving_auth(
+    auth_config: &AuthConfig,
+    request: &mut Request<Body>,
+) -> Result<(), Response> {
     // Drop the guard before the inner call: holding a fast load slot can force later loads on this
     // thread onto the shared reference count, even for other `ArcSwap` instances.
     let keys = auth_config.keys.load();
@@ -171,7 +173,7 @@ pub async fn auth_middleware(
         let entry = token_hash.as_ref().and_then(|hash| keys.get(hash));
 
         let Some(entry) = entry else {
-            return unauthorized(token_hash.is_some());
+            return Err(unauthorized(token_hash.is_some()));
         };
 
         if let (Some(record), Some(hash)) = (
@@ -201,9 +203,63 @@ pub async fn auth_middleware(
             }
         }
     }
-    drop(keys);
+    Ok(())
+}
 
+/// On success, remove `Authorization` and store [`DataPlaneCaller`]; remove a provider header in
+/// full if any trimmed value matches a gateway key, which must never reach an upstream.
+pub async fn auth_middleware(
+    State(auth_config): State<AuthConfig>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Err(response) = apply_serving_auth(&auth_config, &mut request) {
+        return response;
+    }
     next.run(request).await
+}
+
+/// Optional serving-auth layer keeping `S` unnested in a single `ServiceBuilder` stack.
+#[derive(Clone)]
+pub(crate) struct ServingAuthLayer(pub(crate) Option<AuthConfig>);
+
+impl<S> Layer<S> for ServingAuthLayer {
+    type Service = ServingAuthService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ServingAuthService {
+            inner,
+            auth: self.0.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ServingAuthService<S> {
+    inner: S,
+    auth: Option<AuthConfig>,
+}
+
+impl<S> Service<Request<Body>> for ServingAuthService<S>
+where
+    S: Service<Request<Body>, Response = Response, Error = Infallible>,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = Either<S::Future, Ready<Result<Response, Infallible>>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        if let Some(auth) = &self.auth {
+            if let Err(response) = apply_serving_auth(auth, &mut request) {
+                return Either::Right(ready(Ok(response)));
+            }
+        }
+        Either::Left(self.inner.call(request))
+    }
 }
 
 /// Answers `401` to every request, for routes that must stay closed even with no keys configured.
