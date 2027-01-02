@@ -230,6 +230,7 @@ pub struct InProcess {
     tickets: Arc<tickets::Tickets>,
     /// Weak references to `document` and `tickets` avoid a cycle.
     in_flight_wake: InFlightWakeFn,
+    expiry_wake: Arc<tokio::sync::Notify>,
     listings: put_out::Listings,
     #[cfg(feature = "follower")]
     placed_by_host: series::PlacedByHost,
@@ -683,9 +684,11 @@ impl InProcess {
         }));
         let wake_id = Arc::as_ptr(&tickets).addr();
         let bookings = OnceLock::new();
+        let expiry_wake: Arc<tokio::sync::Notify> = Arc::default();
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
             admitted.share_active(Arc::clone(bookings.get_or_init(Arc::default)));
+            let _ = admitted.expiry_wake.set(Arc::clone(&expiry_wake));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
@@ -700,6 +703,7 @@ impl InProcess {
             words: AtomicU8::new(words),
             tickets,
             in_flight_wake,
+            expiry_wake,
             listings: put_out::Listings::default(),
             document,
             telling: Mutex::new(()),
@@ -1355,16 +1359,18 @@ impl InProcess {
         if self.asks.load(Ordering::Acquire) {
             return;
         }
-        let _held = self.telling.lock();
-        Self::hear_no_report(self.document.load().spec.engine());
+        let held = self.telling.lock();
+        self.note_upkeep(Self::hear_no_report(self.document.load().spec.engine()));
         self.affinity.set_asks_controller();
         self.asks.store(true, Ordering::Release);
+        drop(held);
+        self.tickets
+            .any_waits()
+            .then(|| self.tickets.reported(&*self.in_force(), Instant::now()));
     }
 
-    fn hear_no_report(engine: &Engine) {
-        if let Some(admitted) = engine.admitted() {
-            admitted.hear_no_report();
-        }
+    fn hear_no_report(engine: &Engine) -> u64 {
+        engine.admitted().map_or(0, |a| a.hear_no_report())
     }
 
     /// The client profile name in `headers` under `header`: empty if names are not taken or it is
@@ -2348,8 +2354,10 @@ impl Loaded<'_, '_> {
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
         let limited = engine.seat_flags() & super::framework::ADMISSIONS != 0;
-        let refuses = limited && self.refuses_one(facts, members, loads, now);
-        let drawn = !refuses && rows >= 2 && !records.has_ranks() && records.stands();
+        if limited {
+            return self.place_drawn_admitted(members, (records, profile, live), facts, loads, now);
+        }
+        let drawn = rows >= 2 && !records.has_ranks() && records.stands();
         if drawn {
             let target =
                 super::records::pick_drawn(engine, records, profile, workers, &live, facts);
@@ -2357,10 +2365,33 @@ impl Loaded<'_, '_> {
                 return Ok((target, LiftedVeto::None));
             }
         }
-        if limited {
-            return self.first_judged(members, records, live, facts, loads, now);
-        }
         self.first_decided(records, workers, live, facts)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn place_drawn_admitted(
+        self,
+        members: &PoolMembers,
+        (records, profile, live): (&PoolRecords, AloneProfile, super::records::Live<'_>),
+        facts: &mut super::view::RequestFacts<'_>,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
+        let (refuses, timed) = self.refuses_one(facts, members, loads, now);
+        if !refuses && records.len() >= 2 && !records.has_ranks() && records.stands() {
+            let (e, w) = (self.document.spec.engine(), members.workers());
+            if let Some(t) = super::records::pick_drawn(e, records, profile, w, &live, facts) {
+                let v = timed.then(|| self.worker_verdicts(facts, &[members], loads, now, true));
+                let k = (t.id, t.dp_rank);
+                if v.flatten().is_none_or(|v| {
+                    v.as_dyn().overloaded(super::view::Role::Single, k) != Some(true)
+                }) {
+                    return Ok((t, LiftedVeto::None));
+                }
+            }
+        }
+        self.first_judged(members, records, live, facts, loads, now)
     }
 
     #[inline(never)]

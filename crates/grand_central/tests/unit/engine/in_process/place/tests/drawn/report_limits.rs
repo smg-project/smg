@@ -2,7 +2,8 @@
 
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use serde_json::{json, Value};
@@ -10,12 +11,17 @@ use smg_worker::{
     load::state::LoadSnapshot,
     runtime::PoolRoutingSummary,
     test_support::{panicking_reads, PANIC_ROUTING_STATE},
+    worker::{NamedValue, WorkerLoadResponse},
 };
 
 use super::{super::bare::of_tokens, *};
 use crate::{
     document::{spec::Match, PolicySettings, RoutingSettings},
-    engine::records::RECORDS_WRITTEN,
+    engine::{
+        framework::admission::{at_refuses_step, at_the_put_out_look, clear_refuses_step},
+        in_process::task::tests::monitor,
+        records::RECORDS_WRITTEN,
+    },
 };
 
 fn protected(shed: bool) -> PolicySpec {
@@ -38,10 +44,7 @@ fn standing(list: &Arc<[Arc<dyn Worker>]>) -> PublishedList {
 
 /// A worker over its limit has the least prompt tokens waiting: a draw that reads the prices alone
 /// takes it from each pair.
-fn usages(
-    list: &[Arc<dyn Worker>],
-    over: &[usize],
-) -> HashMap<String, smg_worker::worker::WorkerLoadResponse> {
+fn usages(list: &[Arc<dyn Worker>], over: &[usize]) -> HashMap<String, WorkerLoadResponse> {
     let report = |(at, worker): (usize, &Arc<dyn Worker>)| {
         let (waiting, usage) = if over.contains(&at) {
             (0, 0.95)
@@ -377,6 +380,187 @@ fn a_list_asked_first_for_a_model_with_no_limit_keeps_the_limits_of_another() {
     }
     let mut placed = (0..256).map(|_| engine.place(&unlimited).expect("a placement").id());
     assert!(placed.any(|id| id == over), "no limit judges this model");
+}
+
+fn signal_drawn_spec(max_age_ms: u32, shed: bool) -> PolicySpec {
+    let mut doc = protected(shed);
+    doc.signals.insert(
+        "held".to_owned(),
+        serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": max_age_ms }))
+            .expect("signal"),
+    );
+    let adm = doc.admissions.values_mut().next().expect("admission");
+    adm.load_limits = serde_json::from_value(json!({
+        "single": [{ "limit": 5, "metrics": [{ "name": "signal.held" }], "reopen_at_percent": 100 }]
+    }))
+    .expect("load limits");
+    doc
+}
+
+fn signal_load(waiting: i32, val: f64, at: Instant, age_ms: Option<u32>) -> WorkerLoadResponse {
+    let mut r = one_rank_load(waiting, 0.2, 1_000.0);
+    r.sampled_at = Some(at);
+    r.loads[0].values = vec![NamedValue {
+        name: "held".into(),
+        unit: "tokens".into(),
+        value: val,
+        age_ms,
+    }];
+    r
+}
+
+#[test]
+fn drawn_path_vetoes_expired_signal_without_request_path_restate() {
+    let now = Instant::now();
+    let start = now
+        .checked_sub(Duration::from_secs(6))
+        .expect("past origin");
+    let applied = AppliedSpec::validate(&signal_drawn_spec(5_000, false)).expect("valid spec");
+    let engine = hosted(InProcess::with_origin(applied, start));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+    let list = pool(2);
+    let members = standing(&list);
+    let loads = LoadSnapshot::from_loads_for_test(vec![
+        (list[0].url().to_owned(), signal_load(0, 1.0, start, None)),
+        (
+            list[1].url().to_owned(),
+            signal_load(1_000_000, 1.0, now, None),
+        ),
+    ]);
+    place(engine, &members);
+    engine.reported(&loads, start);
+
+    let restates = Arc::new(AtomicUsize::new(0));
+    let hit = Arc::clone(&restates);
+    at_the_put_out_look(move || {
+        hit.fetch_add(1, Ordering::SeqCst);
+    });
+    let expired = worker_id(list[0].as_ref());
+    for _ in 0..32 {
+        assert_ne!(place(engine, &members), expired, "expired worker vetoed");
+    }
+    at_the_put_out_look(|| {});
+    assert_eq!(
+        restates.load(Ordering::SeqCst),
+        0,
+        "no request-path restate"
+    );
+}
+
+#[test]
+fn drawn_path_keeps_fast_draw_on_fresh_model_when_unrelated_model_expires() {
+    let mut doc = signal_drawn_spec(5_000, false);
+    let mut b_fresh = doc.bindings[0].clone();
+    "model-b".clone_into(&mut b_fresh.matcher.model);
+    let adm_b = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{ "limit": 5, "metrics": [{ "name": "load.queued" }], "reopen_at_percent": 100 }]
+        }
+    }))
+    .expect("admission b");
+    doc.admissions.insert("fresh".to_owned(), adm_b);
+    b_fresh.admission = Some("fresh".to_owned());
+    doc.bindings.insert(0, b_fresh);
+    let now = Instant::now();
+    let start = now
+        .checked_sub(Duration::from_secs(6))
+        .expect("past origin");
+    let applied = AppliedSpec::validate(&doc).expect("valid spec");
+    let engine = hosted(InProcess::with_origin(applied, start));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+
+    let list_a = pool(2);
+    let members_a = standing(&list_a);
+    let list_b: Arc<[Arc<dyn Worker>]> = (2..10)
+        .map(|i| ready_worker(&format!("http://drawn-b-{i}:8000"), "model-b") as Arc<dyn Worker>)
+        .collect();
+    let members_b = standing(&list_b);
+    let req_b = PlaceRequest {
+        model: "model-b",
+        ..stated(&members_b, Prompt::NONE)
+    };
+    place(engine, &members_a);
+    engine.place(&req_b).expect("staffs model B");
+    let mut rows: Vec<_> = list_a
+        .iter()
+        .map(|w| (w.url().to_owned(), signal_load(0, 1.0, start, None)))
+        .collect();
+    rows.extend(
+        list_b
+            .iter()
+            .map(|w| (w.url().to_owned(), signal_load(0, 1.0, now, None))),
+    );
+    engine.reported(&LoadSnapshot::from_loads_for_test(rows), start);
+
+    let restates = Arc::new(AtomicUsize::new(0));
+    let hit = Arc::clone(&restates);
+    at_the_put_out_look(move || {
+        hit.fetch_add(1, Ordering::SeqCst);
+    });
+    RECORDS_WRITTEN.with(|w| w.set(0));
+    engine.place(&req_b).expect("fresh model B places");
+    let written = RECORDS_WRITTEN.with(Cell::get);
+    at_the_put_out_look(|| {});
+    assert_eq!(
+        restates.load(Ordering::SeqCst),
+        0,
+        "no request-path restate"
+    );
+    assert_eq!(written, 2, "fresh model B keeps 2-worker fast draw");
+}
+
+#[test]
+fn drawn_path_vetoes_worker_when_shrink_report_clears_refusal_before_pick() {
+    let now = Instant::now();
+    let start = now
+        .checked_sub(Duration::from_secs(3))
+        .expect("past origin");
+    let applied = AppliedSpec::validate(&signal_drawn_spec(2_000, false)).expect("valid spec");
+    let engine = hosted(InProcess::with_origin(applied, start));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+    let list = pool(2);
+    let members = standing(&list);
+    place(engine, &members);
+
+    // Worker 0 has cheaper load (0 waiting) and starts fresh (expires at 4 s); worker 1 has 1M waiting.
+    let initial = HashMap::from([
+        (
+            list[0].url().to_owned(),
+            signal_load(0, 1.0, start + Duration::from_secs(2), None),
+        ),
+        (
+            list[1].url().to_owned(),
+            signal_load(1_000_000, 1.0, now, None),
+        ),
+    ]);
+    let (feed, ch) = monitor(&initial);
+    engine.set_loads(ch.clone());
+    engine.reported(&ch.borrow(), start + Duration::from_secs(2));
+
+    // Mid-drawn check: a newer report shrinks worker 0's valid_through to 2.6 s (< now = 3 s) with clear overload.
+    let shrink_at = start + Duration::from_millis(2_500);
+    let shrink = HashMap::from([
+        (
+            list[0].url().to_owned(),
+            signal_load(0, 0.0, shrink_at, Some(1_900)),
+        ),
+        (
+            list[1].url().to_owned(),
+            signal_load(1_000_000, 1.0, now, None),
+        ),
+    ]);
+    feed.publish(&shrink);
+    let shrink_snap = Arc::clone(&ch.borrow());
+    at_refuses_step(move || {
+        engine.reported(&shrink_snap, shrink_at);
+    });
+    let picked = place(engine, &members);
+    clear_refuses_step();
+    assert_eq!(
+        picked,
+        worker_id(list[1].as_ref()),
+        "shrink report clearing overload mid-refuses_one must not let draw pick expired worker"
+    );
 }
 
 #[tokio::test(start_paused = true)]

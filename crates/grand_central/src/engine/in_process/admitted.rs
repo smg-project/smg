@@ -206,10 +206,10 @@ impl<'d> Loaded<'_, 'd> {
             && limits.before_count()
             && !limits.open();
         let verdicts = admitted.verdicts(limits, band).shut(shut);
-        Some(if limits.reads_request() {
-            WorkerVerdicts::Sized(
-                verdicts.for_request(facts.prompt_size(), facts.max_output_tokens),
-            )
+        let timed = limits.expiring_pools != 0 && !limits.hears_no_report();
+        Some(if limits.reads_request() || timed {
+            let v = verdicts.for_request(facts.prompt_size(), facts.max_output_tokens);
+            WorkerVerdicts::Sized(v.at(&self.clock, now))
         } else {
             WorkerVerdicts::Plain(verdicts)
         })
@@ -224,11 +224,17 @@ impl<'d> Loaded<'_, 'd> {
         members: &PoolMembers,
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
-    ) -> bool {
-        members.admits_ahead(&self.document.spec, facts.model, facts.phase)
-            && self
-                .worker_limits(facts, (&[members], None), loads, now)
-                .is_some_and(|(_, limits)| limits.refuses_one())
+    ) -> (bool, bool) {
+        members
+            .admits_ahead(&self.document.spec, facts.model, facts.phase)
+            .then(|| self.worker_limits(facts, (&[members], None), loads, now))
+            .flatten()
+            .map_or((false, false), |(_, l)| {
+                let r = l.refuses_one();
+                #[cfg(test)]
+                admission::run_refuses_step();
+                (r, !r && l.expiring_pools != 0 && !l.hears_no_report())
+            })
     }
 
     fn worker_limits<'m>(
@@ -255,10 +261,10 @@ impl<'d> Loaded<'_, 'd> {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
         }
-        let (reopened, faults) = admitted.refresh(&self.clock, now);
-        self.note_upkeep(faults);
-        if reopened {
-            self.object.tickets.reported(self.document, now);
+        if limits.expiring_queue_pools != 0 && !limits.hears_no_report() {
+            let (reopened, faults) = admitted.refresh(&self.clock, now);
+            self.note_upkeep(faults);
+            reopened.then(|| self.object.tickets.reported(self.document, now));
         }
         if limits.needs_unobservable_recheck()
             && (admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed())
