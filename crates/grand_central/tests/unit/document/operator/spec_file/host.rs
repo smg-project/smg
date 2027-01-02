@@ -4,9 +4,12 @@ use tempfile::TempDir;
 use tokio::{sync::mpsc, time::timeout};
 
 use super::*;
-use crate::document::{
-    operator::test_support::{stock, with_line, LEAST_LOAD, RANDOM},
-    spec::Digest,
+use crate::{
+    document::{
+        operator::test_support::{stock, with_line, LEAST_LOAD, RANDOM},
+        spec::Digest,
+    },
+    store::StaleGeneration,
 };
 
 const HALF_WRITTEN: &str = "apiVersion: smg.policy/v1\nprofiles: [";
@@ -93,13 +96,16 @@ impl Host {
         }
     }
 
-    fn watching_with(
+    fn watching_with<E>(
         &self,
-        put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
-    ) -> SpecFile {
+        mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), E> + Send + 'static,
+    ) -> SpecFile
+    where
+        E: Into<SpecRejected>,
+    {
         let hands = Hands {
             check: Box::new(self.check()),
-            put: Box::new(put),
+            put: Box::new(move |doc, spec| put(doc, spec).map_err(Into::into)),
             handed: false,
         };
         let door = HostDoor {
@@ -334,4 +340,22 @@ async fn a_started_watch_takes_an_edit_and_ends_where_it_is_dropped() {
         "the watch lets its hands go, and takes no edit"
     );
     assert_eq!(runs(engine), (1, digest_of(RANDOM)));
+}
+
+#[test]
+fn a_refused_put_counts_as_rejected_and_keeps_the_standing_spec() {
+    let host = host(LEAST_LOAD);
+    let mut file =
+        host.watching_with(|_, _| Err(SpecRejected::Refused("copy rejected".to_owned())));
+    assert_eq!(
+        settled(&mut file),
+        Ok(ApplyOutcome::Unchanged(0)),
+        "startup file matches standing digest"
+    );
+
+    host.replace(RANDOM.as_bytes());
+    let refused = settled(&mut file).expect_err("a refused put rejects the edit");
+    assert_eq!(refused, SpecRejected::Refused("copy rejected".to_owned()));
+    assert_eq!(runs(host.engine), (0, digest_of(LEAST_LOAD)));
+    assert_eq!(counted(host.engine), (0, 1, 1));
 }

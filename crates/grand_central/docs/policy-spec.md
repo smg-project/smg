@@ -2913,17 +2913,18 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 **When something changes.**
 
-- A live edit of `percent` or `live_workers` takes force at the next request.
-  So does an edit of what no copy is placed by: the live `labels`, an admission, a tenant, or another binding with its profile.
+- A live edit of a `shadow` takes force with no restart.
+  An edit can add one, take it out, swap the two sets, or change its `labels`, `match`, profile, sessions, `view` or `index`.
 
-- A gateway reads the rest at its start: restart it to take such an edit.
-  It refuses an edit that adds a `shadow`, takes one out or changes its `labels`.
+- An edit of `percent`, `live_workers`, or what no copy is placed by takes force at the next request and leaves running copies alone.
 
-- It also refuses one that changes the binding's `match`, profile or sessions rule, or a part that all bindings share, as the `view` or the `index`.
+- Any other edit of a `shadow` pauses new copies, closes running ones with no breaker outcome (counted as `worker_changed`), and resumes once old live requests end.
+  Long streams and realtime sessions placed before the edit hold back that resume; the log writes `shadow copies paused` and `shadow copies resumed`.
+
+- A gateway orders this within itself alone.
+  To swap two sets that `labels` name under several gateways, take the `shadow` out on every gateway first, and then write the new one.
 
 - A flush of a worker's cache clears its prefixes from the copies' own record of sent prompts too.
-
-- To swap two sets that `labels` name, take the `shadow` out on every gateway first, and then write the new one.
 
 - A worker registered again with other labels gets no new copy, and the copies it runs end within about a second, with no outcome on its breaker.
   Drain a live worker before you give it the labels of the `shadow`, or `smg.ai/shadow`: its live requests may still run there.

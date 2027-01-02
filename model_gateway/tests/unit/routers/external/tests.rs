@@ -109,7 +109,7 @@ fn gateway_and_placed_external_workers_forward_effective_provider_overrides() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(spec).build());
     let gateway_worker = GatewayWorker::handle(Arc::clone(&worker));
     let placed = Placed::from(Arc::clone(&worker));
-    let placed_worker = GatewayWorker::placed(&placed, None);
+    let placed_worker = GatewayWorker::placed(&placed, None, None);
 
     worker.set_models(vec![
         ModelCard::new("spec-model")
@@ -161,7 +161,7 @@ fn gateway_and_placed_external_workers_forward_effective_provider_overrides() {
     let wildcard: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(wildcard_spec).build());
     let wildcard_gw = GatewayWorker::handle(Arc::clone(&wildcard));
     let wildcard_placed = Placed::from(Arc::clone(&wildcard));
-    let wildcard_pw = GatewayWorker::placed(&wildcard_placed, None);
+    let wildcard_pw = GatewayWorker::placed(&wildcard_placed, None, None);
     wildcard.set_models(vec![ModelCard::new("discovered")
         .with_alias("discovered-alias")
         .with_provider(ProviderType::XAI)]);

@@ -303,10 +303,8 @@ An edit keeps what the gateway holds of its work:
 
 An edit empties the kept decisions, as a restart does.
 
-Two parts of a spec take a restart, because the gateway reads them at its start alone.
-One is `plans.pd-pair.pairing`.
-The other is the workers of a binding's [`shadow`](policy-spec.md#a-shadow), with what its copies are placed by; its `percent` and `live_workers` take no restart.
-An edit that changes one of them is refused, and the warning names it.
+`plans.pd-pair.pairing` takes a restart, because the gateway reads it at its start alone.
+An edit that changes it is refused, and the warning names it.
 
 An edit cannot turn on `explain.sample` or `issue_session_id` while the spec in force has neither.
 A gateway that runs alone writes a request's own id only where it started under one of the two.
