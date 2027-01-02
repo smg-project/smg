@@ -30,7 +30,7 @@ use prost::Message;
 use smg_grpc_client::{codec::FrameDecoder, trtllm_proto};
 use tonic::{codegen::http::StatusCode, Streaming};
 
-/// Caps cloned request memory outside `counted_encode_loop` when profiling large run counts.
+/// Caps cloned request inputs and retained outputs outside `counted_encode_loop`.
 const ENCODE_BATCH_SIZE: usize = 256;
 
 fn counted(variable: &str) -> Option<u64> {
@@ -70,9 +70,13 @@ where
 }
 
 #[inline(never)]
-fn counted_encode_loop<Req, Out>(batch: &mut Vec<Req>, encode: &impl Fn(Req) -> Out) {
+fn counted_encode_loop<Req, Out>(
+    batch: &mut Vec<Req>,
+    outputs: &mut Vec<Out>,
+    encode: &impl Fn(Req) -> Out,
+) {
     for request in batch.drain(..) {
-        black_box(encode(black_box(request)));
+        outputs.push(encode(black_box(request)));
     }
 }
 
@@ -112,12 +116,15 @@ where
         .unwrap_or(ENCODE_BATCH_SIZE)
         .min(ENCODE_BATCH_SIZE);
     let mut batch = Vec::with_capacity(capacity);
+    let mut outputs = Vec::with_capacity(capacity);
     let mut remaining = count;
     while remaining > 0 {
         let n =
             usize::try_from(remaining.min(ENCODE_BATCH_SIZE as u64)).unwrap_or(ENCODE_BATCH_SIZE);
         batch.resize_with(n, || template.clone());
-        counted_encode_loop(&mut batch, &encode);
+        counted_encode_loop(&mut batch, &mut outputs, &encode);
+        black_box(outputs.as_slice());
+        outputs.clear();
         remaining -= n as u64;
     }
 }

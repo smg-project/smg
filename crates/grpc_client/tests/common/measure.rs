@@ -26,10 +26,13 @@ use tonic::{
 };
 
 pub const REQUEST_ID: &str = "chatcmpl-0123456789abcdef0123456789abcdef";
-/// Exceeds tonic's 8 KiB eager buffer together with `PROMPT_TEXT_BYTES` (~19 KiB encoded) so
-/// removing `encode_prompt_request`'s reservation triggers extra growths on every wire.
+/// With `PROMPT_TEXT_BYTES`, encodes to ~19 KiB, above 16 KiB (twice tonic's 8 KiB eager
+/// buffer): up to 16 KiB the first growth lands on 16 KiB with or without
+/// `encode_prompt_request`'s reservation, so deleting it moves pins only above 16 KiB.
 pub const PROMPT_IDS_COUNT: usize = 3072;
 pub const PROMPT_TEXT_BYTES: usize = 10 * 1024;
+pub const SHORT_PROMPT_IDS_COUNT: usize = 256;
+pub const SHORT_PROMPT_TEXT_BYTES: usize = 1024;
 pub const MM_IDS_COUNT: usize = 64;
 pub const MM_TEXT_BYTES: usize = 256;
 pub const TENSOR_BYTES: usize = 64 * 1024;
@@ -58,13 +61,13 @@ pub fn prost_frame<M: Message>(message: &M) -> Bytes {
     Bytes::from(frame)
 }
 
-pub fn vllm_text_request() -> vllm_proto::GenerateRequest {
+fn vllm_text_request_sized(ids: usize, text_bytes: usize) -> vllm_proto::GenerateRequest {
     vllm_proto::GenerateRequest {
         request_id: REQUEST_ID.to_string(),
         input: Some(vllm_proto::generate_request::Input::Tokenized(
             vllm_proto::TokenizedInput {
-                original_text: prompt_text(PROMPT_TEXT_BYTES),
-                input_ids: prompt_ids(PROMPT_IDS_COUNT),
+                original_text: prompt_text(text_bytes),
+                input_ids: prompt_ids(ids),
             },
         )),
         sampling_params: Some(vllm_proto::SamplingParams {
@@ -78,12 +81,23 @@ pub fn vllm_text_request() -> vllm_proto::GenerateRequest {
     }
 }
 
-pub fn tokenspeed_text_request() -> tokenspeed_proto::GenerateRequest {
+pub fn vllm_text_request() -> vllm_proto::GenerateRequest {
+    vllm_text_request_sized(PROMPT_IDS_COUNT, PROMPT_TEXT_BYTES)
+}
+
+pub fn vllm_short_text_request() -> vllm_proto::GenerateRequest {
+    vllm_text_request_sized(SHORT_PROMPT_IDS_COUNT, SHORT_PROMPT_TEXT_BYTES)
+}
+
+fn tokenspeed_text_request_sized(
+    ids: usize,
+    text_bytes: usize,
+) -> tokenspeed_proto::GenerateRequest {
     tokenspeed_proto::GenerateRequest {
         request_id: REQUEST_ID.to_string(),
         tokenized: Some(tokenspeed_proto::TokenizedInput {
-            input_ids: prompt_ids(PROMPT_IDS_COUNT),
-            original_text: prompt_text(PROMPT_TEXT_BYTES),
+            input_ids: prompt_ids(ids),
+            original_text: prompt_text(text_bytes),
         }),
         sampling_params: Some(tokenspeed_proto::SamplingParams {
             temperature: Some(0.7),
@@ -96,12 +110,20 @@ pub fn tokenspeed_text_request() -> tokenspeed_proto::GenerateRequest {
     }
 }
 
-pub fn trtllm_text_request() -> trtllm_proto::GenerateRequest {
+pub fn tokenspeed_text_request() -> tokenspeed_proto::GenerateRequest {
+    tokenspeed_text_request_sized(PROMPT_IDS_COUNT, PROMPT_TEXT_BYTES)
+}
+
+pub fn tokenspeed_short_text_request() -> tokenspeed_proto::GenerateRequest {
+    tokenspeed_text_request_sized(SHORT_PROMPT_IDS_COUNT, SHORT_PROMPT_TEXT_BYTES)
+}
+
+fn trtllm_text_request_sized(ids: usize, text_bytes: usize) -> trtllm_proto::GenerateRequest {
     trtllm_proto::GenerateRequest {
         request_id: REQUEST_ID.to_string(),
         tokenized: Some(trtllm_proto::TokenizedInput {
-            original_text: prompt_text(PROMPT_TEXT_BYTES),
-            input_token_ids: prompt_ids(PROMPT_IDS_COUNT),
+            original_text: prompt_text(text_bytes),
+            input_token_ids: prompt_ids(ids),
             ..Default::default()
         }),
         streaming: true,
@@ -109,12 +131,20 @@ pub fn trtllm_text_request() -> trtllm_proto::GenerateRequest {
     }
 }
 
-pub fn sglang_text_request() -> sglang_proto::GenerateRequest {
+pub fn trtllm_text_request() -> trtllm_proto::GenerateRequest {
+    trtllm_text_request_sized(PROMPT_IDS_COUNT, PROMPT_TEXT_BYTES)
+}
+
+pub fn trtllm_short_text_request() -> trtllm_proto::GenerateRequest {
+    trtllm_text_request_sized(SHORT_PROMPT_IDS_COUNT, SHORT_PROMPT_TEXT_BYTES)
+}
+
+fn sglang_text_request_sized(ids: usize, text_bytes: usize) -> sglang_proto::GenerateRequest {
     sglang_proto::GenerateRequest {
         request_id: REQUEST_ID.to_string(),
         tokenized: Some(sglang_proto::TokenizedInput {
-            original_text: prompt_text(PROMPT_TEXT_BYTES),
-            input_ids: prompt_ids(PROMPT_IDS_COUNT),
+            original_text: prompt_text(text_bytes),
+            input_ids: prompt_ids(ids),
         }),
         sampling_params: Some(sglang_proto::SamplingParams {
             temperature: 0.7,
@@ -125,6 +155,14 @@ pub fn sglang_text_request() -> sglang_proto::GenerateRequest {
         stream: true,
         ..Default::default()
     }
+}
+
+pub fn sglang_text_request() -> sglang_proto::GenerateRequest {
+    sglang_text_request_sized(PROMPT_IDS_COUNT, PROMPT_TEXT_BYTES)
+}
+
+pub fn sglang_short_text_request() -> sglang_proto::GenerateRequest {
+    sglang_text_request_sized(SHORT_PROMPT_IDS_COUNT, SHORT_PROMPT_TEXT_BYTES)
 }
 
 pub fn vllm_token_chunk() -> vllm_proto::GenerateResponse {

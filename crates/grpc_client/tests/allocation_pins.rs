@@ -28,11 +28,13 @@ use std::{
 
 use bytes::Bytes;
 use common::measure::{
-    assert_wire_bytes_eq, encode_one_frame, prost_frame, sglang_tensor_request,
-    sglang_text_request, sglang_token_chunk, tokenspeed_tensor_request, tokenspeed_text_request,
-    tokenspeed_token_chunk, trtllm_tensor_request, trtllm_text_request, trtllm_token_chunk,
-    vllm_tensor_request, vllm_text_request, vllm_token_chunk, FramedClients, RepeatingFrameBody,
-    SGLANG_GENERATE_PATH, TENSOR_BYTES, TOKENSPEED_GENERATE_PATH, VLLM_GENERATE_PATH,
+    assert_wire_bytes_eq, encode_one_frame, prost_frame, sglang_short_text_request,
+    sglang_tensor_request, sglang_text_request, sglang_token_chunk, tokenspeed_short_text_request,
+    tokenspeed_tensor_request, tokenspeed_text_request, tokenspeed_token_chunk,
+    trtllm_short_text_request, trtllm_tensor_request, trtllm_text_request, trtllm_token_chunk,
+    vllm_short_text_request, vllm_tensor_request, vllm_text_request, vllm_token_chunk,
+    FramedClients, RepeatingFrameBody, SGLANG_GENERATE_PATH, TENSOR_BYTES,
+    TOKENSPEED_GENERATE_PATH, VLLM_GENERATE_PATH,
 };
 use futures::{Stream as _, StreamExt as _};
 use prost::Message;
@@ -63,6 +65,18 @@ const PIN_TENSOR_FRAMES_TOKENSPEED: (usize, usize) = (4, 865);
 const PIN_TENSOR_FRAMES_SGLANG: (usize, usize) = (4, 862);
 const PIN_TENSOR_CODEC_TRTLLM: (usize, usize) = (3, 74_294);
 
+const PIN_SHORT_TEXT_CODEC: (usize, usize) = (2, 8_232);
+const PIN_SHORT_TEXT_FRAMES: (usize, usize) = (4, 8_289);
+
+const BUDGET_SHORT_TEXT_CODEC: &str = "counts tonic EncodeBody's 8 KiB buffer and bytes' 40 B \
+    shared header on split_to for a <= 8 KiB prompt (no growth in encode_prompt_request); an \
+    excessive minimum reservation in codec.rs raises calls and bytes";
+
+const BUDGET_SHORT_TEXT_FRAMES: &str = "counts synchronous generate_framed frame construction via \
+    Frames::whole for a <= 8 KiB prompt (request_id clone, 8 KiB scratch BytesMut, bytes' 24 B \
+    shared box on freeze when len < cap, and the 1-element Vec<Bytes>; no growth in \
+    encode_prompt_request); an excessive minimum reservation in codec.rs raises calls and bytes";
+
 const BUDGET_TEXT_CODEC: &str = "counts tonic EncodeBody's 8 KiB buffer, one buf.reserve growth \
     in encode_prompt_request for the ~19 KiB prompt, and bytes' 40 B shared header on split_to \
     (codec path only, not boxed_generate); deleting buf.reserve adds 1 call (~30 KiB), and a \
@@ -76,7 +90,8 @@ const BUDGET_TEXT_FRAMES: &str = "counts synchronous generate_framed frame const
 const BUDGET_TOKEN_DECODE: &str =
     "counts FrameDecoder::decode for one Box<GenerateResponse> token \
     chunk (the response Box, token_ids Vec, and request_id String where present); an extra decode \
-    copy or scratch allocation raises this count";
+    copy or scratch allocation raises the calls, while a proto field that grows GenerateResponse \
+    (sized by its largest oneof variant, GenerateComplete) moves only the bytes: re-pin those";
 
 const BUDGET_TENSOR_FRAMES: &str = "counts synchronous generate_framed frame construction via \
     Frames::for_message (request_id clone, header-only scratch BytesMut, 8-slot Vec<Bytes>, and \
@@ -223,6 +238,10 @@ struct PinRow {
     engine: &'static str,
     measured: Measured,
     expected_calls: usize,
+    #[cfg_attr(
+        not(target_pointer_width = "64"),
+        expect(dead_code, reason = "exact byte pins are 64-bit layout specific")
+    )]
     expected_bytes: usize,
     zero_copy_tensor: bool,
     budget_note: &'static str,
@@ -466,16 +485,16 @@ fn encode_decode_and_framed_tensor_allocations_hold_on_every_engine() {
                 row.measured.calls,
                 row.expected_calls,
                 "allocation-call pin mismatch for {} on {} (run {}): got {} calls ({} B), \
-                 expected {} calls ({} B); {}",
+                 expected {} calls; {}",
                 row.path,
                 row.engine,
                 run + 1,
                 row.measured.calls,
                 row.measured.bytes,
                 row.expected_calls,
-                row.expected_bytes,
                 row.budget_note
             );
+            #[cfg(target_pointer_width = "64")]
             assert_eq!(
                 row.measured.bytes,
                 row.expected_bytes,
@@ -521,12 +540,137 @@ fn one_seeded_allocation_breaks_every_pin() {
             row.path,
             row.engine
         );
+        #[cfg(target_pointer_width = "64")]
         assert_eq!(
             row.measured.bytes,
             row.expected_bytes + 1,
             "seeded byte count was not caught on {} for {}",
             row.path,
             row.engine
+        );
+    }
+}
+
+#[test]
+fn short_text_prompts_stay_within_initial_buffer() {
+    let clients = FramedClients::start();
+    let vllm_short = vllm_short_text_request();
+    let ts_short = tokenspeed_short_text_request();
+    let trt_short = trtllm_short_text_request();
+    let sg_short = sglang_short_text_request();
+
+    let rows = [
+        PinRow {
+            path: "short_text_codec",
+            engine: "vllm",
+            measured: measure_codec_encode::<_, vllm_proto::GenerateResponse>(
+                "short_text_codec/vllm",
+                &vllm_short,
+                false,
+            ),
+            expected_calls: PIN_SHORT_TEXT_CODEC.0,
+            expected_bytes: PIN_SHORT_TEXT_CODEC.1,
+            zero_copy_tensor: false,
+            budget_note: BUDGET_SHORT_TEXT_CODEC,
+        },
+        PinRow {
+            path: "short_text_codec",
+            engine: "tokenspeed",
+            measured: measure_codec_encode::<_, tokenspeed_proto::GenerateResponse>(
+                "short_text_codec/tokenspeed",
+                &ts_short,
+                false,
+            ),
+            expected_calls: PIN_SHORT_TEXT_CODEC.0,
+            expected_bytes: PIN_SHORT_TEXT_CODEC.1,
+            zero_copy_tensor: false,
+            budget_note: BUDGET_SHORT_TEXT_CODEC,
+        },
+        PinRow {
+            path: "short_text_codec",
+            engine: "trtllm",
+            measured: measure_codec_encode::<_, trtllm_proto::GenerateResponse>(
+                "short_text_codec/trtllm",
+                &trt_short,
+                false,
+            ),
+            expected_calls: PIN_SHORT_TEXT_CODEC.0,
+            expected_bytes: PIN_SHORT_TEXT_CODEC.1,
+            zero_copy_tensor: false,
+            budget_note: BUDGET_SHORT_TEXT_CODEC,
+        },
+        PinRow {
+            path: "short_text_codec",
+            engine: "sglang",
+            measured: measure_codec_encode::<_, sglang_proto::GenerateResponse>(
+                "short_text_codec/sglang",
+                &sg_short,
+                false,
+            ),
+            expected_calls: PIN_SHORT_TEXT_CODEC.0,
+            expected_bytes: PIN_SHORT_TEXT_CODEC.1,
+            zero_copy_tensor: false,
+            budget_note: BUDGET_SHORT_TEXT_CODEC,
+        },
+        PinRow {
+            path: "short_text_frames",
+            engine: "vllm",
+            measured: measure_framed_call(&vllm_short, false, |req| {
+                clients.vllm.generate_framed(req)
+            }),
+            expected_calls: PIN_SHORT_TEXT_FRAMES.0,
+            expected_bytes: PIN_SHORT_TEXT_FRAMES.1,
+            zero_copy_tensor: false,
+            budget_note: BUDGET_SHORT_TEXT_FRAMES,
+        },
+        PinRow {
+            path: "short_text_frames",
+            engine: "tokenspeed",
+            measured: measure_framed_call(&ts_short, false, |req| {
+                clients.tokenspeed.generate_framed(req)
+            }),
+            expected_calls: PIN_SHORT_TEXT_FRAMES.0,
+            expected_bytes: PIN_SHORT_TEXT_FRAMES.1,
+            zero_copy_tensor: false,
+            budget_note: BUDGET_SHORT_TEXT_FRAMES,
+        },
+        PinRow {
+            path: "short_text_frames",
+            engine: "sglang",
+            measured: measure_framed_call(&sg_short, false, |req| {
+                clients.sglang.generate_framed(req)
+            }),
+            expected_calls: PIN_SHORT_TEXT_FRAMES.0,
+            expected_bytes: PIN_SHORT_TEXT_FRAMES.1,
+            zero_copy_tensor: false,
+            budget_note: BUDGET_SHORT_TEXT_FRAMES,
+        },
+    ];
+
+    for row in &rows {
+        assert_eq!(
+            row.measured.calls,
+            row.expected_calls,
+            "allocation-call pin mismatch for {} on {}: got {} calls ({} B), expected {} calls; {}",
+            row.path,
+            row.engine,
+            row.measured.calls,
+            row.measured.bytes,
+            row.expected_calls,
+            row.budget_note
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            row.measured.bytes,
+            row.expected_bytes,
+            "allocation-byte pin mismatch for {} on {}: got {} B ({} calls), expected {} B ({} calls); {}",
+            row.path,
+            row.engine,
+            row.measured.bytes,
+            row.measured.calls,
+            row.expected_bytes,
+            row.expected_calls,
+            row.budget_note
         );
     }
 }
