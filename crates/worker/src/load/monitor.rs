@@ -729,8 +729,7 @@ struct PollMerge {
     freshness: Option<Arc<[Option<Instant>]>>,
     report_fresh: Option<Instant>,
     transient_window: bool,
-    excluded_complete: bool,
-    queued_window: Option<StatedWindow>,
+    poll_window: (Option<bool>, Option<StatedWindow>),
     has_pushed: bool,
     placeholder_observe: Vec<PlaceholderObserve>,
 }
@@ -1100,7 +1099,7 @@ impl PushedFile {
             freshness,
             report_fresh,
         );
-        let outcome = outcome.with_poll_context(transient && !any_pub, None);
+        let outcome = outcome.with_poll_context(transient && !any_pub, (None, None));
         Some(if transient {
             outcome.transient_window()
         } else {
@@ -2514,8 +2513,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 if merge.transient_window {
                     report = report.transient_window();
-                } else if merge.excluded_complete {
-                    report = report.complete_window();
                 }
                 let retired = failures.contains_key(&key);
                 if track_batch {
@@ -2527,7 +2524,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 } else if merge.replayed_push {
                     report = report.replayed();
                 }
-                report = report.with_poll_context(merge.keep_demoted, merge.queued_window);
+                report = report.with_poll_context(merge.keep_demoted, merge.poll_window);
                 outcomes.push((Arc::clone(&worker), report));
                 group_loads.push((worker, load, merge.carries_capacity));
             }
@@ -2769,6 +2766,8 @@ impl<G: Generation> WorkerMonitor<G> {
                             });
                     (f.revision, freshness, report_fresh)
                 });
+            let excl = (!transient_window && merged.excluded_complete)
+                .then_some(!merged.pushed_ranks.is_empty());
             capacity.push(PollMerge {
                 carries_capacity,
                 replayed_push: merged.replayed_push,
@@ -2777,8 +2776,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 freshness,
                 report_fresh,
                 transient_window,
-                excluded_complete: !transient_window && merged.excluded_complete,
-                queued_window: merged.queued_window,
+                poll_window: (excl, merged.queued_window),
                 has_pushed,
                 placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
             });

@@ -7741,6 +7741,7 @@ async fn queued_window_does_not_overwrite_newer_verified_poll_capacity() {
 
         let snap = monitor.load_snapshot();
         let sample = snap.sample_for(&w).expect("verified poll published");
+        let verified_pub = sample.publication;
         let raw: Vec<(i32, bool)> = sample
             .load
             .loads
@@ -7765,12 +7766,26 @@ async fn queued_window_does_not_overwrite_newer_verified_poll_capacity() {
 
         let next = t0 + Duration::from_millis(30);
         publish_poll_at(&monitor, &w, next, poll_rows(2, &[(1, 8)], next));
+        let next_snap = monitor.load_snapshot();
+        let next_sample = next_snap
+            .sample_for(&w)
+            .expect("follow-up partial poll published");
+        assert!(
+            next_sample.publication > verified_pub,
+            "follow-up partial poll must advance publication (flush_step={flush_step})"
+        );
+        let next_ranks: Vec<i32> = next_sample
+            .load
+            .current_ranks()
+            .map(|r| r.dp_rank)
+            .collect();
         assert_eq!(
-            monitor
-                .load_snapshot()
-                .sample_for(&w)
-                .expect("follow-up partial poll published")
-                .running_window,
+            next_ranks,
+            [1],
+            "follow-up partial poll must publish current ranks [1] (flush_step={flush_step})"
+        );
+        assert_eq!(
+            next_sample.running_window,
             Some(16),
             "subsequent partial poll must retain verified poll's 16-slot window (flush_step={flush_step})"
         );
@@ -7805,15 +7820,15 @@ async fn queued_window_does_not_overwrite_newer_verified_poll_capacity() {
 
             let asked = t0 + Duration::from_millis(20);
             publish_poll_at(&monitor, &w, asked, poll_rows(2, &reply_rows, asked));
-            assert_eq!(
-                monitor
-                    .load_snapshot()
-                    .sample_for(&w)
-                    .expect("poll published")
-                    .running_window,
-                want_sample,
-                "{name}: sample window must match across flush orders (flush_step={flush_step})"
-            );
+            let poll_pub = {
+                let snap = monitor.load_snapshot();
+                let sample = snap.sample_for(&w).expect("poll published");
+                assert_eq!(
+                    sample.running_window, want_sample,
+                    "{name}: sample window must match across flush orders (flush_step={flush_step})"
+                );
+                sample.publication
+            };
             assert_eq!(
                 w.max_running_requests(),
                 want_worker,
@@ -7822,13 +7837,24 @@ async fn queued_window_does_not_overwrite_newer_verified_poll_capacity() {
 
             let next = t0 + Duration::from_millis(30);
             publish_poll_at(&monitor, &w, next, poll_rows(2, &[(1, 8)], next));
+            let next_snap = monitor.load_snapshot();
+            let next_sample = next_snap.sample_for(&w).expect("partial poll published");
+            assert!(
+                next_sample.publication > poll_pub,
+                "{name}: follow-up partial poll must advance publication (flush_step={flush_step})"
+            );
+            let next_ranks: Vec<i32> = next_sample
+                .load
+                .current_ranks()
+                .map(|r| r.dp_rank)
+                .collect();
             assert_eq!(
-                monitor
-                    .load_snapshot()
-                    .sample_for(&w)
-                    .expect("partial poll published")
-                    .running_window,
-                want_partial,
+                next_ranks,
+                [1],
+                "{name}: follow-up partial poll must publish current ranks [1] (flush_step={flush_step})"
+            );
+            assert_eq!(
+                next_sample.running_window, want_partial,
                 "{name}: follow-up partial poll must match across flush orders (flush_step={flush_step})"
             );
         }
@@ -7854,6 +7880,7 @@ async fn queued_window_does_not_overwrite_newer_verified_poll_capacity() {
         publish_poll_at(&monitor, &w, asked, poll_rows(2, &[(1, 8), (2, 8)], asked));
         let snap = monitor.load_snapshot();
         let sample = snap.sample_for(&w).expect("remap union published");
+        let union_pub = sample.publication;
         let raw: Vec<(i32, bool)> = sample
             .load
             .loads
@@ -7874,12 +7901,26 @@ async fn queued_window_does_not_overwrite_newer_verified_poll_capacity() {
 
         let next = t0 + Duration::from_millis(40);
         publish_poll_at(&monitor, &w, next, poll_rows(2, &[(1, 8)], next));
+        let next_snap = monitor.load_snapshot();
+        let next_sample = next_snap
+            .sample_for(&w)
+            .expect("follow-up partial poll published");
+        assert!(
+            next_sample.publication > union_pub,
+            "remap union follow-up partial poll must advance publication (flush_step={flush_step})"
+        );
+        let next_ranks: Vec<i32> = next_sample
+            .load
+            .current_ranks()
+            .map(|r| r.dp_rank)
+            .collect();
         assert_eq!(
-            monitor
-                .load_snapshot()
-                .sample_for(&w)
-                .expect("follow-up partial poll published")
-                .running_window,
+            next_ranks,
+            [1],
+            "remap union follow-up partial poll must publish current ranks [1] (flush_step={flush_step})"
+        );
+        assert_eq!(
+            next_sample.running_window,
             Some(72),
             "conflicting remap union must retain queued 72-slot window (flush_step={flush_step})"
         );
@@ -7910,15 +7951,16 @@ async fn queued_window_does_not_overwrite_newer_verified_poll_capacity() {
         }
         let asked = t0 + Duration::from_millis(20);
         publish_poll_at(&monitor, &w, asked, poll_rows(2, &[(1, 8), (2, 8)], asked));
-        assert_eq!(
-            monitor
-                .load_snapshot()
-                .sample_for(&w)
-                .expect("verified poll published")
-                .running_window,
-            Some(16),
-            "verified poll without queued window must expose 16 slots (flush_step={flush_step})"
-        );
+        let verified_pub = {
+            let snap = monitor.load_snapshot();
+            let sample = snap.sample_for(&w).expect("verified poll published");
+            assert_eq!(
+                sample.running_window,
+                Some(16),
+                "verified poll without queued window must expose 16 slots (flush_step={flush_step})"
+            );
+            sample.publication
+        };
         assert_eq!(
             w.max_running_requests(),
             Some(16),
@@ -7927,14 +7969,472 @@ async fn queued_window_does_not_overwrite_newer_verified_poll_capacity() {
 
         let next = t0 + Duration::from_millis(30);
         publish_poll_at(&monitor, &w, next, poll_rows(2, &[(1, 8)], next));
+        let next_snap = monitor.load_snapshot();
+        let next_sample = next_snap
+            .sample_for(&w)
+            .expect("follow-up partial poll published");
+        assert!(
+            next_sample.publication > verified_pub,
+            "no-queued follow-up partial poll must advance publication (flush_step={flush_step})"
+        );
+        let next_ranks: Vec<i32> = next_sample
+            .load
+            .current_ranks()
+            .map(|r| r.dp_rank)
+            .collect();
         assert_eq!(
-            monitor
-                .load_snapshot()
-                .sample_for(&w)
-                .expect("follow-up partial poll published")
-                .running_window,
+            next_ranks,
+            [1],
+            "no-queued follow-up partial poll must publish current ranks [1] (flush_step={flush_step})"
+        );
+        assert_eq!(
+            next_sample.running_window,
             Some(16),
             "subsequent partial poll must retain 16 slots without queued window (flush_step={flush_step})"
         );
     }
+}
+
+#[tokio::test]
+async fn excluded_complete_poll_retained_window_provenance_tracks_contributing_pushed_ranks() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let poll_rows =
+        |count: i32, rows: &[(i32, i32)], at: Instant, with_tokens: bool| WorkerLoadResponse {
+            dp_rank_count: count,
+            source: LoadReportSource::Poll,
+            sampled_at: Some(at),
+            loads: rows
+                .iter()
+                .map(|&(dp_rank, max_running_requests)| SchedulerLoadSnapshot {
+                    dp_rank,
+                    num_running_reqs: 8,
+                    max_running_requests,
+                    max_total_num_tokens: if with_tokens { 1_000 } else { 0 },
+                    sampled_at: Some(at),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+    let push_w1 = common::EngineLoad {
+        running_requests: 8,
+        max_running_requests: 8,
+        dp_rank_count: Some(1),
+        dp_rank_mask: None,
+        ..Default::default()
+    };
+    for flush_step in [0_u8, 1] {
+        let url = format!("grpc://ph-excl-prov-polled-{flush_step}.invalid:50051");
+        let w = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+        assert!(monitor.loads_wanted(std::slice::from_ref(&w)));
+
+        publish_poll_at(
+            &monitor,
+            &w,
+            t0,
+            poll_rows(2, &[(0, 64), (1, 64)], t0, true),
+        );
+        assert_eq!(w.max_running_requests(), Some(128));
+
+        monitor.apply_pushed_load(&w, 0, &push_w1, t0 + Duration::from_millis(10));
+        if flush_step == 1 {
+            monitor.flush_pushed();
+        }
+        let asked = t0 + Duration::from_millis(20);
+        publish_poll_at(
+            &monitor,
+            &w,
+            asked,
+            poll_rows(2, &[(1, 8), (2, 8)], asked, false),
+        );
+        let verified_pub = {
+            let snap = monitor.load_snapshot();
+            let sample = snap.sample_for(&w).expect("verified poll published");
+            let raw: Vec<(i32, bool)> = sample
+                .load
+                .loads
+                .iter()
+                .map(|r| (r.dp_rank, r.verdict_excluded))
+                .collect();
+            if flush_step == 0 {
+                assert_eq!(raw, [(0, true), (1, false), (2, false)]);
+            } else {
+                assert_eq!(raw, [(1, false), (2, false)]);
+            }
+            assert_eq!(sample.running_window, Some(16));
+            sample.publication
+        };
+        assert_eq!(w.max_running_requests(), Some(16));
+
+        w.set_status(WorkerStatus::NotReady);
+        monitor.evict_worker_loads(&w);
+        w.set_status(WorkerStatus::Ready);
+        monitor.flush_pending_evictions();
+        assert!(!monitor.pushed_reports.lock().contains_key(w.url()));
+
+        let next = t0 + Duration::from_millis(30);
+        publish_poll_at(&monitor, &w, next, poll_rows(2, &[(1, 8)], next, false));
+        let partial_pub = {
+            let snap = monitor.load_snapshot();
+            let sample = snap.sample_for(&w).expect("partial poll published");
+            assert!(sample.publication > verified_pub);
+            let ranks: Vec<i32> = sample.load.current_ranks().map(|r| r.dp_rank).collect();
+            assert_eq!(ranks, [1]);
+            assert_eq!(sample.running_window, Some(16));
+            sample.publication
+        };
+
+        monitor.retire_pushed_loads(&w);
+        let snap = monitor.load_snapshot();
+        let kept = snap.sample_for(&w).expect(
+            "retiring stream must not withdraw purely polled window after excluded push (flush_step)",
+        );
+        assert_eq!(kept.publication, partial_pub);
+        assert_eq!(kept.running_window, Some(16));
+        let kept_ranks: Vec<i32> = kept.load.current_ranks().map(|r| r.dp_rank).collect();
+        assert_eq!(kept_ranks, [1]);
+    }
+
+    let push_w2 = |window: u32| common::EngineLoad {
+        running_requests: 8,
+        max_running_requests: window,
+        dp_rank_count: Some(2),
+        dp_rank_mask: None,
+        ..Default::default()
+    };
+    for flush_step in [0_u8, 1] {
+        let url = format!("grpc://ph-excl-prov-pushed-{flush_step}.invalid:50051");
+        let w = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+
+        publish_poll_at(
+            &monitor,
+            &w,
+            t0,
+            poll_rows(2, &[(0, 64), (1, 64)], t0, true),
+        );
+        monitor.apply_pushed_load(&w, 0, &push_w2(64), t0 + Duration::from_millis(10));
+        monitor.apply_pushed_load(&w, 1, &push_w2(32), t0 + Duration::from_millis(25));
+        if flush_step == 1 {
+            monitor.flush_pushed();
+        }
+        let asked = t0 + Duration::from_millis(20);
+        publish_poll_at(
+            &monitor,
+            &w,
+            asked,
+            poll_rows(2, &[(1, 8), (2, 8)], asked, false),
+        );
+        let verified_pub = {
+            let snap = monitor.load_snapshot();
+            let sample = snap.sample_for(&w).expect("mixed verified poll published");
+            let raw: Vec<(i32, bool)> = sample
+                .load
+                .loads
+                .iter()
+                .map(|r| (r.dp_rank, r.verdict_excluded))
+                .collect();
+            if flush_step == 0 {
+                assert_eq!(raw, [(0, true), (1, false), (2, false)]);
+            } else {
+                assert_eq!(raw, [(1, false), (2, false)]);
+            }
+            assert_eq!(sample.running_window, Some(40));
+            sample.publication
+        };
+        assert_eq!(w.max_running_requests(), Some(40));
+
+        w.set_status(WorkerStatus::NotReady);
+        monitor.evict_worker_loads(&w);
+        w.set_status(WorkerStatus::Ready);
+        monitor.flush_pending_evictions();
+        assert!(!monitor.pushed_reports.lock().contains_key(w.url()));
+
+        let next = t0 + Duration::from_millis(30);
+        publish_poll_at(&monitor, &w, next, poll_rows(2, &[(1, 8)], next, false));
+        {
+            let snap = monitor.load_snapshot();
+            let sample = snap.sample_for(&w).expect("partial poll published");
+            assert!(sample.publication > verified_pub);
+            let ranks: Vec<i32> = sample.load.current_ranks().map(|r| r.dp_rank).collect();
+            assert_eq!(ranks, [1]);
+            assert_eq!(sample.running_window, Some(40));
+        }
+
+        monitor.retire_pushed_loads(&w);
+        assert!(
+            monitor.load_snapshot().sample_for(&w).is_none(),
+            "retiring stream must withdraw partial poll inheriting pushed rank 1's window (flush_step={flush_step})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn record_running_window_override_without_reported_window_updates_capacity() {
+    use std::any::Any;
+
+    use tokio::sync::watch;
+
+    use crate::{
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{
+            basic::{BasicWorker, WorkerMetadata},
+            error::WorkerResult,
+        },
+    };
+
+    #[derive(Debug)]
+    struct RecordHookOnlyWorker {
+        inner: BasicWorker,
+        calls: Arc<AtomicUsize>,
+        last_shape: Arc<Mutex<(i32, usize)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for RecordHookOnlyWorker {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn max_running_requests(&self) -> Option<u16> {
+            self.inner.max_running_requests()
+        }
+        fn record_running_window(&self, load: &WorkerLoadResponse) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            *self.last_shape.lock() = (load.dp_rank_count, load.loads.len());
+            self.inner.record_running_window(load);
+        }
+        fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
+            self.inner.running_window_moves()
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let make_worker = |url: &str| {
+        let inner = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .health_config(no_health_check())
+            .build();
+        inner.set_status(WorkerStatus::Ready);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last_shape = Arc::new(Mutex::new((0, 0)));
+        let worker: Arc<dyn Worker> = Arc::new(RecordHookOnlyWorker {
+            inner,
+            calls: Arc::clone(&calls),
+            last_shape: Arc::clone(&last_shape),
+        });
+        assert!(worker.reported_window().is_none());
+        (worker, calls, last_shape)
+    };
+    let poll_rows =
+        |count: i32, rows: &[(i32, i32)], at: Instant, with_tokens: bool| WorkerLoadResponse {
+            dp_rank_count: count,
+            source: LoadReportSource::Poll,
+            sampled_at: Some(at),
+            loads: rows
+                .iter()
+                .map(|&(dp_rank, max_running_requests)| SchedulerLoadSnapshot {
+                    dp_rank,
+                    num_running_reqs: 8,
+                    max_running_requests,
+                    max_total_num_tokens: if with_tokens { 1_000 } else { 0 },
+                    sampled_at: Some(at),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+
+    let (w_full, full_calls, full_shape) = make_worker("grpc://hook-only-full-poll.invalid:50051");
+    registry.register(Arc::clone(&w_full)).expect("reg full");
+    publish_poll_at(
+        &monitor,
+        &w_full,
+        t0,
+        poll_rows(2, &[(0, 32), (1, 32)], t0, true),
+    );
+    assert_eq!(
+        w_full.max_running_requests(),
+        Some(64),
+        "ordinary complete poll must update capacity via record_running_window hook"
+    );
+    assert_eq!(full_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(*full_shape.lock(), (2, 2));
+
+    let push_w1 = common::EngineLoad {
+        running_requests: 8,
+        max_running_requests: 8,
+        dp_rank_count: Some(1),
+        dp_rank_mask: None,
+        ..Default::default()
+    };
+    for flush_step in [0_u8, 1] {
+        let url = format!("grpc://hook-only-excl-complete-{flush_step}.invalid:50051");
+        let (w, _, _) = make_worker(&url);
+        registry.register(Arc::clone(&w)).expect("reg excl");
+        publish_poll_at(
+            &monitor,
+            &w,
+            t0,
+            poll_rows(2, &[(0, 64), (1, 64)], t0, true),
+        );
+        assert_eq!(w.max_running_requests(), Some(128));
+        monitor.apply_pushed_load(&w, 0, &push_w1, t0 + Duration::from_millis(10));
+        if flush_step == 1 {
+            monitor.flush_pushed();
+        }
+        let asked = t0 + Duration::from_millis(20);
+        publish_poll_at(
+            &monitor,
+            &w,
+            asked,
+            poll_rows(2, &[(1, 8), (2, 8)], asked, false),
+        );
+        assert_eq!(
+            w.max_running_requests(),
+            Some(16),
+            "excluded-complete poll must update hook-only worker capacity (flush_step={flush_step})"
+        );
+    }
+
+    let push_w2 = |window: u32| common::EngineLoad {
+        running_requests: 8,
+        max_running_requests: window,
+        dp_rank_count: Some(2),
+        dp_rank_mask: None,
+        ..Default::default()
+    };
+    for flush_step in [0_u8, 1] {
+        let url = format!("grpc://hook-only-queued-{flush_step}.invalid:50051");
+        let (w, _, _) = make_worker(&url);
+        registry.register(Arc::clone(&w)).expect("reg queued");
+        monitor.apply_pushed_load(&w, 1, &push_w2(16), t0);
+        monitor.flush_pushed();
+        monitor.apply_pushed_load(&w, 0, &push_w2(16), t0 + Duration::from_millis(10));
+        let asked = t0 + Duration::from_millis(20);
+        monitor.apply_pushed_load(&w, 1, &push_w2(16), t0 + Duration::from_millis(30));
+        if flush_step == 1 {
+            monitor.flush_pushed();
+        }
+        publish_poll_at(
+            &monitor,
+            &w,
+            asked,
+            poll_rows(4, &[(1, 8), (2, 8), (3, 8)], asked, false),
+        );
+        assert_eq!(
+            w.max_running_requests(),
+            Some(32),
+            "partial poll with complete queued window must update hook-only worker capacity (flush_step={flush_step})"
+        );
+    }
+
+    let (w_trans, trans_calls, _) = make_worker("grpc://hook-only-transient.invalid:50051");
+    registry.register(Arc::clone(&w_trans)).expect("reg trans");
+    monitor.apply_pushed_load(&w_trans, 0, &push_w2(8), t0);
+    monitor.apply_pushed_load(&w_trans, 1, &push_w2(8), t0);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&w_trans, 0, &push_w2(64), t0 + Duration::from_millis(30));
+    monitor.flush_pushed();
+    assert_eq!(w_trans.max_running_requests(), Some(72));
+    let calls_before = trans_calls.load(Ordering::Relaxed);
+    let asked = t0 + Duration::from_millis(20);
+    publish_poll_at(
+        &monitor,
+        &w_trans,
+        asked,
+        poll_rows(2, &[(1, 8), (2, 8)], asked, false),
+    );
+    assert_eq!(
+        monitor
+            .load_snapshot()
+            .sample_for(&w_trans)
+            .expect("transient union published")
+            .running_window,
+        Some(80)
+    );
+    assert_eq!(w_trans.max_running_requests(), Some(72));
+    assert_eq!(
+        trans_calls.load(Ordering::Relaxed),
+        calls_before,
+        "transient union without queued window must not invoke record_running_window"
+    );
 }
