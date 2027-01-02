@@ -96,7 +96,7 @@ uuid = { version = "1.23", features = ["v7", "serde"] }
 # comes to make such a call names the feature on its own dependency line. A wasmtime bump
 # re-reads the `default` list in its Cargo.toml and adds a new default here on purpose, not by
 # inheritance.
-wasmtime = { version = "48.0.12", default-features = false, features = [
+wasmtime = { version = "49.0.7", default-features = false, features = [
     "anyhow",
     "async",
     "backtrace",
