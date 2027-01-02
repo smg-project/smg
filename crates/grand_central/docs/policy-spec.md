@@ -2834,9 +2834,9 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   When the live client leaves before its first send ends, it is cut, and both sides count `cut`.
   At `--request-timeout-secs`, it ends as `send_failed` and as `error` on `shadow`.
 
-- Over gRPC, the copy runs after the live answer ends and is cut when the live client leaves.
-  At `--grpc-request-timeout-secs`, it ends as `send_failed` (504).
-  When that flag is 0, a 30-minute cap drops it as `send_failed` without charging.
+- Over gRPC, the copy runs after the live answer ends and cuts when the live client leaves (`cut` on both sides).
+  At `--grpc-request-timeout-secs`, it ends as `send_failed` (504) and `error` on `shadow`.
+  When that flag is 0, a 30-minute cap ends it as `send_failed` and `error` without charging.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
@@ -2848,10 +2848,8 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - The body of an HTTP copy always names the model, also where the client's request does not, because the copy's worker can serve several.
 
-- Over HTTP, compared copies count in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow) and record clean answer times.
-  A collected 2xx pair over 64 KiB counts `answer_too_large` once unless cut or dropped.
-
-- Over gRPC, copies are judged by the workers' own metrics for now (#15080).
+- Both sides of a compared copy count in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and clean answers record their times (over gRPC, live-side times follow in #15080).
+  Over HTTP, a collected 2xx pair over 64 KiB counts `answer_too_large` once unless cut or dropped.
 
 - To compare one HTTP request with its copies, set the log target `smg::generation` to `debug`, as with `RUST_LOG=info,smg::generation=debug`.
   An answer that ended well then writes `generation finished`, and each sent copy writes `copy finished` as it ends.

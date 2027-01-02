@@ -22,6 +22,7 @@ type Workers = Arc<[Arc<dyn Worker>]>;
 
 type Wire = (RuntimeType, ConnectionMode);
 type WirePool = (Workers, Option<Arc<PoolRoutingSummary>>);
+pub type WindowSubset = (u64, Option<Arc<RoutingSnapshot>>);
 
 type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
 /// Key of a provider group: its `(worker type, wire)` bucket, its workers' effective provider, and
@@ -486,6 +487,7 @@ pub struct RoutingSnapshot {
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
     pool_member_indexes: [Option<Arc<PoolMemberIndex>>; RoutingPool::COUNT],
     grpc_decode_windows: [Arc<GrpcDecodeWindows>; PdPairingMode::COUNT],
+    grpc_regular_windows: Option<(Box<str>, Box<[WindowSubset]>)>,
     http_pd_paired: [bool; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
@@ -613,14 +615,13 @@ impl Generation for RoutingSnapshot {
                 ((pool, wire), (list, summary))
             })
             .collect();
-        let mut regular_urls: Vec<&str> = ranks[RoutingPool::HttpRegular.index()]
-            .keys()
-            .chain(ranks[RoutingPool::GrpcPipelineRegular.index()].keys())
-            .copied()
-            .collect();
-        regular_urls.sort_by_cached_key(|url| (url_fingerprint(url), *url));
-        regular_urls.dedup();
-        let regular_places = regular_urls.into_iter().map(Into::into).zip(0..).collect();
+        let http = ranks[RoutingPool::HttpRegular.index()].keys().copied();
+        let grpc = pools[RoutingPool::GrpcPipelineRegular.index()].iter();
+        let grpc = grpc.filter(|w| *w.connection_mode() == ConnectionMode::Grpc);
+        let mut urls: Vec<&str> = http.chain(grpc.map(|w| w.base_url())).collect();
+        urls.sort_by_cached_key(|url| (url_fingerprint(url), *url));
+        urls.dedup();
+        let regular_places = urls.into_iter().map(Into::into).zip(0..).collect();
         let ranks = ranks.map(|engines| {
             engines
                 .into_iter()
@@ -639,6 +640,7 @@ impl Generation for RoutingSnapshot {
             pool_summaries,
             pool_member_indexes,
             grpc_decode_windows,
+            grpc_regular_windows: None,
             http_pd_paired,
             on_wire,
             ranks,
@@ -651,6 +653,10 @@ impl Generation for RoutingSnapshot {
         }
     }
 
+    fn of_model(model_id: &str, members: &Workers) -> Option<Self> {
+        Some(Self::of_model(model_id, Arc::clone(members)))
+    }
+
     fn of_fleet(m: &Workers, _: impl FnOnce() -> Vec<super::PublishedModelAlias>) -> Option<Self> {
         Some(Self::of_fleet(Arc::clone(m)))
     }
@@ -661,6 +667,36 @@ impl Generation for RoutingSnapshot {
 }
 
 impl RoutingSnapshot {
+    /// Per-model snapshot with `GrpcPipelineRegular` context-window tiers published for `model_id`.
+    pub fn of_model(model_id: &str, members: Workers) -> Self {
+        let mut snap = Self::of(members);
+        let pool = &snap.pools[RoutingPool::GrpcPipelineRegular.index()];
+        let grpc = |w: &Arc<dyn Worker>| *w.connection_mode() == ConnectionMode::Grpc;
+        let w_of = |w: &Arc<dyn Worker>| grpc(w).then(|| w.context_length(model_id)).flatten();
+        let wins: Vec<_> = pool.iter().map(w_of).collect();
+        let mut lims: Vec<u32> = wins.iter().flatten().copied().collect();
+        lims.sort_unstable();
+        lims.dedup();
+        let tiers = lims.into_iter().map(Some).chain([None]).map(|min| {
+            let mut kept = Vec::new();
+            for (w, &n) in pool.iter().zip(&wins) {
+                if n.is_none_or(|n| min.is_some_and(|m| n >= m)) {
+                    kept.push(Arc::clone(w));
+                }
+            }
+            let sub = (kept.len() < pool.len()).then(|| Arc::new(Self::of(kept.into())));
+            (min.map_or(u64::MAX, u64::from), sub)
+        });
+        snap.grpc_regular_windows = Some((model_id.into(), tiers.collect()));
+        snap
+    }
+
+    /// Precomputed `(max_demand, subset)` tiers for `GrpcPipelineRegular` published for `model_id`.
+    pub fn grpc_regular_windows(&self) -> Option<(&str, &[WindowSubset])> {
+        let (m, t) = self.grpc_regular_windows.as_ref()?;
+        Some((m, t))
+    }
+
     /// Fleet snapshot with the model/provider eligibility index populated.
     pub fn of_fleet(members: Workers) -> Self {
         let mut snap = Self::of(members);
@@ -822,15 +858,16 @@ impl RoutingSnapshot {
             .map_or(&[][..], |ranks| &**ranks)
     }
 
-    /// Whether `worker` is one of the first `count` regular workers of this model in the order
-    /// that a hash of their addresses gives across active transports. The ranks of one address are
-    /// one worker.
+    /// Whether `worker` is one of the first `count` HTTP or gRPC regular workers of this model in
+    /// the order that a hash of their addresses gives. The ranks of one address are one worker.
     pub fn is_among_the_first(&self, worker: &dyn Worker, count: u32) -> bool {
-        *worker.worker_type() == WorkerType::Regular
-            && self
-                .regular_places
-                .get(worker.base_url())
-                .is_some_and(|&place| place < count)
+        let (t, m) = (*worker.worker_type(), *worker.connection_mode());
+        let reg =
+            t == WorkerType::Regular && (m == ConnectionMode::Http || m == ConnectionMode::Grpc);
+        reg && self
+            .regular_places
+            .get(worker.base_url())
+            .is_some_and(|&p| p < count)
     }
 
     pub fn sglang_grpc_count(&self, pool: RoutingPool) -> usize {
@@ -1110,6 +1147,132 @@ mod tests {
             !mlist.is_among_the_first(prefill.as_ref(), 10),
             "non-regular workers must never be followed"
         );
+
+        // Direct-ZMQ workers must never steal `live_workers` places from HTTP or gRPC workers.
+        let zmq: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("tcp://127.0.0.1:5555")
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let http_live: Arc<dyn Worker> = Arc::new(worker("http://127.0.0.1:8000").build());
+        assert!(
+            url_fingerprint(zmq.base_url()) < url_fingerprint(http_live.base_url()),
+            "fixture must place the ZMQ URL hash ahead of the HTTP URL hash"
+        );
+        let http_zmq = RoutingSnapshot::of(Arc::from([Arc::clone(&http_live), Arc::clone(&zmq)]));
+        assert!(
+            http_zmq.is_among_the_first(http_live.as_ref(), 1),
+            "HTTP worker must stay rank 0 beside a lower-hashed ZMQ worker under live_workers: 1"
+        );
+        assert!(
+            !http_zmq.is_among_the_first(zmq.as_ref(), 10),
+            "direct-ZMQ worker must never be followed under live_workers"
+        );
+        let grpc_live: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:50051")
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        assert!(
+            url_fingerprint(zmq.base_url()) < url_fingerprint(grpc_live.base_url()),
+            "fixture must place the ZMQ URL hash ahead of the gRPC URL hash"
+        );
+        let grpc_zmq = RoutingSnapshot::of(Arc::from([Arc::clone(&grpc_live), Arc::clone(&zmq)]));
+        assert!(
+            grpc_zmq.is_among_the_first(grpc_live.as_ref(), 1),
+            "gRPC worker must stay rank 0 beside a lower-hashed ZMQ worker under live_workers: 1"
+        );
+        assert!(!grpc_zmq.is_among_the_first(zmq.as_ref(), 10));
+    }
+
+    #[test]
+    fn grpc_regular_windows_index_heterogeneous_subsets_at_publish_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{
+            model_card::ModelCard,
+            test_support::{count_worker_reads, counting_url_and_metadata_reads},
+        };
+
+        let mk = |url: &str, mode: ConnectionMode, ctx: Option<u32>| -> Arc<dyn Worker> {
+            let mut card = ModelCard::new("m");
+            if let Some(c) = ctx {
+                card = card.with_context_length(c);
+            }
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(mode)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(card)
+                    .status(WorkerStatus::Ready)
+                    .build(),
+            )
+        };
+        let (url_reads, meta_reads, worker_reads) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let w8 = count_worker_reads(
+            counting_url_and_metadata_reads(
+                mk("grpc://w8:50051", ConnectionMode::Grpc, Some(8_192)),
+                Arc::clone(&url_reads),
+                Arc::clone(&meta_reads),
+            ),
+            Arc::clone(&worker_reads),
+        );
+        let w32 = mk("grpc://w32:50051", ConnectionMode::Grpc, Some(32_768));
+        let unbounded = mk("grpc://w-unb:50051", ConnectionMode::Grpc, None);
+        let snap = RoutingSnapshot::of_model(
+            "m",
+            Arc::from([Arc::clone(&w8), Arc::clone(&w32), Arc::clone(&unbounded)]),
+        );
+        url_reads.store(0, Ordering::SeqCst);
+        meta_reads.store(0, Ordering::SeqCst);
+        worker_reads.store(0, Ordering::SeqCst);
+
+        let (published, tiers) = snap.grpc_regular_windows().expect("model tiers");
+        assert_eq!(published, "m");
+        let pick = |demand: u64| -> Option<&Arc<RoutingSnapshot>> {
+            let i = tiers.partition_point(|(limit, _)| *limit < demand);
+            tiers[i].1.as_ref()
+        };
+        assert!(pick(0).is_none() && pick(8_192).is_none());
+        let mid = pick(8_193).expect("32K+ subset");
+        assert_eq!(mid.pool(RoutingPool::GrpcPipelineRegular).len(), 2);
+        assert!(std::ptr::eq(
+            Arc::as_ptr(mid),
+            Arc::as_ptr(pick(12_000).expect("12K subset"))
+        ));
+        assert!(std::ptr::eq(
+            Arc::as_ptr(mid),
+            Arc::as_ptr(pick(32_768).expect("32K boundary"))
+        ));
+        let over = pick(32_769).expect("unbounded subset");
+        assert_eq!(over.pool(RoutingPool::GrpcPipelineRegular).len(), 1);
+        assert_eq!(
+            (
+                url_reads.load(Ordering::SeqCst),
+                meta_reads.load(Ordering::SeqCst),
+                worker_reads.load(Ordering::SeqCst),
+            ),
+            (0, 0, 0),
+            "window tier lookup must read no worker"
+        );
+
+        let homo = RoutingSnapshot::of_model("m", Arc::from([Arc::clone(&w32)]));
+        let (_, htiers) = homo.grpc_regular_windows().expect("homogeneous tiers");
+        assert!(htiers[htiers.partition_point(|(l, _)| *l < 32_768)]
+            .1
+            .is_none());
+        let empty = htiers[htiers.partition_point(|(l, _)| *l < 32_769)]
+            .1
+            .as_ref()
+            .expect("empty subset above max window");
+        assert!(empty.pool(RoutingPool::GrpcPipelineRegular).is_empty());
     }
 
     #[test]

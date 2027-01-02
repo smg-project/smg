@@ -10,13 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{
-    body::Body,
-    http::{
-        header::{AUTHORIZATION, CONTENT_TYPE},
-        HeaderMap, HeaderValue,
-    },
-    response::Response,
+use axum::http::{
+    header::{AUTHORIZATION, CONTENT_TYPE},
+    HeaderMap, HeaderValue,
 };
 use bytes::Bytes;
 use http_body::{Body as _, Frame, SizeHint};
@@ -167,17 +163,18 @@ impl LiveMirror {
         }
     }
 
-    pub(crate) fn attach(mirror: Option<Self>, res: Response) -> Response {
-        let Some(m) = mirror else { return res };
-        if res.body().is_end_stream() {
-            m.finish(("ok", None));
-            return res;
+    pub(crate) fn attach(m: Option<Self>, r: axum::response::Response) -> axum::response::Response {
+        let Some(m) = m else { return r };
+        let ok = r.status().is_success();
+        if r.body().is_end_stream() {
+            m.finish((if ok { "ok" } else { "error" }, None));
+            return r;
         }
-        res.map(|b| Body::new(MirrorBody(b, Some(m))))
+        r.map(|b| axum::body::Body::new(MirrorBody(b, Some(m))))
     }
 }
 
-struct MirrorBody(Body, Option<LiveMirror>);
+struct MirrorBody(axum::body::Body, Option<LiveMirror>);
 
 impl http_body::Body for MirrorBody {
     type Data = Bytes;
@@ -191,11 +188,11 @@ impl http_body::Body for MirrorBody {
         let p = Pin::new(&mut this.0).poll_frame(cx);
         match &p {
             Poll::Ready(None) => LiveMirror::end(&mut this.1, "ok"),
-            Poll::Ready(Some(Ok(_))) if this.0.is_end_stream() => {
-                LiveMirror::end(&mut this.1, "ok");
+            Poll::Ready(Some(Ok(_))) if !this.0.is_end_stream() => {}
+            Poll::Ready(Some(r)) => {
+                LiveMirror::end(&mut this.1, if r.is_ok() { "ok" } else { "error" });
             }
-            Poll::Ready(Some(Err(_))) => LiveMirror::end(&mut this.1, "error"),
-            _ => {}
+            Poll::Pending => {}
         }
         p
     }
@@ -454,7 +451,7 @@ impl Copies {
             UNKNOWN_MODEL_ID,
         };
 
-        use crate::routers::{grpc::proto_wrapper as proto, inference_pool::scope_of_meta};
+        use crate::routers::{grpc::proto_wrapper::ProtoRequest, inference_pool::scope_of_meta};
 
         let workers = ctx.state.workers.as_ref()?;
         let routing = ctx.state.routing_snapshot.as_ref()?;
@@ -486,13 +483,11 @@ impl Copies {
         let reason = match (scope_of_meta(ctx.input.tenant_request_meta.as_ref()), plan) {
             (Some(_), _) => "inference_pool",
             (None, _) if !eligible => "unjudged",
-            (None, context::ExecutionPlan::Single(proto::ProtoRequest::Generate(req))) => {
+            (None, context::ExecutionPlan::Single(ProtoRequest::Generate(req))) => {
                 let head = headers.into_iter().flatten();
                 let head: usize = head.map(|(k, v)| k.as_str().len() + v.len()).sum();
-                let (text, rk) = (
-                    routing.routing_text.as_deref(),
-                    policies.derive_rid_key(rid),
-                );
+                let text = routing.routing_text.as_deref();
+                let rk = policies.derive_rid_key(rid);
                 let id_b = req.request_id().len() + 1 + uuid::fmt::Hyphenated::LENGTH;
                 let extra = text.map_or(0, str::len) + rk.map_or(0, str::len);
                 let held = head + id_b + extra + req.wire_len() + req.cloned_extra_bytes();
@@ -506,44 +501,33 @@ impl Copies {
                         ..Default::default()
                     })
                 });
-                let mut slot = None;
-                self.send(
-                    sets,
-                    copied.binding,
-                    (held, None),
-                    policies,
-                    &mut slot,
-                    || {
-                        (*ok).then(|| RequestCopy {
-                            model: model.to_owned(),
-                            edit: 0,
-                            route: "",
-                            headers: headers.cloned().unwrap_or_default(),
-                            body: Bytes::new(),
-                            grpc: Some(Box::new(GrpcCopy(
-                                req.clone(),
-                                wire,
-                                false,
-                                routing.context_requirements,
-                                timeout,
-                            ))),
-                            routing: Arc::clone(&derivs),
-                            rid: rid.map(str::to_owned),
-                            stated: Stated::of_limit(routing.context_requirements.output_tokens()),
-                            is_stream: false,
-                            hides_first_token: false,
-                            samples: 1,
-                            logged_id: None,
-                        })
-                    },
-                );
+                let (mut slot, rctx) = (None, routing.context_requirements);
+                let g = || Some(Box::new(GrpcCopy(req.clone(), wire, false, rctx, timeout)));
+                let make = || {
+                    (*ok).then(|| RequestCopy {
+                        model: model.to_owned(),
+                        edit: 0,
+                        route: "",
+                        headers: headers.cloned().unwrap_or_default(),
+                        body: Bytes::new(),
+                        grpc: g(),
+                        routing: Arc::clone(&derivs),
+                        rid: rid.map(str::to_owned),
+                        stated: Stated::of_limit(rctx.output_tokens()),
+                        is_stream: false,
+                        hides_first_token: false,
+                        samples: 1,
+                        logged_id: None,
+                    })
+                };
+                let (b, cap) = (copied.binding, (held, None));
+                self.send(sets, b, cap, policies, &mut slot, make);
                 return slot;
             }
             _ => "unjudged",
         };
-        for set in sets {
-            set.dropped(copied.binding, reason);
-        }
+        sets.into_iter()
+            .for_each(|s| s.dropped(copied.binding, reason));
         None
     }
 
@@ -729,14 +713,11 @@ impl RequestCopy {
         let started = pair.set.engine.get_or_init(start).await.as_ref();
         let &(engine, _) = started.ok_or("refused")?;
         let headers = Some(&self.headers);
+        let g = self.grpc.as_ref();
+        let g_tok = g.map(|g| g.0.token_ids()).filter(|t| !t.is_empty());
         let mut inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
-            tokens: self.routing.tokens.as_deref().or_else(|| {
-                self.grpc
-                    .as_ref()
-                    .map(|g| g.0.token_ids())
-                    .filter(|t| !t.is_empty())
-            }),
+            tokens: self.routing.tokens.as_deref().or(g_tok),
             headers,
             rid_key: self.routing.rid_key.as_deref(),
             rid: self.rid.as_deref(),
@@ -750,6 +731,9 @@ impl RequestCopy {
             (true, false) => copies.workers.get_canonical_routing_snapshot(&self.model),
             _ => copies.list(pair.set, &self.model).ok_or("no_worker")?,
         };
+        let sub = g.and_then(|g| list.grpc_window_subset(&self.model, g.3.regular_min_window()));
+        let win_sub = sub.as_ref().is_some_and(|s| !Arc::ptr_eq(s, &list));
+        let (win_indexed, list) = (sub.is_some(), sub.unwrap_or(list));
         // A worker of several models would choose one for a request that names none.
         if self.grpc.is_none() && self.edit > 0 {
             let named = with_model(&self.body, &self.model).ok_or("unjudged")?;
@@ -757,14 +741,14 @@ impl RequestCopy {
             self.body = named.into();
             drop(bytes.split(self.edit.saturating_sub(added)));
         }
-        if of_a_name && engine.needs_ring(&[Phase::Single]) {
+        if (of_a_name || win_sub) && engine.needs_ring(&[Phase::Single]) {
             list.fill_hash_ring(None);
         }
         use grpc::common::stages::{helpers::suffixed_id, worker_selection::copy_filter};
-        let filter = self
-            .grpc
-            .as_ref()
-            .and_then(|g| copy_filter(&g.0, g.1, g.2, g.3, &list, &self.model));
+        let filter = g.and_then(|g| {
+            let ctx = if win_indexed { Default::default() } else { g.3 };
+            copy_filter(&g.0, g.1, g.2, ctx, &list, &self.model)
+        });
         inputs.candidate_filter = filter.as_ref().map(|f| f as _);
         let placed = placement::with_copy_request(
             engine,

@@ -92,10 +92,7 @@ use crate::{
 };
 
 /// A Responses turn carries the original input indices and whether it follows an earlier turn.
-pub(crate) struct ResponsesInputs {
-    pub(crate) indices: Arc<Vec<Option<usize>>>,
-    pub(crate) follow_up: bool,
-}
+pub(crate) struct ResponsesInputs(pub(super) Arc<Vec<Option<usize>>>, pub(super) bool);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
@@ -705,15 +702,13 @@ impl RequestPipeline {
                 spec,
                 stamp,
             } = build;
-            let mut mirror = if ctx.input.follow_up_turn {
-                None
-            } else {
-                let policies = self.stages.worker_selection.policy_registry();
-                policies
-                    .copies
-                    .get()
-                    .and_then(|c| c.copy_grpc(policies, &ctx, &plan, self.request_timeout))
-            };
+            let mut mirror = (!ctx.input.follow_up_turn)
+                .then(|| self.stages.worker_selection.policy_registry())
+                .and_then(|p| {
+                    p.copies
+                        .get()?
+                        .copy_grpc(p, &ctx, &plan, self.request_timeout)
+                });
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {
@@ -756,11 +751,8 @@ impl RequestPipeline {
                         if let Some(endpoint) = metrics_endpoint {
                             self.record_duration(endpoint, &dctx.model_id, start);
                         }
-                        let response = LiveMirror::attach(
-                            mirror.take(),
-                            Self::routed_response(&dctx, response),
-                        );
-                        return Ok(RunOutcome::Early(response));
+                        let r = Self::routed_response(&dctx, response);
+                        return Ok(RunOutcome::Early(LiveMirror::attach(mirror.take(), r)));
                     }
                     Ok(None) => {
                         LiveMirror::end(&mut mirror, "ok");
@@ -1152,9 +1144,9 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            if let Some(inputs) = responses_inputs {
-                ctx.input.message_index_map = Some(inputs.indices);
-                ctx.input.follow_up_turn = inputs.follow_up;
+            if let Some(ResponsesInputs(indices, follow_up)) = responses_inputs {
+                ctx.input.message_index_map = Some(indices);
+                ctx.input.follow_up_turn = follow_up;
             }
             self.run(ctx, metrics_endpoint, retry_config)
         };
@@ -1544,8 +1536,8 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
-            ctx.input.message_index_map = Some(responses_inputs.indices);
-            ctx.input.follow_up_turn = responses_inputs.follow_up;
+            ctx.input.message_index_map = Some(responses_inputs.0);
+            ctx.input.follow_up_turn = responses_inputs.1;
             self.run(ctx, None, None)
         };
         let run = processor::SCORE_LAYOUT.scope(Default::default(), run);

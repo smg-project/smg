@@ -100,10 +100,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         .pipeline
         .execute_chat(
             chat_request,
-            Some(ResponsesInputs {
-                indices: message_index_map,
-                follow_up: false,
-            }),
+            Some(ResponsesInputs(message_index_map, false)),
             params.headers,
             params.model_id,
             params.profile.provider,
@@ -980,10 +977,7 @@ async fn execute_tool_loop_streaming_internal(
         let input_indices = Arc::new(input_indices);
         let generation = ctx.pipeline.execute_chat(
             Arc::clone(&chat_request),
-            Some(ResponsesInputs {
-                indices: Arc::clone(&input_indices),
-                follow_up,
-            }),
+            Some(ResponsesInputs(Arc::clone(&input_indices), follow_up)),
             params.headers.clone(),
             params.model_id.clone(),
             params.profile.provider,

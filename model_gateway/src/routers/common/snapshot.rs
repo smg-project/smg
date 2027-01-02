@@ -68,6 +68,7 @@ const KEPT_SPELLINGS: usize = 4;
 pub struct ModelWorkerSnapshot {
     routing: Arc<RoutingSnapshot>,
     lent: [OnceLock<PublishedList>; RoutingPool::COUNT],
+    window_snapshots: Box<[OnceLock<Arc<Self>>]>,
     pd_pairs: [[OnceLock<Arc<PdPairIndex>>; PdPairingMode::COUNT]; PdWire::COUNT],
     window_floors: [OnceLock<(Box<str>, WindowFloor)>; RoutingPool::COUNT],
     labels: [OnceLock<(Box<str>, ModelLabels)>; KEPT_SPELLINGS],
@@ -91,9 +92,11 @@ impl ModelWorkerSnapshot {
     }
 
     fn from_routing(routing: Arc<RoutingSnapshot>) -> Self {
+        let n = routing.grpc_regular_windows().map_or(0, |(_, t)| t.len());
         Self {
             routing,
             lent: std::array::from_fn(|_| OnceLock::new()),
+            window_snapshots: (0..n).map(|_| OnceLock::new()).collect(),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             window_floors: std::array::from_fn(|_| OnceLock::new()),
             labels: std::array::from_fn(|_| OnceLock::new()),
@@ -287,6 +290,16 @@ impl ModelWorkerSnapshot {
             })
             .lent()
     }
+
+    pub(crate) fn grpc_window_subset(self: &Arc<Self>, model: &str, min: u64) -> Option<Arc<Self>> {
+        let (m, tiers) = self.routing.grpc_regular_windows()?;
+        let i = (m == model).then(|| tiers.partition_point(|(limit, _)| *limit < min))?;
+        let Some(r) = tiers[i].1.as_ref() else {
+            return Some(Arc::clone(self));
+        };
+        let init = || Arc::new(Self::from_routing(Arc::clone(r)));
+        Some(Arc::clone(self.window_snapshots[i].get_or_init(init)))
+    }
 }
 
 fn members<'a>(
@@ -311,8 +324,9 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
-    fn of_model(_model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
-        Some(Self::new(Arc::clone(members)).with_family(family_for_members(members)))
+    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        let r = Arc::new(RoutingSnapshot::of_model(model_id, Arc::clone(members)));
+        Some(Self::from_routing(r).with_family(family_for_members(members)))
     }
 
     fn of_fleet(
@@ -346,8 +360,12 @@ impl Generation for ModelWorkerSnapshot {
         Some(self.again().with_family(self.transcription_family))
     }
 
-    fn refreshed_model(&self, _model_id: &str) -> Option<Self> {
-        Some(Self::new(Arc::clone(self.members())).with_family(self.transcription_family))
+    fn refreshed_model(&self, model_id: &str) -> Option<Self> {
+        let r = Arc::new(RoutingSnapshot::of_model(
+            model_id,
+            Arc::clone(self.members()),
+        ));
+        Some(Self::from_routing(r).with_family(self.transcription_family))
     }
 }
 

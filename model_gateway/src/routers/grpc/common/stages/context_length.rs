@@ -90,6 +90,12 @@ impl ContextRequirements {
         self.output_tokens
     }
 
+    /// Minimum regular gRPC context window (`u64::from(w) >= d`) that admits this request.
+    pub(crate) fn regular_min_window(self) -> u64 {
+        let input = (self.input_tokens as u64).saturating_add(u64::from(self.scoring_position));
+        input.max(u64::from(self.output_tokens.unwrap_or(0)))
+    }
+
     pub(crate) fn require_windows(self, demands: &mut Demands) {
         let input = self
             .input_tokens

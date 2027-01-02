@@ -86,10 +86,7 @@ async fn execute_without_mcp(
         .pipeline
         .execute_chat_for_responses(
             Arc::new(chat_request),
-            ResponsesInputs {
-                indices: Arc::new(input_indices),
-                follow_up: false,
-            },
+            ResponsesInputs(Arc::new(input_indices), false),
             params.headers,
             params.model_id,
             params.profile.provider,
@@ -188,10 +185,7 @@ pub(super) async fn execute_tool_loop(
         let input_indices = Arc::new(input_indices);
         let generation = ctx.pipeline.execute_chat_for_responses(
             Arc::clone(&chat_request),
-            ResponsesInputs {
-                indices: Arc::clone(&input_indices),
-                follow_up: state.iteration > 0,
-            },
+            ResponsesInputs(Arc::clone(&input_indices), state.iteration > 0),
             params.headers.clone(),
             params.model_id.clone(),
             params.profile.provider,

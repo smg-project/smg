@@ -638,18 +638,18 @@ It is read from the engine at each scrape.
 ### Copies of a shadow
 
 Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow), by `model`, `binding` and `side` (`live` or `shadow`).
-Only compared HTTP copies record here; gRPC copies use worker metrics (#15080).
+Both sides are recorded only for requests whose copy was sent and compared; over gRPC, live-side times are not recorded yet (#15080).
 `binding` is the binding's position in the policy spec from 0, and `15` stands for every binding from the sixteenth on.
 A copy to a named set of shadow workers has the label `set` too, on both sides and in `smg_mirror_dropped_total`.
 A gateway keeps the first 1,024 names apart, and a later one, or one over 256 bytes, counts as `other`.
 
 | Series | What it holds |
 |---|---|
-| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for compared HTTP copies, where `outcome` is `ok`, `error` or `cut`. |
-| `smg_mirror_first_token_seconds{model,binding,side}` | Time to first token of clean streamed HTTP answers, on the fine first-token buckets. |
-| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean compared HTTP answers, streamed or collected, from each side's send. |
+| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for compared copies, where `outcome` is `ok`, `error` or `cut`. |
+| `smg_mirror_first_token_seconds{model,binding,side}` | Time to first token of clean streamed answers, on the fine first-token buckets. |
+| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean compared answers, streamed or collected, from each side's send. |
 
-Over HTTP, when the live client leaves before its first send ends, the copy is cut too, and both sides count `cut` with no time.
+When the live client leaves before its first send ends, the copy is cut too, and both sides count `cut` with no time.
 That holds even where the copy finished first.
 A copy cut by a worker change counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
 
