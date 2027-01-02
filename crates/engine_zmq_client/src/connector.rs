@@ -72,8 +72,8 @@ pub type AtSend<'a> = &'a mut (dyn FnMut() + Send);
 /// Per-request channels are unbounded on purpose: the dispatcher fans out under the registry lock,
 /// so one slow consumer would stall every request and backpressure would wedge the engine. A queued
 /// output carries its request's own id ([`EngineOutput::own_request_id`]), not a step frame's view.
-type OutputSender<O> = mpsc::UnboundedSender<Result<O>>;
-type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<O>>;
+type OutputSender<O> = mpsc::UnboundedSender<Result<(O, Instant, Instant)>>;
+type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<(O, Instant, Instant)>>;
 
 struct RequestRegistry<O> {
     closed: Option<Arc<Error>>,
@@ -283,7 +283,8 @@ impl<O: EngineOutput> RequestRegistry<O> {
             }
             if let Some(entry) = self.retire(output.request_id()) {
                 output.own_request_id(entry.id);
-                let _ = entry.sender.send(Ok(output));
+                let at = entry.admitted_at.unwrap_or(received_at);
+                let _ = entry.sender.send(Ok((output, at, received_at)));
             }
             return;
         }
@@ -308,7 +309,8 @@ impl<O: EngineOutput> RequestRegistry<O> {
         output.own_request_id(entry.id.clone());
         // Keep the entry registered if the stream was dropped: `forward_abort` retires it
         // atomically, so a same-ID retry cannot register in the gap and suppress that abort.
-        let _ = entry.sender.send(Ok(output));
+        let at = entry.admitted_at.unwrap_or(received_at);
+        let _ = entry.sender.send(Ok((output, at, received_at)));
     }
 
     fn attempt_of(&self, request_id: &str) -> u64 {
@@ -1867,17 +1869,16 @@ fn connection_layout<P: EngineProtocol>(layouts: &[P::Layout]) -> P::Layout {
     let Some(first) = layouts.first() else {
         return P::Layout::default();
     };
-    if layouts.iter().all(|layout| layout == first) {
-        first.clone()
-    } else {
+    let shared = P::shared_layout(layouts);
+    if layouts.iter().any(|layout| layout != first) {
         warn!(
+            ?shared,
             "the engines of this connection declare different layouts: each is sent its \
-             requests in the form it declared, and every output is read in the default form, \
-             without the optional columns; an engine whose outputs are laid out otherwise is \
-             not read"
+             requests in the form it declared, and every output is read in the `shared` form \
+             logged here; an engine whose outputs are laid out otherwise is not read"
         );
-        P::Layout::default()
     }
+    shared
 }
 
 /// Direct ZMQ connection to a same-host engine (one or more DP ranks behind one shared transport),
@@ -2522,6 +2523,7 @@ impl<P: EngineProtocol> Client<P> {
             attempt,
             receiver,
             abort_tx: self.inner.abort_tx.clone(),
+            last_output_window: None,
             finished: false,
         })
     }
@@ -2549,6 +2551,12 @@ impl<P: EngineProtocol> Client<P> {
             _ = rx => {}
             _ = closed.wait_for(|&stopped| stopped) => {}
         }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn hold_input_credit(&self) -> Arc<dyn Send + Sync> {
+        self.set_input_queue_limit(1, usize::MAX);
+        self.inner.reserve_input(1).await
     }
 
     /// Send one engine a message under the protocol's add frame that the engine consumes itself:
@@ -3222,6 +3230,7 @@ pub struct RequestStream<P: EngineProtocol> {
     attempt: u64,
     receiver: OutputReceiver<P::Output>,
     abort_tx: mpsc::UnboundedSender<AbortWork>,
+    last_output_window: Option<(Instant, Instant)>,
     finished: bool,
 }
 
@@ -3241,6 +3250,11 @@ impl<P: EngineProtocol> RequestStream<P> {
     pub fn engine_id(&self) -> &EngineId {
         &self.engine_id
     }
+
+    /// `(admitted_at, received_at)` captured on the input writer and PULL socket for the last output.
+    pub fn output_window(&self) -> Option<(Instant, Instant)> {
+        self.last_output_window
+    }
 }
 
 impl<P: EngineProtocol> Stream for RequestStream<P> {
@@ -3255,7 +3269,8 @@ impl<P: EngineProtocol> Stream for RequestStream<P> {
             return Poll::Ready(None);
         }
         match self.receiver.poll_recv(cx) {
-            Poll::Ready(Some(Ok(output))) => {
+            Poll::Ready(Some(Ok((output, admitted_at, received_at)))) => {
+                self.last_output_window = Some((admitted_at, received_at));
                 if output.finished() {
                     self.finished = true;
                 }

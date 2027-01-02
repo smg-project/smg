@@ -175,6 +175,10 @@ impl EngineProtocol for TokenSpeedProtocol {
         SlimOutputLayout::declared(&ready.positional_layouts)
     }
 
+    fn shared_layout(layouts: &[SlimOutputLayout]) -> SlimOutputLayout {
+        SlimOutputLayout::shared(layouts)
+    }
+
     fn decode_batch(
         frames: &[Bytes],
         layout: &SlimOutputLayout,

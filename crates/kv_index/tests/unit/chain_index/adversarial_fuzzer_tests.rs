@@ -23,15 +23,13 @@ impl fmt::Display for Trace {
     }
 }
 
-fn invert_child_key(xor: u64, off: usize, target: u64) -> u64 {
-    let mut m = target;
-    for k in [0x9CB4_B2F8_1293_37DBu64, 0x4F74_430C_22A5_4005] {
-        m = (m ^ (m >> 33)).wrapping_mul(k);
-    }
+fn invert_child_key(idx: &ChainIndex, off: usize, target: u64) -> u64 {
     let s = (off as u64 + 1)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .rotate_left(23);
-    (m ^ (m >> 33) ^ xor) ^ s
+    let raw = (crate::keyed::unfinalize(target) ^ idx.child_key_xor) ^ s;
+    assert_eq!(idx.child_key(off, raw), target.max(1));
+    raw
 }
 
 /// Small `ContentHash` pool colliding on root shards, child-table buckets, and `TOMB`.
@@ -39,16 +37,16 @@ struct HashPool(Vec<ContentHash>);
 
 impl HashPool {
     fn new(idx: &ChainIndex, r: &mut StdRng, max_off: usize) -> Self {
-        let (xor, shard) = (idx.child_key_xor, r.random_range(0..ROOT_SHARDS as u64));
+        let shard = r.random_range(0..ROOT_SHARDS as u64);
         let (bkt, tag) = (r.random_range(0..4u64), (r.random::<u64>() & 0xFFFF) + 1);
         let shift = 64 - ROOT_SHARDS.trailing_zeros();
         let mut cands = Vec::with_capacity(10);
         cands.extend(
-            (0..4u64).map(|k| invert_child_key(xor, 0, (shard << shift) | ((tag + k) << 16) | bkt)),
+            (0..4u64).map(|k| invert_child_key(idx, 0, (shard << shift) | ((tag + k) << 16) | bkt)),
         );
-        cands.extend([invert_child_key(xor, 1, TOMB), invert_child_key(xor, 1, 0)]);
+        cands.extend([invert_child_key(idx, 1, TOMB), invert_child_key(idx, 1, 0)]);
         for o in 1..=3usize {
-            cands.push(invert_child_key(xor, o, ((tag + 3 + o as u64) << 16) | bkt));
+            cands.push(invert_child_key(idx, o, ((tag + 3 + o as u64) << 16) | bkt));
         }
         cands.push(r.random::<u64>() ^ 0xA5A5);
         // Adding exact cross-offset `child_key` XOR pairs once collision handling lands goes here.
@@ -167,8 +165,17 @@ impl Env {
         }
     }
 
+    fn canonicalize_free(&mut self) {
+        let mut free: Vec<u32> = std::iter::from_fn(|| self.idx.slab.free.pop()).collect();
+        free.sort_unstable();
+        for id in free {
+            self.idx.slab.free.push(id);
+        }
+    }
+
     fn reset(&mut self, tag: &'static str, seed: u64, r: &mut StdRng, off: usize) -> HashPool {
         self.idx.child_key_xor = r.random();
+        self.canonicalize_free();
         self.ri = ReferenceIndexer::new();
         for m in &mut self.maps {
             *m = ChainBlockMap::default();
@@ -219,7 +226,7 @@ impl Env {
             let want = exp.iter().filter(|b| b.0 == w).count();
             assert_eq!(n, want, "count({w})\n{tr}");
             let ok = if self.twins {
-                map.first_name_count() == n && n <= map.len()
+                map.first_name_count() == n
             } else {
                 n == self.ri.worker_block_count(w) && map.len() == n
             };
@@ -266,6 +273,7 @@ impl Env {
             let w = self.ws[s];
             if s % 2 == 0 {
                 let mut ks: Vec<_> = self.maps[s].iter().map(|(h, _)| h).collect();
+                ks.sort_unstable_by_key(|h| h.0);
                 for i in (1..ks.len()).rev() {
                     ks.swap(i, r.random_range(0..=i));
                 }
@@ -274,16 +282,18 @@ impl Env {
                     self.idx.apply_removed(w, part, &mut self.maps[s]);
                     self.ri.apply_removed(w, part);
                 }
-            }
-            if !self.maps[s].is_empty() {
+            } else if !self.maps[s].is_empty() {
                 self.idx.apply_cleared(w, &mut self.maps[s]);
                 self.ri.apply_cleared(w);
             }
             let drained = self.maps[s].is_empty() && self.idx.worker_block_count(w) == 0;
             assert!(drained, "drain\n{}", self.tr);
         }
+        self.canonicalize_free();
         let empty = self.idx.is_empty() && self.idx.entry_count() == 0;
-        let zero = self.idx.current_size() == 0 && self.idx.debug_blocks().is_empty();
+        let zero = self.idx.current_size() == 0
+            && self.idx.debug_blocks().is_empty()
+            && self.ri.blocks().is_empty();
         assert!(empty && zero, "not empty\n{}", self.tr);
         self.check_query(probe, &within_mask(&self.ws), &[]);
     }
@@ -363,7 +373,11 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
     let mut ledgers: Vec<Ledger> = vec![Vec::new(); env.ws.len()];
     let (mut held, mut ns) = (Vec::new(), 1_000 + env.tr.1 * 10_000);
     for _ in 0..r.random_range(8..=24) {
-        let (s, roll) = (r.random_range(0..env.ws.len()), r.random_range(0..100));
+        let s = r.random_range(0..env.ws.len());
+        let roll = match r.random_range(0..100) {
+            62..88 if ledgers[s].is_empty() => 0,
+            other => other,
+        };
         let w = env.ws[s];
         match roll {
             0..62 => {
@@ -394,6 +408,13 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                 if bs.is_empty() {
                     continue;
                 }
+                let mut moved_path = pp.clone();
+                let has_moved = bs.iter().any(|b| {
+                    moved_path.push(b.content_hash);
+                    ledgers[s]
+                        .iter()
+                        .any(|(h, old)| *h == b.seq_hash && old != &moved_path)
+                });
                 let was_empty = env.maps[s].is_empty();
                 let tag = match env.idx.apply_stored(w, &bs, p, &mut env.maps[s]) {
                     Ok(()) => {
@@ -407,7 +428,11 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                     Err(ApplyError::ArenaCapReached { placed }) if cap => {
                         env.caps += 1;
                         if !was_empty && env.maps[s].is_empty() {
-                            assert_eq!(placed, 0, "store clear placed {placed}\n{}", env.tr);
+                            assert!(
+                                has_moved && placed == 0,
+                                "store clear has_moved={has_moved} placed={placed}\n{}",
+                                env.tr
+                            );
                             env.clears += 1;
                             env.ri.apply_cleared(w);
                             ledgers[s].clear();
@@ -431,7 +456,7 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                 let msg = format!("S({kind},w={w},p={p:?},bs={bs:?})->{tag}");
                 env.tr.3.push(msg);
             }
-            62..88 if !ledgers[s].is_empty() => {
+            62..88 => {
                 let l = &mut ledgers[s];
                 let n = r.random_range(1..=l.len().min(4));
                 let hs: Vec<_> = (0..n).map(|_| l[r.random_range(0..l.len())].0).collect();
@@ -468,6 +493,7 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                 env.tr.3.push(format!("Rec({w}->{})", env.ws[s]));
             }
         }
+        env.canonicalize_free();
         env.verify(&pool.queries(&held, r));
     }
     env.drain(&[pool.pick(r)], r);
@@ -569,6 +595,17 @@ impl TwinModel {
         self.names[s].clear();
         self.stale[s].clear();
         env.tr.3.push(format!("Clr(w={w})"));
+    }
+    fn verify_maps(&self, env: &Env) {
+        for (s, map) in env.maps.iter().enumerate() {
+            for &h in self.names[s].keys() {
+                assert!(map.find(h).is_some(), "missing live {h:?}\n{}", env.tr);
+            }
+            for (h, _) in map.iter() {
+                let known = self.names[s].contains_key(&h) || self.stale[s].contains_key(&h);
+                assert!(known, "unexpected map entry {h:?}\n{}", env.tr);
+            }
+        }
     }
 }
 
@@ -680,7 +717,9 @@ fn adversarial_twins_and_forced_run_id_reuse_match_first_name_oracle() {
                 }
                 _ => tm.apply_clear(&mut env, s),
             }
+            env.canonicalize_free();
             env.verify(&pool.queries(&held, &mut r));
+            tm.verify_maps(&env);
             let sub = env.idx.debug_blocks().is_subset(&tm.full_ref.blocks());
             assert!(sub, "overstated\n{}", env.tr);
         }
@@ -708,6 +747,7 @@ fn adversarial_tight_slab_and_arena_cap_sequences() {
         let end_runs = (RUN_DIR * RUN_CHUNK) as u32;
         env.idx.slab.next.store(end_runs, Ordering::Relaxed);
         let mut run_pool: Vec<_> = std::iter::from_fn(|| env.idx.slab.free.pop()).collect();
+        run_pool.sort_unstable();
         for seed in seeds {
             let mut r = StdRng::seed_from_u64(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x303);
             let small = !tight_words && r.random_bool(0.5);
@@ -732,6 +772,7 @@ fn adversarial_tight_slab_and_arena_cap_sequences() {
             env.tr.3.push(format!("Cap(r={rbud},w={wbud:?},t={tcap})"));
             run_exact_seed(&mut env, &pool, max_ch, true, &mut r);
             run_pool.extend(std::iter::from_fn(|| env.idx.slab.free.pop()));
+            run_pool.sort_unstable();
             let uniq: FxHashSet<u32> = run_pool.iter().copied().collect();
             assert_eq!(
                 (run_pool.len(), uniq.len()),
@@ -759,16 +800,15 @@ fn adversarial_four_slot_compaction_with_bucket_collisions_never_refuses_below_c
     for seed in 0..100u64 {
         let mut r = StdRng::seed_from_u64(seed.wrapping_mul(0x94D0_49BB_1331_11EB) ^ 0x404);
         let _ = env.reset("compaction-4slot", seed, &mut r, 2);
-        let (xor, bkt) = (env.idx.child_key_xor, seed & 3);
-        let shard = seed % ROOT_SHARDS as u64;
+        let (bkt, shard) = (seed & 3, seed % ROOT_SHARDS as u64);
         let parent = ContentHash(invert_child_key(
-            xor,
+            &env.idx,
             0,
             (shard << shift) | ((seed + 1) << 16) | 7,
         ));
         let children: Vec<_> = (0..6u64)
             .map(|k| [TOMB, (((seed + 1) * 16 + k) << 16) | bkt][usize::from(k != 0)])
-            .map(|t| ContentHash(invert_child_key(xor, 1, t)))
+            .map(|t| ContentHash(invert_child_key(&env.idx, 1, t)))
             .collect();
         let mut live: [Vec<(ContentHash, SequenceHash)>; 2] = [Vec::new(), Vec::new()];
         let (p_seq, mut ns) = ([1u64, 2u64], 10_000 + seed * 1_000);
@@ -809,6 +849,7 @@ fn adversarial_four_slot_compaction_with_bucket_collisions_never_refuses_below_c
                 env.ri.apply_removed(w, &[h]);
                 env.tr.3.push(format!("CmpR(w={w},h={h:?})"));
             }
+            env.canonicalize_free();
             env.verify(&qs);
         }
         env.drain(&[parent, children[0]], &mut r);
