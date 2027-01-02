@@ -68,7 +68,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 return false;
             }
             for rank in &ranks {
-                if let Some(rank_id) =
+                if let Some((rank_id, _)) =
                     self.register_inner(Arc::clone(rank), WorkerOrigin::Local, false)
                 {
                     published.push((rank_id, Arc::clone(rank)));

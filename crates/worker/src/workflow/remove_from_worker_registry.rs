@@ -7,7 +7,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use super::{
     data::WorkerRemovalWorkflowData,
-    find_workers_to_remove::{pin_matches, WorkerRemovalRequest},
+    find_workers_to_remove::{drained_gen_pin, pin_matches, WorkerRemovalRequest},
     host::{require_host, WorkflowHost},
 };
 use crate::{
@@ -68,12 +68,17 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                             // whose window still runs.
                             Some(Some(_)) => {
                                 let pinned = pins.get(worker_id.as_str()).copied().flatten();
+                                let dgen = pins.get(&drained_gen_pin(&worker_id)).copied().flatten();
                                 let removed = registry.remove_if(&worker_id, |worker| {
                                     pin_matches(registry, pins, &worker_id, worker.as_ref())
                                         || (worker.status() == WorkerStatus::Draining
                                             && pinned.is_some_and(|rev| {
-                                                worker_runtime(worker.as_ref())
-                                                    .is_some_and(|rt| rt.drained_at() <= rev)
+                                                match worker_runtime(worker.as_ref()) {
+                                                    Some(rt) => rt.drained_at() <= rev,
+                                                    None => registry.drain_mark_matches(
+                                                        &worker_id, dgen, rev,
+                                                    ),
+                                                }
                                             }))
                                 });
                                 if removed.is_none() && registry.get(&worker_id).is_some() {

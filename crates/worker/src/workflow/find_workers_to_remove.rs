@@ -21,6 +21,7 @@ use crate::{
 const GROUP_PIN_PREFIX: &str = "group:";
 const RESERVATION_PIN_PREFIX: &str = "reservation:";
 const GENERATION_PIN_PREFIX: &str = "gen:";
+pub(super) const DRAINED_GEN_PREFIX: &str = "drained:";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkerRemovalRequest {
@@ -57,13 +58,17 @@ impl WorkerRemovalRequest {
     }
 }
 
+pub(super) fn drained_gen_pin(id: &WorkerId) -> String {
+    format!("{DRAINED_GEN_PREFIX}{}", id.as_str())
+}
+
 pub(super) fn revision_pin_matches(
     pins: &HashMap<String, Option<u64>>,
     id: &WorkerId,
-    worker: &dyn Worker,
+    revision: u64,
 ) -> bool {
     pins.get(id.as_str())
-        .is_some_and(|e| e.is_none_or(|r| r == worker.revision()))
+        .is_some_and(|e| e.is_none_or(|r| r == revision))
 }
 
 pub(super) fn generation_pin_matches<G: crate::registry::Generation>(
@@ -81,7 +86,7 @@ pub(super) fn pin_matches<G: crate::registry::Generation>(
     id: &WorkerId,
     worker: &dyn Worker,
 ) -> bool {
-    revision_pin_matches(pins, id, worker) || generation_pin_matches(registry, pins, id)
+    revision_pin_matches(pins, id, worker.revision()) || generation_pin_matches(registry, pins, id)
 }
 
 /// Selects the registered workers at the removal's URL or under it as their DP base URL, keeping

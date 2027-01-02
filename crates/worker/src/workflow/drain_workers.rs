@@ -6,7 +6,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use super::{
     data::WorkerRemovalWorkflowData,
-    find_workers_to_remove::{generation_pin_matches, revision_pin_matches, WorkerRemovalRequest},
+    find_workers_to_remove::{self as remove_pins, WorkerRemovalRequest},
     host::{require_host, WorkflowHost},
 };
 use crate::{
@@ -112,18 +112,21 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers_to_remove".to_string()))?;
 
         context.data.drained_workers.clear();
+        if let Some(pins) = context.data.config.expected_revisions.as_mut() {
+            pins.retain(|k, _| !k.starts_with(remove_pins::DRAINED_GEN_PREFIX));
+        }
         if workers_to_remove.is_empty() {
             return Ok(StepResult::Success);
         }
 
         let registry = host.worker_registry();
-        let pins = context.data.config.expected_revisions.as_ref();
         let mut kept: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers_to_remove.len());
 
         for snapshot in &workers_to_remove {
             // Resolve against the live registry: a worker that became `Ready` after
             // `find_workers_to_remove` ran would otherwise bypass the drain.
             let url = snapshot.url();
+            let pins = context.data.config.expected_revisions.as_ref();
             let worker_id = match pin(registry, pins, url) {
                 Pin::Absent => {
                     debug!(
@@ -145,25 +148,33 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
             // Check status and pins under the worker lock; mark generation-pinned non-Ready targets
             // Draining without sleeping so PATCH or probes cannot promote them before removal.
             let drained = registry.transition_under_lock(&worker_id, None, |worker| {
-                let status = worker.status();
-                let gen_match =
-                    pins.is_some_and(|p| generation_pin_matches(registry, p, &worker_id));
+                let (status, rev) = (worker.status(), worker.revision());
+                let gen_match = pins
+                    .is_some_and(|p| remove_pins::generation_pin_matches(registry, p, &worker_id));
                 let keep = gen_match
-                    || pins.is_none_or(|p| revision_pin_matches(p, &worker_id, worker.as_ref()));
+                    || pins.is_none_or(|p| remove_pins::revision_pin_matches(p, &worker_id, rev));
                 let mark = keep
                     && (status == WorkerStatus::Ready
                         || (gen_match && status != WorkerStatus::Draining));
+                let drained_gen = (keep && (mark || status == WorkerStatus::Draining))
+                    .then(|| registry.set_drain_mark(&worker_id, Some(rev)))
+                    .flatten();
                 (
-                    keep.then(|| (Arc::clone(worker), status)),
+                    keep.then(|| (Arc::clone(worker), status, drained_gen)),
                     mark.then_some(WorkerStatus::Draining),
                 )
             });
             match drained.and_then(|(hit, _)| hit) {
-                Some((worker, status)) => {
+                Some((worker, status, drained_gen)) => {
                     // Another removal may already be settling this worker; waiting keeps this job
                     // from removing it inside that removal's drain window.
                     if matches!(status, WorkerStatus::Ready | WorkerStatus::Draining) {
                         context.data.drained_workers.push(worker);
+                    }
+                    if let (Some(g), Some(p)) =
+                        (drained_gen, &mut context.data.config.expected_revisions)
+                    {
+                        p.insert(remove_pins::drained_gen_pin(&worker_id), Some(g));
                     }
                     kept.push(Arc::clone(snapshot));
                 }
@@ -2491,5 +2502,305 @@ mod tests {
         );
         assert!(registry.get(&id).is_none());
         assert_eq!(newer_ctx.data.removed_workers.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_revision_pinned_drain_removes_a_runtimeless_worker_after_in_place_revision_bump() {
+        use crate::identity::basic::worker_runtime;
+
+        let make_runtimeless = |url: &str, settle_secs: u64, rev: u64| -> Arc<dyn Worker> {
+            let worker: Arc<dyn Worker> = Arc::new(NonAdoptingWorker {
+                inner: build_worker(url, settle_secs, WorkerStatus::Ready),
+                allow_status_write: true,
+                expose_runtime: false,
+                expose_basic: false,
+                fixed_zero_revision: false,
+                own_revision: Some(AtomicU64::new(rev)),
+            });
+            assert!(worker_runtime(worker.as_ref()).is_none());
+            worker
+        };
+
+        // 1. In-place mesh revision bump during settle removes under rev-1 pin, rejects stale rev-0.
+        let url = "http://runtimeless-bump-settle:8000";
+        let w0 = make_runtimeless(url, 10, 0);
+        let host = make_host(&[Arc::clone(&w0)]);
+        let registry = Arc::clone(&host.worker_registry);
+        let id = registry.get_id_by_url(url).expect("w0 registered");
+        let mut stale_ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&w0)],
+            HashMap::from([(id.as_str().to_string(), Some(0))]),
+        );
+
+        let w1 = make_runtimeless(url, 10, 0);
+        assert_eq!(
+            registry.register_or_replace_clearing_drain(Arc::clone(&w1)),
+            id
+        );
+        let live = registry.get(&id).expect("w1 stands");
+        assert_eq!(live.revision(), 1);
+
+        let mut newer_ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&live)],
+            HashMap::from([(id.as_str().to_string(), Some(1))]),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only spawn awaited via the JoinHandle below"
+        )]
+        let newer_drain = tokio::spawn(async move {
+            let res = DrainWorkersStep.execute(&mut newer_ctx).await;
+            (res, newer_ctx)
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
+        assert!(!newer_drain.is_finished());
+
+        live.raise_revision_to(2);
+        assert_eq!(live.revision(), 2);
+
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut stale_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            registry.get(&id).is_some(),
+            "stale rev-0 pin must not remove rev-1 runtimeless worker after in-place bump"
+        );
+        assert!(stale_ctx.data.removed_workers.is_empty());
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (res, mut newer_ctx) = newer_drain.await.unwrap();
+        assert_eq!(res.unwrap(), StepResult::Success);
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut newer_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            registry.get(&id).is_none(),
+            "rev-1 removal must not strand runtimeless worker after in-place revision bump"
+        );
+        assert_eq!(newer_ctx.data.removed_workers.len(), 1);
+
+        // 2. In-place bump between DrainWorkersStep and RemoveFromWorkerRegistryStep.
+        let between_url = "http://runtimeless-bump-between:8000";
+        let between_w = make_runtimeless(between_url, 0, 0);
+        let between_host = make_host(&[Arc::clone(&between_w)]);
+        let between_reg = Arc::clone(&between_host.worker_registry);
+        let between_id = between_reg
+            .get_id_by_url(between_url)
+            .expect("between worker registered");
+        let mut between_ctx = make_pinned_context(
+            Arc::clone(&between_host),
+            vec![Arc::clone(&between_w)],
+            HashMap::from([(between_id.as_str().to_string(), Some(0))]),
+        );
+        assert_eq!(
+            DrainWorkersStep.execute(&mut between_ctx).await.unwrap(),
+            StepResult::Success
+        );
+        between_w.raise_revision_to(3);
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut between_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            between_reg.get(&between_id).is_none(),
+            "in-place bump after drain must not strand runtimeless worker"
+        );
+
+        // 3. Same-generation recovery + carry + re-drain at rev 1 rejects stale rev-0 pin.
+        let rec_url = "http://runtimeless-same-gen-redrain:8000";
+        let rec_w0 = make_runtimeless(rec_url, 5, 0);
+        let rec_host = make_host(&[Arc::clone(&rec_w0)]);
+        let rec_reg = Arc::clone(&rec_host.worker_registry);
+        let rec_id = rec_reg.get_id_by_url(rec_url).expect("rec_w0 registered");
+        let rec_gen = rec_reg.registration_generation(&rec_id).expect("rec gen");
+
+        let mut rec_stale = make_pinned_context(
+            Arc::clone(&rec_host),
+            vec![Arc::clone(&rec_w0)],
+            HashMap::from([(rec_id.as_str().to_string(), Some(0))]),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only spawn awaited via the JoinHandle below"
+        )]
+        let rec_stale_drain = tokio::spawn(async move {
+            let res = DrainWorkersStep.execute(&mut rec_stale).await;
+            (res, rec_stale)
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            rec_reg.get(&rec_id).unwrap().status(),
+            WorkerStatus::Draining
+        );
+
+        assert_eq!(
+            rec_reg.transition_status(&rec_id, WorkerStatus::Ready),
+            Some((WorkerStatus::Draining, WorkerStatus::Ready))
+        );
+        let rec_w1 = make_runtimeless(rec_url, 15, 0);
+        assert!(rec_reg.replace(&rec_id, Arc::clone(&rec_w1)));
+        assert_eq!(rec_reg.registration_generation(&rec_id), Some(rec_gen));
+        assert_eq!(rec_w1.revision(), 1);
+
+        let mut rec_newer = make_pinned_context(
+            Arc::clone(&rec_host),
+            vec![Arc::clone(&rec_w1)],
+            HashMap::from([(rec_id.as_str().to_string(), Some(1))]),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only spawn awaited via the JoinHandle below"
+        )]
+        let rec_newer_drain = tokio::spawn(async move {
+            let res = DrainWorkersStep.execute(&mut rec_newer).await;
+            (res, rec_newer)
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            rec_reg.get(&rec_id).unwrap().status(),
+            WorkerStatus::Draining
+        );
+        rec_w1.raise_revision_to(2);
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let (res, mut rec_stale) = rec_stale_drain.await.unwrap();
+        assert_eq!(res.unwrap(), StepResult::Success);
+        assert!(!rec_newer_drain.is_finished());
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut rec_stale)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            rec_reg.get(&rec_id).is_some(),
+            "stale rev-0 pin must not remove same-generation worker re-drained at rev 1"
+        );
+        assert!(rec_stale.data.removed_workers.is_empty());
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (res, mut rec_newer) = rec_newer_drain.await.unwrap();
+        assert_eq!(res.unwrap(), StepResult::Success);
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut rec_newer)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(rec_reg.get(&rec_id).is_none());
+        assert_eq!(rec_newer.data.removed_workers.len(), 1);
+
+        // 4. Stale high-revision pin (rev 5) cannot remove reused worker ID drained at rev 1.
+        let reuse_url = "http://runtimeless-id-reuse-low-rev:8000";
+        let reuse_w0 = make_runtimeless(reuse_url, 5, 5);
+        let reuse_host = make_host(&[Arc::clone(&reuse_w0)]);
+        let reuse_reg = Arc::clone(&reuse_host.worker_registry);
+        let reuse_id = reuse_reg
+            .get_id_by_url(reuse_url)
+            .expect("reuse_w0 registered");
+
+        let mut reuse_stale = make_pinned_context(
+            Arc::clone(&reuse_host),
+            vec![Arc::clone(&reuse_w0)],
+            HashMap::from([(reuse_id.as_str().to_string(), Some(5))]),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only spawn awaited via the JoinHandle below"
+        )]
+        let reuse_stale_drain = tokio::spawn(async move {
+            let res = DrainWorkersStep.execute(&mut reuse_stale).await;
+            (res, reuse_stale)
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            reuse_reg.get(&reuse_id).unwrap().status(),
+            WorkerStatus::Draining
+        );
+
+        assert!(reuse_reg.remove(&reuse_id).is_some());
+        reuse_reg.on_remote_worker_state(&RemoteWorkerState {
+            worker_id: reuse_id.as_str().to_string(),
+            model_id: "llama".to_string(),
+            url: reuse_url.to_string(),
+            health: true,
+            version: 0,
+            spec: vec![],
+        });
+        let reuse_w1 = make_runtimeless(reuse_url, 15, 0);
+        assert_eq!(
+            reuse_reg.register_or_replace_clearing_drain(Arc::clone(&reuse_w1)),
+            reuse_id
+        );
+        let reuse_live = reuse_reg.get(&reuse_id).expect("reuse_w1 stands");
+        assert_eq!(reuse_live.status(), WorkerStatus::Ready);
+        assert_eq!(reuse_live.revision(), 1);
+
+        let mut reuse_newer = make_pinned_context(
+            Arc::clone(&reuse_host),
+            vec![Arc::clone(&reuse_live)],
+            HashMap::from([(reuse_id.as_str().to_string(), Some(1))]),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only spawn awaited via the JoinHandle below"
+        )]
+        let reuse_newer_drain = tokio::spawn(async move {
+            let res = DrainWorkersStep.execute(&mut reuse_newer).await;
+            (res, reuse_newer)
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            reuse_reg.get(&reuse_id).unwrap().status(),
+            WorkerStatus::Draining
+        );
+        reuse_live.raise_revision_to(2);
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let (res, mut reuse_stale) = reuse_stale_drain.await.unwrap();
+        assert_eq!(res.unwrap(), StepResult::Success);
+        assert!(!reuse_newer_drain.is_finished());
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut reuse_stale)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            reuse_reg.get(&reuse_id).is_some(),
+            "stale rev-5 pin must not remove reused worker id drained at rev 1 under a new generation"
+        );
+        assert!(reuse_stale.data.removed_workers.is_empty());
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (res, mut reuse_newer) = reuse_newer_drain.await.unwrap();
+        assert_eq!(res.unwrap(), StepResult::Success);
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut reuse_newer)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(reuse_reg.get(&reuse_id).is_none());
+        assert_eq!(reuse_newer.data.removed_workers.len(), 1);
     }
 }
