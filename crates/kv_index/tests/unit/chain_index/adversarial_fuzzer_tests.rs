@@ -168,7 +168,7 @@ impl Env {
     }
 
     fn canonicalize_free(&mut self) {
-        let mut free: Vec<u32> = std::iter::from_fn(|| self.idx.slab.free.pop()).collect();
+        let mut free: Vec<u32> = std::iter::from_fn(|| self.idx.slab.pop_any_free()).collect();
         free.sort_unstable();
         for id in free {
             self.idx.slab.free.push(id);
@@ -723,7 +723,7 @@ fn adversarial_twins_and_forced_run_id_reuse_match_first_name_oracle() {
     let (mut rp, mut rr, mut rm) = (0usize, 0usize, 0usize);
     for seed in 0..350u64 {
         let mut r = StdRng::seed_from_u64(seed.wrapping_mul(0x517C_C1B7_2722_0A95) ^ 0x202);
-        while env.idx.slab.free.pop().is_some() {}
+        while env.idx.slab.pop_any_free().is_some() {}
         let pool = env.reset("twins-reuse", seed, &mut r, 8);
         let pin = ContentHash(r.random::<u64>() | 3);
         let mut tm = TwinModel::new(env.ws.len());
@@ -736,7 +736,7 @@ fn adversarial_twins_and_forced_run_id_reuse_match_first_name_oracle() {
             let (s, roll) = (r.random_range(0..env.ws.len()), r.random_range(0..100));
             match roll {
                 0..32 => {
-                    let base = if !env.idx.slab.free.is_empty() && r.random_bool(0.65) {
+                    let base = if env.idx.slab.free_count() != 0 && r.random_bool(0.65) {
                         vec![ContentHash(r.random::<u64>() | 5)]
                     } else if !held.is_empty() && r.random_bool(0.55) {
                         let c: &Vec<ContentHash> = &held[r.random_range(0..held.len())];
@@ -857,8 +857,8 @@ fn adversarial_tight_slab_and_arena_cap_sequences() {
         }
         env.idx.remove_worker(hw, hmap);
         let end_runs = (RUN_DIR * RUN_CHUNK) as u32;
-        env.idx.slab.next.store(end_runs, Ordering::Relaxed);
-        let mut run_pool: Vec<_> = std::iter::from_fn(|| env.idx.slab.free.pop()).collect();
+        env.idx.slab.set_next_for_test(end_runs);
+        let mut run_pool: Vec<_> = std::iter::from_fn(|| env.idx.slab.pop_any_free()).collect();
         run_pool.sort_unstable();
         for seed in seeds {
             let mut r = StdRng::seed_from_u64(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x303);
@@ -871,10 +871,7 @@ fn adversarial_tight_slab_and_arena_cap_sequences() {
                 .for_each(|id| env.idx.slab.free.push(id));
             let wbud = tight_words.then(|| {
                 let a = &env.idx.arena;
-                let lists = [a.free_arrays.as_ref(), &a.free_tables, &a.free_partials];
-                for q in lists.into_iter().flatten() {
-                    while q.pop().is_some() {}
-                }
+                a.drain_free_for_test();
                 let words = r.random_range(16..=128);
                 a.next
                     .store((WORD_DIR * WORD_CHUNK - words) as u64, Ordering::Relaxed);
@@ -883,7 +880,7 @@ fn adversarial_tight_slab_and_arena_cap_sequences() {
             let pool = env.reset("slab-cap", seed, &mut r, max_ch);
             env.tr.3.push(format!("Cap(r={rbud},w={wbud:?},t={tcap})"));
             run_exact_seed(&mut env, &pool, max_ch, true, &mut r);
-            run_pool.extend(std::iter::from_fn(|| env.idx.slab.free.pop()));
+            run_pool.extend(std::iter::from_fn(|| env.idx.slab.pop_any_free()));
             run_pool.sort_unstable();
             let uniq: FxHashSet<u32> = run_pool.iter().copied().collect();
             assert_eq!(
@@ -985,18 +982,12 @@ fn deterministic_single_cause_slab_and_arena_cap_pins() {
         record_ledger(&mut ls[s], None, &bs);
     };
     let exhaust_slab = |e: &mut Env| {
-        e.idx
-            .slab
-            .next
-            .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
-        while e.idx.slab.free.pop().is_some() {}
+        e.idx.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
+        while e.idx.slab.pop_any_free().is_some() {}
     };
     let exhaust_arena = |e: &mut Env| {
         let a = &e.idx.arena;
-        let qs = [a.free_arrays.as_ref(), &a.free_tables, &a.free_partials];
-        qs.into_iter()
-            .flatten()
-            .for_each(|q| while q.pop().is_some() {});
+        a.drain_free_for_test();
         a.next
             .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
     };
@@ -1200,14 +1191,11 @@ fn deterministic_single_cause_slab_and_arena_cap_pins() {
         .apply_removed(e11.ws[0], &[SequenceHash(99)], &mut e11.maps[0]);
     e11.ri.apply_removed(e11.ws[0], &[SequenceHash(99)]);
     l11[0].retain(|(h, _)| *h != SequenceHash(99));
-    e11.idx
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
-    assert_eq!(e11.idx.slab.free.len(), 1);
+    e11.idx.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
+    assert_eq!(e11.idx.slab.free_count(), 1);
     let rm11 = [SequenceHash(2), SequenceHash(3)];
     e11.idx.apply_removed(e11.ws[0], &rm11, &mut e11.maps[0]);
-    assert_eq!(e11.idx.slab.free.len(), 0);
+    assert_eq!(e11.idx.slab.free_count(), 0);
     e11.ri.apply_removed(e11.ws[0], &rm11);
     l11[0].retain(|(h, _)| !rm11.contains(h));
     assert!(e11.maps[0].contains_key(SequenceHash(1)) && e11.maps[0].contains_key(SequenceHash(4)));
