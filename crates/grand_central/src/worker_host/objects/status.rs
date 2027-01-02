@@ -334,6 +334,9 @@ impl<G: Generation> Objects<G> {
         // Date the resulting status, including a rollback, in a second turn of the object lock.
         if written.is_some() {
             self.date_status(id, revision, Since::follow);
+            #[cfg(feature = "controller")]
+            self.standing(id)
+                .inspect(|at| self.sync_peers(Some(at.row)));
         }
         written.unwrap_or((HealthWrite::Stale, None))
     }
@@ -384,6 +387,9 @@ impl<G: Generation> Objects<G> {
             .is_some()
         {
             self.date_status(&id, revision, dating);
+            #[cfg(feature = "controller")]
+            self.standing(&id)
+                .inspect(|at| self.sync_peers(Some(at.row)));
         }
     }
 

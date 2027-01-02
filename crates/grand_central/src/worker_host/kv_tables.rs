@@ -19,9 +19,13 @@ pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, 
 use kv_index::{ChainIndex, GroupViews};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashMap};
+#[cfg(feature = "controller")]
+use smg_worker::identity::basic::Worker;
 use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
 
 use super::kv_cursor::{BatchAdmission, RankCursor};
+#[cfg(feature = "controller")]
+use crate::engine::{PeerGroup, PeerGroups};
 use crate::{engine::view::WorkerId, store::workers::WorkerRow};
 
 #[cfg(test)]
@@ -273,6 +277,8 @@ struct Entry {
 struct Index {
     chain: ChainIndex,
     groups: GroupViews,
+    #[cfg(feature = "controller")]
+    peers: PeerGroups,
 }
 
 impl Index {
@@ -280,12 +286,23 @@ impl Index {
         Self {
             chain: ChainIndex::with_max_workers(INDEX_WORKERS),
             groups: GroupViews::new(),
+            #[cfg(feature = "controller")]
+            peers: PeerGroups::default(),
         }
     }
 
     fn take(&self, id: u32) {
         // The row does not find the view of the row before it, whatever path that row left by.
         self.groups.remove(id);
+    }
+
+    #[cfg(feature = "controller")]
+    fn clear_worker(&self, w: u32, mut map: ChainBlockMap) {
+        self.chain.apply_cleared(w, &mut map);
+        self.peers.leave(w, || {
+            self.chain.remove_worker(w, map);
+            self.groups.remove(w);
+        });
     }
 }
 
@@ -319,6 +336,10 @@ impl LentIndex {
 
     pub(super) fn chain(&self) -> (&ChainIndex, &GroupViews) {
         (&self.index.chain, &self.index.groups)
+    }
+
+    pub(super) fn peers(&self) -> &PeerGroups {
+        &self.index.peers
     }
 }
 
@@ -558,9 +579,13 @@ impl KvTables {
             index, worker, map, ..
         }) = entry.lane.lock().held.take()
         {
-            index.chain.remove_worker(worker, map);
-            // The index hands the id to a later row: the view goes too.
-            index.groups.remove(worker);
+            #[cfg(feature = "controller")]
+            index.clear_worker(worker, map);
+            #[cfg(not(feature = "controller"))]
+            {
+                index.chain.remove_worker(worker, map);
+                index.groups.remove(worker);
+            }
         }
         let mut table = self.table.lock();
         let last = table.indexes.get_mut(&entry.model).is_some_and(|model| {
@@ -597,6 +622,26 @@ impl KvTables {
         } else {
             LaneLookup::Missing
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn join_peer(
+        &self,
+        r: WorkerId,
+        w: &dyn Worker,
+        of: impl FnOnce() -> Vec<PeerGroup>,
+    ) {
+        let idx = {
+            let t = self.table.lock();
+            t.lanes.get(&r).map(|e| Arc::clone(&e.index))
+        };
+        let Some(idx) = idx else { return };
+        let num = || {
+            let t = self.table.lock();
+            let e = t.lanes.get(&r)?;
+            Arc::ptr_eq(&e.index, &idx).then_some(e.worker)
+        };
+        idx.peers.join(w, num, of);
     }
 
     #[cfg(feature = "controller")]

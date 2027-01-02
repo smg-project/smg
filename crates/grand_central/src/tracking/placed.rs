@@ -32,7 +32,7 @@ use crate::{
     },
 };
 #[cfg(feature = "follower")]
-use crate::{engine::WithoutController, service::client::SessionGone};
+use crate::{engine::PeerSource, engine::WithoutController, service::client::SessionGone};
 
 /// What a route states of its request for the engine alone, beyond what the host's own inputs
 /// hold.
@@ -117,6 +117,22 @@ impl PlacedPair {
     /// The pair the engine placed, each worker with its own side of the placement where it has one;
     /// `None` where the placement holds no decode worker or decode side.
     pub fn by_engine(placement: Placement<'_>, stated: Stated) -> Option<Self> {
+        #[cfg(feature = "follower")]
+        let (placement, peer) = {
+            let mut p = placement;
+            let peer = p.take_peer_source();
+            (p, peer)
+        };
+        let pair = Self::by_engine_sides(placement, stated)?;
+        #[cfg(feature = "follower")]
+        let pair = Self {
+            decode: pair.decode.with_peer_source(peer),
+            ..pair
+        };
+        Some(pair)
+    }
+
+    fn by_engine_sides(placement: Placement<'_>, stated: Stated) -> Option<Self> {
         // The prefill carries the count for whichever leg goes out first.
         #[cfg(feature = "follower")]
         let owed = placement.without_controller();
@@ -473,7 +489,7 @@ impl Kept {
 
 #[cfg(feature = "follower")]
 #[derive(Debug, Default)]
-struct Owed(Option<Once>);
+struct Owed(Option<Once>, Option<Box<PeerSource>>);
 
 #[cfg(not(feature = "follower"))]
 #[derive(Debug, Default)]
@@ -503,7 +519,7 @@ impl Once {
 impl Owed {
     #[cfg(feature = "follower")]
     fn of(count: WithoutController) -> Self {
-        Self(Some(Once::of(count)))
+        Self(Some(Once::of(count)), None)
     }
 
     #[cfg(feature = "follower")]
@@ -766,6 +782,8 @@ impl<'a> TryFrom<Placement<'a>> for Placed {
         if placement.decode.is_some() {
             return Err(placement);
         }
+        #[cfg(feature = "follower")]
+        let peer = placement.take_peer_source();
         if !placement.owes_events() {
             #[cfg(feature = "follower")]
             let owed = placement.without_controller();
@@ -776,7 +794,7 @@ impl<'a> TryFrom<Placement<'a>> for Placed {
             } = placement;
             let placed = Self::by_engine(worker, None, routing_key);
             #[cfg(feature = "follower")]
-            let placed = placed.counting(owed);
+            let placed = placed.with_peer_source(peer).counting(owed);
             return Ok(placed);
         }
         if placement.held.guard().is_none() && placement.routing_key.is_none() {
@@ -788,7 +806,10 @@ impl<'a> TryFrom<Placement<'a>> for Placed {
                 });
             }
         }
-        Ok(Self::from_owed_placement(placement))
+        let placed = Self::from_owed_placement(placement);
+        #[cfg(feature = "follower")]
+        let placed = placed.with_peer_source(peer);
+        Ok(placed)
     }
 }
 
@@ -912,15 +933,15 @@ impl Placed {
                 return self;
             }
             Some(Kept::Engine(engine)) => {
-                engine.owed = owed;
+                engine.owed.0 = owed.0;
                 return self;
             }
             Some(Kept::Count(kept)) => {
-                *kept = owed;
+                kept.0 = owed.0;
                 return self;
             }
             Some(Kept::Drop(_, kept)) => {
-                *kept = owed;
+                kept.0 = owed.0;
                 return self;
             }
             Some(Kept::Send(_)) => {}
@@ -971,6 +992,30 @@ impl Placed {
             Some(Kept::Engine(engine)) => engine.stated,
             _ => Stated::nothing(),
         }
+    }
+
+    #[cfg(feature = "follower")]
+    #[must_use]
+    pub fn peer_source(&self) -> Option<&PeerSource> {
+        match self.engine.as_deref()? {
+            Kept::Engine(e) => e.owed.1.as_deref(),
+            Kept::Count(o) | Kept::Drop(_, o) => o.1.as_deref(),
+            Kept::Send(_) => None,
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    #[must_use]
+    pub fn with_peer_source(mut self, source: Option<PeerSource>) -> Self {
+        let Some(source) = source else { return self };
+        let peer = Some(Box::new(source));
+        match self.engine.0.as_deref_mut() {
+            Some(Kept::Engine(e)) => e.owed.1 = peer,
+            Some(Kept::Count(o) | Kept::Drop(_, o)) => o.1 = peer,
+            None => self.engine = KeptSlot::new(Kept::Count(Owed(None, peer))),
+            Some(Kept::Send(_)) => {}
+        }
+        self
     }
 
     /// This answer with the session id `issued` holds, where it holds one.

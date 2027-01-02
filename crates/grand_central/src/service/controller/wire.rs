@@ -25,7 +25,7 @@ use crate::{
             Constraints, HashKind, Header, Identity, MediaCounts, ModelFingerprint, Phase,
             RequestFacts, Session, WireModes, WorkerId, TEXT_BYTES_PER_TOKEN,
         },
-        RefusalBlock,
+        PeerSource, RefusalBlock,
     },
     service::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
@@ -287,6 +287,15 @@ impl Checked {
 
     pub(crate) fn hashes(&self) -> usize {
         self.facts.block_hashes.len()
+    }
+
+    pub(crate) fn peer_hashed(&self) -> Option<(&[u64], u32, u32)> {
+        let f = &self.facts;
+        (self.hash_kind == HashKind::Token && !f.block_hashes.is_empty()).then_some((
+            &f.block_hashes,
+            f.block_size,
+            f.prompt_tokens,
+        ))
     }
 
     pub(crate) fn hashes_read(&self, spec: &AppliedSpec) -> usize {
@@ -584,6 +593,7 @@ pub(crate) enum Decided {
         decision: Decision,
         lease: Option<Leased>,
         encode: Option<ItemsPlaced>,
+        peer_source: Option<Box<PeerSource>>,
         /// The ticket the decision minted, given up where the answer does not leave.
         minted: Option<u64>,
         would_refuse: Option<LimitAmount>,
@@ -606,13 +616,19 @@ pub(crate) fn decided(
     lease: Option<&Leased>,
     encode: Option<ItemsPlaced>,
     would_refuse: Option<LimitAmount>,
-    refusal: Option<&RefusalBlock>,
+    (refusal, peer_source): (Option<&RefusalBlock>, Option<Box<PeerSource>>),
 ) -> proto::DecideAnswer {
     let mut decision = self::decision(decision);
     if would_refuse.is_some() {
         decision.would_refuse = limit_amount(would_refuse).into();
     }
     decision.refusal = refusal.map(|b| Box::new(refusal_block(b)));
+    decision.peer_source = peer_source.map(|s| {
+        Box::new(proto::PeerSource {
+            endpoint: s.endpoint.to_string(),
+            tokens: s.tokens,
+        })
+    });
     if let Some(leased) = lease {
         let decode = match leased.beside {
             Beside::Decode(session) => Some(session),
@@ -709,6 +725,7 @@ pub(super) fn decision(decision: &Decision) -> proto::Decision {
         trace: Some(decision.trace().wire()),
         would_refuse: proto::LimitAmount::Unspecified.into(),
         refusal: None,
+        peer_source: None,
     }
 }
 

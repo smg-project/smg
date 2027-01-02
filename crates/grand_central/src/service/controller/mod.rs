@@ -246,7 +246,7 @@ impl Controller {
             .answering_refusal_blocks()
             .counting_no_worker_load()
             .asking_no_controller()
-            .naming_no_peers()
+            .naming_peers()
             .sending_copies()
             .stating_places_by_frames()
             .judged_also_by(PolicySpec::check_gateway_refusal_headers)

@@ -4,7 +4,7 @@ use kv_index::TokenTree;
 use smg_worker::registry::Generation;
 
 use super::{kv_tables::LentIndex, KvTables, Objects, SentTrees};
-use crate::engine::{overlap, CacheIndex, CacheIndexes, Phase};
+use crate::engine::{overlap, CacheIndex, CacheIndexes, PeerGroups, Phase};
 
 pub(crate) struct EventIndexes<G> {
     tables: Arc<KvTables>,
@@ -84,6 +84,10 @@ impl<G: Generation> CacheIndex for EventIndex<G> {
         let object = objects.registry().get_id_by_url(address)?;
         let row = objects.standing(&object)?.row;
         self.lent.number_of(row)
+    }
+
+    fn peers(&self) -> Option<&PeerGroups> {
+        Some(self.lent.peers())
     }
 
     fn numbers_reused(&self) -> u64 {

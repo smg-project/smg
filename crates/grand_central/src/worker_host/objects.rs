@@ -501,6 +501,10 @@ pub struct Objects<G> {
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
     #[cfg(feature = "controller")]
     pub(crate) idle: Arc<host_count::IdleWake>,
+    #[cfg(feature = "controller")]
+    peer_seen: AtomicBool,
+    #[cfg(feature = "controller")]
+    peer_store: OnceLock<Weak<MemoryStore>>,
     signals_changed: watch::Sender<u64>,
     signals_reset: Mutex<HashSet<ObjectId>>,
 }
@@ -580,8 +584,47 @@ impl<G: Generation> Objects<G> {
             rings: Mutex::new(Vec::new()),
             #[cfg(feature = "controller")]
             idle: Arc::default(),
+            #[cfg(feature = "controller")]
+            peer_seen: AtomicBool::new(false),
+            #[cfg(feature = "controller")]
+            peer_store: OnceLock::new(),
             signals_changed: watch::Sender::new(0),
             signals_reset: Mutex::new(HashSet::new()),
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn has_peer_prefix(&self) -> bool {
+        self.peer_seen.load(Relaxed)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn set_peer_store(&self, store: &Arc<MemoryStore>) {
+        let _ = self.peer_store.set(Arc::downgrade(store));
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn sync_peers(&self, only: Option<WorkerId>) {
+        let Some(t) = self.kv_tables() else { return };
+        let Some(s) = self.peer_store.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let rows: Vec<_> = match only {
+            Some(r) => self.object_of(r).map(|w| (r, w)).into_iter().collect(),
+            None => self
+                .held
+                .read()
+                .objects
+                .iter()
+                .map(|(&r, (_, l))| (r, Arc::clone(&l.object)))
+                .collect(),
+        };
+        for (r, w) in rows {
+            if w.metadata().peer_prefix.is_some() {
+                self.peer_seen.store(true, Relaxed);
+            }
+            t.join_peer(r, &*w, || s.with_snapshot(|x| x.spec().peer_groups(&*w)));
         }
     }
 
@@ -1398,6 +1441,8 @@ impl<G: Generation> Objects<G> {
         if let Some(refusal) = refusal {
             refusal.report(row, object.redacted_url());
         }
+        #[cfg(feature = "controller")]
+        self.sync_peers(Some(row.id));
     }
 
     fn build_again(&self, row: &WorkerRow) -> Arc<dyn Worker> {
@@ -1645,6 +1690,8 @@ impl<G: Generation> Objects<G> {
         if standing.is_some() || left.is_some() {
             self.held.write().replace(row.id, Some((id, laid)));
         }
+        #[cfg(feature = "controller")]
+        self.sync_peers(Some(row.id));
     }
 
     fn put_alone(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {

@@ -304,7 +304,7 @@ Grand Central bounds its own record of sent prefixes at `max_size` divided by th
 
 A request that leaves the worker holding its prefix makes its new worker compute that prefix again.
 A TokenSpeed engine can read it from the holder's memory instead, when the request names the holder.
-A gateway that places its own requests names it by default, under any profile.
+A gateway names it by default: under any profile in its own process, and under a profile that reads token block hashes when asking a standalone service.
 The spec needs no word for it: a worker takes part when its engine runs with `--peer-prefix-port`.
 
 Naming a peer moves no request.
@@ -358,8 +358,8 @@ A model with full attention has no such limit.
 
 No peer is named for these requests:
 
-- A request that a standalone service places.
-  A gateway there hears no cache events, and the service refuses `peer_reads`.
+- A request under a standalone service whose profile reads no token block hashes, a later prompt in a batch, or a gateway local fallback.
+  The service names a peer on `Decision.peer_source` for the first prompt.
 
 - A request to a ZMQ worker, which streams no cache events.
 

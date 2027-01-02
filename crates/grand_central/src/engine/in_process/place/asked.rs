@@ -976,6 +976,10 @@ impl<G: Generation> Asked<'_, G> {
         };
         held.hosted_by(engine);
         let lifted = held.decision().trace().lifted;
+        let same_first = held.decision().pick().is_some_and(|p| {
+            p.targets.as_slice().get(index).map(|t| t.id) == p.targets.first().map(|t| t.id)
+        });
+        let peer_source = held.take_peer_source().filter(|_| same_first);
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
             let why = *gave_up.insert(GivenUp::NoTargetHeld);
             if !FALLBACK {
@@ -986,6 +990,7 @@ impl<G: Generation> Asked<'_, G> {
         };
         request.note_lifted(lifted);
         placement.encoders = encoders;
+        placement.set_peer_source(peer_source);
         let sends_items = !placement.encoders.workers().is_empty();
         if let Some((_, now)) = read.filter(|_| sends_items) {
             placement.encode_out(now);

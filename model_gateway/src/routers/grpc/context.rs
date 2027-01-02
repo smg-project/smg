@@ -68,6 +68,7 @@ use crate::{
     },
     workflow::TokenizerLoadFailures,
 };
+use smg_grand_central::engine::PeerSource;
 
 pub(crate) struct RequestContext {
     pub input: RequestInput,
@@ -1563,6 +1564,13 @@ impl WorkerSelection {
         match self {
             Self::Disaggregated { decode, .. } => Some(decode),
             Self::Single { .. } => None,
+        }
+    }
+
+    pub(crate) fn peer_source(&self) -> Option<&PeerSource> {
+        match self {
+            Self::Single { worker } => worker.peer_source(),
+            Self::Disaggregated { decode, .. } => decode.peer_source(),
         }
     }
 

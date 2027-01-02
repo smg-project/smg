@@ -32,7 +32,7 @@ use crate::{
 use crate::{
     engine::{
         decision::CONTROLLER, framework::admission::put_out::Mark, DecodeAsked, GivenUp,
-        WithoutController,
+        PeerSource, WithoutController,
     },
     service::client::Link,
     worker_host::Objects,
@@ -621,6 +621,7 @@ fn let_go(guard: Box<DecisionGuard<&'static InProcess>>) {
 struct HostPlaced {
     count: Option<WithoutController>,
     tell: Option<Tell>,
+    peer_source: Option<PeerSource>,
 }
 
 #[cfg(feature = "follower")]
@@ -862,6 +863,20 @@ impl Placement<'_> {
     #[cfg(feature = "follower")]
     pub(crate) fn owes_count(&mut self, count: WithoutController) {
         self.encoders.host_placed().count = Some(count);
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn set_peer_source(&mut self, source: Option<PeerSource>) {
+        if let Some(source) = source {
+            self.encoders.host_placed().peer_source = Some(source);
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    #[inline]
+    pub(super) fn take_peer_source(&mut self) -> Option<PeerSource> {
+        let host = self.encoders.0.as_deref_mut()?.host_placed.as_deref_mut()?;
+        host.peer_source.take()
     }
 
     /// The id of the worker the request goes to, for the workers a next attempt states as tried:
