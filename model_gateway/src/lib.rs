@@ -21,6 +21,7 @@ pub mod rl_adapter;
 pub mod routers;
 pub mod secrets;
 pub mod server;
+pub(crate) mod sync_barrier;
 pub mod tenant;
 /// Test-only TLS certificate generator for unit and integration tests (re-exported by
 /// `smg_test_harness::test_certs`).

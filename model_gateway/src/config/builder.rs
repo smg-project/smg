@@ -585,6 +585,11 @@ impl RouterConfigBuilder {
     }
 
     pub fn queue_size(mut self, size: usize) -> Self {
+        self.config.queue_size = Some(size);
+        self
+    }
+
+    pub fn maybe_queue_size(mut self, size: Option<usize>) -> Self {
         self.config.queue_size = size;
         self
     }
