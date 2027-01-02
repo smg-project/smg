@@ -469,6 +469,9 @@ impl RouterConfig {
         if self.priority_scheduler_enabled {
             return Some(0);
         }
+        if self.grand_central_address.is_none() && self.max_concurrent_requests < 0 {
+            return None;
+        }
         let bound = effective_max_concurrent_requests(self.max_concurrent_requests)?;
         Some(bound.saturating_sub(1))
     }

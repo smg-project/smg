@@ -2187,6 +2187,36 @@ fn returning_sized_turn_waits_past_full_queue_while_new_arrivals_and_aged_turns_
             "{order:?}: returning aged turn must still respect queue cap: {aged_ret:?}"
         );
 
+        spec.pool().booked.set(0);
+        spec.pool().free.set(0);
+        let tickets = Tickets::default();
+        let id_starved = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        spec.pool().free.set(2);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), past);
+        assert_eq!(tickets.turn_is_aged(id_starved), Some(false));
+        spec.pool().free.set(0);
+        let _id_fill = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, past));
+        let starved_ret = tickets.admit(
+            &Asked {
+                ticket: Some(id_starved),
+                ..asked(-100, 1)
+            },
+            spec.pool(),
+            &spec,
+            past + Duration::from_millis(5),
+        );
+        assert!(
+            matches!(
+                starved_ret,
+                Admitted::Held {
+                    id,
+                    max_wait_micros: 53_995_000,
+                    filed: false,
+                } if id == id_starved
+            ),
+            "{order:?}: starved turn booked normally must wait past full cap: {starved_ret:?}"
+        );
+
         let bounded = BandTerms {
             bands: (-100, -100),
             queue_size: 1,

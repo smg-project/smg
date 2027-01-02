@@ -549,7 +549,7 @@ With an explicit positive bound and no controller, it refuses the admission wher
 Under a controller the cap is fleet-wide, so with an explicit positive bound each gateway keeps fewer held requests than that limit instead.
 
 A standalone gateway enforces that same per-gateway limit on held and returning requests with an explicit positive `--max-concurrent-requests`.
-A non-starved returning `first-fit` or `best-fit` turn whose room closed can wait again past the queue's and scheduler's `size`, counted in `smg_policy_admission_held`.
+A returning `first-fit` or `best-fit` turn that is not an aged bypass waits again past the queue's and scheduler's `size` if its room closed, counted in `smg_policy_admission_held`.
 
 The block, with every word of every entry written.
 A value shown is the default or an example, and an empty value has no default:
@@ -736,7 +736,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   It is the scheduler's `size`, or the sum of the queues' sizes where it writes none.
   Under a written `size` the queues' sizes may sum to more than it.
 
-- Put-backs and non-starved returning `first-fit` or `best-fit` turns can wait past a queue's and scheduler's `size`.
+- Put-backs and returning `first-fit` or `best-fit` turns that are not aged bypasses can wait past a queue's and scheduler's `size`.
   They still count toward the scheduler's cap, so excess waiters in one queue can refuse another band's new arrival as at a full hold.
 
 - A queue at its own `size` refuses new arrivals as at a full hold, counted as `band-full` while the hold has room.

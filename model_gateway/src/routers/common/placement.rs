@@ -719,11 +719,18 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
             let seen = cache_trace::observe(snapshot.pool(pool));
-            let place = move || {
-                consenting(engine, move || match held {
-                    Some(_) => engine.place_by(request, held).0,
-                    None => place_named(engine, request, inputs.headers),
-                })
+            let mut reserved = None;
+            let place = || {
+                place_with_reserve(
+                    engine,
+                    policies,
+                    inputs.hold,
+                    &mut reserved,
+                    || match held {
+                        Some(_) => engine.place_by(request, held).0,
+                        None => place_named(engine, request, inputs.headers),
+                    },
+                )
             };
             let (answer, selection) = if COUNTED {
                 InProcess::with_selection(place)
@@ -743,6 +750,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                         engine,
                         miss,
                         (wait, asked_had || !empty),
+                        reserved.take(),
                     );
                     let lost = empty
                         && matches!(miss, Unplaced::Shed { reason: r, .. } if *r == ShedReason::NoEndpoints)
@@ -2514,12 +2522,21 @@ fn evict<D>(
 ) -> Turning {
     use RelayOutcome::{Preempted, Requeued};
     let t = match (&u, policies.engine()) {
-        (Some(Unplaced::Held(t)), Some(e)) => {
-            let h = RequestHold::default();
-            RequestHold::keep(Some(&h), e, *t, None, (None, false));
-            drop(arm_pool_hold(Some(&h), policies, model_id, pool));
-            turn(h, policies)
-        }
+        (Some(Unplaced::Held(t)), Some(e)) => match policies.wait_place() {
+            Ok(place) => {
+                let h = RequestHold::default();
+                RequestHold::keep(Some(&h), e, *t, None, (None, false));
+                if let Some(place) = place {
+                    h.keep_place(place);
+                }
+                drop(arm_pool_hold(Some(&h), policies, model_id, pool));
+                h.held.into_inner().and_then(turning_ready)
+            }
+            Err(_) => {
+                RequestHold::keep(None, e, *t, None, (None, false));
+                None
+            }
+        },
         _ => None,
     };
     settle_watched_relay(if t.is_some() { Requeued } else { Preempted });
@@ -2680,7 +2697,7 @@ struct Held {
     hold: EngineHold,
     block: Option<RefusalBlock>,
     new_block: OnceLock<Option<RefusalBlock>>,
-    place: Option<tokio::sync::OwnedSemaphorePermit>,
+    place: OnceLock<tokio::sync::OwnedSemaphorePermit>,
     pool_hold: OnceLock<SinglePoolHold>,
     /// `0` = unmarked, `WAIT_UNAVAILABLE` = waited across unavailability, otherwise the non-zero
     /// `Link::session` that queued this request while candidates stood.
@@ -2688,6 +2705,16 @@ struct Held {
 }
 
 impl RequestHold {
+    fn has_place(&self) -> bool {
+        self.held.get().is_some_and(|h| h.place.get().is_some())
+    }
+
+    fn keep_place(&self, place: tokio::sync::OwnedSemaphorePermit) {
+        if let Some(held) = self.held.get().filter(|h| h.hold.waits()) {
+            let _ = held.place.set(place);
+        }
+    }
+
     fn has_pool_hold(&self) -> bool {
         self.held.get().is_some_and(|h| h.pool_hold.get().is_some())
     }
@@ -2735,6 +2762,26 @@ impl RequestHold {
     }
 }
 
+#[inline(always)]
+fn place_with_reserve<'a>(
+    engine: &'static InProcess,
+    policies: &PolicyRegistry,
+    hold: Option<&RequestHold>,
+    reserved: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    placing: impl FnOnce() -> Result<Placement<'a>, Unplaced>,
+) -> Result<Placement<'a>, Unplaced> {
+    if engine.can_preempt() && hold.is_some_and(|h| !h.has_place()) {
+        *reserved = policies.wait_place().ok().flatten();
+    }
+    consenting(engine, || {
+        let answer = placing();
+        if !matches!(answer, Err(Unplaced::Held(_))) {
+            *reserved = None;
+        }
+        answer
+    })
+}
+
 #[cold]
 fn keep_miss(
     request: &PlaceRequest<'_>,
@@ -2742,10 +2789,14 @@ fn keep_miss(
     engine: &'static InProcess,
     miss: &Unplaced,
     wait: (Option<u64>, bool),
+    place: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Option<RefusalDetails> {
     let block = request.refusal_block();
     if let Unplaced::Held(ticket) = *miss {
         RequestHold::keep(hold, engine, ticket, block, wait);
+        if let (Some(hold), Some(place)) = (hold, place) {
+            hold.keep_place(place);
+        }
         return None;
     }
     Some(RefusalDetails {
@@ -2773,13 +2824,19 @@ fn turning(mut held: Box<Held>, policies: &PolicyRegistry) -> Option<Turning> {
     if let Some(block) = held.new_block.take() {
         held.block = block;
     }
-    if held.place.is_none() {
+    if held.place.get().is_none() {
         let Ok(place) = policies.wait_place() else {
             let full = hold_full(NonZeroU16::new(1), held.block.as_ref());
             return Some(Box::pin(std::future::ready(Err(full))));
         };
-        held.place = place;
+        if let Some(place) = place {
+            let _ = held.place.set(place);
+        }
     }
+    turning_ready(held)
+}
+
+fn turning_ready(mut held: Box<Held>) -> Option<Turning> {
     let wait = std::mem::take(&mut held.hold).turn()?;
     Some(Box::pin(async move {
         held.hold = wait
@@ -4051,16 +4108,31 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         |request| {
             request.without_controller = carried;
             let request = &*request;
-            let answered = consenting(engine, move || match answer {
-                Some(asked) => {
-                    let (placed, given_up) = engine.place_by(request, Some(*asked.0));
-                    let _ = missed.set(given_up.map_or(ByHost::NoTargetHeld, ByHost::from));
-                    placed
-                }
-                None => place_named(engine, request, headers),
-            });
+            let mut reserved = None;
+            let answered =
+                place_with_reserve(
+                    engine,
+                    policies,
+                    inputs.hold,
+                    &mut reserved,
+                    || match answer {
+                        Some(asked) => {
+                            let (placed, given_up) = engine.place_by(request, Some(*asked.0));
+                            let _ = missed.set(given_up.map_or(ByHost::NoTargetHeld, ByHost::from));
+                            placed
+                        }
+                        None => place_named(engine, request, headers),
+                    },
+                );
             let answered = answered.inspect_err(|miss| {
-                details = keep_miss(request, inputs.hold, engine, miss, (wait, true));
+                details = keep_miss(
+                    request,
+                    inputs.hold,
+                    engine,
+                    miss,
+                    (wait, true),
+                    reserved.take(),
+                );
             });
             let placement = answered?;
             lifted = LiftedVetoes {

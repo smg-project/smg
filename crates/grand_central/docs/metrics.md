@@ -869,7 +869,7 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
 - `smg_policy_admission_held{admission}` is the tickets that wait now: the count that the scheduler's cap bounds, or two such counts in a gateway under a controller, as below.
   A ticket whose turn came is not in it, taken up or not.
 
-- The ticket of a request that is put back, or a non-starved `first-fit` or `best-fit` turn that waits again on return, counts in `smg_policy_admission_held`, over the scheduler's cap too.
+- A put-back ticket, or a returning `first-fit` or `best-fit` turn that is not an aged bypass and waits again, counts in `smg_policy_admission_held`, past the scheduler's cap too.
 
 - The histogram `smg_policy_admission_wait_seconds{admission}` holds one wait a ticket, from its issue to the instant its waiting ended.
   Its count equals the sum of the admission's ticket rows.

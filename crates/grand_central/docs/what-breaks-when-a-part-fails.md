@@ -277,7 +277,7 @@ The controller tells the gateway when a request's turn has come, and the gateway
 - Those 5 seconds are the time for which the controller keeps a pick that is not reported as sent: [A gateway stops](#a-gateway-stops) has that rule.
 - Those 5 seconds are separate from the gateway's `--grand-central-answer-wait-ms`.
 - The hold's cap is the most new requests that it keeps: the admission's `scheduler.size`, or the sum of its queues' sizes where the spec writes none.
-  Put-backs and returning non-starved `first-fit` or `best-fit` turns can wait past that cap and count in `smg_policy_admission_held`.
+  Put-backs and returning `first-fit` or `best-fit` turns that are not aged bypasses can wait past that cap and count in `smg_policy_admission_held`.
 - Under a controller, that number counts the held requests of all its gateways together.
 - Each gateway also counts the requests that wait on tickets of its own, separately and up to the same number: its `smg_policy_admission_held` can read up to twice that cap.
 - When an explicit positive `--max-concurrent-requests` is set, each held request uses one of those places; default `-1` disables that outer bound while an active `scheduler` holds requests.

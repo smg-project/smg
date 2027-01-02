@@ -1227,6 +1227,294 @@ async fn standalone_hold_room_rejection_unfiles_best_fit_ticket_without_scanning
     drop((wait1, wait2, h_turn, s0, s1));
 }
 
+fn preempt_spec() -> PolicySpec {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "size": 1,
+                    "retry_after_s": { "min": 3, "max": 3 },
+                    "queues": [
+                        {
+                            "priority": -100,
+                            "size": 1,
+                            "timeout_ms": 60_000,
+                            "preemptible": "before_first_byte"
+                        },
+                        {
+                            "size": 1,
+                            "timeout_ms": 60_000,
+                            "can_preempt": true
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("preempt spec")
+}
+
+async fn assert_standalone_preemption_denied_put_back(victim_first: bool) {
+    let held_row = r#"smg_policy_admission_held{admission="batch"} "#;
+    let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
+    let policies = PolicyRegistry::of_config(&RouterConfig {
+        grand_central: true,
+        max_concurrent_requests: 2,
+        ..RouterConfig::default()
+    });
+    policies.set_engine(engine_under(&registry, &preempt_spec()));
+
+    watched(&policies, async {
+        note_router_request("grpc", "regular", "grpc", MODEL, "/v1/completions");
+        let relay = relay_slot().expect("watched relay slot");
+
+        let victim_hold = RequestHold::default();
+        let victim = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            POOL,
+            None,
+            PlacementInputs {
+                hold: Some(&victim_hold),
+                ..PlacementInputs::default()
+            },
+            bulk,
+        )
+        .expect("victim places on idle worker");
+        assert!(turn(victim_hold, &policies).is_none());
+        let wait = take_preemptible().expect("victim is preemptible");
+
+        let mut arrival_hold = Some(RequestHold::default());
+        assert!(select_single(
+            &registry,
+            &policies,
+            MODEL,
+            POOL,
+            None,
+            PlacementInputs {
+                hold: arrival_hold.as_ref(),
+                ..PlacementInputs::default()
+            },
+            Stated::nothing,
+        )
+        .is_err());
+        assert!(
+            arrival_hold.as_ref().is_some_and(RequestHold::waits),
+            "arrival takes a ticket and evicts victim"
+        );
+
+        let mut arrival_turn = if victim_first {
+            None
+        } else {
+            let mut t =
+                turn(arrival_hold.take().expect("arrival hold"), &policies).expect("arrival waits");
+            assert!(
+                futures::poll!(&mut t).is_pending(),
+                "arrival waits on its hold_room permit"
+            );
+            Some(t)
+        };
+
+        let never = std::pin::pin!(async {
+            panic!("watch_attempt must not poll work when victim is already evicted")
+        });
+        let victim_turning = watch_attempt(&policies, MODEL, POOL, Some(wait), never)
+            .await
+            .expect_err("evicted victim exits watch_attempt");
+        drop(victim);
+
+        if victim_first {
+            let arrival_turn = arrival_turn.take().unwrap_or_else(|| {
+                turn(arrival_hold.take().expect("arrival hold"), &policies)
+                    .expect("arrival still waits after victim runs evict first")
+            });
+            let arrival_hold = arrival_turn
+                .await
+                .expect("arrival must receive its turn instead of 429 policy_hold_full");
+            let placed_high = select_single(
+                &registry,
+                &policies,
+                MODEL,
+                POOL,
+                None,
+                PlacementInputs {
+                    hold: Some(&arrival_hold),
+                    ..PlacementInputs::default()
+                },
+                Stated::nothing,
+            )
+            .expect("arrival places once victim releases worker");
+            assert!(turn(arrival_hold, &policies).is_none());
+            drop(placed_high);
+        }
+
+        assert!(
+            !relay.is_requeued(),
+            "victim_first={victim_first}: denied put-back must settle relay as Preempted"
+        );
+        let Err(refusal) = victim_turning.await else {
+            panic!("denied put-back must not requeue");
+        };
+        assert_eq!(
+            read(&refusal),
+            (StatusCode::SERVICE_UNAVAILABLE, PREEMPTED_CODE, Some("1")),
+            "victim_first={victim_first}: denied put-back must answer 503 policy_preempted"
+        );
+        assert_eq!(
+            refusal
+                .headers()
+                .get(HEADER_X_SMG_PREEMPTED)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        if let Some(arrival_turn) = arrival_turn.take() {
+            let arrival_hold = arrival_turn.await.expect("arrival must receive its turn");
+            let placed_high = select_single(
+                &registry,
+                &policies,
+                MODEL,
+                POOL,
+                None,
+                PlacementInputs {
+                    hold: Some(&arrival_hold),
+                    ..PlacementInputs::default()
+                },
+                Stated::nothing,
+            )
+            .expect("arrival places once victim releases worker");
+            assert!(turn(arrival_hold, &policies).is_none());
+            drop(placed_high);
+        }
+
+        assert_eq!(counted(&policies, held_row), Some(0));
+        assert!(
+            policies.wait_place().expect("permit freed").is_some(),
+            "standalone hold_room permit must return after placement"
+        );
+        Response::default()
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn standalone_preemption_reserves_arrival_hold_room_when_victim_runs_evict_first() {
+    assert_standalone_preemption_denied_put_back(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn standalone_preemption_denies_put_back_as_503_when_arrival_holds_only_permit() {
+    assert_standalone_preemption_denied_put_back(false).await;
+
+    let held_row = r#"smg_policy_admission_held{admission="batch"} "#;
+    let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
+    let policies = PolicyRegistry::of_config(&RouterConfig {
+        grand_central: true,
+        max_concurrent_requests: 3,
+        ..RouterConfig::default()
+    });
+    policies.set_engine(engine_under(&registry, &preempt_spec()));
+
+    watched(&policies, async {
+        note_router_request("grpc", "regular", "grpc", MODEL, "/v1/completions");
+        let relay = relay_slot().expect("watched relay slot");
+
+        let victim_hold = RequestHold::default();
+        let victim = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            POOL,
+            None,
+            PlacementInputs {
+                hold: Some(&victim_hold),
+                ..PlacementInputs::default()
+            },
+            bulk,
+        )
+        .expect("victim places on idle worker");
+        assert!(turn(victim_hold, &policies).is_none());
+        let wait = take_preemptible().expect("victim is preemptible");
+
+        let arrival_hold = RequestHold::default();
+        assert!(select_single(
+            &registry,
+            &policies,
+            MODEL,
+            POOL,
+            None,
+            PlacementInputs {
+                hold: Some(&arrival_hold),
+                ..PlacementInputs::default()
+            },
+            Stated::nothing,
+        )
+        .is_err());
+
+        let never = std::pin::pin!(async {
+            panic!("watch_attempt must not poll work when victim is already evicted")
+        });
+        let victim_turning = watch_attempt(&policies, MODEL, POOL, Some(wait), never)
+            .await
+            .expect_err("evicted victim requeues with second permit");
+        assert!(
+            relay.is_requeued(),
+            "put-back with a free permit must settle relay as Requeued"
+        );
+        drop(victim);
+
+        let arrival_hold = turn(arrival_hold, &policies)
+            .expect("arrival waits")
+            .await
+            .expect("arrival wakes");
+        let placed_high = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            POOL,
+            None,
+            PlacementInputs {
+                hold: Some(&arrival_hold),
+                ..PlacementInputs::default()
+            },
+            Stated::nothing,
+        )
+        .expect("arrival places");
+        assert!(turn(arrival_hold, &policies).is_none());
+        drop(placed_high);
+
+        let requeued_hold = victim_turning
+            .await
+            .expect("requeued victim wakes once arrival finishes");
+        let placed_victim = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            POOL,
+            None,
+            PlacementInputs {
+                hold: Some(&requeued_hold),
+                ..PlacementInputs::default()
+            },
+            bulk,
+        )
+        .expect("requeued victim places");
+        assert!(turn(requeued_hold, &policies).is_none());
+        drop(placed_victim);
+        assert_eq!(counted(&policies, held_row), Some(0));
+        Response::default()
+    })
+    .await;
+}
+
 fn held_once(registry: &WorkerRegistry, policies: &PolicyRegistry) -> Turning {
     let hold = RequestHold::default();
     assert!(ask(registry, policies, Some(&hold)).is_err());
