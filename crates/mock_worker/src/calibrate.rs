@@ -252,7 +252,7 @@ pub fn median(values: &[f64]) -> Option<f64> {
     let mut xs: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     xs.sort_by(f64::total_cmp);
     let n = xs.len();
-    (n > 0).then(|| 0.5 * (xs[(n - 1) / 2] + xs[n / 2]))
+    (n > 0).then(|| xs[(n - 1) / 2].midpoint(xs[n / 2]))
 }
 
 fn finite(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
@@ -628,6 +628,12 @@ pub fn fit_calibration(input: &Measurements) -> Result<FitOutput> {
 }
 
 pub fn write_fit_output(out: &Path, fit: &FitOutput, log: &mut impl Write) -> Result<()> {
+    if let Err(err) = crate::engine::Calibration::from_value(&fit.json) {
+        bail!(
+            "calibration rejected by loader ({err}); did not write {}",
+            out.display()
+        );
+    }
     if let Some(dir) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
@@ -1414,6 +1420,22 @@ where
                     batches.len(),
                     skip_reasons.join("; ")
                 ));
+            } else {
+                let candidate = fit_decode_table(&decode_batch);
+                let probe = json!({
+                    "prefill_table_ms": [[0.0, 0.0], [1.0, 0.0]],
+                    "decode_table_vs_batch_ms": candidate,
+                });
+                if let Err(err) = crate::engine::Calibration::from_value(&probe) {
+                    decode_batch.clear();
+                    let _ = writeln!(
+                        log,
+                        "note: fitted decode_table_vs_batch_ms rejected by loader ({err}): omitted decode_table_vs_batch_ms"
+                    );
+                    decode_failure = Some(format!(
+                        "fitted decode_table_vs_batch_ms rejected by loader: {err}"
+                    ));
+                }
             }
         }
     }
@@ -2173,6 +2195,179 @@ mod tests {
             .iter()
             .any(|n| n.contains("prefill < 2") && n.contains("decode_table_vs_batch_ms")));
         Calibration::from_value(&single_prefill.json).expect("single-prefill fallback loads");
+    }
+
+    #[test]
+    fn median_avoids_overflow_and_preserves_ordinary_values() {
+        assert_eq!(median(&[]), None);
+        assert_eq!(median(&[f64::NAN, f64::INFINITY]), None);
+        assert_eq!(median(&[42.5]), Some(42.5));
+        assert_eq!(median(&[30.0, 10.0, 20.0]), Some(20.0));
+        assert_eq!(median(&[40.0, 10.0, 30.0, 20.0]), Some(25.0));
+        assert_eq!(median(&[f64::MAX, f64::MAX]), Some(f64::MAX));
+        assert_eq!(median(&[-f64::MAX, -f64::MAX]), Some(-f64::MAX));
+        let near_max = f64::MAX - 1e300;
+        let got = median(&[near_max, f64::MAX]).expect("finite midpoint");
+        assert!(got.is_finite() && got >= near_max && got <= f64::MAX);
+    }
+
+    #[test]
+    fn write_fit_output_refuses_every_unloadable_key_without_touching_disk() {
+        let cases: &[(&str, Measurements, &str)] = &[
+            (
+                "prefill_table_negative",
+                Measurements {
+                    prefill: vec![(128.0, -1.0), (512.0, 20.0)],
+                    ..Default::default()
+                },
+                "prefill_table_ms must be a finite number from 0 to 86400000, got -1",
+            ),
+            (
+                "prefill_table_oversized",
+                Measurements {
+                    prefill: vec![(128.0, 86_400_001.0), (512.0, 20.0)],
+                    ..Default::default()
+                },
+                "prefill_table_ms must be a finite number from 0 to 86400000, got 86400001",
+            ),
+            (
+                "prefill_table_median_overflow",
+                Measurements {
+                    prefill: vec![
+                        (128.0, f64::MAX),
+                        (128.0, f64::MAX),
+                        (512.0, 10.0),
+                        (1024.0, 20.0),
+                    ],
+                    ..Default::default()
+                },
+                "prefill_table_ms must be a finite number from 0 to 86400000, got ",
+            ),
+            (
+                "prefill_fit_single_point_oversized",
+                Measurements {
+                    prefill: vec![(128.0, 86_400_001.0)],
+                    ..Default::default()
+                },
+                "prefill_table_ms must be a finite number from 0 to 86400000, got 86400001",
+            ),
+            (
+                "decode_table_oversized",
+                Measurements {
+                    prefill: vec![(128.0, 10.0), (512.0, 20.0)],
+                    decode_batch: vec![(1, 10.0), (2, 86_400_001.0)],
+                    ..Default::default()
+                },
+                "decode_table_vs_batch_ms[1] time must be a finite number from 0 to 86400000, got 86400001",
+            ),
+            // On 32-bit targets usize::MAX (2^32 - 1) and usize::MAX - 1 are both exact in f64,
+            // so no two distinct usize batch sizes collide in decode_table_vs_batch_ms there.
+            #[cfg(target_pointer_width = "64")]
+            (
+                "decode_table_f64_batch_collision",
+                Measurements {
+                    prefill: vec![(128.0, 10.0), (512.0, 20.0)],
+                    decode_batch: vec![(usize::MAX - 1, 10.0), (usize::MAX, 20.0)],
+                    ..Default::default()
+                },
+                "decode_table_vs_batch_ms has repeated batch 18446744073709552000",
+            ),
+            (
+                "decode_fit_linear_oversized",
+                Measurements {
+                    prefill: vec![(128.0, 10.0), (512.0, 20.0)],
+                    decode: vec![(0.5, 10.0), (0.500_01, 1_010.0)],
+                    ..Default::default()
+                },
+                "decode_fit_vs_utilisation_ms must be a finite number from -86400000 to 86400000, got ",
+            ),
+            (
+                "decode_fit_quad_oversized",
+                Measurements {
+                    prefill: vec![(128.0, 10.0), (512.0, 20.0)],
+                    decode: vec![(0.5, 10.0), (0.500_1, 20.0), (0.500_2, 10.0)],
+                    ..Default::default()
+                },
+                "decode_fit_vs_utilisation_ms must be a finite number from -86400000 to 86400000, got ",
+            ),
+            (
+                "prefill_pass_oversized_intercept",
+                Measurements {
+                    prefill: vec![(128.0, 10.0), (512.0, 20.0)],
+                    batched_prefill: vec![(65_536.0, 2_000.0), (65_537.0, 4_000.0)],
+                    ..Default::default()
+                },
+                "prefill_pass_ms.intercept_ms must be a finite number from -86400000 to 86400000, got -131070000",
+            ),
+        ];
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("existing.json");
+        let sentinel = b"{\"existing\":\"untouched\"}\n";
+        std::fs::write(&existing, sentinel).expect("seed existing file");
+        let before_mtime = std::fs::metadata(&existing)
+            .expect("existing metadata")
+            .modified()
+            .expect("existing mtime");
+        std::thread::sleep(Duration::from_millis(15));
+
+        for (label, meas, want_loader_prefix) in cases {
+            let fit = fit_calibration(meas)
+                .unwrap_or_else(|e| panic!("{label}: fit_calibration must stay un-gated: {e}"));
+            let loader_err = Calibration::from_value(&fit.json)
+                .expect_err(&format!("{label}: loader must reject fit.json"));
+            assert!(
+                loader_err.starts_with(want_loader_prefix),
+                "{label}: loader_err={loader_err:?} did not start with {want_loader_prefix:?}"
+            );
+
+            let nested_dir = dir.path().join(format!("missing-{label}"));
+            let nested_out = nested_dir.join("cal.json");
+            let mut log = Vec::new();
+            let err = write_fit_output(&nested_out, &fit, &mut log)
+                .expect_err(&format!("{label}: write_fit_output must refuse"))
+                .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "calibration rejected by loader ({loader_err}); did not write {}",
+                    nested_out.display()
+                ),
+                "{label}: exact refusal text"
+            );
+            assert!(log.is_empty(), "{label}: log must stay empty on refusal");
+            assert!(
+                !nested_dir.exists() && !nested_out.exists(),
+                "{label}: must not create parent directory or output file"
+            );
+
+            let mut existing_log = Vec::new();
+            let existing_err = write_fit_output(&existing, &fit, &mut existing_log)
+                .expect_err(&format!("{label}: existing file refusal"))
+                .to_string();
+            assert_eq!(
+                existing_err,
+                format!(
+                    "calibration rejected by loader ({loader_err}); did not write {}",
+                    existing.display()
+                ),
+                "{label}: exact existing-file refusal text"
+            );
+            assert!(existing_log.is_empty(), "{label}: existing log empty");
+            assert_eq!(
+                std::fs::read(&existing).expect("read existing"),
+                sentinel,
+                "{label}: existing file bytes must stay untouched"
+            );
+            assert_eq!(
+                std::fs::metadata(&existing)
+                    .expect("meta after")
+                    .modified()
+                    .expect("mtime after"),
+                before_mtime,
+                "{label}: existing file mtime must stay untouched"
+            );
+        }
     }
 
     #[test]
@@ -4953,6 +5148,171 @@ mod tests {
             );
         }
         assert_decode_batch_walls("stalled", &stalled_rows, &stalled_log, 1);
+    }
+
+    #[tokio::test]
+    async fn decode_sweep_omits_table_and_writes_loadable_fallback_when_loader_rejects_step() {
+        let cfg = fixed_cfg(vec![128, 512], 1, Some(vec![1, 2]));
+        let mut log = Vec::new();
+        let fit = run_with_sweeps(
+            &cfg,
+            7,
+            &mut log,
+            |body| async move {
+                let words = prompt_word_count(&body) as u32;
+                Ok((Some((words, 0)), if words <= 128 { 10.0 } else { 30.0 }))
+            },
+            |bodies| async move {
+                let b = bodies.len();
+                let step = if b == 1 { 100_000_000.0 } else { 10.0 };
+                Ok((0..b)
+                    .map(|_| DecodeStreamSample {
+                        bursts: vec![
+                            DecodeBurst {
+                                time_ms: 0.0,
+                                visible_events: 1,
+                            },
+                            DecodeBurst {
+                                time_ms: step,
+                                visible_events: 1,
+                            },
+                        ],
+                        completion_tokens: Some(2),
+                    })
+                    .collect())
+            },
+            |_, _, _| async { bail!("batched prefill must not run") },
+        )
+        .await
+        .expect("rejected decode table returns loadable fallback FitOutput");
+
+        let want_loader_err =
+            "decode_table_vs_batch_ms[0] time must be a finite number from 0 to 86400000, got 100000000";
+        let want_failure =
+            format!("fitted decode_table_vs_batch_ms rejected by loader: {want_loader_err}");
+        let want_note = format!(
+            "note: fitted decode_table_vs_batch_ms rejected by loader ({want_loader_err}): omitted decode_table_vs_batch_ms"
+        );
+        assert!(fit.json.get("decode_table_vs_batch_ms").is_none());
+        assert_eq!(
+            fit.json["decode_fit_vs_utilisation_ms"],
+            json!({
+                "d_ms": TimingModel::POLY_DECODE[0],
+                "e_ms_per_u": TimingModel::POLY_DECODE[1],
+                "f_ms_per_u2": TimingModel::POLY_DECODE[2],
+            })
+        );
+        assert_eq!(fit.decode_failure.as_deref(), Some(want_failure.as_str()));
+        let log_text = String::from_utf8(log).expect("utf8");
+        assert!(
+            log_text.lines().any(|line| line == want_note),
+            "expected exact note line {want_note:?} in:\n{log_text}"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("decode-fallback.json");
+        let mut write_log = Vec::new();
+        let err = write_fit_output(&out, &fit, &mut write_log)
+            .expect_err("write_fit_output exits non-zero naming decode_table_vs_batch_ms")
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "{want_failure}; {} holds no decode_table_vs_batch_ms",
+                out.display()
+            )
+        );
+        assert_eq!(
+            String::from_utf8(write_log).expect("utf8"),
+            format!("wrote {}\n", out.display())
+        );
+        let loaded = Calibration::load(out.to_str().unwrap()).expect("fallback file loads");
+        assert!(loaded.decode_table.is_none());
+        assert_eq!(loaded.decode, TimingModel::POLY_DECODE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decode_sweep_sse_stream_exceeding_loader_bound_writes_loadable_fallback() {
+        let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n";
+        let initial_frames = Arc::new(frame.repeat(19_999));
+        let tail = "data: {\"choices\":[{\"delta\":{\"content\":\"y\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2}}\n\n\
+                    data: [DONE]\n\n";
+
+        let cfg = fixed_cfg(vec![128, 512], 1, Some(vec![1, 2]));
+        let mut log = Vec::new();
+        let fit = run_with_sweeps(
+            &cfg,
+            11,
+            &mut log,
+            |body| async move {
+                let words = prompt_word_count(&body) as u32;
+                Ok((Some((words, 0)), if words <= 128 { 10.0 } else { 30.0 }))
+            },
+            move |bodies| {
+                let burst_buf = Arc::clone(&initial_frames);
+                async move {
+                    let origin = Instant::now();
+                    let futs = (0..bodies.len()).map(|_| {
+                        let first_chunk = burst_buf.as_str().to_string();
+                        async move {
+                            let (tx, rx) = mpsc::unbounded::<std::io::Result<String>>();
+                            let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+                                // 19,999 visible events in one burst at t = 0, then 1 at t = 10 s
+                                // with completion_tokens = 2 -> step = 10_000 * 20_000 / 2 = 100_000_000 ms.
+                                tx.unbounded_send(Ok(first_chunk)).unwrap();
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                                tx.unbounded_send(Ok(tail.to_string())).unwrap();
+                            });
+                            sse?.finish_decode(origin)
+                        }
+                    });
+                    join_all(futs).await.into_iter().collect::<Result<Vec<_>>>()
+                }
+            },
+            |_, _, _| async { bail!("batched prefill must not run") },
+        )
+        .await
+        .expect("SSE decode overflow returns fallback FitOutput");
+
+        let want_loader_err =
+            "decode_table_vs_batch_ms[0] time must be a finite number from 0 to 86400000, got 100000000";
+        let want_failure =
+            format!("fitted decode_table_vs_batch_ms rejected by loader: {want_loader_err}");
+        let want_note = format!(
+            "note: fitted decode_table_vs_batch_ms rejected by loader ({want_loader_err}): omitted decode_table_vs_batch_ms"
+        );
+        assert!(fit.json.get("decode_table_vs_batch_ms").is_none());
+        assert_eq!(
+            fit.json["decode_fit_vs_utilisation_ms"],
+            json!({
+                "d_ms": TimingModel::POLY_DECODE[0],
+                "e_ms_per_u": TimingModel::POLY_DECODE[1],
+                "f_ms_per_u2": TimingModel::POLY_DECODE[2],
+            })
+        );
+        assert_eq!(fit.decode_failure.as_deref(), Some(want_failure.as_str()));
+        let log_text = String::from_utf8(log).expect("utf8");
+        assert!(
+            log_text.lines().any(|line| line == want_note),
+            "expected exact note line {want_note:?} in:\n{log_text}"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("live-sse-decode-fallback.json");
+        let err = write_fit_output(&out, &fit, &mut Vec::new())
+            .expect_err("write_fit_output exits non-zero")
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "{want_failure}; {} holds no decode_table_vs_batch_ms",
+                out.display()
+            )
+        );
+        let loaded = Calibration::load(out.to_str().unwrap()).expect("SSE fallback loads");
+        assert!(loaded.decode_table.is_none());
+        assert_eq!(loaded.decode, TimingModel::POLY_DECODE);
     }
 
     #[tokio::test]

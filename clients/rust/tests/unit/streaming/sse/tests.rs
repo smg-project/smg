@@ -105,3 +105,82 @@ async fn test_sse_multibyte_utf8_split_across_chunks() {
     assert_eq!(events.len(), 1);
     assert!(events[0].data.contains("café"));
 }
+
+fn raw_chunks_stream(
+    chunks: Vec<&'static [u8]>,
+) -> impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static {
+    let owned: Vec<Result<Bytes, reqwest::Error>> = chunks
+        .into_iter()
+        .map(|c| Ok(Bytes::from_static(c)))
+        .collect();
+    futures::stream::iter(owned)
+}
+
+#[tokio::test]
+async fn test_sse_invalid_utf8_recovers_without_stalling() {
+    let stream = sse_stream(raw_chunks_stream(vec![
+        b"data: bad\xff\n\n",
+        b"data: next\n\n",
+    ]));
+    let events: Vec<SseEvent> = stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.expect("unexpected SSE parse error"))
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].data, "bad\u{FFFD}");
+    assert_eq!(events[1].data, "next");
+}
+
+#[tokio::test]
+async fn test_sse_invalid_utf8_mixed_with_split_multibyte_and_eof() {
+    let stream = sse_stream(raw_chunks_stream(vec![
+        b"data: \xf0\x9f",
+        b"ok\n\n",
+        b"data: a\xff\xfeb\n\n",
+        b"data: \xff\xf0\x9f",
+        b"\x98\x80\n\n",
+        b"data: ",
+        b"\xf0",
+        b"\x9f",
+        b"\x98",
+        b"\x80",
+        b"\n\n",
+        b"data: tail\xe2\x82",
+    ]));
+    let events: Vec<SseEvent> = stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.expect("unexpected SSE parse error"))
+        .collect();
+    let payloads: Vec<&str> = events.iter().map(|e| e.data.as_str()).collect();
+    assert_eq!(
+        payloads,
+        vec![
+            "\u{FFFD}ok",
+            "a\u{FFFD}\u{FFFD}b",
+            "\u{FFFD}\u{1F600}",
+            "\u{1F600}",
+            "tail\u{FFFD}",
+        ]
+    );
+}
+
+#[test]
+fn test_append_utf8_chunk_bounds_incomplete_buffer() {
+    let mut buffer = String::new();
+    let mut incomplete = Vec::new();
+    append_utf8_chunk(&mut buffer, &mut incomplete, b"bad\xffok");
+    assert_eq!(buffer, "bad\u{FFFD}ok");
+    assert!(incomplete.is_empty());
+
+    append_utf8_chunk(&mut buffer, &mut incomplete, b"\xf0\x9f");
+    assert_eq!(incomplete, [0xF0, 0x9F]);
+    append_utf8_chunk(&mut buffer, &mut incomplete, b"");
+    assert_eq!(incomplete, [0xF0, 0x9F]);
+    append_utf8_chunk(&mut buffer, &mut incomplete, b"\x98\x80");
+    assert_eq!(buffer, "bad\u{FFFD}ok\u{1F600}");
+    assert!(incomplete.is_empty());
+}
