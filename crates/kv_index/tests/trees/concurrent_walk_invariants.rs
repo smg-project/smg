@@ -14,35 +14,14 @@ use std::{
 
 use kv_index::{StringTree, TenantId, TokenTree};
 
+#[path = "../common/mod.rs"]
+mod common;
+use common::Rng;
+
 const ROUNDS: u64 = 48;
 const STEPS: usize = 100;
 const READERS: usize = 4;
 const PAGE: usize = 16;
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed.max(1))
-    }
-
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-
-    fn chance(&mut self, num: u64, den: u64) -> bool {
-        self.next() % den < num
-    }
-}
 
 struct StopOnDrop<'a>(&'a AtomicBool);
 
@@ -123,6 +102,7 @@ struct Writer {
     clear_epoch: Vec<usize>,
     epoch_destructive: Vec<bool>,
     epoch_lcp_mask: Vec<Vec<u64>>,
+    epoch_ext_mask: Vec<Vec<u64>>,
     inserts: Vec<bool>,
     /// Peer's progress (`done.max(min_step)`) observed before step `s - 1` started (0 for `s == 0` or 1 writer).
     seen_before: Vec<AtomicUsize>,
@@ -137,18 +117,22 @@ impl Writer {
         live_cutoff: u64,
         prompts: &[Prompt],
         multi_writer: bool,
+        is_text: bool,
     ) -> Self {
         let mut now: Held = vec![[0; 2]; prompts.len()];
         let mut root_now = [false; 2];
         let mut clears = 0usize;
         let mut destructive = false;
+        let mut residue = false;
         let mut epoch_lcp = vec![1u64; prompts.len()];
+        let mut epoch_ext = vec![0u64; prompts.len()];
         let mut held = vec![now.clone()];
         let mut inserted_prompt = vec![None];
         let mut root_held = vec![root_now];
         let mut clear_epoch = vec![clears];
         let mut epoch_destructive = vec![destructive];
         let mut epoch_lcp_mask = vec![epoch_lcp.clone()];
+        let mut epoch_ext_mask = vec![epoch_ext.clone()];
         let mut inserts = vec![false];
         for &step in &script {
             let mut is_insert = false;
@@ -158,15 +142,26 @@ impl Writer {
                     is_insert = true;
                     ins_info = Some((p, w));
                     root_now[w] = true;
-                    for ((probe, row), lcp_mask) in prompts.iter().zip(&mut now).zip(&mut epoch_lcp)
+                    let ins_len = prompts[p].chars;
+                    for (((probe, row), lcp_mask), ext_mask) in prompts
+                        .iter()
+                        .zip(&mut now)
+                        .zip(&mut epoch_lcp)
+                        .zip(&mut epoch_ext)
                     {
                         let pairs = probe.text.chars().zip(prompts[p].text.chars());
                         let shared = pairs.take_while(|(a, b)| a == b).count();
                         row[w] = row[w].max(shared);
                         *lcp_mask |= 1u64 << shared;
+                        let max_ext = shared.min(ins_len.saturating_sub(1));
+                        if max_ext > 0 {
+                            *ext_mask |= ((1u64 << max_ext) - 1) << 1;
+                        }
                     }
                 }
-                Step::EvictIdle(cutoff) if cutoff == live_cutoff => {}
+                Step::EvictIdle(cutoff) if cutoff == live_cutoff => {
+                    residue = false;
+                }
                 Step::Remove(w) => {
                     destructive = true;
                     root_now[w] = false;
@@ -178,22 +173,35 @@ impl Writer {
                     destructive = true;
                     if multi_writer {
                         root_now[w] = false;
+                    } else if is_text {
+                        residue = true;
                     }
                     for row in &mut now {
                         row[w] = 0;
                     }
                 }
-                Step::EvictAll | Step::EvictIdle(_) => {
+                Step::EvictAll => {
                     destructive = true;
+                    now.fill([0; 2]);
+                }
+                Step::EvictIdle(_) => {
+                    destructive = true;
+                    residue = false;
                     now.fill([0; 2]);
                 }
                 Step::Clear => {
                     clears += 1;
                     destructive = false;
+                    residue = false;
                     epoch_lcp.fill(1u64);
+                    epoch_ext.fill(0u64);
                     root_now = [false; 2];
                     now.fill([0; 2]);
                 }
+            }
+            if !multi_writer && !residue && now.iter().all(|r| r[0] == 0 && r[1] == 0) {
+                epoch_lcp.fill(1u64);
+                epoch_ext.fill(0u64);
             }
             held.push(now.clone());
             inserted_prompt.push(ins_info);
@@ -201,6 +209,7 @@ impl Writer {
             clear_epoch.push(clears);
             epoch_destructive.push(destructive);
             epoch_lcp_mask.push(epoch_lcp.clone());
+            epoch_ext_mask.push(epoch_ext.clone());
             inserts.push(is_insert);
         }
         let seen_before = (0..=script.len()).map(|_| AtomicUsize::new(0)).collect();
@@ -213,6 +222,7 @@ impl Writer {
             clear_epoch,
             epoch_destructive,
             epoch_lcp_mask,
+            epoch_ext_mask,
             inserts,
             seen_before,
             begun: AtomicUsize::new(0),
@@ -227,6 +237,7 @@ impl Writer {
         prompts: &[Prompt],
         rng: &mut Rng,
         multi_writer: bool,
+        is_text: bool,
     ) -> Self {
         let mut script = Vec::with_capacity(STEPS);
         for _ in 0..STEPS {
@@ -245,7 +256,7 @@ impl Writer {
             };
             script.push(step);
         }
-        Self::from_script(name, script, live_cutoff, prompts, multi_writer)
+        Self::from_script(name, script, live_cutoff, prompts, multi_writer, is_text)
     }
 }
 
@@ -413,6 +424,7 @@ struct Floors {
     len: usize,
     by_tenant: [usize; 4],
     by_writer: [usize; 2],
+    nonempty_root: bool,
 }
 
 impl Floors {
@@ -420,6 +432,7 @@ impl Floors {
         len: 0,
         by_tenant: [0; 4],
         by_writer: [0; 2],
+        nonempty_root: false,
     };
 }
 
@@ -443,6 +456,7 @@ struct Run {
     min_seen: Vec<AtomicUsize>,
     min_seen_by_tenant: Vec<[AtomicUsize; 4]>,
     min_step: Vec<AtomicUsize>,
+    nonempty_root: AtomicBool,
     beside: AtomicUsize,
     over: AtomicBool,
 }
@@ -486,6 +500,7 @@ impl Run {
             min_seen,
             min_seen_by_tenant,
             min_step,
+            nonempty_root: AtomicBool::new(false),
             beside: AtomicUsize::new(0),
             over: AtomicBool::new(false),
         }
@@ -499,12 +514,22 @@ impl Run {
             len: self.min_seen[p].load(SeqCst),
             by_tenant: std::array::from_fn(|slot| self.min_seen_by_tenant[p][slot].load(SeqCst)),
             by_writer: std::array::from_fn(|w| self.min_step.get(w).map_or(0, |a| a.load(SeqCst))),
+            nonempty_root: self.nonempty_root.load(SeqCst),
         }
     }
 
     fn record_monotonic(&self, p: usize, answer: &Answer) {
-        let (len, matched) = (answer.0, &answer.2);
-        if !self.monotonic || len == 0 || len > self.prompts[p].chars {
+        if !self.monotonic {
+            return;
+        }
+        let (len, tenant, matched) = (answer.0, &answer.1, &answer.2);
+        if matches!(self.tree, TreeKind::Text(_))
+            && tenant.as_ref() != "empty"
+            && self.holder_bit(tenant).is_some()
+        {
+            self.nonempty_root.store(true, SeqCst);
+        }
+        if len == 0 || len > self.prompts[p].chars {
             return;
         }
         let mut mask = 0u8;
@@ -711,6 +736,7 @@ impl Run {
         let mut reachable = 0usize;
         let mut epochs: Vec<EpochSummary> = Vec::new();
 
+        let is_text = matches!(self.tree, TreeKind::Text(_));
         let mut visit = |coords: &[usize]| {
             reachable += 1;
             let mut best = 0usize;
@@ -746,10 +772,12 @@ impl Run {
             let mut allowed = mask;
             let mut removable = 0u8;
             let mut coord_lcp_mask = 1u64;
+            let mut coord_ext_mask = 0u64;
             let mut inflight_root = 0u8;
             let mut min_after_removes = 0usize;
             for (w, &s) in coords.iter().enumerate() {
                 coord_lcp_mask |= self.writers[w].epoch_lcp_mask[s][p];
+                coord_ext_mask |= self.writers[w].epoch_ext_mask[s][p];
                 let row = self.writers[w].held[s][p];
                 let mut after_w = row[0].max(row[1]);
                 if s < last[w] {
@@ -762,6 +790,7 @@ impl Run {
                         let next_row = self.writers[w].held[s + 1][p];
                         if self.writers[w].inserts[s + 1] {
                             coord_lcp_mask |= self.writers[w].epoch_lcp_mask[s + 1][p];
+                            coord_ext_mask |= self.writers[w].epoch_ext_mask[s + 1][p];
                             if next_row[0] >= len {
                                 allowed |= 1u8 << (w * 2);
                             }
@@ -776,11 +805,14 @@ impl Run {
                                 inflight_root |= 1u8 << (w * 2 + 1);
                             }
                         } else {
-                            if next_row[0] < len {
-                                removable |= 1u8 << (w * 2);
-                            }
-                            if next_row[1] < len {
-                                removable |= 1u8 << (w * 2 + 1);
+                            // `Clear` detaches whole subtrees without stripping individual leaf holders.
+                            if !matches!(self.writers[w].script[s], Step::Clear) {
+                                if next_row[0] < len {
+                                    removable |= 1u8 << (w * 2);
+                                }
+                                if next_row[1] < len {
+                                    removable |= 1u8 << (w * 2 + 1);
+                                }
                             }
                             after_w = next_row[0].max(next_row[1]);
                         }
@@ -801,8 +833,12 @@ impl Run {
             shortest = shortest.min(best);
             longest = longest.max(best);
             always_mask &= mask;
+            // On TokenTree, a partial match inside a longer edge can sample a split suffix that
+            // omits the splitter; mandatory holders apply whenever no key extends past `len`.
+            let must_list_all = len > 0
+                && (is_text || (len < u64::BITS as usize && (coord_ext_mask & (1u64 << len)) == 0));
             let covers = (returned_mask & !allowed) == 0
-                && (len == 0 || ((mask & !removable) & !returned_mask) == 0);
+                && (!must_list_all || ((mask & !removable) & !returned_mask) == 0);
             let joint = len == best && covers;
             let best_bit = 1u64 << best;
             if let Some(entry) = epochs.iter_mut().find(|e| e.id == clear_epoch) {
@@ -853,8 +889,13 @@ impl Run {
             ));
         }
 
-        if len == 0 && matches!(self.tree, TreeKind::Text(_)) {
+        if len == 0 && is_text {
             if tenant.as_ref() == "empty" {
+                if self.monotonic && floors.nonempty_root {
+                    return Err(format!(
+                        "monotonic root regression on {prompt:?}: returned \"empty\" after non-empty root"
+                    ));
+                }
                 if !empty_root_reachable {
                     return Err(format!(
                         "StringTree miss for {prompt:?} returned \"empty\" while root stayed non-empty in {eff_first:?}..={last:?}"
@@ -877,7 +918,6 @@ impl Run {
                 "{len} units of {prompt:?}: reachable {shortest}..={longest}, steps {eff_first:?}..={last:?}"
             ));
         }
-        let is_text = matches!(self.tree, TreeKind::Text(_));
         let same_epoch_ok = epochs.iter().any(|e| {
             if e.destructive {
                 e.shortest <= len
@@ -919,6 +959,7 @@ fn hits_beside(make_tree: fn() -> TreeKind, writer_count: usize, workload: Workl
         let mut rng = Rng::new(round + 1);
         let prompts = prompts();
         let tree = make_tree();
+        let is_text = matches!(tree, TreeKind::Text(_));
         let live_cutoff = tree.next_live_cutoff();
         let writers = (0..writer_count)
             .map(|name| {
@@ -929,6 +970,7 @@ fn hits_beside(make_tree: fn() -> TreeKind, writer_count: usize, workload: Workl
                     &prompts,
                     &mut rng,
                     writer_count > 1,
+                    is_text,
                 )
             })
             .collect();
@@ -1191,8 +1233,14 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
         assert_eq!(ps[i].text, name);
         i
     };
-    let (abcq, abcdefgh, abcdefxy, abz) =
-        (idx("abcq"), idx("abcdefgh"), idx("abcdefxy"), idx("abz"));
+    let (abcq, abcdefgh, abcdefxy, abcdefghijkl, abz, mnop) = (
+        idx("abcq"),
+        idx("abcdefgh"),
+        idx("abcdefxy"),
+        idx("abcdefghijkl"),
+        idx("abz"),
+        idx("mnop"),
+    );
     let (alpha, psi, phi, sigma, lam, m) = (
         idx("abcαz"),
         idx("abcψz"),
@@ -1217,20 +1265,31 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
                 &(len, t.clone(), hs.iter().map(|h| (*h).clone()).collect()),
             )
         };
+    const EPOCH_ERR: &str = "no single Clear epoch covered";
+    let reject = |res: Result<(), String>, prefix: &str| {
+        assert!(
+            res.as_ref().is_err_and(|e| e.starts_with(prefix)),
+            "expected Err starting with {prefix:?}, got {res:?}"
+        );
+    };
     let one_w = |make: fn() -> TreeKind, script, mono| {
-        let w = Writer::from_script(0, script, 1, &ps, false);
-        Run::new(make(), prompts(), vec![w], mono)
+        let tree = make();
+        let is_text = matches!(tree, TreeKind::Text(_));
+        let w = Writer::from_script(0, script, 1, &ps, false, is_text);
+        Run::new(tree, prompts(), vec![w], mono)
     };
     let two_w = |make: fn() -> TreeKind, s0, s1, seen0: &[usize], seen1: &[usize], mono| {
-        let w0 = Writer::from_script(0, s0, 1, &ps, true);
-        let w1 = Writer::from_script(1, s1, 1, &ps, true);
+        let tree = make();
+        let is_text = matches!(tree, TreeKind::Text(_));
+        let w0 = Writer::from_script(0, s0, 1, &ps, true, is_text);
+        let w1 = Writer::from_script(1, s1, 1, &ps, true, is_text);
         for (i, &v) in seen0.iter().enumerate() {
             w0.seen_before[i + 1].store(v, SeqCst);
         }
         for (i, &v) in seen1.iter().enumerate() {
             w1.seen_before[i + 1].store(v, SeqCst);
         }
-        Run::new(make(), prompts(), vec![w0, w1], mono)
+        Run::new(tree, prompts(), vec![w0, w1], mono)
     };
 
     for make in both_trees {
@@ -1241,30 +1300,58 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
             false,
         );
         let (t0, t1) = (&basic.writers[0].tenants[0], &basic.writers[0].tenants[1]);
-        assert!(val(&basic, m, &[0], &[1], 0, &empty, &[t0]).is_err());
-        assert!(val(&basic, lam, &[1], &[1], 5, &empty, &[t0]).is_err());
-        assert!(val(&basic, lam, &[1], &[1], 5, t0, &[]).is_err());
-        assert!(val(&basic, lam, &[1], &[1], 5, t0, &[t1]).is_err());
-        assert!(val(&basic, lam, &[1], &[1], 5, &foreign, &[&foreign]).is_err());
-        assert!(val(&basic, lam, &[1], &[1], 5, t0, &[t0, t0]).is_err());
+        reject(
+            val(&basic, m, &[0], &[1], 0, &empty, &[t0]),
+            "zero-length match",
+        );
+        reject(
+            val(&basic, lam, &[1], &[1], 5, &empty, &[t0]),
+            "positive match",
+        );
+        reject(val(&basic, lam, &[1], &[1], 5, t0, &[]), "positive match");
+        reject(val(&basic, lam, &[1], &[1], 5, t1, &[t0]), "named tenant");
+        reject(
+            val(&basic, lam, &[1], &[1], 5, &foreign, &[&foreign]),
+            "unknown holder",
+        );
+        reject(
+            val(&basic, lam, &[1], &[1], 5, t0, &[t0, t0]),
+            "duplicate holder",
+        );
         // Quiesced exactness at [2]..=[2] and mandatory predecessor at [0]..=[2].
-        assert!(val(&basic, lam, &[2], &[2], 4, t0, &[t0, t1]).is_err());
-        assert!(val(&basic, lam, &[2], &[2], 5, t0, &[t0]).is_err());
-        assert!(val(&basic, lam, &[0], &[2], 5, t1, &[t1]).is_err());
-        assert!(val(&basic, lam, &[0], &[2], 5, t0, &[t0]).is_ok());
-        assert!(val(&basic, lam, &[0], &[2], 5, t1, &[t0, t1]).is_ok());
-        assert!(val(&basic, lam, &[2], &[2], 5, t0, &[t0, t1]).is_ok());
+        reject(val(&basic, lam, &[2], &[2], 4, t0, &[t0, t1]), "4 units of");
+        reject(val(&basic, lam, &[2], &[2], 5, t0, &[t0]), EPOCH_ERR);
+        reject(val(&basic, lam, &[0], &[2], 5, t1, &[t1]), EPOCH_ERR);
+        assert_eq!(val(&basic, lam, &[0], &[2], 5, t0, &[t0]), Ok(()));
+        assert_eq!(val(&basic, lam, &[0], &[2], 5, t1, &[t0, t1]), Ok(()));
+        assert_eq!(val(&basic, lam, &[2], &[2], 5, t0, &[t0, t1]), Ok(()));
+
+        // Clear detaches whole subtrees without stripping individual leaf holders.
+        let clear_leaf = one_w(
+            make,
+            vec![Step::Insert(lam, 0), Step::Insert(lam, 1), Step::Clear],
+            false,
+        );
+        let (cl0, cl1) = (
+            &clear_leaf.writers[0].tenants[0],
+            &clear_leaf.writers[0].tenants[1],
+        );
+        reject(val(&clear_leaf, lam, &[2], &[3], 5, cl0, &[cl0]), EPOCH_ERR);
+        reject(val(&clear_leaf, lam, &[2], &[3], 5, cl1, &[cl1]), EPOCH_ERR);
+        assert_eq!(
+            val(&clear_leaf, lam, &[2], &[3], 5, cl0, &[cl0, cl1]),
+            Ok(())
+        );
+        assert_eq!(val(&clear_leaf, lam, &[2], &[3], 0, &empty, &[]), Ok(()));
 
         // Miss-tenant checks on both trees.
         let miss = one_w(make, vec![Step::Insert(lam, 0), Step::Clear], false);
         let (mt0, mt1) = (&miss.writers[0].tenants[0], &miss.writers[0].tenants[1]);
         if matches!(miss.tree, TreeKind::Text(_)) {
-            assert!(val(&miss, m, &[1], &[1], 0, &empty, &[]).is_err());
-            assert!(val(&miss, m, &[1], &[1], 0, mt1, &[]).is_err());
-            assert!(val(&miss, m, &[1], &[1], 0, mt0, &[]).is_ok());
-            assert!(val(&miss, m, &[1], &[2], 0, &empty, &[]).is_ok());
-            // Root candidates on a StringTree zero-length miss exclude tenants already removed
-            // before any miss-capable state or removal transition becomes reachable.
+            reject(val(&miss, m, &[1], &[1], 0, &empty, &[]), "StringTree miss");
+            reject(val(&miss, m, &[1], &[1], 0, mt1, &[]), "StringTree miss");
+            assert_eq!(val(&miss, m, &[1], &[1], 0, mt0, &[]), Ok(()));
+            assert_eq!(val(&miss, m, &[1], &[2], 0, &empty, &[]), Ok(()));
             let miss_scope = one_w(
                 make,
                 vec![
@@ -1279,12 +1366,18 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
                 &miss_scope.writers[0].tenants[0],
                 &miss_scope.writers[0].tenants[1],
             );
-            assert!(val(&miss_scope, lam, &[1], &[4], 0, ms0, &[]).is_err());
-            assert!(val(&miss_scope, lam, &[1], &[4], 0, ms1, &[]).is_ok());
-            assert!(val(&miss_scope, lam, &[1], &[4], 0, &empty, &[]).is_ok());
+            reject(
+                val(&miss_scope, lam, &[1], &[4], 0, ms0, &[]),
+                "StringTree miss",
+            );
+            assert_eq!(val(&miss_scope, lam, &[1], &[4], 0, ms1, &[]), Ok(()));
+            assert_eq!(val(&miss_scope, lam, &[1], &[4], 0, &empty, &[]), Ok(()));
         } else {
-            assert!(val(&miss, m, &[1], &[1], 0, mt0, &[]).is_err());
-            assert!(val(&miss, m, &[1], &[1], 0, &empty, &[]).is_ok());
+            reject(
+                val(&miss, m, &[1], &[1], 0, mt0, &[]),
+                "TokenTree zero-length miss",
+            );
+            assert_eq!(val(&miss, m, &[1], &[1], 0, &empty, &[]), Ok(()));
         }
 
         // Happens-before window reachability (`seen_before`) and `always_mask`.
@@ -1297,31 +1390,84 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
             true,
         );
         let (hb_w0, hb_w1) = (&hb.writers[0].tenants[0], &hb.writers[1].tenants[0]);
-        assert!(val(&hb, abcdefxy, &[0, 1], &[1, 1], 3, hb_w1, &[hb_w1]).is_err());
-        assert!(val(&hb, abcdefxy, &[0, 1], &[1, 1], 6, hb_w0, &[hb_w0]).is_ok());
+        reject(
+            val(&hb, abcdefxy, &[0, 1], &[1, 1], 3, hb_w1, &[hb_w1]),
+            "3 units of",
+        );
+        assert_eq!(
+            val(&hb, abcdefxy, &[0, 1], &[1, 1], 6, hb_w0, &[hb_w0]),
+            Ok(())
+        );
         let always = two_w(
             make,
-            vec![Step::Insert(lam, 0), Step::Insert(lam, 1)],
-            vec![Step::Insert(lam, 0)],
+            vec![Step::Insert(alpha, 0), Step::Insert(alpha, 1)],
+            vec![Step::Insert(alpha, 0)],
             &[],
             &[],
             false,
         );
         let (al_w0_t0, al_w1_t0) = (&always.writers[0].tenants[0], &always.writers[1].tenants[0]);
-        assert!(val(&always, lam, &[1, 1], &[2, 1], 5, al_w1_t0, &[al_w1_t0]).is_err());
-        assert!(val(
-            &always,
-            lam,
-            &[1, 1],
-            &[2, 1],
-            5,
-            al_w1_t0,
-            &[al_w0_t0, al_w1_t0]
-        )
-        .is_ok());
+        let al_err = if matches!(always.tree, TreeKind::Text(_)) {
+            EPOCH_ERR
+        } else {
+            "always-present holder missing"
+        };
+        reject(
+            val(&always, phi, &[1, 1], &[2, 1], 3, al_w1_t0, &[al_w1_t0]),
+            al_err,
+        );
+        assert_eq!(
+            val(
+                &always,
+                phi,
+                &[1, 1],
+                &[2, 1],
+                3,
+                al_w1_t0,
+                &[al_w0_t0, al_w1_t0]
+            ),
+            Ok(())
+        );
 
-        // Non-coexisting holders across separate coordinates: insert A, remove A, then
-        // happens-after insert B must accept A alone or B alone but reject [A, B] together.
+        // TokenTree stale-suffix partial matches may omit a splitter on strictly extended edges.
+        let stale_a = two_w(
+            make,
+            vec![Step::Insert(abcq, 0), Step::Insert(alpha, 1)],
+            vec![Step::Insert(alpha, 0)],
+            &[],
+            &[],
+            false,
+        );
+        let (sa_a, sa_c) = (
+            &stale_a.writers[1].tenants[0],
+            &stale_a.writers[0].tenants[1],
+        );
+        let sa_res = val(&stale_a, phi, &[0, 1], &[2, 1], 3, sa_a, &[sa_a, sa_c]);
+        if matches!(stale_a.tree, TreeKind::Token(_)) {
+            assert_eq!(sa_res, Ok(()));
+        } else {
+            reject(sa_res, EPOCH_ERR);
+        }
+        let stale_b = two_w(
+            make,
+            vec![Step::Insert(abcdefghijkl, 0)],
+            vec![Step::Insert(abcdefgh, 0), Step::Insert(abcdefghijkl, 1)],
+            &[],
+            &[],
+            false,
+        );
+        let (sb_a, sb_c) = (
+            &stale_b.writers[0].tenants[0],
+            &stale_b.writers[1].tenants[1],
+        );
+        let sb_res = val(&stale_b, abcdefxy, &[1, 0], &[1, 2], 6, sb_a, &[sb_a, sb_c]);
+        if matches!(stale_b.tree, TreeKind::Token(_)) {
+            assert_eq!(sb_res, Ok(()));
+        } else {
+            reject(sb_res, EPOCH_ERR);
+        }
+
+        // Non-coexisting holders across separate coordinates.
         let disjoint = two_w(
             make,
             vec![Step::Insert(lam, 0), Step::Remove(0)],
@@ -1334,10 +1480,22 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
             &disjoint.writers[0].tenants[0],
             &disjoint.writers[1].tenants[0],
         );
-        assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_a, &[dj_a, dj_b]).is_err());
-        assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_b, &[dj_a, dj_b]).is_err());
-        assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_a, &[dj_a]).is_ok());
-        assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_b, &[dj_b]).is_ok());
+        reject(
+            val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_a, &[dj_a, dj_b]),
+            EPOCH_ERR,
+        );
+        reject(
+            val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_b, &[dj_a, dj_b]),
+            EPOCH_ERR,
+        );
+        assert_eq!(
+            val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_a, &[dj_a]),
+            Ok(())
+        );
+        assert_eq!(
+            val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_b, &[dj_b]),
+            Ok(())
+        );
 
         // Insert-only StringTree requires one coordinate covering both length and holders.
         let joint_pin = one_w(
@@ -1354,14 +1512,21 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
             &joint_pin.writers[0].tenants[1],
         );
         if matches!(joint_pin.tree, TreeKind::Text(_)) {
-            assert!(val(&joint_pin, psi, &[1], &[3], 3, jt0, &[jt0, jt1]).is_err());
+            reject(
+                val(&joint_pin, psi, &[1], &[3], 3, jt0, &[jt0, jt1]),
+                EPOCH_ERR,
+            );
         } else {
-            assert!(val(&joint_pin, psi, &[1], &[3], 3, jt0, &[jt0, jt1]).is_ok());
+            assert_eq!(
+                val(&joint_pin, psi, &[1], &[3], 3, jt0, &[jt0, jt1]),
+                Ok(())
+            );
         }
-        assert!(val(&joint_pin, psi, &[1], &[3], 3, jt0, &[jt0]).is_ok());
-        assert!(val(&joint_pin, psi, &[1], &[3], 5, jt0, &[jt0]).is_ok());
+        assert_eq!(val(&joint_pin, psi, &[1], &[3], 3, jt0, &[jt0]), Ok(()));
+        assert_eq!(val(&joint_pin, psi, &[1], &[3], 5, jt0, &[jt0]), Ok(()));
 
-        // Destructive epochs intersect `shortest..=longest` with attainable epoch LCP lengths.
+        // Destructive epochs reset attainable LCP lengths after a proven empty-tree boundary
+        // while keeping allowances for reads spanning the purge.
         let dest_lcp = one_w(
             make,
             vec![
@@ -1373,62 +1538,97 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
             ],
             false,
         );
-        let dl_t1 = &dest_lcp.writers[0].tenants[1];
-        assert!(val(&dest_lcp, lam, &[4], &[5], 4, dl_t1, &[dl_t1]).is_err());
-        assert!(val(&dest_lcp, lam, &[4], &[5], 3, dl_t1, &[dl_t1]).is_ok());
-        assert!(val(&dest_lcp, lam, &[4], &[5], 5, dl_t1, &[dl_t1]).is_ok());
-        assert!(val(&dest_lcp, lam, &[4], &[5], 0, &empty, &[]).is_ok());
+        let (dl_t0, dl_t1) = (
+            &dest_lcp.writers[0].tenants[0],
+            &dest_lcp.writers[0].tenants[1],
+        );
+        reject(
+            val(&dest_lcp, lam, &[4], &[5], 4, dl_t1, &[dl_t1]),
+            EPOCH_ERR,
+        );
+        reject(
+            val(&dest_lcp, lam, &[4], &[5], 3, dl_t1, &[dl_t1]),
+            EPOCH_ERR,
+        );
+        assert_eq!(val(&dest_lcp, lam, &[2], &[5], 3, dl_t0, &[dl_t0]), Ok(()));
+        assert_eq!(val(&dest_lcp, lam, &[4], &[5], 5, dl_t1, &[dl_t1]), Ok(()));
+        assert_eq!(val(&dest_lcp, lam, &[4], &[5], 0, &empty, &[]), Ok(()));
 
-        // Same-Clear-epoch non-fabrication: pre-Clear holder cannot pair with post-Clear length
-        // or post-Clear holder, and an empty-start insert-only post-Clear epoch rejects
-        // fabricated intermediate lengths (3 with post-Clear tenant 1).
+        // Same-Clear-epoch non-fabrication.
         let epoch = one_w(
             make,
             vec![Step::Insert(abcq, 0), Step::Clear, Step::Insert(lam, 1)],
             false,
         );
         let (et0, et1) = (&epoch.writers[0].tenants[0], &epoch.writers[0].tenants[1]);
-        assert!(val(&epoch, lam, &[1], &[3], 5, et0, &[et0]).is_err());
-        assert!(val(&epoch, lam, &[1], &[3], 3, et0, &[et0, et1]).is_err());
-        assert!(val(&epoch, lam, &[1], &[3], 3, et1, &[et1]).is_err());
-        assert!(val(&epoch, lam, &[1], &[3], 3, et0, &[et0]).is_ok());
-        assert!(val(&epoch, lam, &[1], &[3], 0, &empty, &[]).is_ok());
-        assert!(val(&epoch, lam, &[1], &[3], 5, et1, &[et1]).is_ok());
+        reject(val(&epoch, lam, &[1], &[3], 5, et0, &[et0]), EPOCH_ERR);
+        reject(val(&epoch, lam, &[1], &[3], 3, et0, &[et0, et1]), EPOCH_ERR);
+        reject(val(&epoch, lam, &[1], &[3], 3, et1, &[et1]), EPOCH_ERR);
+        assert_eq!(val(&epoch, lam, &[1], &[3], 3, et0, &[et0]), Ok(()));
+        assert_eq!(val(&epoch, lam, &[1], &[3], 0, &empty, &[]), Ok(()));
+        assert_eq!(val(&epoch, lam, &[1], &[3], 5, et1, &[et1]), Ok(()));
 
-        // Monotonic insert-only floors: partial-prefix length floor (without advancing min_step
-        // past step 0), per-tenant LCP retention (omitting newly inserted tenant 1), zero-LCP
-        // writer step floor into `eff_first`, and `peer_progress` into `seen_before`.
+        // Monotonic insert-only floors (length, per-tenant, zero-LCP step, root, and peer_progress).
         let imm = one_w(make, vec![Step::Insert(phi, 0)], true);
         let im_t0 = &imm.writers[0].tenants[0];
         let r1_floors = imm.floors(sigma);
         let r1_hit = (3, im_t0.clone(), vec![im_t0.clone()]);
-        assert!(imm
-            .validate(phi, &[0], &[1], Floors::ZERO, &(0, empty.clone(), vec![]))
-            .is_ok());
+        assert_eq!(
+            imm.validate(phi, &[0], &[1], Floors::ZERO, &(0, empty.clone(), vec![])),
+            Ok(())
+        );
         imm.record_monotonic(sigma, &r1_hit);
         let r2_floors = imm.floors(phi);
         assert_eq!((r2_floors.len, r2_floors.by_writer), (3, [0, 0]));
-        assert!(imm
-            .validate(phi, &[0], &[1], r2_floors, &(0, empty.clone(), vec![]))
-            .is_err());
-        assert!(imm.validate(sigma, &[0], &[1], r1_floors, &r1_hit).is_ok());
+        reject(
+            imm.validate(phi, &[0], &[1], r2_floors, &(0, empty.clone(), vec![])),
+            "monotonic regression",
+        );
+        assert_eq!(imm.validate(sigma, &[0], &[1], r1_floors, &r1_hit), Ok(()));
 
         let mono = one_w(make, vec![Step::Insert(phi, 0), Step::Insert(lam, 1)], true);
         let (mn0, mn1) = (&mono.writers[0].tenants[0], &mono.writers[0].tenants[1]);
         let pair_hit = (3, mn1.clone(), vec![mn1.clone(), mn0.clone()]);
         let drop_new = (3, mn0.clone(), vec![mn0.clone()]);
-        assert!(mono
-            .validate(sigma, &[1], &[2], Floors::ZERO, &drop_new)
-            .is_ok());
+        assert_eq!(
+            mono.validate(sigma, &[1], &[2], Floors::ZERO, &drop_new),
+            Ok(())
+        );
         mono.record_monotonic(sigma, &pair_hit);
         let m_floors = mono.floors(sigma);
         assert_eq!(m_floors.by_writer, [1, 0]);
-        assert!(mono
-            .validate(sigma, &[1], &[2], m_floors, &drop_new)
-            .is_err());
-        assert!(mono
-            .validate(sigma, &[1], &[2], m_floors, &pair_hit)
-            .is_ok());
+        reject(
+            mono.validate(sigma, &[1], &[2], m_floors, &drop_new),
+            "monotonic holder regression",
+        );
+        assert_eq!(
+            mono.validate(sigma, &[1], &[2], m_floors, &pair_hit),
+            Ok(())
+        );
+
+        if matches!(make(), TreeKind::Text(_)) {
+            let root_mono = two_w(
+                make,
+                vec![Step::Insert(abcq, 0)],
+                vec![Step::Insert(mnop, 1)],
+                &[],
+                &[],
+                true,
+            );
+            let rm_w1 = &root_mono.writers[1].tenants[1];
+            let miss_empty = (0, empty.clone(), vec![]);
+            assert_eq!(
+                root_mono.validate(sigma, &[0, 0], &[1, 1], Floors::ZERO, &miss_empty),
+                Ok(())
+            );
+            root_mono.record_monotonic(sigma, &(0, rm_w1.clone(), vec![]));
+            let rm_floors = root_mono.floors(sigma);
+            assert!(rm_floors.nonempty_root && rm_floors.len == 0 && rm_floors.by_writer == [0, 0]);
+            reject(
+                root_mono.validate(sigma, &[0, 0], &[1, 1], rm_floors, &miss_empty),
+                "monotonic root regression",
+            );
+        }
 
         let zero_lcp = two_w(
             make,
@@ -1449,24 +1649,26 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
             (zl_floors.len, zl_floors.by_tenant, zl_floors.by_writer),
             (0, [0; 4], [0, 2])
         );
-        assert!(zero_lcp
-            .validate(
+        reject(
+            zero_lcp.validate(
                 abcq,
                 &[0, 0],
                 &[1, 2],
                 zl_floors,
-                &(2, zl_w0.clone(), vec![zl_w0.clone()])
-            )
-            .is_err());
-        assert!(zero_lcp
-            .validate(
+                &(2, zl_w0.clone(), vec![zl_w0.clone()]),
+            ),
+            "2 units of",
+        );
+        assert_eq!(
+            zero_lcp.validate(
                 abcq,
                 &[0, 0],
                 &[1, 2],
                 zl_floors,
                 &(4, zl_w1_t0.clone(), vec![zl_w1_t0.clone()])
-            )
-            .is_ok());
+            ),
+            Ok(())
+        );
 
         let peer = two_w(
             make,
@@ -1481,7 +1683,13 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
         assert_eq!(peer.writers[0].done.load(SeqCst), 0);
         assert_eq!(peer.peer_progress(0), 1);
         peer.writers[1].seen_before[1].store(peer.peer_progress(0), SeqCst);
-        assert!(val(&peer, abcdefxy, &[0, 1], &[1, 1], 3, p_w1, &[p_w1]).is_err());
-        assert!(val(&peer, abcdefxy, &[0, 1], &[1, 1], 6, p_w0, &[p_w0]).is_ok());
+        reject(
+            val(&peer, abcdefxy, &[0, 1], &[1, 1], 3, p_w1, &[p_w1]),
+            "3 units of",
+        );
+        assert_eq!(
+            val(&peer, abcdefxy, &[0, 1], &[1, 1], 6, p_w0, &[p_w0]),
+            Ok(())
+        );
     }
 }
