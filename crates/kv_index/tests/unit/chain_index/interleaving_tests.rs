@@ -428,6 +428,12 @@ fn walk_readers_pinned_across_split_locked_reallocation() {
         false,
         "split2/find",
     );
+    let mut split2_full = find_race.0;
+    split2_full.sort_unstable();
+    assert!(
+        split2_full == vec![(w0, 3), (w1, 8)] || split2_full == vec![(w0, 1), (w1, 8)],
+        "split2/find must observe exact pre- or post-split scores, got {split2_full:?}"
+    );
     assert_live_scores_valid(
         &find_race.1,
         long_chain.len(),
@@ -435,6 +441,9 @@ fn walk_readers_pinned_across_split_locked_reallocation() {
         true,
         "split2/early",
     );
+    let mut split2_early = find_race.1;
+    split2_early.sort_unstable();
+    assert_eq!(split2_early, vec![(w0, 1), (w1, 1)]);
 
     assert_reference_parity(
         &index,
@@ -644,6 +653,10 @@ fn walk_readers_pinned_across_append_reallocation_and_array_reuse() {
         &valid_for_full,
         false,
         "append/find",
+    );
+    assert!(
+        find_out == vec![(w0, 16)] || find_out == vec![(w0, 32)],
+        "append/find must observe exact pre- or post-append length, got {find_out:?}"
     );
 
     assert_reference_parity(
@@ -860,6 +873,10 @@ fn walk_readers_pinned_across_unlink_child_compaction_and_table_free() {
         false,
         "unlink_empty/find",
     );
+    assert!(
+        find_out == vec![(w0, 3)] || find_out == vec![(w0, 2)],
+        "unlink_empty/find must observe exact pre- or post-unlink length, got {find_out:?}"
+    );
 
     assert_reference_parity(
         &index,
@@ -1033,9 +1050,20 @@ fn walk_readers_pinned_across_apply_cleared() {
         assert_eq!(find_out, vec![(w_keep, 3)]);
         if pause_in_child_run {
             // Hop 0 confirmed `w_clear` at prefix 3 before hop 1 saw the killed child run.
-            assert!(!score_out.iter().any(|&(w, s)| w == w_clear && s > 3));
-            assert!(!deepest_out.iter().any(|&(w, s)| w == w_clear && s > 3));
-            assert!(score_out.contains(&(w_keep, 3)));
+            let mut both_at_3 = vec![(w_clear, 3), (w_keep, 3)];
+            both_at_3.sort_unstable();
+            let mut score_sorted = score_out;
+            score_sorted.sort_unstable();
+            assert!(
+                score_sorted == vec![(w_keep, 3)] || score_sorted == both_at_3,
+                "score_into must return exact prefix-3 state, got {score_sorted:?}"
+            );
+            let mut deepest_sorted = deepest_out;
+            deepest_sorted.sort_unstable();
+            assert!(
+                deepest_sorted == vec![(w_keep, 3)] || deepest_sorted == both_at_3,
+                "deepest_into must return exact prefix-3 state, got {deepest_sorted:?}"
+            );
         } else {
             assert_eq!(score_out, vec![(w_keep, 3)]);
             assert_eq!(deepest_out, vec![(w_keep, 3)]);
@@ -1396,6 +1424,17 @@ fn chain_index_three_thread_combined_schedule_with_reference_parity() {
 
                     index.deepest_into(q, |c| c.0, &within, 2, |_| 0, &mut kept);
                     assert_deepest_valid(&kept, q.len(), valid, u64::MAX, 2, "combined/deepest");
+                    if qi < 3 {
+                        // `w0` keeps `base[0..6]` throughout, so shared queries always retain `w0 >= 4`.
+                        assert!(fm.iter().any(|&(w, s)| w == w0 && s >= 4));
+                        assert!(fe.contains(&(w0, 1)));
+                        assert!(sc.iter().any(|&(w, s)| w == w0 && s >= 4));
+                        assert!(kept.iter().any(|&(w, s)| w == w0 && s >= 4));
+                    } else {
+                        assert!(fm.is_empty() || fm == vec![(w2, 5)] || fm == vec![(w2, 9)]);
+                        assert!(sc.is_empty() || sc == vec![(w2, 5)] || sc == vec![(w2, 9)]);
+                        assert!(kept.is_empty() || kept == vec![(w2, 5)] || kept == vec![(w2, 9)]);
+                    }
                     reads_checked.fetch_add(4, Ordering::Relaxed);
                 }
             }

@@ -359,19 +359,21 @@ fn string_tree_same_shard_dashmap_lock_order_torture_three_threads() {
                 check_root_bitset_parity: true,
             },
         );
-        assert_eq!(
-            tree.match_prefix_with_counts(&fork_a).matched_char_count,
-            fork_a.len()
-        );
+        let fork_hit = tree.match_prefix_with_counts(&fork_a);
+        assert_eq!(fork_hit.matched_char_count, fork_a.len());
+        assert_eq!(fork_hit.matched_tenants, vec![tenant(t_a.as_ref())]);
         let shared_prefix_len = format!("{ch_a}shared_").len();
+        let shared_hit = tree.match_prefix_with_counts(&shared_a);
         assert!(
-            tree.match_prefix_with_counts(&shared_a).matched_char_count >= shared_prefix_len,
-            "mode {mode_idx}: shared prefix must remain live"
+            shared_hit.matched_char_count == shared_a.len()
+                || shared_hit.matched_char_count == shared_prefix_len,
+            "mode {mode_idx}: unexpected shared_a match length {}",
+            shared_hit.matched_char_count
         );
-        assert_eq!(
-            tree.match_prefix_with_counts(&leaf_b).matched_char_count,
-            leaf_b.len()
-        );
+        assert!(!shared_hit.matched_tenants.is_empty());
+        let leaf_b_hit = tree.match_prefix_with_counts(&leaf_b);
+        assert_eq!(leaf_b_hit.matched_char_count, leaf_b.len());
+        assert_eq!(leaf_b_hit.matched_tenants, vec![tenant(t_a.as_ref())]);
     }
 }
 
@@ -652,6 +654,7 @@ fn string_tree_match_and_insert_select_boundary_beside_all_eviction_paths() {
         let after = tree.match_prefix_with_counts(prompt);
         assert_eq!(after.matched_char_count, prompt.len());
         assert_eq!(after.tenant.as_ref(), t_new.as_ref());
+        assert_eq!(after.matched_tenants, vec![tenant(t_new.as_ref())]);
     }
 }
 
@@ -726,7 +729,20 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
         release_evict.wait();
 
         let hit = reader.join().expect("reader thread");
-        assert!(hit.matched_char_count <= "base_extended".len());
+        let valid_hit = (hit.matched_char_count == 0
+            && hit.matched_tenants.is_empty()
+            && (hit.tenant.as_ref() == "empty"
+                || hit.tenant.as_ref() == t0.as_ref()
+                || hit.tenant.as_ref() == t1.as_ref()))
+            || ((hit.matched_char_count == "base".len()
+                || hit.matched_char_count == "base_extended".len())
+                && hit.tenant.as_ref() == t0.as_ref()
+                && hit.matched_tenants == vec![tenant(t0.as_ref())]);
+        assert!(
+            valid_hit,
+            "concurrent reader returned invalid answer: len={}, tenant={}, holders={:?}",
+            hit.matched_char_count, hit.tenant, hit.matched_tenants
+        );
         extender.join().expect("extender thread");
         evictor.join().expect("evictor thread");
         assert!(
@@ -741,6 +757,9 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
         tree.prefix_match_tenant("base_extended", t0.as_ref()),
         "base_extended"
     );
+    let post_hit = tree.match_prefix_with_counts("base_extended");
+    assert_eq!(post_hit.matched_char_count, "base_extended".len());
+    assert_eq!(post_hit.matched_tenants, vec![tenant(t0.as_ref())]);
     assert_string_tree_invariants(
         &tree,
         &[t0, t1],
@@ -749,11 +768,6 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
             allow_empty_nodes: false,
             check_root_bitset_parity: true,
         },
-    );
-    assert_eq!(
-        tree.match_prefix_with_counts("base_extended")
-            .matched_char_count,
-        "base_extended".len()
     );
 }
 
@@ -819,6 +833,18 @@ fn string_tree_merge_tree_after_clone_hook_pinned_beside_split_and_evict() {
     });
 
     assert!(hook_fired.load(Ordering::Acquire));
+    for (expected, owner) in [
+        ("common_root_alpha", t_dest.as_ref()),
+        ("common_root_beta", t_split.as_ref()),
+        ("common_root_gamma", t_remote.as_ref()),
+        ("remote_only_path", t_remote.as_ref()),
+    ] {
+        assert_eq!(
+            dest.prefix_match_tenant(expected, owner),
+            expected,
+            "missing expected merged/live path {expected} for {owner}"
+        );
+    }
     assert_string_tree_invariants(
         &dest,
         &[t_dest, t_split, t_remote],
@@ -828,23 +854,9 @@ fn string_tree_merge_tree_after_clone_hook_pinned_beside_split_and_evict() {
             check_root_bitset_parity: true,
         },
     );
-    for expected in [
-        "common_root_alpha",
-        "common_root_beta",
-        "common_root_gamma",
-        "remote_only_path",
-    ] {
-        assert_eq!(
-            dest.match_prefix_with_counts(expected).matched_char_count,
-            expected.len(),
-            "missing expected merged/live path {expected}"
-        );
-    }
-    assert_eq!(
-        dest.match_prefix_with_counts("stale_leaf")
-            .matched_char_count,
-        0
-    );
+    let stale_hit = dest.match_prefix_with_counts("stale_leaf");
+    assert_eq!(stale_hit.matched_char_count, 0);
+    assert!(stale_hit.matched_tenants.is_empty());
 }
 
 #[test]
@@ -909,6 +921,17 @@ fn string_tree_merge_tree_quiesce_waits_for_remote_mutation_without_deadlock() {
         assert!(waiting, "merge_tree did not enter remote quiesce wait");
     });
 
+    for (expected, owner) in [
+        ("quiesce_prefix_a", t_rem.as_ref()),
+        ("quiesce_prefix_b", t_rem.as_ref()),
+        ("dest_concurrent", t_dest.as_ref()),
+    ] {
+        assert_eq!(
+            dest.prefix_match_tenant(expected, owner),
+            expected,
+            "missing expected merged/dest path {expected} for {owner}"
+        );
+    }
     assert_string_tree_invariants(
         &remote,
         std::slice::from_ref(&t_rem),
@@ -926,21 +949,6 @@ fn string_tree_merge_tree_quiesce_waits_for_remote_mutation_without_deadlock() {
             allow_empty_nodes: false,
             check_root_bitset_parity: true,
         },
-    );
-    assert_eq!(
-        dest.match_prefix_with_counts("quiesce_prefix_a")
-            .matched_char_count,
-        "quiesce_prefix_a".len()
-    );
-    assert_eq!(
-        dest.match_prefix_with_counts("quiesce_prefix_b")
-            .matched_char_count,
-        "quiesce_prefix_b".len()
-    );
-    assert_eq!(
-        dest.match_prefix_with_counts("dest_concurrent")
-            .matched_char_count,
-        "dest_concurrent".len()
     );
 }
 
@@ -977,10 +985,17 @@ fn string_tree_clear_inner_interleaved_with_readers_evict_and_post_clear_insert(
             at_mid_clear.wait();
             let r0 = tree.match_prefix_with_counts("alpha_clear_path");
             assert_eq!(r0.matched_char_count, 0);
+            assert!(r0.matched_tenants.is_empty());
             let r1 = tree.match_and_insert_with("beta_clear_path", |_| None);
             assert_eq!(r1.matched_char_count, 0);
-            let _ = tree.entry_by_hash(0xBB01);
-            let _ = tree.iter_entries().count();
+            assert!(r1.matched_tenants.is_empty());
+            assert!(tree.entry_by_hash(0xBB01).is_none());
+            for (path, _) in tree.iter_entries() {
+                assert!(
+                    path.is_empty(),
+                    "mid-clear iter_entries must not yield detached child paths"
+                );
+            }
             reads_completed.fetch_add(1, Ordering::Release);
             finish_clear.wait();
         });
@@ -1024,8 +1039,11 @@ fn string_tree_clear_inner_interleaved_with_readers_evict_and_post_clear_insert(
         },
     );
     assert_eq!(
-        tree.match_prefix_with_counts("fresh_after_clear")
-            .matched_char_count,
-        "fresh_after_clear".len()
+        tree.prefix_match_tenant("fresh_after_clear", t0.as_ref()),
+        "fresh_after_clear"
+    );
+    assert_eq!(
+        tree.tenant_char_count.get(t0).map(|v| *v),
+        Some("fresh_after_clear".len() + NODE_WEIGHT)
     );
 }

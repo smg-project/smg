@@ -484,6 +484,8 @@ fn token_tree_replay_attach_publish_before_credit_beside_evict_and_purge() {
                 forbid_empty_nodes: true,
             },
         );
+        assert_eq!(tree.tenant_token_size(&tenant(t_ins.as_ref())), 0);
+        assert_eq!(tree.tenant_token_size(&tenant(t_other.as_ref())), 0);
         tree.remove_tenant_all(&tenant(t_ins.as_ref()));
         tree.remove_tenant_all(&tenant(t_other.as_ref()));
         assert_token_tree_invariants(
@@ -609,6 +611,7 @@ fn token_tree_split_boundary_three_thread_match_insert_purge_and_evict_idle() {
             );
             let long_hit = tree.match_prefix_with_counts(&long_path);
             assert_eq!(long_hit.matched_token_count, 3 * PAGE_SIZE);
+            assert_eq!(long_hit.matched_tenants.len(), 2);
             assert!(
                 long_hit
                     .matched_tenants
@@ -617,21 +620,31 @@ fn token_tree_split_boundary_three_thread_match_insert_purge_and_evict_idle() {
                 "t_split must own long_path after replay across concurrent split: {:?}",
                 long_hit.matched_tenants
             );
+            assert!(
+                long_hit
+                    .matched_tenants
+                    .iter()
+                    .any(|t| t.as_ref() == t_keep.as_ref()),
+                "t_keep must retain ownership of long_path across split and idle sweep: {:?}",
+                long_hit.matched_tenants
+            );
+            assert_eq!(
+                tree.tenant_token_count.get(&t_keep).map(|v| *v),
+                Some(3 * PAGE_SIZE),
+                "t_keep must hold all 3 pages of long_path"
+            );
             assert_eq!(
                 tree.tenant_token_count.get(&t_split).map(|v| *v),
                 Some(4 * PAGE_SIZE),
                 "t_split must hold all 4 pages across long_path and fork_path"
             );
-            assert_eq!(
-                tree.match_prefix_with_counts(&fork_path)
-                    .matched_token_count,
-                2 * PAGE_SIZE
-            );
-            assert_eq!(
-                tree.match_prefix_with_counts(&idle_leaf)
-                    .matched_token_count,
-                0
-            );
+            assert_eq!(tree.tenant_token_size(&tenant(t_purge.as_ref())), 0);
+            let fork_hit = tree.match_prefix_with_counts(&fork_path);
+            assert_eq!(fork_hit.matched_token_count, 2 * PAGE_SIZE);
+            assert_eq!(fork_hit.matched_tenants, vec![tenant(t_split.as_ref())]);
+            let idle_hit = tree.match_prefix_with_counts(&idle_leaf);
+            assert_eq!(idle_hit.matched_token_count, 0);
+            assert!(idle_hit.matched_tenants.is_empty());
         }
     }
 }
@@ -739,15 +752,19 @@ fn token_tree_remove_tenant_all_inner_interleaved_with_split_and_survivor_attach
     );
     assert_eq!(tree.tenant_token_size(&tenant(t_purge.as_ref())), 0);
     assert_eq!(
-        tree.match_prefix_with_counts(&split_path)
-            .matched_token_count,
+        tree.tenant_token_size(&tenant(t_split.as_ref())),
         2 * PAGE_SIZE
     );
     assert_eq!(
-        tree.match_prefix_with_counts(&shared_leaf)
-            .matched_token_count,
+        tree.tenant_token_size(&tenant(t_survive.as_ref())),
         PAGE_SIZE
     );
+    let split_hit = tree.match_prefix_with_counts(&split_path);
+    assert_eq!(split_hit.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(split_hit.matched_tenants, vec![tenant(t_split.as_ref())]);
+    let shared_hit = tree.match_prefix_with_counts(&shared_leaf);
+    assert_eq!(shared_hit.matched_token_count, PAGE_SIZE);
+    assert_eq!(shared_hit.matched_tenants, vec![tenant(t_survive.as_ref())]);
 }
 
 #[test]
@@ -871,10 +888,17 @@ fn token_tree_clear_inner_interleaved_with_readers_evict_and_post_clear_insert()
             at_mid_clear.wait();
             let r0 = tree.match_prefix_with_counts(&p0);
             assert_eq!(r0.matched_token_count, 0);
+            assert!(r0.matched_tenants.is_empty());
             let r1 = tree.match_and_insert_with(&p1, |_| None);
             assert_eq!(r1.matched_token_count, 0);
-            let _ = tree.entry_by_hash(0xAA01);
-            let _ = tree.iter_entries().count();
+            assert!(r1.matched_tenants.is_empty());
+            assert!(tree.entry_by_hash(0xAA01).is_none());
+            for (path, _) in tree.iter_entries() {
+                assert!(
+                    path.is_empty(),
+                    "mid-clear iter_entries must not yield detached child paths"
+                );
+            }
             reads_completed.fetch_add(1, Ordering::Release);
             finish_clear.wait();
         });
@@ -917,10 +941,10 @@ fn token_tree_clear_inner_interleaved_with_readers_evict_and_post_clear_insert()
             forbid_empty_nodes: true,
         },
     );
-    assert_eq!(
-        tree.match_prefix_with_counts(&p0).matched_token_count,
-        2 * PAGE_SIZE
-    );
+    let post_hit = tree.match_prefix_with_counts(&p0);
+    assert_eq!(post_hit.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(post_hit.matched_tenants, vec![tenant(t0.as_ref())]);
+    assert_eq!(tree.tenant_token_size(&tenant(t0.as_ref())), 2 * PAGE_SIZE);
 }
 
 #[test]
@@ -987,6 +1011,16 @@ fn token_tree_overflow_bitset_slots_consistent_under_concurrent_purge_and_evict(
             forbid_empty_nodes: true,
         },
     );
+    assert_eq!(tree.tenant_token_size(&tenant(t_purge.as_ref())), 0);
+    assert_eq!(tree.tenant_token_size(&tenant(t_evict.as_ref())), 0);
+    let keep_size = tree.tenant_token_size(&tenant(t_keep.as_ref()));
+    assert!(
+        keep_size == 2 * PAGE_SIZE || keep_size == 3 * PAGE_SIZE,
+        "unexpected surviving t_keep token count {keep_size}"
+    );
+    let branch_hit = tree.match_prefix_with_counts(&branch);
+    assert_eq!(branch_hit.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(branch_hit.matched_tenants, vec![tenant(t_keep.as_ref())]);
     if tree.tenant_token_size(&tenant(t_evict.as_ref())) == 0 {
         tree.remove_tenant_all(&tenant(t_evict.as_ref()));
     }
