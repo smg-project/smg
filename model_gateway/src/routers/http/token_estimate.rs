@@ -216,15 +216,7 @@ impl TenantCharge for GenerateRequest {
     fn fans_out(&self) -> bool {
         self.samples_per_prompt() > 1
             || matches!(&self.input_ids, Some(InputIds::Batch(v)) if v.len() > 1)
-            || self.input_embeds.as_ref().is_some_and(|v| {
-                v.as_array().is_some_and(|rows| {
-                    rows.len() > 1
-                        && rows[0]
-                            .as_array()
-                            .and_then(|seq| seq.first())
-                            .is_some_and(Value::is_array)
-                })
-            })
+            || self.input_embeds.as_ref().is_some_and(is_3d_batch)
     }
 }
 
@@ -340,10 +332,17 @@ impl TenantCharge for RerankRequest {
 #[cfg(test)]
 impl TenantCharge for DropProbeRequest {}
 
+fn is_3d_batch(v: &Value) -> bool {
+    v.as_array()
+        .filter(|r| r.len() > 1)
+        .and_then(|r| r[0].as_array()?.first())
+        .is_some_and(Value::is_array)
+}
+
 fn input_value_is_batch(input: &Value) -> bool {
     input
         .as_array()
-        .is_some_and(|items| items.len() > 1 && items.iter().any(|item| !item.is_number()))
+        .is_some_and(|v| v.len() > 1 && v.iter().any(|x| !x.is_number()))
 }
 
 fn input_value_tokens(input: &Value) -> u32 {

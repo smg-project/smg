@@ -137,25 +137,33 @@ fn pd_fanout_width(request: &ProtoGenerateRequest, protocol: PdProtocol) -> Opti
     (n > 1).then_some(n)
 }
 
+fn request_fans_out(req: &ProtoGenerateRequest) -> bool {
+    match req {
+        ProtoGenerateRequest::Trtllm(r) => r
+            .sampling_config
+            .as_ref()
+            .is_some_and(|c| c.num_return_sequences > 1),
+        _ => req.sampling_n() > 1,
+    }
+}
+
 fn plan_fans_out(plan: &ExecutionPlan, runtime: Option<RuntimeType>) -> bool {
-    let protocol = runtime.and_then(PdProtocol::for_runtime);
-    let unsplit = |request: &ProtoGenerateRequest| {
-        request.sampling_n() > 1
-            && protocol
-                .and_then(|protocol| pd_fanout_width(request, protocol))
-                .is_none()
+    let pd = match plan {
+        ExecutionPlan::Single(_)
+        | ExecutionPlan::Batch {
+            kind: ExecutionPlanKind::Single,
+            ..
+        } => None,
+        _ => runtime.and_then(PdProtocol::for_runtime),
+    };
+    let unsplit = |r: &ProtoGenerateRequest| {
+        request_fans_out(r) && pd.and_then(|p| pd_fanout_width(r, p)).is_none()
     };
     match plan {
-        ExecutionPlan::Single(ProtoRequest::Generate(req)) => req.sampling_n() > 1,
-        ExecutionPlan::Batch {
-            kind: ExecutionPlanKind::Single,
-            requests,
-            ..
-        } => requests.iter().any(|req| req.sampling_n() > 1),
+        ExecutionPlan::Single(ProtoRequest::Generate(r))
+        | ExecutionPlan::PrefillDecode(r)
+        | ExecutionPlan::EncodePrefillDecode { request: r } => unsplit(r),
         ExecutionPlan::Batch { requests, .. } => requests.iter().any(unsplit),
-        ExecutionPlan::PrefillDecode(req) | ExecutionPlan::EncodePrefillDecode { request: req } => {
-            unsplit(req)
-        }
         ExecutionPlan::Single(ProtoRequest::Embed(_)) | ExecutionPlan::EmbedBatch { .. } => false,
     }
 }
@@ -341,11 +349,7 @@ pub(crate) fn execute_plan<'a>(
             &execution_plan,
             workers.disaggregated_runtime_type().copied(),
         )
-        .then(|| {
-            selection
-                .policy_engine()
-                .map(|engine| engine.hold_fan_out())
-        })
+        .then(|| selection.policy_engine().map(|e| e.hold_fan_out()))
         .flatten();
         let guards = ctx.load_guards.insert(LoadGuards::admitted(
             admission,
@@ -7635,6 +7639,41 @@ pub(crate) mod tests {
             &ExecutionPlan::EmbedBatch {
                 shared_request_id: "e".to_owned(),
                 requests: Vec::new(),
+            },
+            None,
+        ));
+
+        use smg_grpc_client::trtllm_proto as trtllm;
+        let trt = |n: u32| {
+            ProtoGenerateRequest::Trtllm(Box::new(trtllm::GenerateRequest {
+                sampling_config: Some(trtllm::SamplingConfig {
+                    num_return_sequences: n,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        assert!(!plan_fans_out(
+            &ExecutionPlan::Single(ProtoRequest::Generate(trt(1))),
+            None,
+        ));
+        assert!(plan_fans_out(
+            &ExecutionPlan::Single(ProtoRequest::Generate(trt(4))),
+            None,
+        ));
+        assert!(!plan_fans_out(
+            &ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::Single,
+                shared_request_id: "tb".to_owned(),
+                requests: vec![trt(1), trt(1)],
+            },
+            None,
+        ));
+        assert!(plan_fans_out(
+            &ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::Single,
+                shared_request_id: "tb".to_owned(),
+                requests: vec![trt(1), trt(4)],
             },
             None,
         ));

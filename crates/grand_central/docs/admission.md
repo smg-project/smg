@@ -1704,9 +1704,9 @@ A number keeps its meaning.
   A gateway joining saturated peers starts with a low ratio, and that lower share lasts until a busier peer has slack.
   Use a controller, `--router-selector`, or mesh for frequent scale-out under overload.
 
-- **Fan-out requests pause inferred-share updates.**
-  While a request with `n > 1`, `best_of > 1`, or batched inputs runs, the window is skipped so a lone gateway keeps its whole share.
-  Multi-gateway fan-out or unbuffered streamed fleets should write a numeric `share` or state a count.
+- **Fan-out and unbuffered streamed HTTP requests skip share lowering.**
+  While `n > 1`, `best_of > 1`, batched, or unread streamed requests run, the share can rise but never drops.
+  Multi-gateway fleets serving them should write a numeric `share` or state a count.
 
 - **Beneath a controller the count is the controller's**, for a spec that the controller pushes.
   Each frame of a session states how many gateways are present at the leader, the reader among them.

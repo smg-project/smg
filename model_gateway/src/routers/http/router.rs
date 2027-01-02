@@ -3677,6 +3677,9 @@ impl Router {
         // As in `route_typed_request_once`, the guard drops behind the breaker's charge.
         let key = self.policy_registry.sticky_header_key(Some(req.headers()));
         let mut g = Some(placed.guard_keeping_end(key));
+        if let Some(e) = own.0.filter(|e| e.finds_share()) {
+            g = g.map(|g| g.keeping_with_release(Box::new(e.hold_fan_out())));
+        }
         events::RequestSentEvent {
             url: worker.redacted_url(),
         }
@@ -11092,6 +11095,130 @@ mod tests {
             "an untagged fleet names the model-less id, which no binding takes"
         );
         assert_eq!(answered_by(&counts), [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_http_request_under_found_share_keeps_full_rate_limit() {
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                DecisionEngine, InProcess, Members, PlaceRequest, PublishedList, WorkerData,
+                WorkerLists,
+            },
+            stages::StageRegistry,
+        };
+        use smg_worker::load::state::{one_rank_load, TestFeed};
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let body_release = Arc::clone(&release);
+        let app = axum::Router::new().route(
+            "/v1/completions",
+            axum::routing::post(move || {
+                let release = Arc::clone(&body_release);
+                async move {
+                    let stream =
+                        stream::unfold((0u8, release), move |(step, release)| async move {
+                            match step {
+                                0 => Some((
+                                    Ok::<_, std::io::Error>(Bytes::from_static(b"data: a\n\n")),
+                                    (1, release),
+                                )),
+                                1 => {
+                                    release.notified().await;
+                                    Some((
+                                        Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                                        (2, release),
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        });
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(stream),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server aborted at the end of the test"
+        )]
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let worker = BasicWorkerBuilder::new(url.clone())
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .model(ModelCard::new("model-a"))
+            .build();
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, vec![worker]);
+        let doc: PolicySpec = serde_json::from_str(
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"a":{"rate_limits":[{"by":"admission","requests_per_minute":16,"mode":"enforce"}]}},
+                "bindings":[{"match":{"model":"model-a"},"profile":"p","admission":"a"}]}"#,
+        )
+        .expect("valid spec");
+        let stages = StageRegistry::builtin().finding_share();
+        let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+        let mut loads = None;
+        let feed = TestFeed::attached_to(|attached| loads = attached);
+        let members = Arc::clone(&router.worker_registry) as Arc<dyn Members>;
+        let (engine, task) = InProcess::start(spec, WorkerData::of(members, loads, None));
+        router.policy_registry.set_engine(engine);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "drives load feed receipt for the test's InProcess engine"
+        )]
+        let task = tokio::spawn(task);
+        tokio::task::yield_now().await;
+
+        let Ok(response) = router
+            .route_streaming_request(streamed_request(&[b"{}"]), "/v1/completions", false)
+            .await
+        else {
+            panic!("streamed completions request must take the unread path");
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        let workers = router.worker_registry.get_all();
+        assert_eq!(workers[0].load(), 1);
+
+        let base = tokio::time::Instant::now().into_std() + Duration::from_secs(1);
+        for second in 0..=12 {
+            let at = base + Duration::from_secs(second);
+            let mut reports = std::collections::HashMap::new();
+            let mut report = one_rank_load(0, 0.0, 0.0);
+            report.loads[0].num_running_reqs = 16;
+            report.loads[0].sampled_at = Some(at);
+            report.sampled_at = Some(at);
+            reports.insert(url.clone(), report);
+            feed.publish(&reports);
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            engine.sweep(at);
+        }
+        task.abort();
+
+        let list = PublishedList::new(Arc::from(workers));
+        let asks = PlaceRequest::of("model-a", WorkerLists::Single(list.lent()));
+        let passed = (0..16).filter(|_| engine.place(&asks).is_ok()).count();
+        assert_eq!(
+            passed, 15,
+            "lone gateway on unread streamed path must keep full 16/min (1 spent + 15 remaining)"
+        );
+
+        release.notify_one();
+        let _ = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]

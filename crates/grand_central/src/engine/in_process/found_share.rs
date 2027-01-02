@@ -3,31 +3,31 @@
 use std::{
     any::Any,
     sync::{
-        atomic::{
-            AtomicU64, AtomicUsize,
-            Ordering::{AcqRel, Acquire, Relaxed, Release},
-        },
+        atomic::Ordering::{Relaxed, Release},
         Arc,
     },
     time::{Duration, Instant},
 };
 
+use parking_lot::Mutex;
 use smg_worker::load::inflight::GuardKept;
 use tracing::warn;
 
 use super::{document::InForce, InProcess};
 
-#[derive(Debug)]
-pub(super) struct FanOutState {
-    origin: Instant,
-    active: AtomicUsize,
-    seq: AtomicU64,
-    ended_us: AtomicU64,
+const MAX_FAN_OUT_INTERVALS: usize = 64;
+const FAN_OUT_RETAIN: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Default)]
+struct FanOutIntervals {
+    active: usize,
+    seq: u64,
+    open_since: Option<Instant>,
+    closed: Vec<(Instant, Instant)>,
 }
 
-fn micros_from(origin: Instant, at: Instant) -> u64 {
-    u64::try_from(at.saturating_duration_since(origin).as_micros()).unwrap_or(u64::MAX)
-}
+#[derive(Debug, Default)]
+pub(super) struct FanOutState(Mutex<FanOutIntervals>);
 
 /// Active fan-out marker held while one gateway request expands into multiple worker sequences.
 #[derive(Debug)]
@@ -36,10 +36,19 @@ pub struct FanOutGuard(Arc<FanOutState>);
 impl Drop for FanOutGuard {
     fn drop(&mut self) {
         let now = tokio::time::Instant::now().into_std();
-        let ended = micros_from(self.0.origin, now).saturating_add(1);
-        self.0.ended_us.fetch_max(ended, Release);
-        self.0.seq.fetch_add(1, Release);
-        self.0.active.fetch_sub(1, AcqRel);
+        let mut g = self.0 .0.lock();
+        g.seq = g.seq.wrapping_add(1);
+        g.active = g.active.saturating_sub(1);
+        if g.active == 0 {
+            if let Some(start) = g.open_since.take() {
+                g.closed
+                    .retain(|&(_, end)| now.saturating_duration_since(end) <= FAN_OUT_RETAIN);
+                if g.closed.len() == MAX_FAN_OUT_INTERVALS {
+                    g.closed.remove(0);
+                }
+                g.closed.push((start, now.max(start)));
+            }
+        }
     }
 }
 
@@ -117,12 +126,10 @@ impl FoundShare {
             self.window = Some(w);
             return None;
         }
-        if std::mem::take(&mut self.fanned_out) {
-            (self.idle, self.low) = (None, None);
-            return None;
-        }
         let ratio = || (w.own as f64 / w.reported as f64).clamp(1.0 / 64.0, 1.0);
-        if w.reported < LEAST_REPORTED.saturating_mul(w.reads) {
+        if std::mem::take(&mut self.fanned_out)
+            || w.reported < LEAST_REPORTED.saturating_mul(w.reads)
+        {
             (self.idle, self.low) = (None, None);
             if !w.partial && w.own > 0 && w.reported > 0 {
                 let share = ratio();
@@ -177,22 +184,25 @@ impl FoundShare {
 }
 
 impl InProcess {
-    /// Hold while a single-guard request expands into multiple worker sequences (`n > 1`,
-    /// `best_of > 1`, or a batched prompt/input) so standalone `share: auto` skips incomparable
-    /// load windows.
+    /// Hold while a request expands into multiple worker sequences so `share: auto` skips lowering.
     #[must_use]
     pub fn hold_fan_out(&self) -> FanOutGuard {
-        let state = Arc::clone(self.found_fan_out.get_or_init(|| {
-            Arc::new(FanOutState {
-                origin: tokio::time::Instant::now().into_std(),
-                active: AtomicUsize::new(0),
-                seq: AtomicU64::new(0),
-                ended_us: AtomicU64::new(0),
-            })
-        }));
-        state.active.fetch_add(1, AcqRel);
-        state.seq.fetch_add(1, Release);
+        let state = Arc::clone(self.found_fan_out.get_or_init(Arc::default));
+        let mut g = state.0.lock();
+        if g.active == 0 {
+            g.open_since = Some(tokio::time::Instant::now().into_std());
+        }
+        g.active += 1;
+        g.seq = g.seq.wrapping_add(1);
+        drop(g);
         FanOutGuard(state)
+    }
+
+    /// Whether the active spec enforces an inferred standalone `share: auto`.
+    #[must_use]
+    pub fn finds_share(&self) -> bool {
+        let doc = self.document.load();
+        doc.spec.engine().admitted().is_some_and(|a| a.finds)
     }
 
     pub(super) fn find_hosts(&self, document: &InForce, now: Instant) {
@@ -207,8 +217,15 @@ impl InProcess {
         if self.found_seen.load(Relaxed) == seen {
             return;
         }
+        let fan_out = self.found_fan_out.get().map(|s| {
+            let g = s.0.lock();
+            let mut closed = [(now, now); MAX_FAN_OUT_INTERVALS];
+            let len = if g.active == 0 { g.closed.len() } else { 0 };
+            closed[..len].copy_from_slice(&g.closed[..len]);
+            (g.active > 0, g.seq, closed, len)
+        });
         let (mut own, mut reported, mut latest_pub, mut partial) = (0_u64, 0_u64, 0_u64, false);
-        let mut oldest_sample: Option<Instant> = None;
+        let mut overlapped = false;
         for (id, worker) in registry.standing() {
             let src = registry.load_source(&id, &worker);
             let Some(src) = src.as_ref().map_or(Some(&worker), Option::as_ref) else {
@@ -223,9 +240,13 @@ impl InProcess {
                     has_placeholder = true;
                 } else {
                     count += 1;
-                    let at = r.sampled_at.unwrap_or(sampled_at);
-                    oldest_sample = Some(oldest_sample.map_or(at, |old| old.min(at)));
                     let reqs = r.num_running_reqs.max(0) as u64 + r.num_waiting_reqs.max(0) as u64;
+                    if reqs > 0 {
+                        if let Some((false, _, closed, len)) = &fan_out {
+                            let at = r.sampled_at.unwrap_or(sampled_at);
+                            overlapped |= closed[..*len].iter().any(|&(s, e)| at >= s && at <= e);
+                        }
+                    }
                     in_flight = in_flight.saturating_add(reqs);
                 }
             }
@@ -245,18 +266,11 @@ impl InProcess {
             return;
         }
         found.last_pub = latest_pub;
-        found.fanned_out |= self.found_fan_out.get().is_some_and(|s| {
-            let (active, seq, ended) = (
-                s.active.load(Acquire),
-                s.seq.load(Acquire),
-                s.ended_us.load(Acquire),
-            );
+        if let Some((active, seq, ..)) = fan_out {
             let moved = seq != found.fan_out_seq;
             found.fan_out_seq = seq;
-            let overlap =
-                ended != 0 && oldest_sample.is_some_and(|at| micros_from(s.origin, at) < ended);
-            active > 0 || moved || overlap
-        });
+            found.fanned_out |= active || moved || overlapped;
+        }
         if let Some(share) = found.read(own, reported, partial, now) {
             self.found_share.store(share.to_bits(), Release);
         }

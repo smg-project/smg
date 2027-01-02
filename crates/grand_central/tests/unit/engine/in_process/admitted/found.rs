@@ -228,6 +228,7 @@ async fn a_single_gateway_serving_fanned_out_requests_keeps_whole_share() {
             engine.sweep(base + Duration::from_secs(second));
         }
     });
+    tokio::time::advance(Duration::from_secs(36)).await;
     assert_eq!(
         passing_to(engine, &members, 128).len(),
         128,
@@ -238,7 +239,8 @@ async fn a_single_gateway_serving_fanned_out_requests_keeps_whole_share() {
         "fanned-out lone gateway must not emit shared-worker warning: {said}"
     );
 
-    // A delayed report sampled before drop must still be skipped.
+    // Delayed reports sampled during fan-out must still be skipped across two full windows
+    // (window 1 sees `moved`; window 2 at seconds 6..=12 proves timestamp interval overlap alone).
     let sampled_before_drop = tokio::time::Instant::now().into_std();
     tokio::time::advance(Duration::from_secs(1)).await;
     drop(guard);
@@ -247,30 +249,119 @@ async fn a_single_gateway_serving_fanned_out_requests_keeps_whole_share() {
     for resp in delayed.values_mut() {
         resp.sampled_at = Some(sampled_before_drop);
     }
-    let after = tokio::time::Instant::now().into_std();
-    for second in 0..=10 {
+    for _ in 0..=12 {
         publish_reports(engine, &delayed);
-        engine.sweep(after + Duration::from_secs(second));
+        engine.sweep(tokio::time::Instant::now().into_std());
+        tokio::time::advance(Duration::from_secs(1)).await;
     }
     assert_eq!(
         passing_to(engine, &members, 128).len(),
         128,
-        "delayed report sampled during fan-out must not lower share"
+        "delayed report sampled during fan-out must not lower share across multiple windows"
     );
 
     // Once clean reports sampled after drop arrive, normal multi-gateway estimation resumes.
     for worker in reg.get_all() {
         (0..6).for_each(|_| worker.increment_load());
     }
-    tokio::time::advance(Duration::from_secs(1)).await;
-    let clean_base = after + Duration::from_secs(12);
-    for second in 0..=12 {
+    for _ in 0..=12 {
         publish_reports(engine, &load_reports(16, 0));
-        engine.sweep(clean_base + Duration::from_secs(second));
+        engine.sweep(tokio::time::Instant::now().into_std());
+        tokio::time::advance(Duration::from_secs(1)).await;
     }
     assert_eq!(
         passing_to(engine, &members, 128).len(),
         64,
         "clean post-fan-out windows resume enforcing 0.5 share"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fanned_out_window_still_raises_a_previously_lowered_share() {
+    let (engine, members) = finding(64);
+    let reg = registry(2);
+    for worker in reg.get_all() {
+        (0..8).for_each(|_| worker.increment_load());
+    }
+    engine.set_registry(handed(&reg));
+
+    for _ in 0..=5 {
+        publish_reports(engine, &load_reports(32, 0));
+        engine.sweep(tokio::time::Instant::now().into_std());
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        32,
+        "4-gateway 0.25 share"
+    );
+
+    // Fleet scales in to 1 gateway while fan-out traffic runs: own == reported lifts back to 1.0.
+    let _guard = engine.hold_fan_out();
+    for worker in reg.get_all() {
+        (0..8).for_each(|_| worker.increment_load());
+    }
+    for _ in 0..=6 {
+        publish_reports(engine, &load_reports(16, 0));
+        engine.sweep(tokio::time::Instant::now().into_std());
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        128,
+        "fanned-out window with own == reported must raise share back to whole"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn staggered_idle_and_pre_fan_out_ranks_do_not_block_post_fan_out_recovery() {
+    let (engine, members) = finding(64);
+    let reg = registry(2);
+    for worker in reg.get_all() {
+        (0..8).for_each(|_| worker.increment_load());
+    }
+    engine.set_registry(handed(&reg));
+
+    let pre_fan_out = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_secs(2)).await;
+
+    // A fan-out wave runs and finishes at [t+2s, t+3s].
+    let guard = engine.hold_fan_out();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let during_fan_out = tokio::time::Instant::now().into_std();
+    drop(guard);
+    tokio::time::advance(Duration::from_secs(2)).await;
+
+    // Worker 0 has an idle rank sampled during fan-out (zero work) and a busy rank sampled before
+    // the first guard existed; worker 1 has a fresh busy rank sampled after fan-out ended.
+    for _ in 0..=12 {
+        let fresh = tokio::time::Instant::now().into_std();
+        let mut reports = HashMap::new();
+        let mut w0 = one_rank_load(0, 0.0, 0.0);
+        w0.dp_rank_count = 2;
+        w0.loads[0].num_running_reqs = 0;
+        w0.loads[0].sampled_at = Some(during_fan_out);
+        let mut r1 = w0.loads[0].clone();
+        r1.dp_rank = 1;
+        r1.num_running_reqs = 16;
+        r1.sampled_at = Some(pre_fan_out);
+        w0.loads.push(r1);
+        w0.sampled_at = Some(pre_fan_out);
+        reports.insert(url(0), w0);
+
+        let mut w1 = one_rank_load(0, 0.0, 0.0);
+        w1.loads[0].num_running_reqs = 16;
+        w1.loads[0].sampled_at = Some(fresh);
+        w1.sampled_at = Some(fresh);
+        reports.insert(url(1), w1);
+
+        publish_reports(engine, &reports);
+        engine.sweep(fresh);
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        64,
+        "idle rank and pre-fan-out busy rank must not suppress post-fan-out 0.5 estimation"
     );
 }
