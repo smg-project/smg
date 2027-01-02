@@ -102,6 +102,7 @@ from smg_grpc_servicer.vllm.model_info import (
     mm_item_limits,
     model_facts,
     server_facts,
+    supports_thinking_token_budget,
     tag_vocabulary,
 )
 from smg_grpc_servicer.vllm.warmup import WARMUP_ENV, warmup_inputs_from_config, warmup_wire
@@ -192,6 +193,7 @@ def model_info_from_config(
         "mm_encoder_budget": (
             mm_encoder_budget(vllm_config) if encoder_budget is None else encoder_budget
         ),
+        "supports_thinking_token_budget": supports_thinking_token_budget(vllm_config),
         "engine_reasoning_parser": engine_reasoning_parser(vllm_config),
         "constrained_decoding_start": constrained_decoding_start(vllm_config),
         "structural_tag_vocabulary": tag_vocabulary(vllm_config, pins_xgrammar=True),
@@ -1368,11 +1370,14 @@ class VllmLauncher(RustLauncher):
             if self.encoder_budget
             else "none (item sizes are left to the engine)",
         )
-        return model_info_from_config(
+        facts = model_info_from_config(
             self.vllm_config,
             log_stats=None if disable_log_stats is None else not disable_log_stats,
             encoder_budget=self.encoder_budget,
         )
+        if not _binding_takes(self.server_class, "supports_thinking_token_budget"):
+            facts.pop("supports_thinking_token_budget", None)
+        return facts
 
     def tokenizer_dir(self, args: argparse.Namespace) -> str | None:
         model = EngineConfigView(self.vllm_config).model
