@@ -502,8 +502,11 @@ impl DispatchCredit {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn takes_end_for(&self, rank: (WorkerId, u16), at: (u64, u64)) -> bool {
-        self.takes_ends() && at.0 >= self.ends_since() && self.credits().takes_end_for(rank, at.1)
+    pub(crate) fn end_eligibility(&self, rank: (WorkerId, u16), at: (u64, u64)) -> (bool, bool) {
+        if !self.takes_ends() || at.0 < self.ends_since() {
+            return (false, false);
+        }
+        self.credits().end_eligibility(rank, at.1)
     }
 
     #[cfg(feature = "in-process")]

@@ -5678,3 +5678,388 @@ fn relinked_dispatch_after_forget_and_joined_is_not_evicted_when_end_cannot_free
     assert_eq!(counted_out(engine), None);
     drop((victim, wait, members_b, members_a));
 }
+
+#[test]
+fn reported_victim_beside_live_send_still_preempts() {
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    let limits = json!({
+        "single": [{
+            "limit": 2,
+            "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+        }]
+    });
+    let engine = hosted(&putting_out(holding(stock("round_robin"), 1, limits, 4)));
+    let members = PublishedList::new(pool(1));
+    let url = members.workers()[0].url().to_owned();
+
+    let (victim, wait) =
+        engine.preemptible(|| engine.place(&ask(&members, -100)).map(Placement::kept));
+    let mut victim = victim.expect("worker admits victim");
+    let wait = wait.expect("victim listed");
+    victim.sent(Side::Single);
+
+    let issued_at = Instant::now();
+    while Instant::now().saturating_duration_since(issued_at) < Duration::from_micros(5) {
+        std::hint::spin_loop();
+    }
+    let snapshot = LoadSnapshot::from_loads_for_test(
+        [(url, one_rank_load_reqs_only(1, 0.0, 0.0))]
+            .into_iter()
+            .collect(),
+    );
+    engine.reported(&snapshot, Instant::now());
+
+    let mut live_send = engine
+        .place(&ask(&members, -100))
+        .expect("worker admits second request")
+        .kept();
+    live_send.sent(Side::Single);
+
+    let arrival = engine.place(&ask(&members, -5));
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "1 reported + 1 live send fills limit 2"
+    );
+    assert!(
+        put_out(&wait).is_some(),
+        "reported victim beside an unrelated live send must still preempt"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    drop((victim, wait, live_send, members));
+}
+
+#[test]
+fn stale_dispatch_before_forget_does_not_evict_against_unsent_booking() {
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    // Subcase A: sent.requests=1 filled by an unlisted unsent booking on B.
+    let engine = engine_of_two(4);
+    let members_a = PublishedList::new(pool(1));
+    let url = members_a.workers()[0].url().to_owned();
+    let (victim, wait) =
+        engine.preemptible(|| engine.place(&ask(&members_a, -100)).map(Placement::kept));
+    let mut victim = victim.expect("worker A admits victim");
+    let wait = wait.expect("victim listed");
+    victim.sent(Side::Single);
+
+    let sent_at = Instant::now();
+    while Instant::now().saturating_duration_since(sent_at) < Duration::from_micros(5) {
+        std::hint::spin_loop();
+    }
+    engine.forget(&url);
+    engine.joined(&url);
+
+    let members_b = PublishedList::new(pool(1));
+    members_b.workers()[0].set_status(WorkerStatus::NotReady);
+    if let Err(Unplaced::Held(t)) = engine.place(&ask(&members_b, -100)) {
+        engine.give_up(t, ReleaseReason::ClientGone);
+    }
+    members_b.workers()[0].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+
+    let unsent_b = engine
+        .place(&ask(&members_b, -100))
+        .expect("B admits unrelated unsent booking")
+        .kept();
+    let arrival = engine.place(&ask(&members_b, -5));
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "unrelated unsent booking fills replacement B"
+    );
+    assert!(
+        put_out(&wait).is_none(),
+        "stale pre-forget dispatch must not evict against unrelated unsent booking on B"
+    );
+    assert_eq!(counted_out(engine), None);
+    drop((unsent_b, victim, wait, members_b, members_a));
+
+    // Subcase B: mixed load.queued + sent.requests=1 filled by B's own reported load.
+    let mixed = json!({
+        "single": [{
+            "limit": 1,
+            "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+        }]
+    });
+    let eng_rep = hosted(&putting_out(holding(stock("round_robin"), 1, mixed, 4)));
+    let rep_a = PublishedList::new(pool(1));
+    let rep_url = rep_a.workers()[0].url().to_owned();
+    let (rep_v, rep_w) =
+        eng_rep.preemptible(|| eng_rep.place(&ask(&rep_a, -100)).map(Placement::kept));
+    let mut rep_v = rep_v.expect("worker A admits victim");
+    let rep_w = rep_w.expect("victim listed");
+    rep_v.sent(Side::Single);
+
+    let rep_at = Instant::now();
+    while Instant::now().saturating_duration_since(rep_at) < Duration::from_micros(5) {
+        std::hint::spin_loop();
+    }
+    eng_rep.forget(&rep_url);
+    eng_rep.joined(&rep_url);
+
+    let rep_b = PublishedList::new(pool(1));
+    rep_b.workers()[0].set_status(WorkerStatus::NotReady);
+    if let Err(Unplaced::Held(t)) = eng_rep.place(&ask(&rep_b, -100)) {
+        eng_rep.give_up(t, ReleaseReason::ClientGone);
+    }
+    rep_b.workers()[0].set_status(WorkerStatus::Ready);
+    eng_rep.sweep(Instant::now());
+
+    let snapshot = LoadSnapshot::from_loads_for_test(
+        [(rep_url, one_rank_load_reqs_only(1, 0.0, 0.0))]
+            .into_iter()
+            .collect(),
+    );
+    eng_rep.reported(&snapshot, Instant::now());
+    let arrival_rep = eng_rep.place(&ask(&rep_b, -5));
+    assert!(matches!(arrival_rep.map(|_| ()), Err(Unplaced::Held(_))));
+    assert!(
+        put_out(&rep_w).is_none(),
+        "stale pre-forget dispatch must not claim report credit on replacement B"
+    );
+    assert_eq!(counted_out(eng_rep), None);
+    drop((rep_v, rep_w, rep_b, rep_a));
+}
+
+#[test]
+fn unsent_guard_ahead_victim_preempts_after_shared_runtime_rebind_before_listing() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    fn ask(members: &PublishedList, priority: i32) -> PlaceRequest<'_> {
+        request(priority, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    fn in_flight_engine(limits: Value) -> &'static InProcess {
+        in_flight::counting_hosted(&putting_out(holding(stock("round_robin"), 1, limits, 4)))
+    }
+
+    fn rebind(engine: &'static InProcess, next: &PublishedList) {
+        next.workers()[0].set_status(WorkerStatus::NotReady);
+        if let Err(Unplaced::Held(t)) = engine.place(&ask(next, -100)) {
+            engine.give_up(t, ReleaseReason::ClientGone);
+        }
+        next.workers()[0].set_status(WorkerStatus::Ready);
+        engine.sweep(Instant::now());
+    }
+
+    // Subcase A: shared-runtime replacement before listing; unsent guard_ahead fills B.
+    let eng_shared = in_flight_engine(
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+    );
+    let url = "http://guard-ahead-shared:8000";
+    let members_a = PublishedList::new(Arc::from([ready_worker(url, MODEL)]));
+    let worker_b = ready_worker(url, MODEL);
+    assert!(worker_b.inherit_shared_state_from(&*members_a.workers()[0]));
+    let members_b = PublishedList::new(Arc::from([worker_b]));
+    let (victim, wait) = eng_shared.preemptible(|| {
+        let placed = eng_shared
+            .place(&ask(&members_a, -100))
+            .map(Placement::kept);
+        rebind(eng_shared, &members_b);
+        placed
+    });
+    let victim = victim.expect("worker A admits victim");
+    let wait = wait.expect("victim listed");
+    let guard = victim.guard_ahead(None);
+
+    let arrival = eng_shared.place(&ask(&members_b, -5));
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "shared-runtime B sees unsent guard_ahead load"
+    );
+    assert!(
+        put_out(&wait).is_some(),
+        "unsent guard_ahead victim sharing B's runtime must preempt"
+    );
+    assert_eq!(counted_out(eng_shared), Some(1));
+    drop((guard, victim, wait, members_b, members_a));
+
+    // Subcase B: shared-runtime guard_ahead must not credit A's retired booking against B's booking.
+    let eng_sep = in_flight_engine(json!({
+        "single": [
+            { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 3, "metrics": [{ "name": "candidate.in_flight" }] },
+        ]
+    }));
+    let sep_url = "http://guard-ahead-sep:8000";
+    let sep_a = PublishedList::new(Arc::from([ready_worker(sep_url, MODEL)]));
+    let sep_b_worker = ready_worker(sep_url, MODEL);
+    assert!(sep_b_worker.inherit_shared_state_from(&*sep_a.workers()[0]));
+    let sep_b = PublishedList::new(Arc::from([sep_b_worker]));
+    let (sep_v, sep_w) = eng_sep.preemptible(|| {
+        let placed = eng_sep.place(&ask(&sep_a, -100)).map(Placement::kept);
+        rebind(eng_sep, &sep_b);
+        placed
+    });
+    let sep_v = sep_v.expect("worker A admits victim");
+    let sep_w = sep_w.expect("victim listed");
+    let sep_g = sep_v.guard_ahead(None);
+    let unsent_b = eng_sep
+        .place(&ask(&sep_b, -100))
+        .expect("B admits unrelated unsent booking")
+        .kept();
+    let sep_arrival = eng_sep.place(&ask(&sep_b, -5));
+    assert!(matches!(sep_arrival.map(|_| ()), Err(Unplaced::Held(_))));
+    assert!(
+        put_out(&sep_w).is_none(),
+        "unsent guard_ahead victim must not credit retired A booking against B's booking"
+    );
+    assert_eq!(counted_out(eng_sep), None);
+    drop((unsent_b, sep_g, sep_v, sep_w, sep_b, sep_a));
+
+    // Subcase C: distinct-runtime replacement before listing; guard_ahead must not preempt B.
+    let eng_dist = in_flight_engine(
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+    );
+    let dist_url = "http://guard-ahead-dist:8000";
+    let dist_a = PublishedList::new(Arc::from([ready_worker(dist_url, MODEL)]));
+    let dist_b = PublishedList::new(Arc::from([ready_worker(dist_url, MODEL)]));
+    let (dist_v, dist_w) = eng_dist.preemptible(|| {
+        let placed = eng_dist.place(&ask(&dist_a, -100)).map(Placement::kept);
+        rebind(eng_dist, &dist_b);
+        placed
+    });
+    let dist_v = dist_v.expect("worker A admits victim");
+    let dist_w = dist_w.expect("victim listed");
+    let dist_g = dist_v.guard_ahead(None);
+    let unrelated_b = WorkerLoadGuard::with_key(Arc::clone(&dist_b.workers()[0]), None);
+    let dist_arrival = eng_dist.place(&ask(&dist_b, -5));
+    assert!(matches!(dist_arrival.map(|_| ()), Err(Unplaced::Held(_))));
+    assert!(
+        put_out(&dist_w).is_none(),
+        "unsent guard_ahead victim on A must not preempt distinct-runtime B"
+    );
+    assert_eq!(counted_out(eng_dist), None);
+    drop((unrelated_b, dist_g, dist_v, dist_w, dist_b, dist_a));
+}
+
+#[tokio::test]
+async fn untold_victim_preempts_after_report_advances_profile_counter() {
+    let limits = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    let mut document = putting_out(holding(stock("round_robin"), 1, limits, 4));
+    document.view.headers = vec!["x-talk".to_owned()];
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#).expect("sessions rule");
+    document.set_rule(0, Some(rule));
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(1));
+    let url = members.workers()[0].url().to_owned();
+    let ask = |priority: i32, headers: &'static [(&'static str, &'static str); 1]| PlaceRequest {
+        headers,
+        ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+    };
+
+    let mut pin_setter = engine
+        .place(&ask(-100, &[("x-talk", "talk-1")]))
+        .expect("pin-setter places")
+        .kept();
+    pin_setter.sent(Side::Single);
+
+    let (victim, wait) = engine.preemptible(|| {
+        engine
+            .place(&ask(-100, &[("x-talk", "talk-1")]))
+            .map(Placement::kept)
+    });
+    let mut victim = victim.expect("pinned untold victim places");
+    let wait = wait.expect("untold victim listed");
+
+    let issued_at = Instant::now();
+    while Instant::now().saturating_duration_since(issued_at) < Duration::from_micros(5) {
+        std::hint::spin_loop();
+    }
+    let snapshot = LoadSnapshot::from_loads_for_test(
+        [(url, one_rank_load_reqs_only(0, 0.0, 0.0))]
+            .into_iter()
+            .collect(),
+    );
+    engine.reported(&snapshot, Instant::now());
+
+    victim.sent(Side::Single);
+    let mut filler = engine
+        .place(&ask(-100, &[("x-talk", "talk-2")]))
+        .expect("filler places")
+        .kept();
+    filler.sent(Side::Single);
+
+    let Err(Unplaced::Held(ticket)) = engine.place(&ask(-5, &[("x-talk", "talk-3")])) else {
+        panic!("1 untold + 1 profile send fills limit 2");
+    };
+    assert!(
+        put_out(&wait).is_some(),
+        "untold victim must preempt when only the profile counter advanced past its issue"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    let end = ended_ok(Side::Single, victim.id());
+    victim.ended(Side::Single, end);
+    assert_eq!(
+        engine.turn(ticket).await,
+        Turn::Now,
+        "ending the untold victim frees the untold slot immediately"
+    );
+    drop((pin_setter, filler, victim, wait, members));
+}
+
+#[test]
+fn panicking_runtime_state_during_guard_resolution_counts_fault_and_contains_payload_drop() {
+    use std::panic::panic_any;
+
+    use smg_worker::test_support::on_runtime_state;
+
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("panicking payload destructor must be contained");
+        }
+    }
+
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
+    let engine =
+        in_flight::counting_hosted(&putting_out(holding(stock("round_robin"), 1, limits, 4)));
+    let url = "http://guard-panic:8000";
+    let armed = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&armed);
+    let worker_a = on_runtime_state(
+        ready_worker(url, MODEL),
+        Arc::new(move || {
+            if flag.load(Ordering::SeqCst) {
+                panic_any(Bomb);
+            }
+        }),
+    );
+    let members_a = PublishedList::new(Arc::from([worker_a]));
+    let members_b = PublishedList::new(Arc::from([ready_worker(url, MODEL)]));
+    fn ask(members: &PublishedList) -> PlaceRequest<'_> {
+        request(-100, 0, None, WorkerLists::Single(members.lent()))
+    }
+
+    let faults_before = engine.unheard();
+    let (placed, wait) = engine.preemptible(|| {
+        let mut placed = engine.place(&ask(&members_a)).map(Placement::kept);
+        members_b.workers()[0].set_status(WorkerStatus::NotReady);
+        assert!(engine.place(&ask(&members_b)).is_err());
+        members_b.workers()[0].set_status(WorkerStatus::Ready);
+        engine.sweep(Instant::now());
+        if let Ok(p) = &mut placed {
+            p.sent(Side::Single);
+        }
+        armed.store(true, Ordering::SeqCst);
+        placed
+    });
+    assert!(placed.is_ok(), "placement must survive runtime_state panic");
+    assert!(
+        wait.is_none(),
+        "panicking runtime_state during guard resolution must not install a degraded listing"
+    );
+    assert_eq!(
+        engine.unheard(),
+        faults_before + 1,
+        "runtime_state panic must count a fault via word_caught"
+    );
+    drop((placed, members_b, members_a));
+}

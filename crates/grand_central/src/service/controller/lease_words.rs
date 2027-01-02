@@ -183,7 +183,8 @@ impl Drop for OutWord<'_> {
             return;
         }
         let sent = |dispatch| sent_on_file(found, said, dispatch);
-        let decided = (record.lease.generation, record.lease.issued_micros);
+        let l = record.lease;
+        let decided = (l.generation, l.issued_micros, record.untold);
         world
             .front()
             .lease_said(lease, decided, &said, || stood_on(found, said), sent);

@@ -43,7 +43,7 @@ impl List {
         self.list_as(
             (part, pools, band),
             [None, None],
-            ((WorkerId(0), 0), None, None, false),
+            ((WorkerId(0), 0), None, None, (false, true)),
             Mark::new(),
             Some(carried),
             |_| {},
@@ -412,7 +412,7 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
         .list_as(
             (PART, 1, -50),
             [None, None],
-            ((WorkerId(0), 0), None, None, false),
+            ((WorkerId(0), 0), None, None, (false, true)),
             Mark::waking(waker),
             None,
             before,

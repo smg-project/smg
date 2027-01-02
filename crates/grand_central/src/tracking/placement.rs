@@ -950,10 +950,12 @@ impl Placement<'_> {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn listed_as(&self) -> Option<(u64, crate::tracking::Lease, crate::engine::Target)> {
+    pub(crate) fn listed_as(&self) -> Option<(u64, super::Lease, crate::engine::Target, bool)> {
         let held = self.held.guard()?;
         let leased = held.lease()?;
-        Some((held.decision().trace().seed, leased.lease, *held.target()))
+        let seed = held.decision().trace().seed;
+        let untold = held.decision().pick().is_some_and(|p| p.untold());
+        Some((seed, leased.lease, *held.target(), untold))
     }
 
     #[cfg(feature = "follower")]

@@ -384,7 +384,7 @@ impl Loaded<'_, '_> {
     pub(crate) fn lease_said(
         self,
         (gateway, lease): (GatewayId, u64),
-        decided: (u64, u64),
+        decided: (u64, u64, bool),
         said: &Said,
         went: impl FnOnce() -> Target,
         sent: impl FnOnce(Dispatch) -> (Side, Option<(u32, u32)>, bool),
@@ -642,13 +642,14 @@ impl InProcess {
         let own = placed.as_ref().ok().and_then(Placement::listed_as);
         let left = consent.left(own.map(|(seed, ..)| seed));
         let chosen = placed.as_ref().ok().is_some_and(Placement::decode_chosen);
-        let wait = left.zip(own).and_then(|(offer, (seed, l, on))| {
+        let wait = left.zip(own).and_then(|(offer, (seed, l, on, untold))| {
             let rooms = self.in_force();
             let admitted = rooms.spec.engine().admitted()?;
             let stated = (offer.part, offer.pools, offer.band);
-            let from = placed.as_ref().ok().map(|p| (seed, &l, &p.worker));
-            let listed =
-                admitted.list_placed_with(&offer.room, stated, &on, from, offer.carried)?;
+            let w = &placed.as_ref().ok()?.worker;
+            let rt = || self.word_caught(|| w.runtime_state());
+            let (r, from) = (&offer.room, Some((seed, &l, (w, &rt as _), untold)));
+            let listed = admitted.list_placed_with(r, stated, &on, from, offer.carried)?;
             let lease = l.id.0;
             // No lease's number is given twice: a listing that stood under this one is of a
             // lease that ended with no word.

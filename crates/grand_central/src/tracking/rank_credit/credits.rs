@@ -272,11 +272,14 @@ impl Credits {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn takes_end_for(&self, rank: RankKey, issued_micros: u64) -> bool {
-        match self.tally.load().get(&rank) {
-            Some(row) => issued_micros > row.ended_since(),
-            None => issued_micros > self.dropped.lock().behind(rank.0),
+    pub(crate) fn end_eligibility(&self, rank: RankKey, issued: u64) -> (bool, bool) {
+        let tally = self.tally.load();
+        let row = tally.get(&rank);
+        if row.is_some_and(|r| issued > r.ended().since.load(Ordering::SeqCst)) {
+            return (true, true);
         }
+        let b = self.dropped.lock().behind(rank.0);
+        (row.is_none() && issued > b, b == 0 || issued > b)
     }
 
     #[cfg(feature = "in-process")]
