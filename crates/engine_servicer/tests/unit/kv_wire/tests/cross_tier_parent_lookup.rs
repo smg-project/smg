@@ -950,3 +950,198 @@ fn parent_digest_prefers_valid_nameless_digest_over_mismatched_live_peer_digest(
         (3, 1, 0)
     );
 }
+
+#[test]
+fn live_inferred_peer_disambiguates_against_explicit_gap_record() {
+    let mut n = Normalizer::new();
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![with(
+            with(
+                store_on("GPU", &[1200], None, &[1, 2, 3, 4]),
+                "lora_name",
+                json!("L"),
+            ),
+            "cache_salt",
+            json!("S"),
+        )]),
+        0,
+        &mut id,
+    );
+    n.clear_gap_blocks(Some(0));
+    let out = normalize(
+        &mut n,
+        one(vec![
+            with(
+                store_on("CPU", &[1200], None, &[1, 2, 3, 4]),
+                "extra_keys",
+                json!([["L", "S"]]),
+            ),
+            store_on("GPU", &[1201], Some(1200), &[5, 6, 7, 8]),
+            store_on("DISK", &[1202], Some(1200), &[9, 10, 11, 12]),
+            store_on("CPU", &[1203], Some(1200), &[13, 14, 15, 16]),
+            with(
+                store_on("GPU", &[1204], Some(1200), &[17, 18, 19, 20]),
+                "cache_salt",
+                json!("override"),
+            ),
+        ]),
+        5,
+        &mut id,
+    );
+    assert_eq!(ns_of(&out.events[1]), (Some("L"), Some("S")));
+    assert_eq!(ns_of(&out.events[2]), (Some("L"), Some("S")));
+    assert_eq!(ns_of(&out.events[3]), (Some("L"), Some("S")));
+    assert_eq!(ns_of(&out.events[4]), (None, Some("override")));
+}
+
+#[test]
+fn tail_aligned_sparse_window_store_counts_unverifiable_not_mismatch() {
+    let tokens: Vec<u32> = (1..=12).collect();
+    let chain = vllm_chain(&tokens, 4, None);
+    let (h_a, h_c) = (chain[0].1, chain[2].1);
+    let mut n = Normalizer::with_hash_check(EngineHash::VllmSha256Cbor);
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![
+            with(window(&[h_a], None, &tokens[0..4]), "medium", json!("GPU")),
+            with(
+                window(&[h_c], Some(h_a), &tokens[4..12]),
+                "medium",
+                json!("CPU"),
+            ),
+        ]),
+        0,
+        &mut id,
+    );
+    assert_eq!(n.counts().tail_aligned_stores, 1);
+    assert_eq!(
+        (
+            n.counts().hash_checked,
+            n.counts().hash_mismatch,
+            n.counts().hash_unverifiable
+        ),
+        (1, 0, 1)
+    );
+}
+
+#[test]
+fn resolved_inferred_replay_upgrades_existing_unresolved_explicit_partial() {
+    let (out, _) = normalize_all(vec![one(vec![
+        with(
+            store_on("GPU", &[1211], Some(1210), &[5, 6, 7, 8]),
+            "lora_name",
+            json!("L"),
+        ),
+        with(
+            store_on("GPU", &[1210, 1211], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            "extra_keys",
+            json!([["L", "S"], ["L"]]),
+        ),
+        store_on("CPU", &[1212], Some(1211), &[9, 10, 11, 12]),
+    ])]);
+    assert_eq!(ns_of(&out[0].events[2]), (Some("L"), Some("S")));
+}
+
+#[test]
+fn multi_block_unresolved_replay_carries_recovered_resolved_namespace_to_new_tail_blocks() {
+    let (out, _) = normalize_all(vec![one(vec![
+        with(
+            with(
+                store_on("GPU", &[1220, 1221], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+                "lora_name",
+                json!("L"),
+            ),
+            "cache_salt",
+            json!("S"),
+        ),
+        remove_on("GPU", &[1220]),
+        with(
+            store_on(
+                "GPU",
+                &[1221, 1222],
+                Some(1220),
+                &[5, 6, 7, 8, 9, 10, 11, 12],
+            ),
+            "lora_name",
+            json!("L"),
+        ),
+        store_on("CPU", &[1223], Some(1222), &[13, 14, 15, 16]),
+        with(
+            with(
+                store_on("GPU", &[1231], None, &[1, 2, 3, 4]),
+                "lora_name",
+                json!("L"),
+            ),
+            "cache_salt",
+            json!("S1"),
+        ),
+        with(
+            with(
+                store_on("GPU", &[1232], None, &[5, 6, 7, 8]),
+                "lora_name",
+                json!("L"),
+            ),
+            "cache_salt",
+            json!("S2"),
+        ),
+        with(
+            store_on(
+                "GPU",
+                &[1231, 1232, 1233],
+                Some(1230),
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            ),
+            "lora_name",
+            json!("L"),
+        ),
+        store_on("CPU", &[1234], Some(1231), &[13, 14, 15, 16]),
+        store_on("CPU", &[1235], Some(1232), &[17, 18, 19, 20]),
+        store_on("CPU", &[1236], Some(1233), &[21, 22, 23, 24]),
+    ])]);
+    assert_eq!(ns_of(&out[0].events[2]), (Some("L"), Some("S")));
+    assert_eq!(ns_of(&out[0].events[3]), (Some("L"), Some("S")));
+    assert_eq!(ns_of(&out[0].events[6]), (Some("L"), None));
+    assert_eq!(ns_of(&out[0].events[7]), (Some("L"), Some("S1")));
+    assert_eq!(ns_of(&out[0].events[8]), (Some("L"), Some("S2")));
+    assert_eq!(ns_of(&out[0].events[9]), (None, None));
+}
+
+#[test]
+fn nameless_unresolved_replay_preserves_reconstructed_explicit_namespace() {
+    let nameless_ab = with(
+        with(
+            with(
+                store_on("GPU", &[1240, 1241], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+                "group_idx",
+                Value::Null,
+            ),
+            "kv_cache_spec_kind",
+            json!("sliding_window"),
+        ),
+        "extra_keys",
+        json!([["L", "S"], ["L"]]),
+    );
+    let nameless_b_replay = with(
+        with(
+            with(
+                store_on("GPU", &[1241], Some(1240), &[5, 6, 7, 8]),
+                "group_idx",
+                Value::Null,
+            ),
+            "kv_cache_spec_kind",
+            json!("sliding_window"),
+        ),
+        "cache_salt",
+        json!("S"),
+    );
+    let (out, _) = normalize_all(vec![one(vec![
+        nameless_ab,
+        remove_on("GPU", &[1240]),
+        nameless_b_replay,
+        store_on("GPU", &[1242], Some(1241), &[9, 10, 11, 12]),
+    ])]);
+    assert_eq!(ns_of(&out[0].events[3]), (Some("L"), Some("S")));
+}

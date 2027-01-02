@@ -1193,7 +1193,15 @@ fn resolve_partial(partial: &CachedNamespace, resolved: &SharedNs) -> Option<Sha
     (ns_compatible(p, r) || inf_lora || same_kind).then(|| Arc::clone(resolved))
 }
 
-fn agree_ns<'a>(it: impl Iterator<Item = Option<&'a Arc<CachedNamespace>>>) -> Option<ParentNs> {
+fn upgrade_dup(inc: &SharedNs, inc_unres: bool, ex: &SharedNs, ex_res: bool) -> Option<SharedNs> {
+    match (inc_unres, ex_res) {
+        (true, true) => resolve_partial(inc, ex),
+        (false, false) => resolve_partial(ex, inc),
+        _ => None,
+    }
+}
+
+fn agree_ns<'a>(it: impl Iterator<Item = Option<&'a SharedNs>>) -> Option<ParentNs> {
     let (mut has_none, mut exp, mut inf) = (false, None, None);
     for entry in it {
         let Some(ns) = entry else {
@@ -1248,11 +1256,27 @@ impl TierState {
         self.copies.contains_key(&hash) && !self.unresolved_copies.contains(&hash)
     }
 
-    fn resolved_gap(&self, hash: i64) -> Option<Option<&Arc<CachedNamespace>>> {
+    fn resolved_gap(&self, hash: i64) -> Option<Option<&SharedNs>> {
         match self.gap_namespaces.get(hash) {
             Some((ns, true)) => Some(Some(ns)),
             _ => self.gap_unsalted.get(hash).map(|()| None),
         }
+    }
+
+    fn recover_chain(&self, h: &[BlockHash], ns: Option<&SharedNs>) -> Option<Option<SharedNs>> {
+        let it = h.iter().filter(|h| self.has_resolved_copy(h.0));
+        let Some(inc) = ns else {
+            return agree_ns(it.map(|h| self.namespaces.get(&h.0)))
+                .and_then(|(n, ok)| ok.then_some(n));
+        };
+        let mut found: Option<SharedNs> = None;
+        for h in it {
+            let next = resolve_partial(inc, self.namespaces.get(&h.0)?)?;
+            if *found.get_or_insert_with(|| Arc::clone(&next)) != next {
+                return None;
+            }
+        }
+        found.map(Some)
     }
 
     fn clear_for_gap(&mut self, keep_unsalted: bool) {
@@ -1605,14 +1629,12 @@ impl RankState {
         };
         let c_salt = &child.cache_salt;
         let upgrade_inf = |ns: &CachedNamespace, peers: &dyn Fn() -> Option<ParentNs>| {
-            let ok = |p: &Arc<CachedNamespace>| {
+            let ok = |p: &SharedNs| {
                 inferred_matches(ns, p)
                     && (child_inferred || c_salt.is_none() || p.cache_salt == *c_salt)
             };
-            let peer = (ns.salt_inferred && child.lora_name.is_none())
-                .then(peers)
-                .flatten();
-            peer.and_then(|(p, _)| p.filter(ok))
+            let want = ns.salt_inferred && child.lora_name.is_none();
+            want.then(peers).flatten().and_then(|(p, _)| p.filter(ok))
         };
         if let Some(local_ns) = local.and_then(|s| s.namespaces.get(&parent)) {
             let unres = local.is_some_and(|s| s.unresolved_copies.contains(&parent));
@@ -1621,7 +1643,7 @@ impl RankState {
                     .or_else(gap_peers)
                     .and_then(|(p, _)| resolve_partial(local_ns, &p?))
             } else {
-                upgrade_inf(local_ns, &live_peers)
+                upgrade_inf(local_ns, &|| live_peers().or_else(gap_peers))
             };
             let resolved = peer.is_some() || !unres;
             return Some((Some(peer.unwrap_or_else(|| Arc::clone(local_ns))), resolved));
@@ -1629,10 +1651,10 @@ impl RankState {
         if local.is_some_and(|s| s.has_resolved_copy(parent)) {
             return Some((None, true));
         }
-        let local_gap = || {
-            let ns = local?.resolved_gap(parent)?;
-            let out = ns.map(|n| upgrade_inf(n, &gap_peers).unwrap_or_else(|| Arc::clone(n)));
-            Some((out, true))
+        let loc_gap = || local?.resolved_gap(parent).map(|g| (g.cloned(), true));
+        let any_gap = || loc_gap().or_else(gap_peers);
+        let up = |(ns, r): ParentNs, p: &dyn Fn() -> Option<ParentNs>| {
+            (ns.map(|n| upgrade_inf(&n, p).unwrap_or(n)), r)
         };
         let unres_gap = || {
             let (local_ns, false) = local?.gap_namespaces.get(parent)? else {
@@ -1647,7 +1669,8 @@ impl RankState {
             Some((Some(Arc::clone(n)), *r))
         };
         live_peers()
-            .or_else(local_gap)
+            .map(|x| up(x, &any_gap))
+            .or_else(|| loc_gap().map(|x| up(x, &gap_peers)))
             .or_else(unres_gap)
             .or_else(gap_peers)
             .or_else(nl)
@@ -2616,22 +2639,23 @@ impl Normalizer {
                 }
             }
         }
-        let has_res = |p: i64| {
-            rank_state
-                .tiers
-                .values()
-                .any(|s| s.has_resolved_copy(p) || s.gap_unsalted.get(p).is_some())
+        let p = stored.parent_block_hash;
+        let ts = &rank_state.tiers;
+        let has_res = |h| {
+            ts.values()
+                .any(|s| s.has_resolved_copy(h) || s.gap_unsalted.get(h).is_some())
         };
-        let parent_unresolved = (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
-            && match stored.parent_block_hash {
+        let miss = namespace.lora_name.is_none() || namespace.cache_salt.is_none();
+        let mut parent_unresolved = miss
+            && match p {
                 Some(p) => !parent_res.map_or_else(|| has_res(p.0), |(_, r)| r),
                 None => tail_aligned,
             };
-        let hc = self.hash_check;
+        let hc = self.hash_check.filter(|_| !tail_aligned);
         let parent_digest = hc
-            .zip(stored.parent_block_hash)
+            .zip(p)
             .and_then(|(c, p)| rank_state.parent_digest(c, tier_id, p.0));
-        let stored_namespace = (!namespace.is_empty()).then(|| {
+        let mut stored_namespace = (!namespace.is_empty()).then(|| {
             Arc::new(CachedNamespace {
                 lora_name: namespace.lora_name.clone(),
                 cache_salt: namespace.cache_salt.clone(),
@@ -2639,6 +2663,19 @@ impl Normalizer {
                 alt_salt,
             })
         });
+        if track_copies && parent_unresolved {
+            let loc = rank_state.tiers.get(&tier_id);
+            let rec =
+                loc.and_then(|s| s.recover_chain(&stored.block_hashes, stored_namespace.as_ref()));
+            if let Some(rec) = rec {
+                if let Some(ref ns) = rec {
+                    namespace.lora_name.clone_from(&ns.lora_name);
+                    namespace.cache_salt.clone_from(&ns.cache_salt);
+                }
+                stored_namespace = rec;
+                parent_unresolved = false;
+            }
+        }
         if track_copies && !parent_unresolved {
             rank_state.supersede_gap(tier_id, &stored.block_hashes, stored_namespace.as_deref());
         }
@@ -2679,12 +2716,11 @@ impl Normalizer {
                 match blocks_state.copies.get_mut(&hash.0) {
                     Some(copies) => {
                         *copies = copies.saturating_add(1).min(COPIES_CAP_U8);
-                        let unres = blocks_state.unresolved_copies.contains(&hash.0);
+                        let ex_res = !blocks_state.unresolved_copies.contains(&hash.0);
                         let upgraded = stored_namespace
                             .as_ref()
                             .zip(blocks_state.namespaces.get(&hash.0))
-                            .filter(|_| parent_unresolved && !unres)
-                            .and_then(|(ns, ex)| resolve_partial(ns, ex));
+                            .and_then(|(ns, ex)| upgrade_dup(ns, parent_unresolved, ex, ex_res));
                         let keep_resolved = upgraded.is_some();
                         if let Some(resolved_ns) = upgraded {
                             blocks_state.namespaces.insert(hash.0, resolved_ns);
@@ -2779,14 +2815,14 @@ impl Normalizer {
                             Arc::clone(ns)
                         };
                         let nl = &mut blocks_state.nameless_namespaces;
-                        let resolved = !parent_unresolved
-                            || (!merged.salt_inferred
-                                && merged.lora_name.is_some()
-                                && merged.cache_salt.is_some())
-                            || nl
-                                .get(hash.0)
-                                .is_some_and(|(ex, r)| *r && resolve_partial(ns, ex).is_some());
-                        nl.insert(hash.0, (merged, resolved));
+                        let up = nl
+                            .get(hash.0)
+                            .and_then(|(ex, r)| upgrade_dup(ns, parent_unresolved, ex, *r));
+                        let done = !merged.salt_inferred
+                            && merged.lora_name.is_some()
+                            && merged.cache_salt.is_some();
+                        let resolved = up.is_some() || !parent_unresolved || done;
+                        nl.insert(hash.0, (up.unwrap_or(merged), resolved));
                     }
                     None if !parent_unresolved => {
                         blocks_state.nameless_namespaces.remove(hash.0);
@@ -2795,7 +2831,7 @@ impl Normalizer {
                 }
             }
         }
-        if let Some(check) = self.hash_check {
+        if let Some(check) = hc {
             verify_hashes(
                 check,
                 blocks_state,
@@ -2813,6 +2849,8 @@ impl Normalizer {
                     cache_salt: namespace.cache_salt.as_deref(),
                 },
             );
+        } else if self.hash_check.is_some() {
+            self.counts.hash_unverifiable += stored.block_hashes.len() as u64;
         }
 
         if window_only {

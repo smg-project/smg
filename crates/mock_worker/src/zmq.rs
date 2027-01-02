@@ -1454,9 +1454,17 @@ async fn run_rank_until_with_kv(
     let unfinished = Arc::new(AtomicUsize::new(0));
     let open = OpenRequests::of(engine.is_none());
     let going_out = {
-        let (name, engine, open) = (name.clone(), engine.clone(), open.clone());
+        let (name, engine, open, disable_log_stats) = (
+            name.clone(),
+            engine.clone(),
+            open.clone(),
+            cfg.zmq_disable_log_stats,
+        );
         move |message: &mut EngineCoreOutputs| {
             state_out(message, &name, engine.as_ref(), &open, clock);
+            if disable_log_stats {
+                strip_log_stats(message);
+            }
         }
     };
     let add_delay = Duration::from_millis(cfg.zmq_add_delay_ms);
@@ -2194,7 +2202,7 @@ async fn forward_request(
         let load = engine
             .as_ref()
             .filter(|engine| !engine.load_muted())
-            .map(|engine| to_scheduler_stats(&engine.load()));
+            .map(|engine| to_scheduler_stats(&engine.load(), 0));
         match event {
             GenEvent::Token {
                 token_id,
@@ -2344,7 +2352,7 @@ async fn scripted_request(
         let load = engine
             .as_ref()
             .filter(|engine| !engine.load_muted())
-            .map(|engine| to_scheduler_stats(&engine.load()));
+            .map(|engine| to_scheduler_stats(&engine.load(), 0));
         let new_logprobs = top_logprobs
             .filter(|_| !frame.ids.is_empty() && frame.logprobs.len() == frame.ids.len())
             .map(|n| Logprobs {
@@ -2480,6 +2488,16 @@ fn token_batch(
         finished_requests,
         ..Default::default()
     })
+}
+
+fn strip_log_stats(message: &mut EngineCoreOutputs) {
+    let EngineCoreOutputs::RequestBatch(batch) = message else {
+        return;
+    };
+    batch.scheduler_stats = None;
+    for output in &mut batch.outputs {
+        output.events = None;
+    }
 }
 
 async fn push(
@@ -2690,12 +2708,12 @@ fn terminal_batch_with_error(
     )
 }
 
-fn to_scheduler_stats(snapshot: &LoadSnapshot) -> SchedulerStats {
+fn to_scheduler_stats(snapshot: &LoadSnapshot, skipped_waiting: u64) -> SchedulerStats {
     SchedulerStats {
         num_running_reqs: snapshot.num_running_reqs.max(0) as u64,
         num_waiting_reqs: snapshot.num_waiting_reqs.max(0) as u64,
+        num_skipped_waiting_reqs: skipped_waiting,
         kv_cache_usage: snapshot.token_usage,
-        ..Default::default()
     }
 }
 
@@ -2752,8 +2770,12 @@ fn stated_stats(
         return None;
     }
     let mut snapshot = engine.map_or_else(|| LoadSnapshot::canned(open.count()), Engine::load);
-    stated.overlay(0, &mut snapshot, Vec::new);
-    Some(to_scheduler_stats(&snapshot))
+    let fields = stated.overlay(0, &mut snapshot, Vec::new);
+    let skipped = fields
+        .num_skipped_waiting_reqs
+        .and_then(|n| u64::try_from(n).ok())
+        .unwrap_or(0);
+    Some(to_scheduler_stats(&snapshot, skipped))
 }
 
 fn map_finish(reason: &str) -> EngineCoreFinishReason {
@@ -7177,6 +7199,263 @@ mod tests {
         assert_eq!((rest.num_running_reqs, rest.num_waiting_reqs), (0, 0));
     }
 
+    #[tokio::test]
+    async fn vllm_zmq_rank_reports_stated_num_skipped_waiting_reqs_on_canned_and_realistic() {
+        async fn run_generated_one(
+            rank: &mut RawRank,
+            id: &str,
+            prompt: &[u32],
+            want_reason: EngineCoreFinishReason,
+        ) -> RawBatch {
+            within(rank.add(id, prompt, 1), id).await;
+            let mut generated = 0usize;
+            loop {
+                let batch = rank.recv_batch().await;
+                let mut done = false;
+                for out in &batch.outputs {
+                    if out.request_id.as_str() == id {
+                        generated += out.new_token_ids.len();
+                        if out.finish_reason.is_some() {
+                            assert_eq!(
+                                out.finish_reason,
+                                Some(want_reason),
+                                "{id}: expected {want_reason:?} finish"
+                            );
+                            assert_eq!(generated, 1, "{id}: expected 1 generated token");
+                            done = true;
+                        }
+                    }
+                }
+                if done {
+                    return batch;
+                }
+                assert!(
+                    batch.finished_request_ids.is_empty(),
+                    "{id}: {:?}",
+                    batch.finished_request_ids
+                );
+            }
+        }
+
+        let prompt: Vec<u32> = (1..=8).collect();
+
+        // 1. Canned vLLM ZMQ rank (`realistic: false`): decoded through `VllmProtocol::decode_batch`.
+        let can_idx = 6_001u32;
+        let can_name = format!("zmq:{can_idx}");
+        let can_cfg = Config {
+            realistic: false,
+            output_tokens: 1,
+            zmq_step_ms: 0,
+            ..test_config()
+        };
+        let mut canned = within(RawRank::start(can_cfg, can_idx), "start canned").await;
+
+        // Only a canned rank emits no scheduler_stats before its first stated load.
+        let batch = run_generated_one(
+            &mut canned,
+            "can-before-stated",
+            &prompt,
+            EngineCoreFinishReason::Stop,
+        )
+        .await;
+        assert_eq!(
+            batch.load, None,
+            "canned rank must emit no load before stated_load"
+        );
+
+        stated_load::replace(
+            &can_name,
+            Some(serde_json::json!({"num_waiting_reqs": 3, "token_usage": 0.25})),
+        )
+        .expect("valid")
+        .expect("known");
+        let batch = run_generated_one(
+            &mut canned,
+            "can-omit",
+            &prompt,
+            EngineCoreFinishReason::Stop,
+        )
+        .await;
+        let load = batch.load.expect("stated load without skipped");
+        assert_eq!((load.num_waiting, load.num_skipped_waiting), (3, 0));
+
+        stated_load::replace(
+            &can_name,
+            Some(serde_json::json!({
+                "num_waiting_reqs": 3,
+                "num_skipped_waiting_reqs": 4,
+                "token_usage": 0.25,
+            })),
+        )
+        .expect("valid")
+        .expect("known");
+        let batch = run_generated_one(
+            &mut canned,
+            "can-both",
+            &prompt,
+            EngineCoreFinishReason::Stop,
+        )
+        .await;
+        let load = batch.load.expect("stated load with skipped");
+        assert_eq!((load.num_waiting, load.num_skipped_waiting), (3, 4));
+
+        stated_load::replace(&can_name, None)
+            .expect("clear")
+            .expect("known");
+        let batch = run_generated_one(
+            &mut canned,
+            "can-cleared",
+            &prompt,
+            EngineCoreFinishReason::Stop,
+        )
+        .await;
+        let load = batch.load.expect("cleared load");
+        // After DELETE, a canned rank falls back to LoadSnapshot::canned(open.count()): the
+        // request is open as its terminal batch goes out and canned has no KV block pool.
+        assert_eq!(
+            (
+                load.num_running,
+                load.num_waiting,
+                load.num_skipped_waiting,
+                load.kv_cache_usage
+            ),
+            (1, 0, 0, 0.0)
+        );
+
+        // 2. Realistic vLLM ZMQ rank (`realistic: true`): emits scheduler_stats before any
+        //    statement, reports 0 skipped unstated, and reports exact runnable & skipped stated.
+        let real_idx = 6_002u32;
+        let real_name = format!("zmq:{real_idx}");
+        let mut real = within(
+            RawRank::start(linear_cfg(false, 0.0), real_idx),
+            "start real",
+        )
+        .await;
+
+        let batch = run_generated_one(
+            &mut real,
+            "real-unstated",
+            &prompt,
+            EngineCoreFinishReason::Length,
+        )
+        .await;
+        let load = batch
+            .load
+            .expect("only a realistic rank emits load before any statement");
+        assert_eq!((load.num_waiting, load.num_skipped_waiting), (0, 0));
+
+        // Scripted answer on an unstated realistic rank: every batch carries 0 skipped waiting
+        // requests and the engine's runnable count.
+        let two_frame_script = || {
+            Answer::parse(&serde_json::json!({
+                "output_ids": [81, 82],
+                "output_text": "",
+                "chunk_tokens": 1,
+                "finish_reason": "stop",
+            }))
+            .expect("script")
+        };
+        script::enqueue(&real_name, vec![two_frame_script()]).expect("scripted rank");
+        within(
+            real.add("real-scripted-unstated", &prompt, 4),
+            "add scripted",
+        )
+        .await;
+        let mut unstated_scripted = Vec::new();
+        let mut unstated_tokens = Vec::new();
+        loop {
+            let batch = real.recv_batch().await;
+            let mut done = false;
+            for out in &batch.outputs {
+                if out.request_id.as_str() == "real-scripted-unstated" {
+                    unstated_tokens.extend_from_slice(&out.new_token_ids);
+                    if out.finish_reason.is_some() {
+                        assert_eq!(out.finish_reason, Some(EngineCoreFinishReason::Stop));
+                        done = true;
+                    }
+                }
+            }
+            let load = batch.load.expect("scripted unstated load");
+            assert_eq!(
+                (load.num_running, load.num_waiting, load.num_skipped_waiting),
+                (0, 0, 0)
+            );
+            unstated_scripted.push(batch);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(unstated_scripted.len(), 2);
+        assert_eq!(unstated_tokens, vec![81, 82]);
+
+        stated_load::replace(
+            &real_name,
+            Some(serde_json::json!({
+                "num_waiting_reqs": 2,
+                "num_skipped_waiting_reqs": 5,
+            })),
+        )
+        .expect("valid")
+        .expect("known");
+        let batch = run_generated_one(
+            &mut real,
+            "real-both",
+            &prompt,
+            EngineCoreFinishReason::Length,
+        )
+        .await;
+        let load = batch.load.expect("realistic stated both");
+        assert_eq!((load.num_waiting, load.num_skipped_waiting), (2, 5));
+
+        // Scripted answer on a stated realistic rank: the writer overlays stated_stats onto every
+        // scripted batch.
+        script::enqueue(&real_name, vec![two_frame_script()]).expect("scripted rank");
+        within(
+            real.add("real-scripted-stated", &prompt, 4),
+            "add scripted stated",
+        )
+        .await;
+        let mut stated_scripted = Vec::new();
+        let mut stated_tokens = Vec::new();
+        loop {
+            let batch = real.recv_batch().await;
+            let mut done = false;
+            for out in &batch.outputs {
+                if out.request_id.as_str() == "real-scripted-stated" {
+                    stated_tokens.extend_from_slice(&out.new_token_ids);
+                    if out.finish_reason.is_some() {
+                        assert_eq!(out.finish_reason, Some(EngineCoreFinishReason::Stop));
+                        done = true;
+                    }
+                }
+            }
+            let load = batch.load.expect("scripted stated load");
+            assert_eq!((load.num_waiting, load.num_skipped_waiting), (2, 5));
+            stated_scripted.push(batch);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(stated_scripted.len(), 2);
+        assert_eq!(stated_tokens, vec![81, 82]);
+
+        stated_load::replace(
+            &real_name,
+            Some(serde_json::json!({"num_skipped_waiting_reqs": 6})),
+        )
+        .expect("valid")
+        .expect("known");
+        let batch = run_generated_one(
+            &mut real,
+            "real-skipped-only",
+            &prompt,
+            EngineCoreFinishReason::Length,
+        )
+        .await;
+        let load = batch.load.expect("realistic stated skipped only");
+        assert_eq!((load.num_waiting, load.num_skipped_waiting), (0, 6));
+    }
+
     #[test]
     fn writer_gate_drops_late_batches_after_frontend_abort_and_closes_open_requests() {
         let open = OpenRequests::of(true);
@@ -7874,6 +8153,256 @@ mod tests {
             prompt(&client, &format!("mute-{on}"), index).await;
             assert_eq!(client.engine_load(index).is_some(), stated, "on: {on}");
         }
+    }
+
+    fn batch_event_types(batches: &[RawBatch]) -> Vec<EngineCoreEventType> {
+        batches
+            .iter()
+            .flat_map(|b| &b.outputs)
+            .flat_map(|o| o.events.iter().flatten())
+            .map(|e| e.r#type)
+            .collect()
+    }
+
+    fn assert_no_stats_or_events(batches: &[RawBatch], tag: &str) -> Vec<f64> {
+        assert!(!batches.is_empty(), "{tag}: expected at least one batch");
+        let mut outputs = Vec::new();
+        for (i, batch) in batches.iter().enumerate() {
+            assert!(
+                batch.load.is_none(),
+                "{tag} batch {i}: expected no scheduler_stats, got {:?}",
+                batch.load
+            );
+            for out in &batch.outputs {
+                assert!(
+                    out.events.is_none(),
+                    "{tag} batch {i}: expected no events, got {:?}",
+                    out.events
+                );
+                outputs.push(out.clone());
+            }
+        }
+        assert_positive_monotonic_stamps(&outputs, tag)
+    }
+
+    #[tokio::test]
+    async fn zmq_default_log_stats_emits_stats_and_events_and_load_mute_keeps_events() {
+        let prompt_a: Vec<u32> = (1..=16).collect();
+        let (mut ctrl_rank, ctrl_engine) = start_rank(linear_cfg(false, 0.0), 4_891, None).await;
+        let ctrl_batches = run_req(&mut ctrl_rank, "ctrl-on", &prompt_a, 2).await;
+        assert!(ctrl_batches.len() >= 2, "expected token + finish batches");
+        assert!(
+            ctrl_batches.iter().all(|b| b.load.is_some()),
+            "default realistic rank sends scheduler_stats on every batch"
+        );
+        assert_eq!(
+            batch_event_types(&ctrl_batches),
+            vec![EngineCoreEventType::Queued, EngineCoreEventType::Scheduled],
+            "default realistic rank sends Queued + Scheduled events"
+        );
+        ctrl_engine.fault_load_mute(true);
+        let muted_batches = run_req(&mut ctrl_rank, "ctrl-muted", &prompt_a, 2).await;
+        assert!(
+            muted_batches.iter().all(|b| b.load.is_none()),
+            "load-mute suppresses scheduler_stats"
+        );
+        assert_eq!(
+            batch_event_types(&muted_batches),
+            vec![EngineCoreEventType::Queued, EngineCoreEventType::Scheduled],
+            "load-mute keeps scheduling events"
+        );
+        ctrl_rank.drain_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zmq_disable_log_stats_strips_realistic_normal_stated_scripted_and_engine_abort() {
+        let prompt_a: Vec<u32> = (1..=16).collect();
+        let real_idx = 4_892;
+        let real_name = format!("zmq:{real_idx}");
+        let mut real_cfg = linear_cfg(false, 0.0);
+        real_cfg.zmq_disable_log_stats = true;
+        let (mut real_rank, real_engine) = start_rank(real_cfg, real_idx, None).await;
+
+        let real_batches = run_req(&mut real_rank, "real-gen", &prompt_a, 3).await;
+        assert!(real_batches.len() >= 2, "expected token + finish batches");
+        assert_no_stats_or_events(&real_batches, "realistic normal");
+        let real_outs: Vec<&EngineCoreOutput> =
+            real_batches.iter().flat_map(|b| &b.outputs).collect();
+        let tok_count: usize = real_outs.iter().map(|o| o.new_token_ids.len()).sum();
+        assert_eq!(tok_count, 3);
+        let first_ps = real_outs[0]
+            .prefill_stats
+            .as_ref()
+            .expect("first output keeps prefill_stats");
+        assert_eq!(
+            (
+                first_ps.num_prompt_tokens,
+                first_ps.num_computed_tokens,
+                first_ps.num_cached_tokens
+            ),
+            (16, 16, 0)
+        );
+        assert!(real_outs[1..].iter().all(|o| o.prefill_stats.is_none()));
+        assert_eq!(
+            real_outs.last().unwrap().finish_reason,
+            Some(EngineCoreFinishReason::Length)
+        );
+
+        let stated_body = serde_json::json!({"num_running_reqs": 5, "token_usage": 0.75});
+        stated_load::replace(&real_name, Some(stated_body.clone()))
+            .expect("valid statement")
+            .expect("rank known");
+        assert_eq!(
+            stated_load::status(&real_name)
+                .expect("rank status")
+                .get("stated"),
+            Some(&stated_body),
+            "stated load remains visible via /admin/load/zmq:<index>"
+        );
+        let after_stated = run_req(&mut real_rank, "real-stated", &prompt_a, 2).await;
+        assert_no_stats_or_events(&after_stated, "realistic with stated load");
+
+        let scripted = Answer::parse(&serde_json::json!({
+            "output_ids": [41, 42],
+            "output_text": "",
+            "finish_reason": "stop",
+        }))
+        .expect("scripted answer");
+        script::enqueue(&real_name, vec![scripted]).expect("rank known");
+        let scr_batches = run_req(&mut real_rank, "real-scripted", &prompt_a, 4).await;
+        assert_no_stats_or_events(&scr_batches, "realistic scripted");
+        let scr_outs: Vec<&EngineCoreOutput> =
+            scr_batches.iter().flat_map(|b| &b.outputs).collect();
+        let scr_ids: Vec<u32> = scr_outs
+            .iter()
+            .flat_map(|o| o.new_token_ids.iter().copied())
+            .collect();
+        assert_eq!(scr_ids, vec![41, 42]);
+        let scr_ps = scr_outs[0]
+            .prefill_stats
+            .as_ref()
+            .expect("scripted first output keeps prefill_stats");
+        assert_eq!(
+            (
+                scr_ps.num_prompt_tokens,
+                scr_ps.num_computed_tokens,
+                scr_ps.num_cached_tokens
+            ),
+            (16, 16, 0)
+        );
+
+        real_engine.pause();
+        real_rank.add("real-eng-abort", &prompt_a, 4).await;
+        wait_in_flight(&real_engine, 1).await;
+        real_engine.abort("real-eng-abort".into());
+        let abort_batch = real_rank.recv_batch().await;
+        assert_no_stats_or_events(std::slice::from_ref(&abort_batch), "realistic engine abort");
+        assert_eq!(abort_batch.outputs.len(), 1);
+        assert_eq!(abort_batch.outputs[0].request_id.as_str(), "real-eng-abort");
+        assert_eq!(
+            abort_batch.outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Abort)
+        );
+        assert!(abort_batch.outputs[0].prefill_stats.is_none());
+        wait_engine_idle(&real_engine).await;
+        real_engine.resume();
+        real_rank.drain_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zmq_disable_log_stats_strips_every_output_in_coalesced_stepped_batch() {
+        let prompt_a: Vec<u32> = (1..=16).collect();
+        let prompt_b: Vec<u32> = (101..=116).collect();
+        let mut step_cfg = linear_cfg(false, 0.0);
+        // Period exceeds the fast linear pass so both queued requests land in the same step batch.
+        step_cfg.zmq_step_ms = 50;
+        step_cfg.zmq_disable_log_stats = true;
+        let (mut step_rank, step_engine) = start_rank(step_cfg, 4_893, None).await;
+        step_engine.pause();
+        step_rank.add("step-a", &prompt_a, 2).await;
+        step_rank.add("step-b", &prompt_b, 2).await;
+        wait_in_flight(&step_engine, 2).await;
+        step_engine.resume();
+        let mut step_batches = Vec::new();
+        let (mut done_a, mut done_b) = (false, false);
+        while !(done_a && done_b) {
+            let batch = step_rank.recv_batch().await;
+            for out in &batch.outputs {
+                if out.request_id.as_str() == "step-a" && out.finished() {
+                    done_a = true;
+                }
+                if out.request_id.as_str() == "step-b" && out.finished() {
+                    done_b = true;
+                }
+            }
+            step_batches.push(batch);
+        }
+        assert!(
+            step_batches.iter().any(|b| b.outputs.len() >= 2),
+            "expected a coalesced batch with >= 2 outputs: {:?}",
+            step_batches
+                .iter()
+                .map(|b| b.outputs.len())
+                .collect::<Vec<_>>()
+        );
+        let stamps = assert_no_stats_or_events(&step_batches, "realistic stepped multi-output");
+        assert!(
+            stamps.last().unwrap() > &stamps[0],
+            "stepped batch timestamps did not advance: {stamps:?}"
+        );
+        step_rank.drain_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn zmq_disable_log_stats_strips_canned_normal_and_scripted_with_stated_load() {
+        let prompt_a: Vec<u32> = (1..=16).collect();
+        let can_idx = 4_894;
+        let can_name = format!("zmq:{can_idx}");
+        let mut can_cfg = test_config();
+        can_cfg.realistic = false;
+        can_cfg.zmq_disable_log_stats = true;
+        let mut can_rank = RawRank::start(can_cfg, can_idx).await;
+        let can_stated = serde_json::json!({"num_running_reqs": 3, "token_usage": 0.5});
+        stated_load::replace(&can_name, Some(can_stated.clone()))
+            .expect("valid canned statement")
+            .expect("canned rank known");
+        assert_eq!(
+            stated_load::status(&can_name)
+                .expect("canned status")
+                .get("stated"),
+            Some(&can_stated)
+        );
+        let can_batches = run_req(&mut can_rank, "can-gen", &prompt_a, 2).await;
+        assert_no_stats_or_events(&can_batches, "canned with stated load");
+        assert!(
+            can_batches
+                .iter()
+                .flat_map(|b| &b.outputs)
+                .all(|o| o.prefill_stats.is_none()),
+            "canned non-scripted request omits prefill_stats"
+        );
+        let can_script = Answer::parse(&serde_json::json!({
+            "output_ids": [51, 52],
+            "output_text": "",
+            "finish_reason": "stop",
+        }))
+        .expect("canned script");
+        script::enqueue(&can_name, vec![can_script]).expect("canned rank known");
+        let can_scr = run_req(&mut can_rank, "can-scr", &prompt_a, 4).await;
+        assert_no_stats_or_events(&can_scr, "canned scripted with stated load");
+        let can_scr_ps = can_scr[0].outputs[0]
+            .prefill_stats
+            .as_ref()
+            .expect("canned scripted keeps prefill_stats");
+        assert_eq!(
+            (
+                can_scr_ps.num_prompt_tokens,
+                can_scr_ps.num_computed_tokens,
+                can_scr_ps.num_cached_tokens
+            ),
+            (16, 16, 0)
+        );
+        can_rank.drain_shutdown().await;
     }
 
     async fn start_rank(cfg: Config, index: u32, coord: Option<&str>) -> (RawRank, Engine) {

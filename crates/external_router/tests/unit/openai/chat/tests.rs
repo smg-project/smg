@@ -333,3 +333,153 @@ async fn a_flash_budget_past_the_hosted_maximum_is_refused_by_the_hosted_api() {
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     assert_eq!(text_of(refused).await, HOSTED_BUDGET_REFUSAL);
 }
+
+#[derive(Debug)]
+struct CanonicalStubWorker {
+    inner: Arc<dyn ExternalWorker>,
+    canonical: &'static str,
+}
+
+impl ExternalWorker for CanonicalStubWorker {
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+    fn redacted_url(&self) -> &str {
+        self.inner.redacted_url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+    fn canonical_model_id(&self, _model: &str) -> Option<String> {
+        Some(self.canonical.to_string())
+    }
+    fn is_healthy(&self) -> bool {
+        self.inner.is_healthy()
+    }
+    fn provider_for_model(&self, model_id: &str) -> Option<&openai_protocol::worker::ProviderType> {
+        self.inner.provider_for_model(model_id)
+    }
+    fn record_outcome(&self, status_code: u16) {
+        self.inner.record_outcome(status_code);
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+    fn hold_load(&self, headers: Option<&HeaderMap>) -> crate::worker::LoadHold {
+        self.inner.hold_load(headers)
+    }
+}
+
+#[tokio::test]
+async fn openai_external_chat_enforces_the_selected_workers_stop_limit() {
+    let addr = answering(200, r#"{"object":"chat.completion"}"#, false).await;
+    let url = format!("http://{addr}");
+    let provider_registry = ProviderRegistry::new();
+    let retry_config = RetryConfig {
+        max_retries: 0,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 0,
+        backoff_multiplier: 1.0,
+        jitter_factor: 0.0,
+    };
+    let tenant = TenantRequestMeta::new(TenantKey::new("t"));
+    let req = |stops: usize| {
+        serde_json::from_value::<ChatCompletionRequest>(serde_json::json!({
+            "model": "relay/deepseek-v4-pro",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": vec!["end"; stops],
+        }))
+        .unwrap()
+    };
+
+    let non_ds: Arc<dyn WorkerSource> = Arc::new(OneWorker(Arc::new(CanonicalStubWorker {
+        inner: StubWorker::at(&url),
+        canonical: "glm-5.2",
+    })));
+    let deps = ChatRouterContext {
+        workers: &non_ds,
+        provider_registry: &provider_registry,
+        retry_config: &retry_config,
+    };
+    let refused = route_chat(&deps, None, &tenant, req(5), "relay/deepseek-v4-pro").await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let err: serde_json::Value = serde_json::from_str(&text_of(refused).await).unwrap();
+    assert_eq!(err["error"]["code"], "array_above_max_length");
+    assert_eq!(err["error"]["param"], "stop");
+    assert_eq!(
+        route_chat(&deps, None, &tenant, req(4), "relay/deepseek-v4-pro")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let ds: Arc<dyn WorkerSource> = Arc::new(OneWorker(Arc::new(CanonicalStubWorker {
+        inner: StubWorker::at(&url),
+        canonical: "deepseek-v4.1-flash-1214",
+    })));
+    let ds_deps = ChatRouterContext {
+        workers: &ds,
+        provider_registry: &provider_registry,
+        retry_config: &retry_config,
+    };
+    assert_eq!(
+        route_chat(&ds_deps, None, &tenant, req(16), "relay/deepseek-v4-pro")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Direct startup DeepSeek alias keeps 16 stops; direct vendor shadow, opaque card alias, and
+    // unstripped exact `:adapter` models enforce the 4-stop cap.
+    const DIRECT_FAST: &str = "ext-chat-direct/fast";
+    const SHADOW_GLM: &str = "ext-chat-shadow/glm-5.2";
+    ProviderProfile::register_model_aliases([
+        (DIRECT_FAST, "ext-chat-direct/deepseek-v4-pro"),
+        (SHADOW_GLM, "ext-chat-shadow/deepseek-v4-pro"),
+    ]);
+    for (req_model, served, stops, expected) in [
+        (DIRECT_FAST, DIRECT_FAST, 5, StatusCode::OK),
+        (DIRECT_FAST, DIRECT_FAST, 16, StatusCode::OK),
+        (SHADOW_GLM, SHADOW_GLM, 5, StatusCode::BAD_REQUEST),
+        (SHADOW_GLM, SHADOW_GLM, 4, StatusCode::OK),
+        (DIRECT_FAST, "opaque", 5, StatusCode::BAD_REQUEST),
+        (
+            "deepseek-v4-pro:adapter",
+            "deepseek-v4-pro:adapter",
+            5,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "deepseek-v4-pro:adapter",
+            "deepseek-v4-pro:adapter",
+            4,
+            StatusCode::OK,
+        ),
+    ] {
+        let w: Arc<dyn WorkerSource> = Arc::new(OneWorker(Arc::new(CanonicalStubWorker {
+            inner: StubWorker::at(&url),
+            canonical: served,
+        })));
+        let d = ChatRouterContext {
+            workers: &w,
+            provider_registry: &provider_registry,
+            retry_config: &retry_config,
+        };
+        let body: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": req_model,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": vec!["end"; stops],
+        }))
+        .unwrap();
+        assert_eq!(
+            route_chat(&d, None, &tenant, body, req_model)
+                .await
+                .status(),
+            expected,
+            "{req_model} -> {served} ({stops})"
+        );
+    }
+}

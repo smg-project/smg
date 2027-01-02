@@ -17,6 +17,10 @@ pub trait ExternalWorker: Send + Sync + Debug {
     fn redacted_url(&self) -> &str;
     fn api_key(&self) -> Option<&String>;
     fn model_id(&self) -> &str;
+    /// Canonical model card ID for `model` on this worker, if advertised.
+    fn canonical_model_id(&self, _model: &str) -> Option<String> {
+        None
+    }
     fn is_healthy(&self) -> bool;
     /// Spec-only provider for `model_id`; see [`Self::effective_provider_for_model`].
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType>;
