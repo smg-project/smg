@@ -285,6 +285,16 @@ impl WordArena {
     }
 
     pub(super) fn table_find(&self, table: u32, head: u64) -> Option<(u32, u32)> {
+        self.table_find_if(table, head, |_, _| true)
+    }
+
+    #[inline(always)]
+    pub(super) fn table_find_if(
+        &self,
+        table: u32,
+        head: u64,
+        mut matches: impl FnMut(u32, u32) -> bool,
+    ) -> Option<(u32, u32)> {
         if table == NONE {
             return None;
         }
@@ -304,7 +314,7 @@ impl WordArena {
             }
             if slot_head == head {
                 let entry = run_word.load(Ordering::Acquire);
-                if entry != 0 && entry != TOMB {
+                if entry != 0 && entry != TOMB && matches(entry as u32, (entry >> 32) as u32) {
                     return Some((entry as u32, (entry >> 32) as u32));
                 }
             }
@@ -313,8 +323,21 @@ impl WordArena {
         None
     }
 
-    /// Head is CAS-claimed before run; probes skip in-flight slots, same-key writers wait.
+    #[cfg(test)]
+    #[inline]
     pub(super) fn table_claim(&self, table: u32, key: u64, child: u32, generation: u32) -> Claim {
+        self.table_claim_if(table, key, child, generation, |_, _| true)
+    }
+
+    /// Head is CAS-claimed before run; probes skip in-flight slots, same-key writers wait.
+    pub(super) fn table_claim_if(
+        &self,
+        table: u32,
+        key: u64,
+        child: u32,
+        generation: u32,
+        mut matches: impl FnMut(u32, u32) -> bool,
+    ) -> Claim {
         if table == NONE {
             return Claim::Full;
         }
@@ -364,7 +387,11 @@ impl WordArena {
                     if run == TOMB {
                         break;
                     }
-                    return Claim::Exists(run as u32, (run >> 32) as u32);
+                    let (existing, existing_gen) = (run as u32, (run >> 32) as u32);
+                    if matches(existing, existing_gen) {
+                        return Claim::Exists(existing, existing_gen);
+                    }
+                    break;
                 }
             }
             index = (index + 1) & mask;
@@ -393,11 +420,12 @@ impl WordArena {
     }
 
     /// Write an entry into a free or tombstoned slot of a table that has room (writer side).
-    pub(super) fn table_put(&self, table: u32, head: u64, run: u32, generation: u32) {
+    pub(super) fn table_put(&self, table: u32, head: u64, run: u32, generation: u32) -> bool {
         let slots = self.table_slots(table);
         let words = self.words(table + 2, 2 * slots);
         let mask = slots - 1;
         let mut index = head as usize & mask;
+        let mut collided = false;
         loop {
             let entry = words[2 * index + 1].load(Ordering::Relaxed);
             if entry == 0 || entry == TOMB {
@@ -410,8 +438,9 @@ impl WordArena {
                 let used = (header.load(Ordering::Relaxed) >> 32) + u64::from(entry == 0);
                 header.store(slots as u64 | (used << 32), Ordering::Relaxed);
                 self.word(table + 1).fetch_add(1, Ordering::Relaxed);
-                return;
+                return collided;
             }
+            collided |= words[2 * index].load(Ordering::Relaxed) == head;
             index = (index + 1) & mask;
         }
     }
@@ -477,15 +506,16 @@ impl WordArena {
         Some(compacted)
     }
 
-    pub(super) fn table_from(&self, entries: &[(u64, u32, u32)]) -> Option<u32> {
+    pub(super) fn table_from(&self, entries: &[(u64, u32, u32)]) -> Option<(u32, bool)> {
         if entries.is_empty() {
-            return Some(NONE);
+            return Some((NONE, false));
         }
         let table = self.table_for(entries.len())?;
+        let mut collided = false;
         for &(key, run, generation) in entries {
-            self.table_put(table, key, run, generation);
+            collided |= self.table_put(table, key, run, generation);
         }
-        Some(table)
+        Some((table, collided))
     }
 
     pub(super) fn table_for(&self, entries: usize) -> Option<u32> {

@@ -51,7 +51,7 @@ fn invert_child_key(index: &ChainIndex, offset: usize, target: u64) -> u64 {
     let unkeyed = mixed ^ index.child_key_xor;
     unkeyed
         ^ (offset as u64 + 1)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_mul(index.child_key_mul)
             .rotate_left(23)
 }
 
@@ -351,7 +351,7 @@ fn table_for_preserves_load_factor_headroom_after_split_and_compaction() {
         (0x2003, 72, 1),
         (0x2004, 73, 1),
     ];
-    let compacted = arena.table_from(&compacted_entries).expect("compacted");
+    let (compacted, _) = arena.table_from(&compacted_entries).expect("compacted");
     let slots = arena.table_slots(compacted);
     assert_eq!(slots, 8);
     assert_eq!(arena.table_live(compacted), 4);
@@ -719,6 +719,7 @@ fn store_walk_locked_restarts_on_stale_child_to_reincarnated_run() {
         )),
         &mut map1,
         &mut pending,
+        Mismatches::default(),
     );
     assert!(matches!(outcome, Walk::Restart(_)));
     assert!(pending.as_slice().is_empty());

@@ -62,7 +62,7 @@ fn single_block_chains_differing_in_second_mix_bits_do_not_collide() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("id");
     let mut map = ChainBlockMap::default();
-    let salt = 0x9E37_79B9_7F4A_7C15u64.rotate_left(23);
+    let salt = index.child_key_mul.rotate_left(23);
     let pair = [1u64 << 33, (1u64 << 33) | 1].map(|after_mul| {
         let before_mul = after_mul.wrapping_mul(M1_INV);
         let unmixed = before_mul ^ (before_mul >> 33);

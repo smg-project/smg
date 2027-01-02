@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use kv_index::{
-    compute_content_hash, request_prefix_hashes, ChainBlockMap, ChainIndex, ContentHash,
-    ShardedChainIndex, StoredBlock,
+    compute_content_hash, request_prefix_hashes, ApplyError, ChainBlockMap, ChainIndex,
+    ContentHash, ReferenceIndexer, ShardedChainIndex, StoredBlock,
 };
 
 mod common;
@@ -241,4 +241,255 @@ fn mid_run_matching_store_past_held_prefix_splits_and_restores_full_score() {
         scores_of(&index, &base_contents),
         BTreeMap::from([(w0, 8), (w1, 8)])
     );
+}
+
+/// Workers 0 and 1 stored `base`, eight blocks. Worker 1 stored blocks 4 and 5 under second names
+/// and dropped 4 to 7 by their first: it holds four, and can still name block 5 as a parent.
+struct PastThePrefix {
+    index: ChainIndex,
+    reference: ReferenceIndexer,
+    maps: [ChainBlockMap; 3],
+    base: Vec<StoredBlock>,
+    /// The six first blocks of `base`, then another one.
+    diverged: Vec<StoredBlock>,
+    second_name: StoredBlock,
+}
+
+impl PastThePrefix {
+    fn new() -> Self {
+        let index = ChainIndex::new();
+        for worker in 0..3 {
+            assert_eq!(index.intern_worker(&format!("w{worker}")), Ok(worker));
+        }
+        let base = chain_contents(40, 8);
+        let mut case = Self {
+            index,
+            reference: ReferenceIndexer::new(),
+            maps: Default::default(),
+            diverged: blocks_of(&extended_contents(&base[..6], 41, 1)),
+            base: blocks_of(&base),
+            second_name: blocks_of(&chain_contents(42, 1))[0],
+        };
+        let base = case.base.clone();
+        case.store(0, &base, None);
+        case.store(1, &base, None);
+        case.second_name.content_hash = base[5].content_hash;
+        let first_of_two = StoredBlock {
+            seq_hash: blocks_of(&chain_contents(43, 1))[0].seq_hash,
+            content_hash: base[4].content_hash,
+        };
+        case.store(1, &[first_of_two, case.second_name], Some(base[3]));
+        case.remove(1, &base[4..]);
+        assert_eq!(case.index.worker_block_count(1), 4);
+        assert_eq!(case.index.stats().partial_entries, 1);
+        case
+    }
+
+    fn store(&mut self, worker: u32, blocks: &[StoredBlock], parent: Option<StoredBlock>) {
+        let parent = parent.map(|block| block.seq_hash);
+        let map = &mut self.maps[worker as usize];
+        let stored = self.index.apply_stored(worker, blocks, parent, map);
+        assert!(stored.is_ok(), "index store failed: {stored:?}");
+        let stored = self.reference.apply_stored(worker, blocks, parent);
+        assert!(stored.is_ok(), "reference store failed: {stored:?}");
+    }
+
+    fn remove(&mut self, worker: u32, blocks: &[StoredBlock]) {
+        let names: Vec<_> = blocks.iter().map(|block| block.seq_hash).collect();
+        let map = &mut self.maps[worker as usize];
+        self.index.apply_removed(worker, &names, map);
+        self.reference.apply_removed(worker, &names);
+    }
+
+    /// Worker 1 stores the last block of `diverged` where the run of `base` goes on otherwise.
+    fn diverge(&mut self) {
+        let last = self.diverged[6];
+        self.store(1, &[last], Some(self.second_name));
+        assert_eq!(self.index.stats().splits_by_mid_run_store, 1);
+        assert_eq!(self.index.worker_block_count(1), 5);
+    }
+
+    fn assert_scores(&self, blocks: &[StoredBlock], scores: &[(u32, u32)]) {
+        let query: Vec<_> = blocks.iter().map(|block| block.content_hash).collect();
+        let scores: BTreeMap<_, _> = scores.iter().copied().collect();
+        assert_eq!(scores_of(&self.index, &query), scores, "index");
+        assert_eq!(self.reference.find_matches(&query), scores, "reference");
+    }
+}
+
+#[test]
+fn a_diverging_store_past_a_prefix_holder_scores_once_the_gap_is_held() {
+    let mut case = PastThePrefix::new();
+    case.diverge();
+    let (base, diverged) = (case.base.clone(), case.diverged.clone());
+    case.store(1, &base[4..6], Some(base[3]));
+    case.assert_scores(&diverged, &[(0, 6), (1, 7)]);
+    case.assert_scores(&base, &[(0, 8), (1, 6)]);
+
+    let before = case.index.stats();
+    case.store(2, &diverged, None);
+    let after = case.index.stats();
+    assert_eq!(after.runs_live, before.runs_live, "no second copy");
+    assert_eq!(after.blocks_live, before.blocks_live);
+    case.assert_scores(&diverged, &[(0, 6), (1, 7), (2, 7)]);
+}
+
+#[test]
+fn a_diverging_store_past_a_prefix_holder_joins_the_child_another_worker_hung_there() {
+    let mut case = PastThePrefix::new();
+    let (base, diverged) = (case.base.clone(), case.diverged.clone());
+    case.store(2, &diverged, None);
+    case.diverge();
+    let stats = case.index.stats();
+    assert_eq!(stats.runs_live, 3, "prefix, suffix and one child");
+    assert_eq!(stats.blocks_live, 9);
+    case.store(1, &base[4..6], Some(base[3]));
+    case.assert_scores(&diverged, &[(0, 6), (1, 7), (2, 7)]);
+}
+
+#[test]
+fn the_suffix_of_a_diverging_store_goes_with_its_last_holder() {
+    let mut case = PastThePrefix::new();
+    case.diverge();
+    assert_eq!(case.index.stats().runs_live, 3);
+    let (base, diverged) = (case.base.clone(), case.diverged.clone());
+    case.remove(0, &base[6..]);
+    let stats = case.index.stats();
+    assert_eq!(stats.runs_live, 2, "the suffix carries no child");
+    assert_eq!(stats.blocks_live, 7);
+
+    case.remove(0, &base[..6]);
+    case.remove(1, &base[..4]);
+    case.remove(1, &diverged[6..]);
+    assert_eq!(case.index.stats().runs_live, 0);
+    assert!(case.index.is_empty());
+}
+
+#[test]
+fn a_store_under_a_name_whose_run_went_to_another_chain_scores_nothing_there() {
+    for keep_anchor in [false, true] {
+        let index = ChainIndex::new();
+        let w0 = index.intern_worker("w0").expect("worker 0");
+        let w1 = index.intern_worker("w1").expect("worker 1");
+        let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+        if keep_anchor {
+            let anchor = blocks_of(&chain_contents(49, 1));
+            index
+                .apply_stored(w0, &anchor, None, &mut m0)
+                .expect("w0 anchor");
+        }
+        let first = blocks_of(&chain_contents(50, 1))[0];
+        let second = StoredBlock {
+            seq_hash: blocks_of(&chain_contents(51, 1))[0].seq_hash,
+            content_hash: first.content_hash,
+        };
+        for name in [first, second] {
+            index
+                .apply_stored(w0, &[name], None, &mut m0)
+                .expect("w0 stores one block under two names");
+        }
+        index.apply_removed(w0, &[first.seq_hash], &mut m0);
+        let freed = index.stats();
+        let other = chain_contents(52, 2);
+        index
+            .apply_stored(w1, &blocks_of(&other), None, &mut m1)
+            .expect("w1 stores another chain");
+        let reused = index.stats();
+        assert_eq!(
+            (freed.runs_free, reused.runs_free),
+            (1, 0),
+            "the id is taken"
+        );
+        assert_eq!(freed.runs_allocated, reused.runs_allocated);
+
+        let diverged = extended_contents(&other[..1], 53, 1);
+        let blocks = blocks_of(&diverged);
+        let stored = index.apply_stored(w0, &blocks[1..], Some(second.seq_hash), &mut m0);
+        if keep_anchor {
+            assert!(
+                matches!(stored, Err(ApplyError::ParentBlockNotFound)),
+                "{stored:?}"
+            );
+        } else {
+            assert!(
+                matches!(stored, Err(ApplyError::WorkerNotTracked)),
+                "{stored:?}"
+            );
+        }
+        index
+            .apply_stored(w0, &blocks[..1], None, &mut m0)
+            .expect("w0 stores the head of that chain");
+        assert_eq!(
+            scores_of(&index, &diverged),
+            BTreeMap::from([(w0, 1), (w1, 1)])
+        );
+    }
+}
+
+#[test]
+fn mid_run_divergence_counts_reused_engine_hash_as_landing_mismatch() {
+    // Base-0 run: diverging block at offset 6 reuses base[6].seq_hash with different content.
+    let mut case = PastThePrefix::new();
+    case.diverged[6].seq_hash = case.base[6].seq_hash;
+    case.diverge();
+    assert_eq!(case.index.stats().landing_mismatches, 1);
+
+    // Control: distinct seq_hash on diverging block counts no mismatch.
+    let mut clean = PastThePrefix::new();
+    clean.diverge();
+    assert_eq!(clean.index.stats().landing_mismatches, 0);
+
+    // Truncating mid-run split (`suffix == GONE`): w0 drops `base[6..]` before w1 diverges using
+    // `base[6].seq_hash`, so `split_locked` truncates and returns `GONE` while still deferring
+    // `same_engine`.
+    let mut trunc = PastThePrefix::new();
+    let tail: Vec<_> = trunc.base[6..].to_vec();
+    trunc.remove(0, &tail);
+    trunc.diverged[6].seq_hash = trunc.base[6].seq_hash;
+    trunc.diverge();
+    assert_eq!(trunc.index.stats().splits_by_mid_run_store, 1);
+    assert_eq!(trunc.index.stats().landing_mismatches, 1);
+    let gap = trunc.base[4..6].to_vec();
+    let parent = trunc.base[3];
+    trunc.store(1, &gap, Some(parent));
+    trunc.assert_scores(&trunc.diverged, &[(0, 6), (1, 7)]);
+
+    // Non-zero base run (suffix from an earlier hole split): verifies engine_at adds run.base.
+    let index = ChainIndex::new();
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let contents = chain_contents(70, 10);
+    let base = blocks_of(&contents);
+    index.apply_stored(w0, &base, None, &mut m0).expect("w0");
+    index.apply_stored(w1, &base, None, &mut m1).expect("w1");
+    // Removing block 1 from both workers splits off suffix run `base[2..10]` with run.base == 2.
+    index.apply_removed(w0, &[base[1].seq_hash], &mut m0);
+    index.apply_removed(w1, &[base[1].seq_hash], &mut m1);
+    assert_eq!(index.stats().splits_by_hole, 1);
+
+    // On suffix `base[2..10]`, leave w1 holding local 0..4 (`base[2..6]`) with twins at 4..6.
+    let twin6 = StoredBlock {
+        seq_hash: blocks_of(&chain_contents(71, 1))[0].seq_hash,
+        content_hash: base[6].content_hash,
+    };
+    let twin7 = StoredBlock {
+        seq_hash: blocks_of(&chain_contents(72, 1))[0].seq_hash,
+        content_hash: base[7].content_hash,
+    };
+    index
+        .apply_stored(w1, &[twin6, twin7], Some(base[5].seq_hash), &mut m1)
+        .expect("w1 suffix twins");
+    let tail: Vec<_> = base[6..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &tail, &mut m1);
+
+    let reused = StoredBlock {
+        seq_hash: base[8].seq_hash,
+        content_hash: content(73, 0),
+    };
+    index
+        .apply_stored(w1, &[reused], Some(twin7.seq_hash), &mut m1)
+        .expect("w1 diverges on nonzero-base suffix");
+    assert_eq!(index.stats().splits_by_mid_run_store, 1);
+    assert_eq!(index.stats().landing_mismatches, 1);
 }

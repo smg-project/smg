@@ -27,7 +27,7 @@ impl fmt::Display for Trace {
 
 fn invert_child_key(idx: &ChainIndex, off: usize, target: u64) -> u64 {
     let s = (off as u64 + 1)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_mul(idx.child_key_mul)
         .rotate_left(23);
     let raw = (crate::keyed::unfinalize(target) ^ idx.child_key_xor) ^ s;
     assert_eq!(idx.child_key(off, raw), target.max(1));
@@ -177,6 +177,7 @@ impl Env {
 
     fn reset(&mut self, tag: &'static str, seed: u64, r: &mut StdRng, off: usize) -> HashPool {
         self.idx.child_key_xor = r.random();
+        self.idx.child_key_mul = r.random::<u64>() | 1;
         self.canonicalize_free();
         self.ri = ReferenceIndexer::new();
         for m in &mut self.maps {
