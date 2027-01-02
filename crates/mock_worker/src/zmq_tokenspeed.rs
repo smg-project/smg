@@ -2460,46 +2460,59 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tokenspeed_zmq_load_carries_no_skipped_waiting_field() {
-        use engine_zmq_client::{
-            codec::encode_msgpack,
-            protocol::{tokenspeed::TokenSpeedProtocol, EngineProtocol},
+    #[tokio::test]
+    async fn tokenspeed_zmq_live_rank_takes_no_stated_load() {
+        use engine_zmq_client::protocol::{
+            tokenspeed::TokenSpeedProtocol, EngineLoad, EngineProtocol,
         };
+        use tokio::time::timeout;
+        use zeromq::SocketRecv;
 
-        let name = "zmq:tokenspeed-no-skipped";
+        async fn run_one(r: &mut WireTestRank, rid: &str) -> EngineLoad {
+            r.add(rid, (1..=14).collect(), 1).await;
+            let frames = timeout(WIRE_BOUND, r.t.output_socket.recv())
+                .await
+                .expect("recv timeout")
+                .expect("recv ok")
+                .into_vec();
+            let decoded =
+                TokenSpeedProtocol::decode_batch(&frames, &r.layout).expect("decode batch");
+            assert_eq!(decoded.outputs.len(), 1);
+            assert_eq!(decoded.outputs[0].request_id.as_str(), rid);
+            decoded.load.expect("realistic TokenSpeed load")
+        }
+
+        let idx = 6_003u32;
+        let name = format!("zmq:{idx}");
+        let mut r = WireTestRank::start(idx, wire_test_cfg(idx, 4, 64, false)).await;
+
+        let before = run_one(&mut r, "ts-before").await;
+        assert_eq!(
+            (
+                before.num_running,
+                before.num_waiting,
+                before.num_skipped_waiting
+            ),
+            (1, 0, 0)
+        );
+        assert!((before.kv_cache_usage - 1.0 / 64.0).abs() < 1e-9);
+
+        // Live TokenSpeed ZMQ ranks do not register in stated_load, so POST /admin/load/{name}
+        // answers 404 ("unknown worker") and the rank's emitted load does not change.
         assert_eq!(
             crate::stated_load::replace(
-                name,
-                Some(serde_json::json!({"num_skipped_waiting_reqs": 4}))
+                &name,
+                Some(serde_json::json!({
+                    "num_waiting_reqs": 9,
+                    "num_skipped_waiting_reqs": 4,
+                })),
             ),
             Ok(None),
-            "TokenSpeed ZMQ ranks do not register in stated_load"
+            "live TokenSpeed ZMQ rank {name} must not register in stated_load"
         );
-        let cfg = Config {
-            zmq_wire: crate::config::ZmqWire::TokenSpeed,
-            ..Default::default()
-        };
-        let layout = TokenSpeedProtocol::read_layout(&ready_response(&cfg, 0, name));
-        let load = PassLoad {
-            num_running: 1,
-            num_waiting: 3,
-            kv_active_pages: 2,
-            kv_total_pages: 100,
-        };
-        let row = Row {
-            rid: "ts-1",
-            tok: Some(7),
-            reason: "stop",
-            prompt: 16,
-            comp: 1,
-            cached: 0,
-        };
-        let bytes = encode_msgpack(&slim_batch(0, row, load)).expect("encode");
-        let decoded =
-            TokenSpeedProtocol::decode_batch(&[Bytes::from(bytes)], &layout).expect("decode");
-        let engine_load = decoded.load.expect("load");
-        assert_eq!(engine_load.num_waiting, 3);
-        assert_eq!(engine_load.num_skipped_waiting, 0);
+
+        let after = run_one(&mut r, "ts-after").await;
+        assert_eq!(after, before);
+        r.stop().await;
     }
 }

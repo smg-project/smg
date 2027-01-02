@@ -6384,14 +6384,9 @@ mod tests {
             vllm_proto::vllm_engine_server::VllmEngine,
         };
 
-        #[expect(
-            clippy::field_reassign_with_default,
-            reason = "avoid external crate struct literal"
-        )]
-        let loads_only_req = || {
-            let mut req = common::SubscribeKvEventsRequest::default();
-            req.loads_only = true;
-            req
+        let loads_only_req = || common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
         };
 
         let base = serde_json::json!({ "num_waiting_reqs": 3, "token_usage": 0.25 });

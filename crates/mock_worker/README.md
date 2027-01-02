@@ -1158,8 +1158,11 @@ engines do not expose:
   ZMQ ranks, `num_skipped_waiting_reqs` sets
   `scheduler_stats.num_skipped_waiting_reqs` alongside runnable
   `num_waiting_reqs` (nothing is subtracted, and it defaults to `0` when
-  omitted); gRPC `GetLoads`/pushed records, HTTP `/v1/loads`, and
-  TokenSpeed/SGLang ZMQ ranks have no such field and ignore it. Each named
+  omitted); gRPC `GetLoads`/pushed records and HTTP `/v1/loads` accept the
+  statement and ignore `num_skipped_waiting_reqs` (they have no such field),
+  while TokenSpeed and SGLang ZMQ ranks take no stated load at all (their
+  `zmq:<index>` names are not registered, so `/admin/load/{worker}` answers
+  `404`). Each named
   value has a `name` and a `value`, with an optional `unit` and `age_ms`. Common fields apply to
   every rank. An optional `ranks` array has one object per rank, in order,
   whose fields take precedence on that rank. A count is not negative. A

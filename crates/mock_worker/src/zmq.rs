@@ -7185,15 +7185,26 @@ mod tests {
     async fn vllm_zmq_rank_reports_stated_num_skipped_waiting_reqs_on_canned_and_realistic() {
         let prompt: Vec<u32> = (1..=8).collect();
 
-        // 1. Canned vLLM ZMQ rank: decoded through `VllmProtocol::decode_batch` (`RawRank`).
+        // 1. Canned vLLM ZMQ rank (`realistic: false`): decoded through `VllmProtocol::decode_batch`.
         let can_idx = 6_001u32;
         let can_name = format!("zmq:{can_idx}");
         let can_cfg = Config {
+            realistic: false,
             output_tokens: 1,
             zmq_step_ms: 0,
             ..test_config()
         };
         let mut canned = within(RawRank::start(can_cfg, can_idx), "start canned").await;
+
+        // Only a canned rank emits no scheduler_stats before its first stated load.
+        assert_eq!(
+            canned
+                .finish_request("can-before-stated", &prompt, 1)
+                .await
+                .load,
+            None,
+            "canned rank must emit no load before stated_load"
+        );
 
         stated_load::replace(
             &can_name,
@@ -7233,9 +7244,20 @@ mod tests {
             .await
             .load
             .expect("cleared load");
-        assert_eq!((load.num_waiting, load.num_skipped_waiting), (0, 0));
+        // After DELETE, a canned rank falls back to LoadSnapshot::canned(open.count()): the
+        // request is open as its terminal batch goes out and canned has no KV block pool.
+        assert_eq!(
+            (
+                load.num_running,
+                load.num_waiting,
+                load.num_skipped_waiting,
+                load.kv_cache_usage
+            ),
+            (1, 0, 0, 0.0)
+        );
 
-        // 2. Realistic vLLM ZMQ rank: unstated reports 0, stated reports exact runnable & skipped.
+        // 2. Realistic vLLM ZMQ rank (`realistic: true`): emits scheduler_stats before any
+        //    statement, reports 0 skipped unstated, and reports exact runnable & skipped stated.
         let real_idx = 6_002u32;
         let real_name = format!("zmq:{real_idx}");
         let mut real = within(
@@ -7248,7 +7270,7 @@ mod tests {
             .finish_request("real-unstated", &prompt, 1)
             .await
             .load
-            .expect("realistic load");
+            .expect("only a realistic rank emits load before any statement");
         assert_eq!((load.num_waiting, load.num_skipped_waiting), (0, 0));
 
         // Scripted answer on an unstated realistic rank: every batch carries 0 skipped waiting
