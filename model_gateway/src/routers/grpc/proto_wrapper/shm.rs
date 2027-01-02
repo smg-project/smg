@@ -286,11 +286,14 @@ impl Drop for ResetTracked {
         TRACKED_SEND.set(self.0);
     }
 }
-struct ShmInner(Mutex<Vec<common::ShmHandle>>);
+/// Slot 0 holds unsent/restored handles; slot 1 holds timeout cleanup obligations.
+struct ShmInner(Mutex<[Vec<common::ShmHandle>; 2]>);
 impl Drop for ShmInner {
     fn drop(&mut self) {
         let _r = ResetTracked(TRACKED_SEND.replace(false));
-        cleanup_mm_shm_handles(self.0.get_mut());
+        for h in self.0.get_mut() {
+            cleanup_mm_shm_handles(h);
+        }
     }
 }
 type ShmHold = Arc<Mutex<ShmCleanupGuard>>;
@@ -302,8 +305,8 @@ tokio::task_local! { static ACTIVE_SHM_GUARD: ShmCleanupGuard; }
 thread_local! { static TRACKED_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 impl ShmCleanupGuard {
     pub(crate) fn collect<'a>(reqs: impl Iterator<Item = &'a ProtoGenerateRequest>) -> Self {
-        let handles: Vec<_> = reqs.flat_map(generate_request_shm_handles).collect();
-        Self((!handles.is_empty()).then(|| Arc::new(ShmInner(Mutex::new(handles)))))
+        let h: Vec<_> = reqs.flat_map(generate_request_shm_handles).collect();
+        Self((!h.is_empty()).then(|| Arc::new(ShmInner(Mutex::new([h, Vec::new()])))))
     }
     pub(crate) fn scope<F: Future>(self, fut: F) -> impl Future<Output = F::Output> {
         ACTIVE_SHM_GUARD.scope(self, fut)
@@ -316,8 +319,8 @@ impl ShmCleanupGuard {
         ShmSendGuard(self.0.as_ref().and_then(|g| {
             let mut sent = generate_request_shm_handles(req);
             if !sent.is_empty() {
-                let owned = g.0.lock();
-                sent.retain(|s| owned.iter().any(|h| h.name == s.name));
+                let s = g.0.lock();
+                sent.retain(|h| s.iter().flatten().any(|o| o.name == h.name));
             }
             (!sent.is_empty()).then(|| Box::new(SendShm(Arc::clone(g), sent, Arc::default())))
         }))
@@ -334,13 +337,11 @@ impl<F: Future<Output = Result<super::ProtoStream, E>>, E> Future for GuardedSen
         let _t = ResetTracked(TRACKED_SEND.replace(this.guard.0.is_some() || TRACKED_SEND.get()));
         let out = std::task::ready!(this.send.poll(cx));
         Poll::Ready(out.map(|mut stream| {
-            if let Some(inner) = this.guard.0.take() {
-                let SendShm(g, sent, slot) = &*inner;
-                g.0.lock()
-                    .retain(|h| !sent.iter().any(|s| s.name == h.name));
-                slot.lock().0 = Some(Arc::clone(g));
-                stream.hold(Box::new(Arc::clone(slot)));
-                return stream.restore_shm_on_first_error(ShmSendGuard(Some(inner)));
+            if let Some(b) = this.guard.0.take() {
+                b.0 .0.lock()[0].retain(|h| !b.1.iter().any(|s| s.name == h.name));
+                b.2.lock().0 = Some(Arc::clone(&b.0));
+                stream.hold(Box::new(Arc::clone(&b.2)));
+                return stream.restore_shm_on_first_error(ShmSendGuard(Some(b)));
             }
             stream
         }))
@@ -352,13 +353,14 @@ impl ShmSendGuard {
     }
     pub(crate) fn on_first_item(self, item: &super::FanoutItem) {
         let Some(b) = self.0 else { return };
-        if !matches!(item, Some(Err(s)) if smg_grpc_client::is_request_timeout(s)) {
+        let timed_out = matches!(item, Some(Err(s)) if smg_grpc_client::is_request_timeout(s));
+        if !timed_out {
             b.2.lock().0 = None;
         }
         if !matches!(item, Some(Ok(_))) {
-            let mut owned = b.0 .0.lock();
-            owned.retain(|e| !b.1.iter().any(|h| h.name == e.name));
-            owned.extend(b.1);
+            let mut s = b.0 .0.lock();
+            s[usize::from(timed_out)].retain(|e| !b.1.iter().any(|h| h.name == e.name));
+            s[usize::from(timed_out)].extend(b.1);
         }
     }
 }

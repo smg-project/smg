@@ -1439,14 +1439,11 @@ pub(super) async fn execute_batch_dispatch(
             prefill.ahead_of_its_send(|| {
                 pd_batch_refusal(&requests, workers, language_model_reads_grids)
             })?;
-            let sequential = workers
-                .disaggregated_runtime_type()
-                .and_then(|r| PdProtocol::for_runtime(*r))
-                .is_some_and(|p| p.dispatch == PdDispatch::Sequential);
-            if let Some(d) = workers
-                .decode_worker()
-                .filter(|w| sequential && !worker_registry.is_current_handle(w))
-            {
+            let rt = workers.disaggregated_runtime_type();
+            let p = rt.and_then(|r| PdProtocol::for_runtime(*r));
+            let sequential = p.is_some_and(|p| p.dispatch == PdDispatch::Sequential);
+            let decode = workers.decode_worker().filter(|_| sequential);
+            if let Some(d) = decode.filter(|w| !worker_registry.is_current_handle(w)) {
                 return Err(deregistered_decode_response(d.as_ref()));
             }
             // Said even where the refusal above is skipped: a prefill that owes no send pairs with
@@ -4137,6 +4134,7 @@ pub(crate) mod tests {
             DelayedRead,
             DelayedFail,
             AcceptedBeforeRetryFinishes,
+            DelayedHeadersThenErrorTrailers,
         }
 
         #[derive(Clone)]
@@ -4208,6 +4206,16 @@ pub(crate) mod tests {
                         });
                         Ok(TonicResponse::new(Box::pin(stream)))
                     }
+                    RetiredBehavior::DelayedHeadersThenErrorTrailers => {
+                        let release_read = Arc::clone(&self.release_read);
+                        let done = Arc::clone(&self.done);
+                        let stream = futures::stream::once(async move {
+                            release_read.notified().await;
+                            done.notify_one();
+                            Err(Status::unavailable("retired prefill failed in trailers"))
+                        });
+                        Ok(TonicResponse::new(Box::pin(stream)))
+                    }
                 }
             }
 
@@ -4216,7 +4224,11 @@ pub(crate) mod tests {
                 _: TonicRequest<ts::AbortRequest>,
             ) -> Result<TonicResponse<ts::AbortResponse>, Status> {
                 self.aborted.notify_one();
-                if matches!(self.behavior, RetiredBehavior::AcceptedBeforeRetryFinishes) {
+                if matches!(
+                    self.behavior,
+                    RetiredBehavior::AcceptedBeforeRetryFinishes
+                        | RetiredBehavior::DelayedHeadersThenErrorTrailers
+                ) {
                     self.release_abort.notified().await;
                 }
                 Ok(TonicResponse::new(ts::AbortResponse {
@@ -4433,6 +4445,10 @@ pub(crate) mod tests {
                 "retired prefill accepted headers keeps shm until its own drain finishes",
                 RetiredBehavior::AcceptedBeforeRetryFinishes,
             ),
+            (
+                "retired prefill late headers then error trailers reclaims shm after both drains",
+                RetiredBehavior::DelayedHeadersThenErrorTrailers,
+            ),
         ] {
             let p0_stub = RetiredStub {
                 behavior,
@@ -4509,15 +4525,17 @@ pub(crate) mod tests {
                 .expect("retired prefill reached server");
 
             let retry_drain_dropped = Arc::new(Notify::new());
-            let mut p1_stream = shm_guard
-                .clone()
-                .scope(async {
+            let mut p1_stream = tokio::time::timeout(
+                Duration::from_secs(5),
+                shm_guard.clone().scope(async {
                     let p1_req = req.clone();
                     let p1_shm = ShmCleanupGuard::track_current(&p1_req);
                     p1_shm.guard(p1_client.generate(p1_req)).await
-                })
-                .await
-                .expect("retry prefill accepted headers");
+                }),
+            )
+            .await
+            .expect("retry prefill generate returned headers within 5s")
+            .expect("retry prefill accepted headers");
             p1_stream.hold(Box::new(NotifyOnDrop(Arc::clone(&retry_drain_dropped))));
             if matches!(behavior, RetiredBehavior::AcceptedBeforeRetryFinishes) {
                 p0_stub.release_headers.notify_one();
@@ -4590,6 +4608,37 @@ pub(crate) mod tests {
                         "{label}: retired prefill must read intact /dev/shm before its drain ends"
                     );
                     p0_stub.release_abort.notify_one();
+                }
+                RetiredBehavior::DelayedHeadersThenErrorTrailers => {
+                    p0_stub.release_headers.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), p0_stub.aborted.notified())
+                        .await
+                        .expect(
+                            "retired prefill accepted headers and entered detached abort+drain",
+                        );
+                    assert!(
+                        shm_path.exists(),
+                        "{label}: /dev/shm must remain intact while retired prefill drain is open"
+                    );
+                    p0_stub.release_read.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), p0_stub.done.notified())
+                        .await
+                        .expect("retired prefill yielded error trailers");
+                    assert!(
+                        shm_path.exists(),
+                        "{label}: /dev/shm must remain intact until retired prefill abort finishes"
+                    );
+                    p0_stub.release_abort.notify_one();
+                    let reclaimed = tokio::time::timeout(Duration::from_secs(2), async {
+                        while shm_path.exists() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await;
+                    assert!(
+                        reclaimed.is_ok(),
+                        "{label}: /dev/shm must be reclaimed after both drains finish"
+                    );
                 }
             }
             panic_guard.0 = None;
