@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use axum::body::to_bytes;
+use http_body_util::BodyExt as _;
 use metrics_exporter_prometheus::PrometheusBuilder;
 
 use super::*;
@@ -22,7 +23,7 @@ fn test_model() -> Arc<str> {
 /// Decodes every SSE frame in `body` and verifies that every non-`[DONE]` payload is valid JSON,
 /// returning the parsed JSON payloads and the count of `[DONE]` frames.
 fn decode_sse_json_events(body: &str) -> (Vec<serde_json::Value>, usize) {
-    let mut decoder = SseDecoder::new();
+    let mut decoder = SseDecoder::with_max_size(body.len().max(1));
     decoder.push(body.as_bytes()).expect("valid SSE buffer");
     let mut events = Vec::new();
     let mut done_count = 0;
@@ -324,18 +325,25 @@ async fn a_relayed_body_cut_mid_frame_discards_incomplete_json_before_the_error_
     );
     assert_eq!(done_count, 1, "stream terminates with one DONE: {body}");
 
-    let mid_delim = text_of(relayed_body(
+    let single_cr = text_of(relayed_body(
         cut_stream(
             Some("text/event-stream"),
-            vec![Bytes::from_static(b"data: {\"id\":\"1\"}\r\n\r")],
+            vec![Bytes::from_static(
+                b"data: {\"id\":\"1\"}\n\ndata: {\"partial\"}\r",
+            )],
         ),
         StatusCode::OK,
         test_model(),
     ))
     .await;
-    let (events, done_count) = decode_sse_json_events(&mid_delim);
-    assert_eq!(events.len(), 1, "incomplete delimiter frame discarded");
-    assert_eq!(events[0]["error"]["type"], "stream_error");
+    assert!(
+        !single_cr.contains("partial"),
+        "incomplete single-CR frame must be discarded: {single_cr:?}"
+    );
+    let (events, done_count) = decode_sse_json_events(&single_cr);
+    assert_eq!(events.len(), 2, "complete event then stream_error");
+    assert_eq!(events[0], serde_json::json!({"id": "1"}));
+    assert_eq!(events[1]["error"]["type"], "stream_error");
     assert_eq!(done_count, 1);
 }
 
@@ -594,31 +602,318 @@ async fn a_relayed_body_recognizes_frame_boundaries_split_across_chunks() {
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn a_relayed_body_logs_mid_stream_failures_without_the_upstream_address() {
-    let addr = answering_with_type(200, Some("text/event-stream"), "data: {}\n\n", true).await;
-    let answer = http_client()
-        .post(format!("http://{addr}"))
+    let sse_addr = answering_with_type(200, Some("text/event-stream"), "data: {}\n\n", true).await;
+    let sse_answer = http_client()
+        .post(format!("http://{sse_addr}"))
         .send()
         .await
         .expect("the answer's head");
+    let _ = text_of(relayed_body(
+        sse_answer,
+        StatusCode::OK,
+        Arc::from("logged-sse-model"),
+    ))
+    .await;
 
-    let response = relayed_body(answer, StatusCode::OK, Arc::from("logged-chat-model"));
-    let _ = text_of(response).await;
+    let json_addr = answering_with_type(200, Some("application/json"), "{\"partial\":", true).await;
+    let json_answer = http_client()
+        .post(format!("http://{json_addr}"))
+        .send()
+        .await
+        .expect("the answer's head");
+    let _ = to_bytes(
+        relayed_body(json_answer, StatusCode::OK, Arc::from("logged-json-model")).into_body(),
+        usize::MAX,
+    )
+    .await
+    .expect_err("truncated non-SSE body aborts");
 
-    let addr_text = addr.to_string();
+    let sse_addr_text = sse_addr.to_string();
+    let json_addr_text = json_addr.to_string();
     logs_assert(|lines| {
-        let warned = lines.iter().any(|line| {
-            line.contains(" WARN ")
-                && line.contains("logged-chat-model")
-                && line.contains("Upstream chat stream failed mid-body")
-        });
-        if !warned {
-            return Err(format!("missing WARN line for mid-stream cut: {lines:?}"));
+        for model in ["logged-sse-model", "logged-json-model"] {
+            let warned = lines.iter().any(|line| {
+                line.contains(" WARN ")
+                    && line.contains(model)
+                    && line.contains("Upstream chat stream failed mid-body")
+                    && line.contains("error decoding response body: ")
+            });
+            if !warned {
+                return Err(format!(
+                    "missing chained WARN line for {model} mid-stream cut: {lines:?}"
+                ));
+            }
         }
-        if let Some(leaked) = lines.iter().find(|line| line.contains(&addr_text)) {
+        if let Some(leaked) = lines.iter().find(|line| {
+            line.contains(&sse_addr_text)
+                || line.contains(&json_addr_text)
+                || ((line.contains("logged-sse-model") || line.contains("logged-json-model"))
+                    && line.contains("for url"))
+        }) {
             return Err(format!("upstream address leaked to log: {leaked}"));
         }
         Ok(())
     });
+}
+
+#[tokio::test]
+async fn a_relayed_body_preserves_bare_cr_delimited_events_and_done() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    for raw in [
+        b"data: {\"id\":\"1\"}\r\r".as_slice(),
+        b"data: {\"id\":\"1\"}\n\r".as_slice(),
+        b"data: {\"id\":\"1\"}\r\n\r".as_slice(),
+        b"data: {\"id\":\"1\"}\r\rdata: {\"partial\"".as_slice(),
+    ] {
+        let response = relayed_body(
+            cut_stream(Some("text/event-stream"), vec![Bytes::from_static(raw)]),
+            StatusCode::OK,
+            test_model(),
+        );
+        let body = text_of(response).await;
+        assert!(
+            !body.contains("partial"),
+            "trailing partial event must be discarded: {body:?}"
+        );
+        let (events, done_count) = decode_sse_json_events(&body);
+        assert_eq!(
+            events.len(),
+            2,
+            "bare-CR event preserved before error: {body:?}"
+        );
+        assert_eq!(events[0], serde_json::json!({"id": "1"}));
+        assert_eq!(events[1]["error"]["type"], "stream_error", "{body:?}");
+        assert_eq!(done_count, 1);
+    }
+
+    let done_recorder = PrometheusBuilder::new().build_recorder();
+    let done_handle = done_recorder.handle();
+    let _done_guard = metrics::set_default_local_recorder(&done_recorder);
+
+    for raw in [
+        b"data: {\"id\":1}\r\rdata: [DONE]\r\r".as_slice(),
+        b"data: {\"id\":1}\r\n\rdata: [DONE]\r\n\r".as_slice(),
+    ] {
+        let response = relayed_body(
+            cut_stream(Some("text/event-stream"), vec![Bytes::from_static(raw)]),
+            StatusCode::OK,
+            test_model(),
+        );
+        let signal = response
+            .extensions()
+            .get::<StreamFailureSignal>()
+            .cloned()
+            .expect("SSE response carries stream failure signal");
+        let body = text_of(response).await;
+        assert!(
+            !signal.told(),
+            "bare-CR [DONE] suppresses failure signal: {body:?}"
+        );
+        let (events, done_count) = decode_sse_json_events(&body);
+        assert_eq!(events, vec![serde_json::json!({"id": 1})], "{body:?}");
+        assert_eq!(done_count, 1, "bare-CR [DONE] suppresses synthetic error");
+    }
+    assert!(
+        !done_handle
+            .render()
+            .contains("smg_router_request_errors_total"),
+        "bare-CR post-[DONE] cuts must not record router errors"
+    );
+
+    let split_chunks: &[&[&[u8]]] = &[
+        &[
+            b"data: {\"id\":\"1\"}\r\n\r",
+            b"\ndata: {\"id\":\"2\"}\r\n\r\n",
+        ],
+        &[
+            b"data: {\"id\":\"1\"}\r\n\r",
+            b"\n",
+            b"data: {\"id\":\"2\"}\r\n\r\n",
+        ],
+    ];
+    for chunks in split_chunks {
+        let body = reqwest::Body::wrap_stream(futures_util::stream::iter(
+            chunks
+                .iter()
+                .copied()
+                .map(|c| Ok::<_, std::io::Error>(Bytes::from_static(c))),
+        ));
+        let response = relayed_body(
+            upstream(200, Some("text/event-stream"), body),
+            StatusCode::OK,
+            test_model(),
+        );
+        assert_eq!(
+            bytes_of(response).await,
+            b"data: {\"id\":\"1\"}\r\n\r\ndata: {\"id\":\"2\"}\r\n\r\n",
+            "healthy split CRLF stream stays byte-identical"
+        );
+    }
+
+    assert!(
+        handle.render().contains("smg_router_request_errors_total"),
+        "non-DONE bare-CR cuts still record router error metrics"
+    );
+}
+
+#[tokio::test]
+async fn a_relayed_body_appends_only_done_after_an_upstream_error_event() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    let cases: &[(&[u8], usize)] = &[
+        (
+            b"data: {\"id\":\"1\"}\n\ndata: {\"error\":{\"message\":\"overloaded\",\"type\":\"server_error\"}}\n\n",
+            2,
+        ),
+        (
+            b"data: {\"error\":{\"message\":\"overloaded\"}}\n\ndata: {\"partial\"",
+            1,
+        ),
+        (b"data: {\"type\":\"error\",\"message\":\"upstream\"}\r\r", 1),
+        (b"data: {\"error\":\ndata: {\"message\":\"multiline\"}}\n\n", 1),
+    ];
+
+    for &(raw, expected_events) in cases {
+        let response = relayed_body(
+            cut_stream(Some("text/event-stream"), vec![Bytes::from_static(raw)]),
+            StatusCode::OK,
+            test_model(),
+        );
+        let signal = response
+            .extensions()
+            .get::<StreamFailureSignal>()
+            .cloned()
+            .expect("SSE response carries stream failure signal");
+        let body = text_of(response).await;
+        assert!(
+            signal.told(),
+            "disconnect after upstream error retains edge failure signal: {body:?}"
+        );
+        let (events, done_count) = decode_sse_json_events(&body);
+        assert_eq!(
+            events.len(),
+            expected_events,
+            "must not emit a second error event: {body:?}"
+        );
+        let error_events = events
+            .iter()
+            .filter(|ev| !ev["error"].is_null() || ev["type"] == "error")
+            .count();
+        assert_eq!(error_events, 1, "exactly one error event: {body:?}");
+        assert_eq!(done_count, 1, "missing [DONE] appended: {body:?}");
+    }
+
+    let rendered = handle.render();
+    assert!(
+        rendered.lines().any(|line| {
+            line.starts_with("smg_router_request_errors_total{")
+                && line.contains("error_type=\"streaming_error\"")
+                && line.contains("reason=\"transport_disconnect\"")
+                && line.ends_with(" 4")
+        }),
+        "failure accounting retained for cuts after upstream error:\n{rendered}"
+    );
+
+    let non_error_body = text_of(relayed_body(
+        cut_stream(
+            Some("text/event-stream"),
+            vec![Bytes::from_static(
+                b"data: {\"id\":\"1\",\"error\":null,\"choices\":[{\"delta\":{\"content\":\"error\"}}]}\n\n",
+            )],
+        ),
+        StatusCode::OK,
+        test_model(),
+    ))
+    .await;
+    let (events, done_count) = decode_sse_json_events(&non_error_body);
+    assert_eq!(
+        events.len(),
+        2,
+        "null error field or content text does not suppress stream_error: {non_error_body:?}"
+    );
+    assert_eq!(events[1]["error"]["type"], "stream_error");
+    assert_eq!(done_count, 1);
+}
+
+#[tokio::test]
+async fn a_relayed_body_cancels_the_upstream_when_the_client_disconnects() {
+    use tokio::sync::oneshot;
+
+    struct StallWithDropSignal {
+        first: Option<Bytes>,
+        second_poll: Option<oneshot::Sender<()>>,
+        _dropped: oneshot::Sender<()>,
+    }
+
+    impl futures_util::Stream for StallWithDropSignal {
+        type Item = Result<Bytes, std::io::Error>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            if let Some(bytes) = self.first.take() {
+                return std::task::Poll::Ready(Some(Ok(bytes)));
+            }
+            if let Some(tx) = self.second_poll.take() {
+                let _ = tx.send(());
+            }
+            std::task::Poll::Pending
+        }
+    }
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    for (content_type, head) in [
+        ("text/event-stream", b"data: {\"partial\"".as_slice()),
+        ("application/json", b"{\"partial\":".as_slice()),
+    ] {
+        let (stalled_tx, stalled_rx) = oneshot::channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let body = reqwest::Body::wrap_stream(StallWithDropSignal {
+            first: Some(Bytes::from_static(head)),
+            second_poll: Some(stalled_tx),
+            _dropped: dropped_tx,
+        });
+        let response = relayed_body(
+            upstream(200, Some(content_type), body),
+            StatusCode::OK,
+            test_model(),
+        );
+        let signal = response.extensions().get::<StreamFailureSignal>().cloned();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), stalled_rx)
+                .await
+                .is_ok(),
+            "relay must read the partial chunk and await the next {content_type} chunk"
+        );
+        drop(response);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+                .await
+                .is_ok(),
+            "dropping {content_type} response must cancel stalled upstream stream"
+        );
+        if let Some(signal) = signal {
+            assert!(
+                !signal.told(),
+                "disconnected client must not trigger edge stream failure signal"
+            );
+        }
+    }
+
+    assert!(
+        !handle.render().contains("smg_router_request_errors_total"),
+        "disconnected client must not increment router error metrics:\n{}",
+        handle.render()
+    );
 }
 
 #[tokio::test]
@@ -641,8 +936,8 @@ async fn a_frame_buffer_streams_oversized_frames_through_and_recovers_after_thei
         "oversized frame flushes instead of growing"
     );
     assert!(
-        !buf.on_frame_boundary(),
-        "lone CRLF on oversized frame is not a frame boundary"
+        buf.in_oversized_frame(),
+        "lone CRLF on oversized frame stays in oversized state"
     );
 
     for piece in buf.push(Bytes::from_static(b"\r\ndata: {\"partial\"")) {
@@ -652,24 +947,106 @@ async fn a_frame_buffer_streams_oversized_frames_through_and_recovers_after_thei
         emitted.ends_with(b"\r\n\r\n"),
         "split delimiter ends oversized passthrough and buffers next partial frame"
     );
-    assert!(buf.on_frame_boundary());
+    assert!(!buf.in_oversized_frame());
     buf.discard_pending();
     assert!(!emitted.windows(b"partial".len()).any(|w| w == b"partial"));
 
-    let oversized = format!("data: {{\"x\":\"{}\"", "a".repeat(MAX_PENDING_FRAME_BYTES));
-    let response = relayed_body(
-        cut_stream(Some("text/event-stream"), vec![Bytes::from(oversized)]),
+    let big_value = "a".repeat(MAX_PENDING_FRAME_BYTES);
+    let oversized_head = format!("data: {{\"big\":\"{big_value}\"");
+    let after_delim = relayed_body(
+        cut_stream(
+            Some("text/event-stream"),
+            vec![
+                Bytes::from(oversized_head),
+                Bytes::from_static(b"}\n\ndata: {\"partial\""),
+            ],
+        ),
         StatusCode::OK,
         test_model(),
     );
-    let body = text_of(response).await;
-    let (_, rest) = body
-        .split_once("\n\n")
-        .expect("oversized mid-line cut gets blank-line separator before stream_error");
-    let (events, done_count) = decode_sse_json_events(rest);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["error"]["type"], "stream_error");
+    let after_signal = after_delim
+        .extensions()
+        .get::<StreamFailureSignal>()
+        .cloned()
+        .expect("SSE response carries stream failure signal");
+    let body = text_of(after_delim).await;
+    assert!(after_signal.told());
+    let (events, done_count) = decode_sse_json_events(&body);
+    assert_eq!(events.len(), 2, "healthy >1 MiB frame then stream_error");
+    assert_eq!(events[0]["big"], big_value);
+    assert_eq!(events[1]["error"]["type"], "stream_error");
     assert_eq!(done_count, 1);
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    let truncated_oversized = format!("data: {{\"big\":\"{big_value}\"");
+    let addr =
+        answering_with_type(200, Some("text/event-stream"), &truncated_oversized, true).await;
+    let answer = http_client()
+        .post(format!("http://{addr}"))
+        .send()
+        .await
+        .expect("the answer's head");
+    let response = relayed_body(answer, StatusCode::OK, test_model());
+    let signal = response
+        .extensions()
+        .get::<StreamFailureSignal>()
+        .cloned()
+        .expect("SSE response carries stream failure signal");
+
+    let mut body = response.into_body();
+    let mut forwarded = Vec::new();
+    let mut aborted = None;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Some(data) = frame.data_ref() {
+                    forwarded.extend_from_slice(data);
+                }
+            }
+            Err(err) => {
+                aborted = Some(err.to_string());
+                break;
+            }
+        }
+    }
+    let err_text = aborted.expect("cut mid-oversized frame must abort transfer with Err");
+    assert!(err_text.contains("Stream error:"), "{err_text}");
+    assert!(
+        !err_text.contains(&addr.to_string()),
+        "upstream address must not leak: {err_text}"
+    );
+    assert!(
+        !err_text.contains("for url"),
+        "reqwest url suffix must not leak: {err_text}"
+    );
+    assert!(
+        !signal.told(),
+        "Err abort lets EdgeBody::failed count stream_error without StreamFailureSignal"
+    );
+    assert!(
+        !forwarded.windows(2).any(|w| w == b"\n\n"),
+        "mid-oversized abort must not dispatch partial JSON with blank line"
+    );
+    assert!(
+        !forwarded
+            .windows(b"stream_error".len())
+            .any(|w| w == b"stream_error")
+            && !forwarded.windows(b"[DONE]".len()).any(|w| w == b"[DONE]"),
+        "mid-oversized abort must not append stream_error or [DONE]"
+    );
+    assert!(
+        handle.render().lines().any(|line| {
+            line.starts_with("smg_router_request_errors_total{")
+                && line.contains("error_type=\"streaming_error\"")
+                && line.contains("reason=\"transport_disconnect\"")
+                && line.ends_with(" 1")
+        }),
+        "mid-oversized abort still records router error metrics:\n{}",
+        handle.render()
+    );
 }
 
 #[tokio::test]

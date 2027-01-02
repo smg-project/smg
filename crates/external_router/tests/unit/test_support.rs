@@ -119,7 +119,7 @@ pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) 
 pub(crate) async fn answering_with_type(
     status: u16,
     content_type: Option<&'static str>,
-    body: &'static str,
+    body: &str,
     cut_short: bool,
 ) -> SocketAddr {
     let status = StatusCode::from_u16(status).expect("a status code");
