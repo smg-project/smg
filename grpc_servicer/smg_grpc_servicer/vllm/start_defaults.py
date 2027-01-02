@@ -86,6 +86,7 @@ def apply_start_defaults(
     argv: Sequence[Any] | None = None,
     explicit: bool = False,
     environ: Mapping[str, str] | None = None,
+    runner_out: list[str] | None = None,
 ) -> dict[str, Any]:
     env, cur = os.environ if environ is None else environ, getattr(parsed, "max_num_seqs", _MISSING)
     if not start_defaults_enabled(env) or cur is _MISSING or isinstance(cur, bool) or explicit:
@@ -136,6 +137,8 @@ def apply_start_defaults(
         (settle_logging if headless else attach_vllm_logging)()
         logger.warning("Start default probe failed (%s); leaving %s unset", exc, _FLAG)
         return {}
+    if runner_out is not None:
+        runner_out.append(rt)
     if rt != "generate":
         return {}
     try:

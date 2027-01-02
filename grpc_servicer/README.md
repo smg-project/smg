@@ -1049,11 +1049,12 @@ GPUs and 512 on single-node pre-SM 9.0 CUDA or non-CUDA (e.g., ROCm) platforms
 (and on legacy non-split configs for multi-node or undetected/failed-probe CUDA
 launches), applied only where it raises the engine's default, for both servicer
 implementations, and logged once at start (`CUDA-graph capture cap: ...`).
-Multi-node launches (`--nnodes > 1`, `--headless`, multi-node DP, or
-`external_launcher`) skip per-process GPU probing so ranks never diverge on
-asymmetric probes; on legacy configs they use the deterministic 512 default
-ceiling (pass `--max-cudagraph-capture-size N` or set
-`SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` on every node to raise them together). On
+Multi-node launches (`--nnodes > 1`, `--headless`, multi-node DP including
+`--data-parallel-size-local 0` API-only heads, explicit `--data-parallel-rank`,
+hybrid/external LB, or `external_launcher`) skip per-process GPU and runner
+probing so ranks never diverge on asymmetric probes; on legacy configs they use
+the deterministic 512 default ceiling (pass `--max-cudagraph-capture-size N` or
+set `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` on every node to raise them together). On
 vLLM releases that expose split `max_prefill_cudagraph_capture_tokens` and
 `max_decode_cudagraph_capture_requests` fields (vLLM 0.35.0+), the launch writes
 both instead of the deprecated `max_cudagraph_capture_size`: single-node
@@ -1088,7 +1089,10 @@ Kept as given: an explicit `--max-cudagraph-capture-size`,
 the same keys of `--compilation-config`;
 `--enforce-eager` and a `cudagraph_mode` of `NONE` (no graphs); a
 `--speculative-config` (the engine's default adds the uniform-decode sizes an
-explicit cap drops); an HTTP `vllm serve`, which is not this package's launch.
+explicit cap drops); non-generate / pooling runners (`--runner pooling`,
+pooling `--task`/`--convert`, or single-node `--runner auto` checkpoints whose
+`runner_type` is not `generate`); an HTTP `vllm serve`, which is not this
+package's launch.
 
 `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP` is the knob: `auto` (the default: 1024 on
 single-node SM 9.0+ CUDA GPUs, 512 on pre-SM 9.0, ROCm/non-CUDA, multi-node, or

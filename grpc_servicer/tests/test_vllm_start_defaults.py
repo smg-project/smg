@@ -748,10 +748,13 @@ def test_start_default_log_replays_through_vllm_handlers_after_parse(parser_clas
 
 def test_plugin_auto_pooling_embedding_model_stays_untouched(parser_class, monkeypatch):
     _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
-    _mock_runner_resolver(
-        monkeypatch,
-        lambda args: "pooling" if "embedding" in (args.model or "").lower() else "generate",
-    )
+    calls = []
+
+    def _resolve(args):
+        calls.append(args.model)
+        return "pooling" if "embedding" in (args.model or "").lower() else "generate"
+
+    _mock_runner_resolver(monkeypatch, _resolve)
     # Positional model_tag (real `vllm serve` CLI shape) without --runner.
     parser = parser_class(prog="vllm serve")
     parser.add_argument("model_tag", nargs="?")
@@ -766,10 +769,20 @@ def test_plugin_auto_pooling_embedding_model_stays_untouched(parser_class, monke
     embed = parser.parse_args(["--grpc", "Qwen/Qwen3-Embedding-0.6B"])
     assert embed.max_num_seqs is None
     assert embed.max_cudagraph_capture_size is None
+    # start_defaults resolves runner_type once and shares it with capture_cap.
+    assert calls == ["Qwen/Qwen3-Embedding-0.6B"]
 
     gen = parser.parse_args(["--grpc", "Qwen/Qwen3-8B"])
     assert gen.max_num_seqs == 160
-    assert gen.max_cudagraph_capture_size == 512
+    assert gen.max_cudagraph_capture_size == 1024
+    assert calls == ["Qwen/Qwen3-Embedding-0.6B", "Qwen/Qwen3-8B"]
+
+    # Even with start defaults opted out, capture_cap still probes and skips pooling models.
+    monkeypatch.setenv(START_DEFAULTS_ENV, "off")
+    embed_off = parser.parse_args(["--grpc", "Qwen/Qwen3-Embedding-0.6B"])
+    assert embed_off.max_num_seqs is None
+    assert embed_off.max_cudagraph_capture_size is None
+    assert calls == ["Qwen/Qwen3-Embedding-0.6B", "Qwen/Qwen3-8B", "Qwen/Qwen3-Embedding-0.6B"]
 
 
 def test_failed_memory_probe_logs_warning_and_leaves_window_unset(monkeypatch, caplog):
@@ -854,7 +867,9 @@ def test_plugin_multinode_http_and_grpc_pods_agree(parser_class, monkeypatch, ca
     assert dp_api_head.max_num_seqs is None
     assert dp_api_head.max_cudagraph_capture_size is None
     assert dp_leader.max_num_seqs is None
+    assert dp_leader.max_cudagraph_capture_size is None
     assert dp_worker.max_num_seqs is None
+    assert dp_worker.max_cudagraph_capture_size is None
 
     # External-LB / explicitly ranked DP (no --data-parallel-size-local): rank 0 matches rank 1.
     for tp_flags in ([], ["-tp", "2"]):
