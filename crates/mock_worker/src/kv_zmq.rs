@@ -758,7 +758,7 @@ fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option
     msgpack::int(buf, block_size(stored));
     write_lora_id(buf, stored);
     msgpack::string(buf, "medium");
-    msgpack::string(buf, "GPU");
+    msgpack::string(buf, stored.medium.as_deref().unwrap_or("GPU"));
     msgpack::string(buf, "lora_name");
     match &stored.lora_name {
         Some(name) => msgpack::string(buf, name),
@@ -805,7 +805,7 @@ fn write_removed(buf: &mut Vec<u8>, removed: &common::KvBlocksRemoved) {
         write_hash(buf, *hash);
     }
     msgpack::string(buf, "medium");
-    msgpack::string(buf, "GPU");
+    msgpack::string(buf, removed.medium.as_deref().unwrap_or("GPU"));
     msgpack::string(buf, "group_idx");
     msgpack::uint(buf, u64::from(removed.group_idx.unwrap_or(0)));
 }
