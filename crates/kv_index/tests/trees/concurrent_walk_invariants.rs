@@ -101,8 +101,9 @@ struct Writer {
     root_held: Vec<[bool; 2]>,
     clear_epoch: Vec<usize>,
     epoch_destructive: Vec<bool>,
+    step_destructive: Vec<bool>,
     epoch_lcp_mask: Vec<Vec<u64>>,
-    epoch_ext_mask: Vec<Vec<u64>>,
+    epoch_keys: Vec<u64>,
     inserts: Vec<bool>,
     /// Peer's progress (`done.max(min_step)`) observed before step `s - 1` started (0 for `s == 0` or 1 writer).
     seen_before: Vec<AtomicUsize>,
@@ -119,44 +120,44 @@ impl Writer {
         multi_writer: bool,
         is_text: bool,
     ) -> Self {
+        assert!(
+            prompts.len() <= u64::BITS as usize,
+            "prompt count exceeds u64 bitmask"
+        );
         let mut now: Held = vec![[0; 2]; prompts.len()];
         let mut root_now = [false; 2];
         let mut clears = 0usize;
         let mut destructive = false;
+        // Emptied nodes `StringTree::evict_by_tenant` leaves linked; `evict_idle` and `clear` detach
+        // every empty node, and every other purge detaches what it empties.
         let mut residue = false;
         let mut epoch_lcp = vec![1u64; prompts.len()];
-        let mut epoch_ext = vec![0u64; prompts.len()];
+        let mut keys = 0u64;
         let mut held = vec![now.clone()];
         let mut inserted_prompt = vec![None];
         let mut root_held = vec![root_now];
         let mut clear_epoch = vec![clears];
         let mut epoch_destructive = vec![destructive];
+        let mut step_destructive = vec![false];
         let mut epoch_lcp_mask = vec![epoch_lcp.clone()];
-        let mut epoch_ext_mask = vec![epoch_ext.clone()];
+        let mut epoch_keys = vec![keys];
         let mut inserts = vec![false];
         for &step in &script {
             let mut is_insert = false;
+            let mut step_dest = false;
             let mut ins_info = None;
             match step {
                 Step::Insert(p, w) | Step::MatchAndInsert(p, w) => {
                     is_insert = true;
                     ins_info = Some((p, w));
                     root_now[w] = true;
-                    let ins_len = prompts[p].chars;
-                    for (((probe, row), lcp_mask), ext_mask) in prompts
-                        .iter()
-                        .zip(&mut now)
-                        .zip(&mut epoch_lcp)
-                        .zip(&mut epoch_ext)
+                    keys |= 1u64 << p;
+                    for ((probe, row), lcp_mask) in prompts.iter().zip(&mut now).zip(&mut epoch_lcp)
                     {
                         let pairs = probe.text.chars().zip(prompts[p].text.chars());
                         let shared = pairs.take_while(|(a, b)| a == b).count();
                         row[w] = row[w].max(shared);
                         *lcp_mask |= 1u64 << shared;
-                        let max_ext = shared.min(ins_len.saturating_sub(1));
-                        if max_ext > 0 {
-                            *ext_mask |= ((1u64 << max_ext) - 1) << 1;
-                        }
                     }
                 }
                 Step::EvictIdle(cutoff) if cutoff == live_cutoff => {
@@ -164,6 +165,7 @@ impl Writer {
                 }
                 Step::Remove(w) => {
                     destructive = true;
+                    step_dest = true;
                     root_now[w] = false;
                     for row in &mut now {
                         row[w] = 0;
@@ -171,6 +173,7 @@ impl Writer {
                 }
                 Step::Evict(w) => {
                     destructive = true;
+                    step_dest = true;
                     if multi_writer {
                         root_now[w] = false;
                     } else if is_text {
@@ -182,10 +185,12 @@ impl Writer {
                 }
                 Step::EvictAll => {
                     destructive = true;
+                    step_dest = true;
                     now.fill([0; 2]);
                 }
                 Step::EvictIdle(_) => {
                     destructive = true;
+                    step_dest = true;
                     residue = false;
                     now.fill([0; 2]);
                 }
@@ -194,22 +199,24 @@ impl Writer {
                     destructive = false;
                     residue = false;
                     epoch_lcp.fill(1u64);
-                    epoch_ext.fill(0u64);
+                    keys = 0;
                     root_now = [false; 2];
                     now.fill([0; 2]);
                 }
             }
             if !multi_writer && !residue && now.iter().all(|r| r[0] == 0 && r[1] == 0) {
+                destructive = false;
                 epoch_lcp.fill(1u64);
-                epoch_ext.fill(0u64);
+                keys = 0;
             }
             held.push(now.clone());
             inserted_prompt.push(ins_info);
             root_held.push(root_now);
             clear_epoch.push(clears);
             epoch_destructive.push(destructive);
+            step_destructive.push(step_dest);
             epoch_lcp_mask.push(epoch_lcp.clone());
-            epoch_ext_mask.push(epoch_ext.clone());
+            epoch_keys.push(keys);
             inserts.push(is_insert);
         }
         let seen_before = (0..=script.len()).map(|_| AtomicUsize::new(0)).collect();
@@ -221,8 +228,9 @@ impl Writer {
             root_held,
             clear_epoch,
             epoch_destructive,
+            step_destructive,
             epoch_lcp_mask,
-            epoch_ext_mask,
+            epoch_keys,
             inserts,
             seen_before,
             begun: AtomicUsize::new(0),
@@ -385,6 +393,13 @@ impl TreeKind {
                 (len / PAGE, hit.tenant, hit.matched_tenants)
             }
         }
+    }
+
+    fn applies_step(&self, step: Step, multi_writer: bool) -> bool {
+        !matches!(
+            (self, step),
+            (Self::Text(_), Step::EvictIdle(cutoff)) if cutoff != u64::MAX && multi_writer
+        )
     }
 
     fn apply(&self, step: Step, prompts: &[Prompt], tenants: &[TenantId; 2], multi_writer: bool) {
@@ -635,12 +650,38 @@ impl Run {
             let last = self.steps(|w| &w.begun);
             self.record_monotonic(p, &answer);
             self.check(p, &first, &last, floors, &answer);
-            if last == first {
-                thread::yield_now();
-            } else {
+            let multi = self.writers.len() > 1;
+            let overlapped_applied = self.writers.iter().enumerate().any(|(w, writer)| {
+                writer.script[first[w]..last[w]]
+                    .iter()
+                    .any(|&step| self.tree.applies_step(step, multi))
+            });
+            if overlapped_applied {
                 self.beside.fetch_add(1, SeqCst);
+            } else {
+                thread::yield_now();
             }
         }
+    }
+
+    fn token_split_possible(&self, keys: u64, p: usize, len: usize) -> bool {
+        let mut cover_count = 0usize;
+        let mut has_ext = false;
+        let mut bits = keys;
+        while bits != 0 {
+            let q = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if self.lcp[p][q] >= len {
+                cover_count += 1;
+                if self.prompts[q].chars > len {
+                    has_ext = true;
+                }
+                if cover_count >= 2 && has_ext {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn holder_bit(&self, id: &TenantId) -> Option<u8> {
@@ -772,12 +813,12 @@ impl Run {
             let mut allowed = mask;
             let mut removable = 0u8;
             let mut coord_lcp_mask = 1u64;
-            let mut coord_ext_mask = 0u64;
+            let mut coord_keys = 0u64;
             let mut inflight_root = 0u8;
             let mut min_after_removes = 0usize;
             for (w, &s) in coords.iter().enumerate() {
                 coord_lcp_mask |= self.writers[w].epoch_lcp_mask[s][p];
-                coord_ext_mask |= self.writers[w].epoch_ext_mask[s][p];
+                coord_keys |= self.writers[w].epoch_keys[s];
                 let row = self.writers[w].held[s][p];
                 let mut after_w = row[0].max(row[1]);
                 if s < last[w] {
@@ -785,12 +826,13 @@ impl Run {
                         || coords[1 - w] >= self.writers[w].seen_before[s + 1].load(SeqCst);
                     if peer_ok {
                         if self.writers[w].clear_epoch[s + 1] == self.writers[w].clear_epoch[s] {
-                            coord_destructive |= self.writers[w].epoch_destructive[s + 1];
+                            coord_destructive |= self.writers[w].epoch_destructive[s + 1]
+                                | self.writers[w].step_destructive[s + 1];
                         }
                         let next_row = self.writers[w].held[s + 1][p];
                         if self.writers[w].inserts[s + 1] {
                             coord_lcp_mask |= self.writers[w].epoch_lcp_mask[s + 1][p];
-                            coord_ext_mask |= self.writers[w].epoch_ext_mask[s + 1][p];
+                            coord_keys |= self.writers[w].epoch_keys[s + 1];
                             if next_row[0] >= len {
                                 allowed |= 1u8 << (w * 2);
                             }
@@ -833,10 +875,10 @@ impl Run {
             shortest = shortest.min(best);
             longest = longest.max(best);
             always_mask &= mask;
-            // On TokenTree, a partial match inside a longer edge can sample a split suffix that
-            // omits the splitter; mandatory holders apply whenever no key extends past `len`.
-            let must_list_all = len > 0
-                && (is_text || (len < u64::BITS as usize && (coord_ext_mask & (1u64 << len)) == 0));
+            // On TokenTree, a partial match inside a longer edge can sample a split suffix omitting
+            // the splitter only when two distinct epoch keys can split an edge extending past `len`.
+            let must_list_all =
+                len > 0 && (is_text || !self.token_split_possible(coord_keys, p, len));
             let covers = (returned_mask & !allowed) == 0
                 && (!must_list_all || ((mask & !removable) & !returned_mask) == 0);
             let joint = len == best && covers;
@@ -1241,8 +1283,10 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
         idx("abz"),
         idx("mnop"),
     );
-    let (alpha, psi, phi, sigma, lam, m) = (
+    let (alpha, beta, mu, psi, phi, sigma, lam, m) = (
         idx("abcαz"),
+        idx("abcβz"),
+        idx("abcμz"),
         idx("abcψz"),
         idx("abcφz"),
         idx("abcσz"),
@@ -1400,7 +1444,7 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
         );
         let always = two_w(
             make,
-            vec![Step::Insert(alpha, 0), Step::Insert(alpha, 1)],
+            vec![Step::Insert(abcq, 0), Step::Insert(alpha, 1)],
             vec![Step::Insert(alpha, 0)],
             &[],
             &[],
@@ -1426,6 +1470,24 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
                 al_w1_t0,
                 &[al_w0_t0, al_w1_t0]
             ),
+            Ok(())
+        );
+
+        // TokenTree stale-suffix waiver requires two distinct keys capable of splitting the edge;
+        // a single repeated key (`abcq` for T0 then T1) still rejects T1 alone on both trees.
+        let single_key = one_w(
+            make,
+            vec![Step::Clear, Step::Insert(abcq, 0), Step::Insert(abcq, 1)],
+            false,
+        );
+        let (sk0, sk1) = (
+            &single_key.writers[0].tenants[0],
+            &single_key.writers[0].tenants[1],
+        );
+        reject(val(&single_key, phi, &[1], &[3], 3, sk1, &[sk1]), EPOCH_ERR);
+        assert_eq!(val(&single_key, phi, &[1], &[3], 3, sk0, &[sk0]), Ok(()));
+        assert_eq!(
+            val(&single_key, phi, &[1], &[3], 3, sk1, &[sk0, sk1]),
             Ok(())
         );
 
@@ -1553,6 +1615,42 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
         assert_eq!(val(&dest_lcp, lam, &[2], &[5], 3, dl_t0, &[dl_t0]), Ok(()));
         assert_eq!(val(&dest_lcp, lam, &[4], &[5], 5, dl_t1, &[dl_t1]), Ok(()));
         assert_eq!(val(&dest_lcp, lam, &[4], &[5], 0, &empty, &[]), Ok(()));
+
+        // Proven empty-tree boundary also resets `destructive` for subsequent insert-only windows
+        // while reads spanning the purge still see a destructive transition.
+        let post_empty = one_w(
+            make,
+            vec![
+                Step::Clear,
+                Step::Insert(beta, 0),
+                Step::EvictIdle(u64::MAX),
+                Step::MatchAndInsert(phi, 1),
+                Step::MatchAndInsert(mu, 0),
+            ],
+            false,
+        );
+        let (pe_t0, pe_t1) = (
+            &post_empty.writers[0].tenants[0],
+            &post_empty.writers[0].tenants[1],
+        );
+        reject(
+            val(&post_empty, phi, &[3], &[5], 3, pe_t1, &[pe_t1]),
+            EPOCH_ERR,
+        );
+        let pe_miss = if matches!(post_empty.tree, TreeKind::Text(_)) {
+            pe_t0
+        } else {
+            &empty
+        };
+        assert_eq!(val(&post_empty, phi, &[3], &[5], 0, pe_miss, &[]), Ok(()));
+        assert_eq!(
+            val(&post_empty, phi, &[3], &[5], 5, pe_t1, &[pe_t1]),
+            Ok(())
+        );
+        assert_eq!(
+            val(&post_empty, phi, &[2], &[5], 3, pe_t0, &[pe_t0]),
+            Ok(())
+        );
 
         // Same-Clear-epoch non-fabrication.
         let epoch = one_w(

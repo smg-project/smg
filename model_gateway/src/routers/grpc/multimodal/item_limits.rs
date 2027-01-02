@@ -7,7 +7,9 @@ use llm_multimodal::Modality;
 use smg_worker::identity::basic::{RuntimeType, Worker};
 
 use super::{capability::media_facts, plan::MediaPlan};
-use crate::routers::common::snapshot::WorkerRegistry;
+use crate::routers::{
+    common::snapshot::WorkerRegistry, grpc::common::runtime_caps::GrpcRuntimeCaps,
+};
 
 /// vLLM's `GetServerInfo.mm_item_limits`, the `mm_item_limits` key of SGLang's and TokenSpeed's
 /// `server_args`, as `image=8,video=2` pairs.
@@ -84,11 +86,9 @@ pub(super) enum ItemLimitSource {
 impl ItemLimitSource {
     fn describe(self, modality: Modality) -> String {
         match self {
-            Self::Engine(RuntimeType::Vllm) => "the engine's --limit-mm-per-prompt".to_string(),
-            Self::Engine(RuntimeType::Sglang) => {
-                "the engine's --limit-mm-data-per-request".to_string()
-            }
-            Self::Engine(_) => "the engine's per-request media limit".to_string(),
+            Self::Engine(runtime) => GrpcRuntimeCaps::of(runtime)
+                .item_limit_description()
+                .to_string(),
             Self::Flag => "--mm-per-request-image-limit".to_string(),
             Self::Env => format!(
                 "SMG_{}_MAX_COUNT",
