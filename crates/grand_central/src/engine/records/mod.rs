@@ -1176,6 +1176,11 @@ impl PoolRecords {
         &self.fixed
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_row_visits() -> usize {
+        kinds::take_row_visits()
+    }
+
     #[must_use]
     pub(crate) fn demand_facts(&self) -> &[DemandFacts] {
         self.demand_facts.as_deref().unwrap_or_default()
@@ -1193,9 +1198,7 @@ impl PoolRecords {
         let Some(kinds) = &self.kinds else {
             return self.judged_by_row(demands, among, kept);
         };
-        let unmet = kinds.meeting(demands, among, kept, |p| {
-            RoundRobin::set_key(&self.fixed, p)
-        });
+        let unmet = kinds.meeting(demands, among, kept);
         debug_assert!(
             self.rows_keep(demands, among, kept, unmet),
             "a list's kinds keep the places its rows keep, and answer as they do"
@@ -1213,12 +1216,26 @@ impl PoolRecords {
             let places = (!kept.is_empty()).then_some(HeldPlaces::Own(kept));
             return (unmet, places);
         };
-        let (unmet, places) = kinds.held_to(demands, |p| RoundRobin::set_key(&self.fixed, p));
+        let (unmet, places) = kinds.held_to(demands);
         debug_assert!(
             self.rows_keep(demands, None, places.as_deref().unwrap_or_default(), unmet),
             "a list's kinds lend the places its rows keep, and answer as they do"
         );
         (unmet, places)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn lent_meeting(
+        &self,
+        demands: Demands,
+    ) -> Option<(Option<UnmetDemand>, Option<&[u32]>)> {
+        let (unmet, places) = self.kinds.as_ref()?.lent(demands)?;
+        debug_assert!(match (unmet, places) {
+            (None, None) => self.judged_by_row(demands, None, &mut Vec::new()).is_none(),
+            (u, p) => self.rows_keep(demands, None, p.unwrap_or_default(), u),
+        });
+        Some((unmet, places))
     }
 
     #[inline]

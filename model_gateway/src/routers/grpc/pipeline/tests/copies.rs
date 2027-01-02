@@ -33,7 +33,7 @@ use crate::{
         common::{
             copies::{
                 tests::{free, mirror_answer_in, mirror_count_in, mirror_labels, mirror_rows},
-                Copies, GrpcCopy, LiveMirror, RequestCopy,
+                Copies, GrpcCopy, GrpcMirror, LiveMirror, RequestCopy,
             },
             placement::{PipelinePin, Stated, WireConstraint},
             request_lease::RoutingDerivatives,
@@ -4145,8 +4145,8 @@ fn grpc_generate_honors_live_workers_passes_prompt_tokens_and_excludes_direct_zm
         let c = Copies::of(
             copied,
             Box::new(move |d| {
-            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
-        }),
+                AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+            }),
             Arc::clone(&registry),
             None,
             None,
@@ -4242,8 +4242,8 @@ fn grpc_generate_honors_live_workers_passes_prompt_tokens_and_excludes_direct_zm
         let c = Copies::of(
             copied,
             Box::new(move |d| {
-            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
-        }),
+                AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+            }),
             Arc::clone(&registry),
             None,
             None,
@@ -4331,10 +4331,11 @@ fn grpc_generate_honors_live_workers_passes_prompt_tokens_and_excludes_direct_zm
             compiled_reading: false,
         });
         let plan = ExecutionPlan::Single(ProtoRequest::Generate(grpc_req("req-zmq", false)));
+        let mut mirror = GrpcMirror::new(&h.deps.policy_registry, &ctx, None);
+        let dctx = Box::new(ctx).into_dispatch().expect("dispatch");
+        mirror.start(&h.deps.policy_registry, &dctx, &plan, None);
         assert!(
-            h.copies
-                .copy_grpc(&h.deps.policy_registry, &ctx, &plan, None)
-                .is_none(),
+            !mirror.is_live(),
             "direct-ZMQ live worker must not start a gRPC shadow copy"
         );
         assert_eq!(trial.started.load(Ordering::SeqCst), 0);
@@ -4815,8 +4816,8 @@ fn grpc_copy_over_narrow_window_drops_without_reading_narrow_worker() {
         let c = Copies::of(
             copied,
             Box::new(move |d| {
-            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
-        }),
+                AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+            }),
             Arc::clone(&registry),
             None,
             None,
@@ -5160,8 +5161,8 @@ fn grpc_copy_after_refresh_does_not_read_retained_workers() {
             let c = Copies::of(
                 copied,
                 Box::new(move |d| {
-            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
-        }),
+                    AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+                }),
                 Arc::clone(&registry),
                 None,
                 None,
@@ -5199,9 +5200,6 @@ fn grpc_copy_after_refresh_does_not_read_retained_workers() {
             let ids_9k = vec![1_u32; 9_000];
             let ids_12k = vec![1_u32; 12_000];
 
-            // Measure the first copy on each generation with no warm-up, verify repeated 12K copies
-            // over three distinct windows (8K/16K/32K -> 10K/16K/32K), and verify 9K eligibility
-            // flips on the refreshed worker after its window rises from 8K to 10K.
             for phase in ["initial", "after_refresh"] {
                 if phase == "after_refresh" {
                     assert!(registry.refresh_models(
@@ -5213,7 +5211,6 @@ fn grpc_copy_after_refresh_does_not_read_retained_workers() {
                     assert_eq!(w8.context_length(MODEL), Some(8_192));
                 }
 
-                // Reset counters immediately after publication/refresh with no warm-up request.
                 reset(&c8);
                 reset(&c16);
                 reset(&c32);
@@ -5256,16 +5253,19 @@ fn grpc_copy_after_refresh_does_not_read_retained_workers() {
                     );
                 }
 
-                // Repeated 12K copies across 3 distinct windows must keep both eligible kinds active
-                // without scanning the narrow worker or rebuilding facts/ring on retained workers.
-                reset(&c8);
-                reset(&c16);
-                reset(&c32);
                 let (w16_1, w32_1) = (
                     s16.started.load(Ordering::SeqCst),
                     s32.started.load(Ordering::SeqCst),
                 );
-                for _ in 0..4 {
+                let mut unselected_checks = 0usize;
+                for step in 0..4 {
+                    reset(&c8);
+                    reset(&c16);
+                    reset(&c32);
+                    let (b16, b32) = (
+                        s16.started.load(Ordering::SeqCst),
+                        s32.started.load(Ordering::SeqCst),
+                    );
                     assert_eq!(
                         generate_as(
                             &h,
@@ -5277,46 +5277,56 @@ fn grpc_copy_after_refresh_does_not_read_retained_workers() {
                         .await,
                         http::StatusCode::OK
                     );
+                    until("repeated 12K copy settled", || {
+                        s16.started.load(Ordering::SeqCst) + s32.started.load(Ordering::SeqCst)
+                            == b16 + b32 + 1
+                            && free_of(h.copies, "trial") == (1024, 64 << 20)
+                    })
+                    .await;
+                    assert_eq!(s8.started.load(Ordering::SeqCst), s8_0);
+                    if policy_name == "round-robin" {
+                        assert_eq!(
+                            reads(&c8),
+                            (0, 0, 0, 0),
+                            "{policy_name}/{phase}/{step}: repeated 12K copy must not read narrow worker"
+                        );
+                    } else {
+                        assert_eq!(
+                            (reads(&c8).0, reads(&c8).1, reads(&c8).3),
+                            (0, 0, 0),
+                            "{policy_name}/{phase}/{step}: repeated 12K copy must not rebuild facts/ring on narrow"
+                        );
+                    }
+                    assert_eq!(
+                        (reads(&c16).3, reads(&c32).3),
+                        (0, 0),
+                        "{policy_name}/{phase}/{step}: repeated 12K copy must not read context_length"
+                    );
+                    let (d16, d32) = (
+                        s16.started.load(Ordering::SeqCst) - b16,
+                        s32.started.load(Ordering::SeqCst) - b32,
+                    );
+                    assert_eq!(d16 + d32, 1);
+                    if d16 == 0 {
+                        assert_eq!(
+                            (reads(&c16).0, reads(&c16).1),
+                            (0, 0),
+                            "{policy_name}/{phase}/{step}: unselected 16K must not rebuild facts/ring"
+                        );
+                        unselected_checks += 1;
+                    } else if d32 == 0 {
+                        assert_eq!(
+                            (reads(&c32).0, reads(&c32).1),
+                            (0, 0),
+                            "{policy_name}/{phase}/{step}: unselected 32K must not rebuild facts/ring"
+                        );
+                        unselected_checks += 1;
+                    }
                 }
-                until("repeated 12K copies settled", || {
-                    s16.started.load(Ordering::SeqCst) + s32.started.load(Ordering::SeqCst)
-                        == w16_1 + w32_1 + 4
-                        && free_of(h.copies, "trial") == (1024, 64 << 20)
-                })
-                .await;
-                assert_eq!(s8.started.load(Ordering::SeqCst), s8_0);
+                assert_eq!(unselected_checks, 4);
                 if policy_name == "round-robin" {
                     assert_eq!(s16.started.load(Ordering::SeqCst) - w16_1, 2);
                     assert_eq!(s32.started.load(Ordering::SeqCst) - w32_1, 2);
-                    assert_eq!(
-                        reads(&c8),
-                        (0, 0, 0, 0),
-                        "{policy_name}/{phase}: repeated 12K copies must not read narrow worker"
-                    );
-                } else {
-                    assert_eq!(
-                        (reads(&c8).0, reads(&c8).1, reads(&c8).3),
-                        (0, 0, 0),
-                        "{policy_name}/{phase}: repeated 12K copies must not rebuild facts/ring on narrow"
-                    );
-                }
-                assert_eq!(
-                    (reads(&c16).3, reads(&c32).3),
-                    (0, 0),
-                    "{policy_name}/{phase}: repeated 12K copies must not read context_length"
-                );
-                if s16.started.load(Ordering::SeqCst) == w16_1 {
-                    assert_eq!(
-                        (reads(&c16).0, reads(&c16).1),
-                        (0, 0),
-                        "{policy_name}/{phase}: unselected 16K must not rebuild facts/ring"
-                    );
-                } else if s32.started.load(Ordering::SeqCst) == w32_1 {
-                    assert_eq!(
-                        (reads(&c32).0, reads(&c32).1),
-                        (0, 0),
-                        "{policy_name}/{phase}: unselected 32K must not rebuild facts/ring"
-                    );
                 }
 
                 // 9K is ineligible under 8K before refresh, and becomes eligible under 10K after.
@@ -5438,8 +5448,8 @@ fn grpc_copy_over_narrow_incompatible_engine_drops_as_other_engine() {
         let c = Copies::of(
             copied,
             Box::new(move |d| {
-            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
-        }),
+                AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+            }),
             Arc::clone(&registry),
             None,
             None,
@@ -5607,6 +5617,322 @@ fn grpc_generate_aborted_completion_counts_live_error_collected_and_streamed() {
                 mirror_answer("shadow", "error", 1),
             ],
             "stream={stream}: live abort completion must match shadow outcome=error: {page}"
+        );
+    }
+}
+
+#[test]
+fn grpc_generate_preempted_during_client_acquisition_defers_shadow_until_live_dispatch() {
+    use smg_worker::worker::EngineDial;
+    use tokio::sync::Notify;
+
+    use crate::{
+        middleware::TenantRequestMeta,
+        routers::{common::placement, grpc::backend_client::BackendConnector},
+        tenant::TenantKey,
+    };
+
+    #[derive(Debug)]
+    struct GatedConnector {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        arm: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnector for GatedConnector {
+        async fn connect_grpc(
+            &self,
+            url: &str,
+            rt: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            if self.arm.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            BackendConnector::shared().connect_grpc(url, rt).await
+        }
+
+        async fn connect_grpc_with(
+            &self,
+            url: &str,
+            rt: RuntimeType,
+            dial: &EngineDial,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            if self.arm.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            BackendConnector::shared()
+                .connect_grpc_with(url, rt, dial)
+                .await
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, url: &str, timeout: Duration) -> Result<(), String> {
+            BackendConnector::shared().dial_grpc(url, timeout).await
+        }
+    }
+
+    for requeue_succeeds in [false, true] {
+        let timeout_ms: u32 = if requeue_succeeds { 30_000 } else { 100 };
+        let page = page_of(async {
+            let (live_entered, live_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let live = GatedScheduler {
+                call_gates: vec![(
+                    0,
+                    Arc::clone(&live_entered),
+                    Arc::clone(&live_release),
+                    false,
+                )],
+                ..Default::default()
+            };
+            let trial = GatedScheduler::default();
+            let (lp, tp) = (
+                spawn_stub(live.clone()).await,
+                spawn_stub(trial.clone()).await,
+            );
+
+            let (acq_entered, acq_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let connector = Arc::new(GatedConnector {
+                entered: Arc::clone(&acq_entered),
+                release: Arc::clone(&acq_release),
+                arm: AtomicBool::new(true),
+            });
+            let registry = Arc::new(WorkerRegistry::new());
+            registry.register_or_replace(Arc::new(
+                worker_builder(lp, RuntimeType::TokenSpeed, "live")
+                    .engine_connector(connector)
+                    .build(),
+            ));
+            reg(&registry, tp, RuntimeType::TokenSpeed, "trial");
+
+            let doc: PolicySpec = serde_json::from_value(json!({
+                "apiVersion": "smg.policy/v1",
+                "generation": 1,
+                "tenants": { "*": { "max_priority": 100 } },
+                "view": { "labels": ["lane=live", "lane=trial"] },
+                "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+                "admissions": {
+                    "gate": {
+                        "load_limits": {
+                            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                        },
+                        "scheduler": {
+                            "retry_after_s": { "min": 1, "max": 1 },
+                            "queues": [
+                                {
+                                    "priority": 0,
+                                    "size": 4,
+                                    "timeout_ms": timeout_ms,
+                                    "preemptible": "before_first_byte"
+                                },
+                                { "size": 4, "timeout_ms": 30000, "can_preempt": true }
+                            ]
+                        }
+                    }
+                },
+                "bindings": [
+                    {
+                        "match": { "model": "*" },
+                        "labels": ["lane=live"],
+                        "profile": "p",
+                        "admission": "gate",
+                        "shadow": { "labels": ["lane=trial"], "percent": 100 }
+                    }
+                ]
+            }))
+            .expect("preemption shadow spec");
+
+            let stages = crate::config::RouterConfig::default().stage_table(None);
+            let copy_stages = crate::config::RouterConfig::default().stage_table(None);
+            let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+            let members = Arc::clone(&registry) as Arc<dyn Members>;
+            let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
+            #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
+            tokio::spawn(task);
+            let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+            policies.set_engine(engine);
+            let copied = doc.for_copies().expect("copies doc");
+            let c = Copies::of(
+                copied,
+                Box::new(move |d| {
+                    AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+                }),
+                Arc::clone(&registry),
+                None,
+                None,
+            );
+            let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
+            let deps = PipelineDeps::new(
+                Arc::clone(&registry),
+                Arc::clone(&policies),
+                None,
+                None,
+                Duration::from_secs(60),
+            );
+            let pipeline = Arc::new(
+                RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).expect("pipeline"),
+            );
+            let comps = components(Arc::clone(&registry)).await;
+
+            let gen_req = |ids: &[u32]| -> Arc<GenerateRequest> {
+                Arc::new(
+                    serde_json::from_value(json!({
+                        "model": MODEL,
+                        "input_ids": ids,
+                        "sampling_params": { "max_new_tokens": 4 }
+                    }))
+                    .expect("gen"),
+                )
+            };
+            let high_ids = vec![1_u32, 2];
+            let victim_ids = vec![1_u32, 2, 3];
+
+            let (vp, vpol, vcomps) = (
+                Arc::clone(&pipeline),
+                Arc::clone(&policies),
+                Arc::clone(&comps),
+            );
+            let v_req = gen_req(&victim_ids);
+            #[expect(clippy::disallowed_methods, reason = "concurrent victim task")]
+            let victim = tokio::spawn(async move {
+                placement::watched(
+                    &vpol,
+                    vp.execute_generate(
+                        v_req,
+                        None,
+                        MODEL.into(),
+                        vcomps,
+                        Some(TenantRequestMeta::new(TenantKey::new("low"))),
+                        None,
+                        None,
+                    ),
+                )
+                .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), acq_entered.notified())
+                .await
+                .expect("victim entered client acquisition");
+
+            let (hp, hpol, hcomps) = (
+                Arc::clone(&pipeline),
+                Arc::clone(&policies),
+                Arc::clone(&comps),
+            );
+            let h_req = gen_req(&high_ids);
+            #[expect(clippy::disallowed_methods, reason = "concurrent preemptor task")]
+            let high = tokio::spawn(async move {
+                placement::watched(
+                    &hpol,
+                    hp.execute_generate(
+                        h_req,
+                        Some(interactive_headers()),
+                        MODEL.into(),
+                        hcomps,
+                        Some(TenantRequestMeta::new(TenantKey::new("high"))),
+                        None,
+                        None,
+                    ),
+                )
+                .await
+            });
+
+            until("high preempts victim during client acquisition", || {
+                engine_metric_total(&policies, "smg_policy_admission_preempted_total{") == 1
+            })
+            .await;
+
+            acq_release.notify_waiters();
+            tokio::time::timeout(Duration::from_secs(5), live_entered.notified())
+                .await
+                .expect("high reached live worker");
+
+            if requeue_succeeds {
+                until("victim entered requeue hold and high copy finished", || {
+                    engine_metric_total(&policies, "smg_policy_admission_held{") == 1
+                        && trial.started.load(Ordering::SeqCst) >= 1
+                })
+                .await;
+                assert_eq!(
+                    trial.started.load(Ordering::SeqCst),
+                    1,
+                    "shadow must not start while preempted victim waits in requeue hold"
+                );
+                assert_eq!(
+                    *trial.seen_input_ids.lock().expect("trial ids"),
+                    vec![high_ids.clone()],
+                    "victim copy must wait until requeue dispatches live"
+                );
+                live_release.notify_one();
+                let high_resp = tokio::time::timeout(Duration::from_secs(5), high)
+                    .await
+                    .expect("high finished")
+                    .expect("high task");
+                assert_eq!(high_resp.status(), http::StatusCode::OK);
+                let victim_resp = tokio::time::timeout(Duration::from_secs(5), victim)
+                    .await
+                    .expect("requeued victim finished")
+                    .expect("victim task");
+                assert_eq!(victim_resp.status(), http::StatusCode::OK);
+                until("requeued shadow copy settled", || {
+                    trial.started.load(Ordering::SeqCst) == 2 && free(copies) == (1024, 64 << 20)
+                })
+                .await;
+                assert_eq!(live.started.load(Ordering::SeqCst), 2);
+                assert_eq!(trial.started.load(Ordering::SeqCst), 2);
+                let mut seen = trial.seen_input_ids.lock().expect("trial ids").clone();
+                seen.sort();
+                assert_eq!(seen, vec![high_ids, victim_ids]);
+            } else {
+                let victim_resp = tokio::time::timeout(Duration::from_secs(5), victim)
+                    .await
+                    .expect("victim timed out in requeue")
+                    .expect("victim task");
+                assert_eq!(victim_resp.status(), http::StatusCode::TOO_MANY_REQUESTS);
+                live_release.notify_one();
+                let high_resp = tokio::time::timeout(Duration::from_secs(5), high)
+                    .await
+                    .expect("high finished")
+                    .expect("high task");
+                assert_eq!(high_resp.status(), http::StatusCode::OK);
+                until("copies idle after 429 preemption", || {
+                    trial.started.load(Ordering::SeqCst) >= 1 && free(copies) == (1024, 64 << 20)
+                })
+                .await;
+                assert_eq!(
+                    live.started.load(Ordering::SeqCst),
+                    1,
+                    "only the high-priority request should reach the live worker"
+                );
+                assert_eq!(
+                    trial.started.load(Ordering::SeqCst),
+                    1,
+                    "preempted /generate that times out with 429 must never reach a shadow worker"
+                );
+                assert_eq!(
+                    *trial.seen_input_ids.lock().expect("trial ids"),
+                    vec![high_ids],
+                    "shadow must see only the dispatched live request"
+                );
+            }
+        });
+        assert!(
+            dropped(&page).is_empty(),
+            "requeue_succeeds={requeue_succeeds}: {page}"
+        );
+        let expected_count = if requeue_succeeds { 2 } else { 1 };
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", "ok", expected_count),
+                mirror_answer("shadow", "ok", expected_count),
+            ],
+            "requeue_succeeds={requeue_succeeds}: {page}"
         );
     }
 }

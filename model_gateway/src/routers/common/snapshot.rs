@@ -23,7 +23,7 @@ use crate::{
     routers::{
         common::{
             pair_index::{PdPairIndex, PdWire},
-            place_request::stated_facts,
+            place_request::stated_facts_with_windows,
         },
         grpc::{multimodal::MediaFacts, regular::stages::transcription::family_for_members},
     },
@@ -284,16 +284,13 @@ impl ModelWorkerSnapshot {
         self.0.lent[pool.index()]
             .get_or_init(|| {
                 let workers = Arc::clone(self.pool(pool));
-                let mut facts = stated_facts(&workers);
-                let rw = self.0.routing.grpc_regular_windows();
-                if let Some((_, ws)) = rw.filter(|_| pool == RoutingPool::GrpcPipelineRegular) {
-                    if let Some(slice) = Arc::get_mut(&mut facts) {
-                        slice
-                            .iter_mut()
-                            .zip(ws)
-                            .for_each(|(f, &w)| f.demands.window = w);
-                    }
-                }
+                let ws = self
+                    .0
+                    .routing
+                    .grpc_regular_windows()
+                    .filter(|_| pool == RoutingPool::GrpcPipelineRegular)
+                    .map_or(&[][..], |(_, ws)| ws);
+                let facts = stated_facts_with_windows(&workers, ws);
                 let summary = self.0.routing.pool_summary(pool).cloned();
                 let index = self.0.routing.pool_member_index(pool).cloned();
                 PublishedList::stating_shared(workers, facts, summary).with_member_index(index)

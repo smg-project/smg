@@ -463,3 +463,79 @@ fn a_document_that_asks_more_of_a_pick_decides_such_a_request() {
     assert_eq!(shares, [0, 3, 3, 3]);
     assert_eq!(engine.faults(), 0);
 }
+
+#[test]
+fn cold_multi_window_placement_borrows_cached_places_without_row_visits_or_buffer_fills() {
+    use crate::engine::{in_process::single::take_meeting_fills, records::PoolRecords};
+
+    let mut ch = PolicySpec::preset("consistent_hashing").expect("consistent_hashing preset");
+    ch.generation = 1;
+    ch.view.routing_key = Some(by_id());
+    let engines = [
+        ("round-robin", hosted(preset("round_robin"))),
+        ("consistent-hash", hosted(engine_of(&ch))),
+    ];
+    let demands_12k = Demands {
+        runtime: HELD,
+        input_window: 12_000,
+        ..Demands::default()
+    };
+
+    for (name, engine) in engines {
+        for (phase, narrow) in [("initial", 8_192_u32), ("after_refresh", 10_000_u32)] {
+            let windows = [narrow, 16_384, 32_768, narrow, 16_384, 32_768];
+            let (list, members) = stating_facts(windows.len(), |at, facts| {
+                facts.demands.runtime = HELD;
+                facts.demands.window = windows[at];
+            });
+            let req = PlaceRequest {
+                request_id: Some("cold-12k"),
+                demands: demands_12k,
+                ..over(&members, false)
+            };
+
+            let _ = PoolRecords::take_row_visits();
+            let _ = take_meeting_fills();
+            let first = engine.place(&req).expect("cold 12K placement");
+            assert!(
+                matches!(place_in(&list, &first), 1 | 2 | 4 | 5),
+                "{name}/{phase}: narrow worker must stay ineligible"
+            );
+            assert_eq!(
+                PoolRecords::take_row_visits(),
+                0,
+                "{name}/{phase}: cold 12K placement must not run keep_several on the request path"
+            );
+            assert_eq!(
+                take_meeting_fills(),
+                0,
+                "{name}/{phase}: cold 12K placement must borrow cached places without copying into MEETING"
+            );
+
+            for nth in 0..4 {
+                let id = format!("warm-12k-{nth}");
+                let next = PlaceRequest {
+                    request_id: Some(&id),
+                    made: Default::default(),
+                    ..req
+                };
+                let placed = engine.place(&next).expect("warm 12K placement");
+                assert!(
+                    matches!(place_in(&list, &placed), 1 | 2 | 4 | 5),
+                    "{name}/{phase}/{nth}: narrow worker must stay ineligible"
+                );
+            }
+            assert_eq!(
+                PoolRecords::take_row_visits(),
+                0,
+                "{name}/{phase}: repeated 12K placements must not run keep_several"
+            );
+            assert_eq!(
+                take_meeting_fills(),
+                0,
+                "{name}/{phase}: repeated 12K placements must not copy into MEETING"
+            );
+        }
+        assert_eq!(engine.faults(), 0, "{name}");
+    }
+}

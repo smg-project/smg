@@ -189,25 +189,19 @@ impl LiveMirror {
         }
     }
 
-    pub(crate) fn end(mirror: &mut Option<Self>, ok: bool) {
+    fn finish_opt(mirror: &mut Option<Self>, ok: bool) {
         if let Some(m) = mirror.take() {
             m.finish((if ok { "ok" } else { "error" }, None));
         }
     }
-
-    pub(crate) fn attach(m: Option<Self>, r: axum::response::Response) -> axum::response::Response {
-        let Some(m) = m else { return r };
-        let (ok, f) = (r.status().is_success(), BodyFailure::of(&r));
-        if !ok || r.body().is_end_stream() {
-            let clean = ok && !f.as_ref().is_some_and(BodyFailure::mirror_failed);
-            LiveMirror::end(&mut Some(m), clean);
-            return r;
-        }
-        r.map(|b| axum::body::Body::new(MirrorBody(b, Some(m), f)))
-    }
 }
 
-struct MirrorBody(axum::body::Body, Option<LiveMirror>, Option<BodyFailure>);
+struct MirrorBody(
+    axum::body::Body,
+    Option<LiveMirror>,
+    Option<BodyFailure>,
+    Option<LiveGuard>,
+);
 
 impl http_body::Body for MirrorBody {
     type Data = Bytes;
@@ -223,7 +217,8 @@ impl http_body::Body for MirrorBody {
         match &p {
             Poll::Ready(Some(Ok(_))) if !this.0.is_end_stream() => {}
             Poll::Ready(r) => {
-                LiveMirror::end(&mut this.1, ok && r.as_ref().is_none_or(Result::is_ok));
+                LiveMirror::finish_opt(&mut this.1, ok && r.as_ref().is_none_or(Result::is_ok));
+                this.3 = None;
             }
             Poll::Pending => {}
         }
@@ -287,7 +282,6 @@ pub(crate) struct Copies {
     swap_lock: tokio::sync::Mutex<SwapState>,
 }
 
-#[derive(Default)]
 pub(crate) struct RequestCopy {
     pub(crate) model: String,
     /// The bytes held for a second body, which names the model for a client that did not, or 0.
@@ -304,6 +298,94 @@ pub(crate) struct RequestCopy {
     pub(crate) samples: u32,
     /// The live request's ID, where the copy writes its log line.
     pub(crate) logged_id: Option<String>,
+}
+
+type PendingGrpc = (
+    &'static Copies,
+    Option<Arc<openai_protocol::generate::GenerateRequest>>,
+    Option<String>,
+);
+
+pub(crate) struct GrpcMirror {
+    pending: Option<PendingGrpc>,
+    live: Option<LiveMirror>,
+    guard: Option<LiveGuard>,
+}
+
+impl GrpcMirror {
+    pub(crate) fn new(
+        policies: &PolicyRegistry,
+        ctx: &context::RequestContext,
+        guard: Option<LiveGuard>,
+    ) -> Self {
+        let pending = policies
+            .copies
+            .get()
+            .filter(|c| {
+                !ctx.input.follow_up_turn
+                    && guard
+                        .as_ref()
+                        .map_or_else(|| c.is_active(), |g| c.is_active_at(g.epoch))
+            })
+            .map(|&c| match &ctx.input.request_type {
+                context::RequestType::Generate(r) => (c, Some(Arc::clone(r)), None),
+                other => (c, None, other.rid().map(str::to_owned)),
+            });
+        Self {
+            pending,
+            live: None,
+            guard,
+        }
+    }
+
+    pub(crate) fn leave_live(&mut self) {
+        self.guard = None;
+    }
+
+    pub(crate) fn reenter_live(&mut self, policies: &PolicyRegistry) {
+        self.guard = policies.copies.get().map(|c| c.enter_live());
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        policies: &Arc<PolicyRegistry>,
+        dctx: &context::DispatchContext,
+        plan: &context::ExecutionPlan,
+        timeout: Option<Duration>,
+    ) {
+        if let Some((c, gen, rid)) = self.pending.take() {
+            let at = self.guard.as_ref().map_or_else(|| c.epoch(), |g| g.epoch);
+            let rid = gen.as_deref().map_or(rid.as_deref(), |r| r.rid());
+            self.live = c
+                .is_active_at(at)
+                .then(|| c.copy_grpc(policies, dctx, (gen.as_deref(), rid), at, plan, timeout))
+                .flatten();
+        }
+    }
+
+    pub(crate) fn attach(&mut self, r: axum::response::Response) -> axum::response::Response {
+        let (mut live, guard) = (self.live.take(), self.guard.take());
+        if live.is_none() && guard.is_none() {
+            return r;
+        }
+        let (ok, f) = (r.status().is_success(), BodyFailure::of(&r));
+        if !ok || r.body().is_end_stream() {
+            let clean = ok && !f.as_ref().is_some_and(BodyFailure::mirror_failed);
+            LiveMirror::finish_opt(&mut live, clean);
+            return r;
+        }
+        r.map(|b| axum::body::Body::new(MirrorBody(b, live, f, guard)))
+    }
+
+    pub(crate) fn end(&mut self, ok: bool) {
+        LiveMirror::finish_opt(&mut self.live, ok);
+        self.guard = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
 }
 
 fn has_sampling_defaults(worker: &dyn basic::Worker) -> bool {
@@ -657,18 +739,23 @@ impl Copies {
     }
 
     #[inline(never)]
-    pub(crate) fn copy_grpc(
+    fn copy_grpc(
         &'static self,
         policies: &Arc<PolicyRegistry>,
-        ctx: &context::RequestContext,
+        dctx: &context::DispatchContext,
+        (gen, rid): (
+            Option<&openai_protocol::generate::GenerateRequest>,
+            Option<&str>,
+        ),
+        at: u64,
         plan: &context::ExecutionPlan,
         timeout: Option<Duration>,
     ) -> Option<LiveMirror> {
-        let workers = ctx.state.workers.as_ref()?;
-        let routing = ctx.state.routing_snapshot.as_ref()?;
-        let (worker, live, model) = (workers.single()?, policies.engine()?, &*ctx.input.model_id);
+        let workers = dctx.workers.as_ref()?;
+        let routing = &dctx.routing;
+        let (worker, live, model) = (workers.single()?, policies.engine()?, &*dctx.model_id);
         let wire = WireConstraint::of(workers, false, placement::PipelinePin::Any, false, false);
-        let (headers, rid) = (ctx.input.headers.as_ref(), ctx.input.request_type.rid());
+        let headers = dctx.headers.as_ref();
         let (mut ask, s) = (PlacementInputs::default(), Stated::nothing());
         (ask.headers, ask.rid) = (headers, rid);
         let list = self.workers.get_canonical_routing_snapshot(model);
@@ -676,21 +763,18 @@ impl Copies {
         let copied = placement::with_copy_request(live, &list, policies, to, &ask, s, |r| {
             live.copied_under(r)
         })?;
+        self.is_active_at(at).then_some(())?;
         let followed = |n| list.routing().is_among_the_first(worker.as_ref(), n);
         copied.live_workers.is_none_or(followed).then_some(())?;
         let sets = self.sets((copied.binding, copied.by_labels), model);
         (!sets.is_empty()).then_some(())?;
         let named = |m: &str| !m.is_empty() && m != openai_protocol::UNKNOWN_MODEL_ID;
-        let gen = match &ctx.input.request_type {
-            context::RequestType::Generate(r) => Some(&**r),
-            _ => None,
-        };
         let eligible = *worker.connection_mode() == basic::ConnectionMode::Grpc
-            && ctx.state.response.router_stop_obligations.is_empty()
+            && dctx.response.router_stop_obligations.is_empty()
             && !routing.cache_partition.any()
             && !has_sampling_defaults(worker.as_ref())
             && gen.is_some_and(|r| named(model) && r.get_model().is_some_and(named));
-        let reason = match (scope_of_meta(ctx.input.tenant_request_meta.as_ref()), plan) {
+        let reason = match (scope_of_meta(dctx.caller.as_ref()), plan) {
             (Some(_), _) => "inference_pool",
             (None, _) if !eligible => "unjudged",
             (None, context::ExecutionPlan::Single(ProtoRequest::Generate(req))) => {
@@ -715,16 +799,21 @@ impl Copies {
                 let make = || {
                     (*ok).then(|| RequestCopy {
                         model: model.to_owned(),
+                        edit: 0,
+                        route: "",
                         headers: headers.cloned().unwrap_or_default(),
+                        body: Bytes::new(),
                         grpc: Some(Box::new(GrpcCopy(req.clone(), wire, false, rctx, timeout))),
                         routing: Arc::clone(&derivs),
                         rid: rid.map(str::to_owned),
                         stated: Stated::of_limit(rctx.output_tokens()),
+                        is_stream: false,
+                        hides_first_token: false,
                         samples: 1,
-                        ..Default::default()
+                        logged_id: None,
                     })
                 };
-                self.send(sets, (copied.binding, self.epoch()), cap, policies, &mut slot, make);
+                self.send(sets, (copied.binding, at), cap, policies, &mut slot, make);
                 return slot;
             }
             _ => "unjudged",

@@ -523,3 +523,91 @@ fn multiple_qualifying_windows_lend_cached_places_without_rescanning() {
         (Some(UnmetDemand::Runtime), None)
     ));
 }
+
+#[test]
+fn cold_multi_window_lookup_makes_zero_row_visits() {
+    let stated = [
+        on(7, 8_192),
+        on(7, 16_384),
+        on(7, 32_768),
+        on(7, 8_192),
+        on(7, 16_384),
+        on(7, 32_768),
+    ];
+    let demands_12k = Demands {
+        runtime: 7,
+        input_window: 12_000,
+        ..Demands::default()
+    };
+
+    let pool = stating(&stated);
+    let _ = PoolRecords::take_row_visits();
+    let (unmet, places) = pool.held_to(demands_12k);
+    assert_eq!(unmet, Some(UnmetDemand::Window));
+    let Some(HeldPlaces::Lent(places)) = places else {
+        panic!("cold 12K held_to must lend precomputed multi-window places");
+    };
+    assert_eq!(places, [1, 2, 4, 5]);
+    assert_eq!(
+        pool.key_at(places),
+        Some(RoundRobin::set_key(pool.fixed(), places))
+    );
+    assert_eq!(
+        PoolRecords::take_row_visits(),
+        0,
+        "cold 12K held_to must not scan rows on the request path"
+    );
+
+    let pool2 = stating(&stated);
+    let _ = PoolRecords::take_row_visits();
+    let mut kept = Vec::new();
+    let unmet2 = pool2.meeting(demands_12k, None, &mut kept);
+    assert_eq!(unmet2, Some(UnmetDemand::Window));
+    assert_eq!(kept, [1, 2, 4, 5]);
+    assert_eq!(
+        PoolRecords::take_row_visits(),
+        0,
+        "cold 12K meeting must not scan rows on the request path"
+    );
+
+    // Confirm the counter increments when keep_several runs for a non-window multi-kind mask.
+    let non_window = [
+        (
+            false,
+            DemandFacts {
+                runtime: 7,
+                ..Default::default()
+            },
+        ),
+        (
+            true,
+            DemandFacts {
+                runtime: 7,
+                references: true,
+                ..Default::default()
+            },
+        ),
+        (
+            true,
+            DemandFacts {
+                runtime: 7,
+                references: true,
+                host_pipeline: true,
+                ..Default::default()
+            },
+        ),
+    ];
+    let nw_pool = stating(&non_window);
+    let _ = PoolRecords::take_row_visits();
+    let mut nw_kept = Vec::new();
+    let _ = nw_pool.meeting(
+        Demands {
+            vision: true,
+            ..Demands::default()
+        },
+        None,
+        &mut nw_kept,
+    );
+    assert_eq!(nw_kept, [1, 2]);
+    assert_eq!(PoolRecords::take_row_visits(), non_window.len());
+}
