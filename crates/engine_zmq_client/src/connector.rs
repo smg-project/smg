@@ -802,6 +802,7 @@ impl RankAccounting {
 fn zero_queue_counts(load: &mut EngineLoad) {
     load.num_running = 0;
     load.num_waiting = 0;
+    load.num_skipped_waiting = 0;
     load.num_resident_tokens = load.num_resident_tokens.map(|_| 0);
     load.num_waiting_uncached_tokens = load.num_waiting_uncached_tokens.map(|_| 0);
 }
@@ -1094,11 +1095,12 @@ impl<P: EngineProtocol> ClientInner<P> {
                     let own = index
                         .and_then(|i| ranks.get(&i))
                         .map_or(0, |rank| rank.inflight.len()) as u64;
-                    let mut score = own.max(reported.num_waiting + reported.num_running) as f64;
-                    if reported.num_waiting > 0 {
-                        score += reported.num_waiting as f64
-                            * 6.0
-                            * (reported.kv_cache_usage - 0.5).max(0.0);
+                    let waiting = reported
+                        .num_waiting
+                        .saturating_add(reported.num_skipped_waiting);
+                    let mut score = own.max(waiting.saturating_add(reported.num_running)) as f64;
+                    if waiting > 0 {
+                        score += waiting as f64 * 6.0 * (reported.kv_cache_usage - 0.5).max(0.0);
                     }
                     if best.is_none_or(|(best_score, _)| score < best_score) {
                         best = Some((score, position));
@@ -2809,7 +2811,12 @@ impl<P: EngineProtocol> Dispatcher<P> {
         let cache_hits = batch
             .cache_hits
             .filter(|_| inner.cache_hits_wanted.load(Ordering::Relaxed));
-        let raw_counts = batch.load.map(|load| (load.num_running, load.num_waiting));
+        let raw_counts = batch.load.map(|load| {
+            (
+                load.num_running,
+                load.num_waiting.saturating_add(load.num_skipped_waiting),
+            )
+        });
         // Only connected engines own entries in `routing.load`, `kv_transfer`, `cache_hits` and
         // `ranks`, keeping every per-rank map bounded by connected ranks.
         let held = inner
@@ -2828,7 +2835,10 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 if let Some(load) = batch.load {
                     if let Some(rank) = routing.ranks.get_mut(&batch.engine_index) {
                         rank.idle_until = None;
-                        if load.num_running > 0 || load.num_waiting > 0 {
+                        if load.num_running > 0
+                            || load.num_waiting > 0
+                            || load.num_skipped_waiting > 0
+                        {
                             rank.idle = Idle::Unknown;
                             rank.last_idle_report = None;
                         }

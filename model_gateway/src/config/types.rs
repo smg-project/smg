@@ -519,7 +519,7 @@ pub struct RouterConfig {
     /// bounds single-model standalone fleets to 90% of healthy servers'
     /// `max_running_requests` per gateway (unstated peers take the reporting
     /// mean; fallback 1024/core, min 4096, when none reports, multi-model,
-    /// labeled pools, holding spec, or controller); 0 = off.
+    /// labeled pools, or controller; disabled process-wide while any bound scheduler holds); 0 = off.
     pub max_concurrent_requests: i32,
     pub queue_size: usize,
     /// Longest a request may wait inside the gateway: in the admission queue,
@@ -541,7 +541,7 @@ pub struct RouterConfig {
     #[serde(default)]
     pub prefill_queue_timeout_secs: Option<u64>,
     /// Sustained admission rate (requests per second), bursting up to
-    /// `max_concurrent_requests`, which keeps bounding standing concurrency.
+    /// `max_concurrent_requests`, which keeps bounding standing concurrency except under -1 beside a scheduler.
     /// Unset or 0 = no rate limit.
     pub rate_limit_tokens_per_second: Option<i32>,
     /// Most Responses API requests with `background: true` in flight at
@@ -705,8 +705,8 @@ pub struct RouterConfig {
     /// When set, wraps all storage backends with hook-based interceptors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_hook_wasm_path: Option<String>,
-    /// Use Grand Central instead of the default classic policies. Written only when enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Use Grand Central instead of the classic policies.
+    #[serde(default = "default_grand_central")]
     pub grand_central: bool,
     /// Policy file in place of the routing settings. Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -987,6 +987,10 @@ fn default_load_monitor_interval_secs() -> u64 {
 }
 
 fn default_role_dp_aware() -> bool {
+    true
+}
+
+fn default_grand_central() -> bool {
     true
 }
 
@@ -2270,7 +2274,7 @@ impl Default for RouterConfig {
             mcp_config: None,
             enable_wasm: false,
             storage_hook_wasm_path: None,
-            grand_central: false,
+            grand_central: default_grand_central(),
             policy_spec_path: None,
             policy_spec: None,
             grand_central_address: None,
@@ -2510,19 +2514,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_written_where_it_is_on() {
+    fn the_switch_is_written_on_and_off() {
         let config = RouterConfig::default();
-        let form = serde_json::to_value(&config).expect("a config serializes");
-        assert!(form.get("grand_central").is_none());
-        let restored: RouterConfig = serde_json::from_value(form).expect("a config reads back");
-        assert!(!restored.grand_central);
-
-        let config = RouterConfig {
-            grand_central: true,
-            ..config
-        };
+        assert!(config.grand_central);
         let form = serde_json::to_value(&config).expect("a config serializes");
         assert_eq!(form["grand_central"], true);
+        let restored: RouterConfig = serde_json::from_value(form).expect("a config reads back");
+        assert!(restored.grand_central);
+
+        let config = RouterConfig {
+            grand_central: false,
+            ..config
+        };
+        let mut form = serde_json::to_value(&config).expect("a config serializes");
+        assert_eq!(form["grand_central"], false);
+        let restored: RouterConfig =
+            serde_json::from_value(form.clone()).expect("a config reads back");
+        assert!(!restored.grand_central);
+
+        // A form written before the switch existed names none and reads as the default.
+        let object = form.as_object_mut().expect("a config is an object");
+        assert!(object.remove("grand_central").is_some());
         let restored: RouterConfig = serde_json::from_value(form).expect("a config reads back");
         assert!(restored.grand_central);
     }

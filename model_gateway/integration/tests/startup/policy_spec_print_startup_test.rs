@@ -207,12 +207,18 @@ fn the_print_reports_a_failed_stdout_write() {
 
 #[test]
 fn a_setting_no_document_says_is_one_sentence_on_stderr_and_a_failing_exit() {
-    let answer = print(&["--dp-minimum-tokens-scheduler"]).expect("the binary runs");
+    let answer = print(&[
+        "--prefill-dp-aware",
+        "false",
+        "--dp-minimum-tokens-scheduler",
+    ])
+    .expect("the binary runs");
     assert_eq!(answer.status.code(), Some(1));
     assert_eq!(text(&answer.stdout), "");
     let stderr = text(&answer.stderr);
     assert!(
-        is_one_sentence_headed(&stderr, "dp_minimum_tokens_scheduler = true: "),
+        is_one_sentence_headed(&stderr, "dp_minimum_tokens_scheduler = true: ")
+            && stderr.contains("--grand-central off"),
         "{stderr}"
     );
 }

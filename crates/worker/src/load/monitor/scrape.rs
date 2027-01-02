@@ -5,13 +5,58 @@ use std::collections::HashMap;
 
 use crate::worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse};
 
+type LabelKey<'a> = Vec<(&'a str, &'a str)>;
+
 pub(super) struct PromScrape<'a> {
     samples: HashMap<&'a str, (f64, usize)>,
+    vllm_waiting: HashMap<LabelKey<'a>, (f64, f64)>,
+    vllm_waiting_unmatched: f64,
+}
+
+fn parse_labels(head: &str) -> Option<(LabelKey<'_>, Option<&str>)> {
+    let Some((_, rest)) = head.split_once('{') else {
+        return Some((Vec::new(), None));
+    };
+    let mut rest = rest.strip_suffix('}')?.trim();
+    let mut labels = Vec::new();
+    let mut reason = None;
+    while !rest.is_empty() {
+        let (key, after_eq) = rest.split_once('=')?;
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let after_quote = after_eq.trim_start().strip_prefix('"')?;
+        let mut chars = after_quote.char_indices();
+        let end = loop {
+            match chars.next()? {
+                (_, '\\') => {
+                    chars.next()?;
+                }
+                (idx, '"') => break idx,
+                _ => {}
+            }
+        };
+        let value = &after_quote[..end];
+        if key == "reason" {
+            reason = Some(value);
+        } else {
+            labels.push((key, value));
+        }
+        rest = after_quote[end + 1..].trim_start();
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?.trim_start();
+        }
+    }
+    labels.sort_unstable();
+    Some((labels, reason))
 }
 
 impl<'a> PromScrape<'a> {
     pub(super) fn parse(text: &'a str) -> Self {
         let mut samples: HashMap<&'a str, (f64, usize)> = HashMap::new();
+        let mut vllm_waiting: HashMap<LabelKey<'a>, (f64, f64)> = HashMap::new();
+        let mut vllm_waiting_unmatched = 0.0;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -38,6 +83,18 @@ impl<'a> PromScrape<'a> {
                 continue;
             }
             let name = head.split('{').next().unwrap_or(head).trim();
+            match name {
+                "vllm:num_requests_waiting" => match parse_labels(head) {
+                    Some((labels, _)) => vllm_waiting.entry(labels).or_default().0 += value,
+                    None => vllm_waiting_unmatched += value.max(0.0),
+                },
+                "vllm:num_requests_waiting_by_reason" if value > 0.0 => {
+                    if let Some((labels, Some("deferred"))) = parse_labels(head) {
+                        vllm_waiting.entry(labels).or_default().1 += value;
+                    }
+                }
+                _ => {}
+            }
             samples
                 .entry(name)
                 .and_modify(|entry| {
@@ -46,7 +103,11 @@ impl<'a> PromScrape<'a> {
                 })
                 .or_insert((value, 1));
         }
-        Self { samples }
+        Self {
+            samples,
+            vllm_waiting,
+            vllm_waiting_unmatched,
+        }
     }
 
     /// Sum across label-set samples (0.0 if absent), for additive counts across DP ranks.
@@ -72,9 +133,15 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
     let kv_usage = ["vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"]
         .into_iter()
         .find(|name| m.has(name))?;
+    let waiting = m
+        .vllm_waiting
+        .values()
+        .fold(m.vllm_waiting_unmatched, |acc, &(waiting, deferred)| {
+            acc + (waiting - deferred).max(0.0)
+        });
     Some(SchedulerLoadSnapshot {
         num_running_reqs: m.sum("vllm:num_requests_running") as i32,
-        num_waiting_reqs: m.sum("vllm:num_requests_waiting") as i32,
+        num_waiting_reqs: waiting as i32,
         token_usage: m.mean(kv_usage),
         cache_hit_rate: m.mean("vllm:gpu_prefix_cache_hit_rate"),
         ..Default::default()
@@ -245,6 +312,91 @@ sglang:utilization{model="llama"} 0.9
         assert!(resp.dp_rank_count_unverified);
         assert_eq!(resp.source, LoadReportSource::Scrape);
         assert_eq!(resp.verified_dp_rank_count(), None);
+    }
+
+    #[test]
+    fn vllm_scrape_subtracts_deferred_waiting_by_reason() {
+        let mixed = r#"
+vllm:num_requests_running{model_name="llama",engine="0"} 4.0
+vllm:num_requests_waiting{model_name="llama",engine="0"} 12.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="0",reason="capacity"} 2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="0",reason="deferred"} 10.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.5
+"#;
+        let snap = vllm(mixed).expect("vllm v1 gauges present");
+        assert_eq!(snap.num_running_reqs, 4);
+        assert_eq!(snap.num_waiting_reqs, 2);
+
+        let multi_rank = r#"
+vllm:num_requests_waiting{model_name="a,reason=\"deferred\"",engine="0"} 5.0
+vllm:num_requests_waiting_by_reason{model_name="a,reason=\"deferred\"",engine="0",reason="capacity"} 1.0
+vllm:num_requests_waiting_by_reason{model_name="a,reason=\"deferred\"",engine="0",reason="deferred"} 4.0
+vllm:num_requests_waiting{model_name="a\\",engine="1"} 7.0
+vllm:num_requests_waiting_by_reason{model_name="a\\",engine="1",reason="capacity"} 3.0
+vllm:num_requests_waiting_by_reason{model_name="a\\",engine="1",reason="deferred"} 4.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.3
+vllm:kv_cache_usage_perc{model_name="llama",engine="1"} 0.5
+"#;
+        assert_eq!(vllm(multi_rank).unwrap().num_waiting_reqs, 4);
+
+        let deferred_only = r#"
+vllm:num_requests_waiting{model_name="llama",engine="0"} 4.0
+vllm:num_requests_waiting_by_reason{ reason = "deferred" , model_name="llama",engine="0"} 6.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
+"#;
+        assert_eq!(vllm(deferred_only).unwrap().num_waiting_reqs, 0);
+
+        let bad_deferred = r#"
+vllm:num_requests_waiting{model_name="llama",engine="0"} 5.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="0",reason="deferred"} -3.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="1",reason="deferred"} NaN
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
+"#;
+        assert_eq!(vllm(bad_deferred).unwrap().num_waiting_reqs, 5);
+    }
+
+    #[test]
+    fn vllm_scrape_clamps_deferred_waiting_per_rank_before_summing() {
+        let excess_and_runnable = r#"
+vllm:num_requests_waiting{model_name="llama",engine="0"} 4.0
+vllm:num_requests_waiting_by_reason{ reason = "deferred" , model_name="llama",engine="0"} 6.0
+vllm:num_requests_waiting{model_name="llama",engine="1"} 2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="1",reason="deferred"} 0.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
+vllm:kv_cache_usage_perc{model_name="llama",engine="1"} 0.5
+"#;
+        assert_eq!(vllm(excess_and_runnable).unwrap().num_waiting_reqs, 2);
+
+        let reordered_and_unmatched = r#"
+vllm:num_requests_waiting{engine="0",model_name="llama"} 4.0
+vllm:num_requests_waiting_by_reason{model_name="llama",reason="deferred",engine="0"} 6.0
+vllm:num_requests_waiting{model_name="llama",engine="1"} 2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="2",reason="deferred"} 5.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.25
+"#;
+        assert_eq!(vllm(reordered_and_unmatched).unwrap().num_waiting_reqs, 2);
+
+        let unlabeled = r#"
+vllm:num_requests_waiting 5.0
+vllm:num_requests_waiting_by_reason{reason="deferred"} 3.0
+vllm:kv_cache_usage_perc 0.4
+"#;
+        assert_eq!(vllm(unlabeled).unwrap().num_waiting_reqs, 2);
+
+        let malformed_deferred = r#"
+vllm:num_requests_waiting{model_name="llama",engine="0"} 5.0
+vllm:num_requests_waiting_by_reason{model_name="llama" engine="0",reason="deferred"} 3.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.4
+"#;
+        assert_eq!(vllm(malformed_deferred).unwrap().num_waiting_reqs, 5);
+
+        let malformed_waiting = r#"
+vllm:num_requests_waiting{model_name="llama" engine="0"} 5.0
+vllm:num_requests_waiting{model_name="llama" engine="1"} -2.0
+vllm:num_requests_waiting_by_reason{model_name="llama",engine="0",reason="deferred"} 3.0
+vllm:kv_cache_usage_perc{model_name="llama",engine="0"} 0.4
+"#;
+        assert_eq!(vllm(malformed_waiting).unwrap().num_waiting_reqs, 5);
     }
 }
 
