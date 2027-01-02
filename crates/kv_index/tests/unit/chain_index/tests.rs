@@ -7231,5 +7231,6 @@ fn plan_child_does_not_touch_slab_before_confirm_on_recycled_table() {
     ));
 }
 
+mod adversarial_fuzzer_tests;
 mod interleaving_tests;
 mod link_child_compaction_tests;
