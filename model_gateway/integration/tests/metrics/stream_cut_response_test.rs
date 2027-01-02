@@ -223,13 +223,11 @@ pub(super) async fn gateway_app_with(
         .random_policy()
         .disable_retries()
         .build_unchecked();
-    let (queue_size, queue_timeout) = (
-        config.queue_size,
-        Duration::from_secs(config.queue_timeout_secs),
-    );
     let app_context = grpc_test_context_with_tokenizer(config, model, tokenizer).await;
-    let admission_queue = (app_context.rate_limiter.is_some() && queue_size > 0)
-        .then(|| Arc::new(AdmissionQueue::new(queue_size, queue_timeout)));
+    let admission_queue = AdmissionQueue::for_config(
+        &app_context.router_config,
+        app_context.rate_limiter.is_some(),
+    );
     let worker: Arc<dyn Worker> = Arc::new(
         grpc_worker(
             port,
@@ -244,7 +242,7 @@ pub(super) async fn gateway_app_with(
         .worker_registry
         .register(Arc::clone(&worker))
         .expect("register the worker");
-    let router = RouterFactory::create_router(&app_context)
+    let router = Box::pin(RouterFactory::create_router(&app_context))
         .await
         .expect("gRPC router");
     let app_state = Arc::new(AppState {

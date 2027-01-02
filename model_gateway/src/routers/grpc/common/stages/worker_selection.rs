@@ -4865,10 +4865,10 @@ mod tests {
     use super::*;
     use crate::{
         config::types::{GroupedDpSticky, PolicyConfig},
-        mesh::adapters::tree_sync::RepairEntry,
+        mesh::adapters::tree_sync::{RepairEntry, TreeHandle, TreeKind},
         middleware::{ReportedRefusal, TenantRequestMeta},
         observability::logging::test_support::{test_subscriber, RefusalLineCounter},
-        policies::{CacheAwareConfig, CacheAwarePolicy, PolicyFactory, TreeHandle, TreeKind},
+        policies::{CacheAwareConfig, CacheAwarePolicy, PolicyFactory},
         routers::{
             common::{
                 attempt_ledger::{mark_upstream_answer, AttemptLedger},

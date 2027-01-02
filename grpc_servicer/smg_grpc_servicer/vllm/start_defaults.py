@@ -21,6 +21,17 @@ _LB = ("data_parallel_hybrid_lb", "data_parallel_external_lb")
 _RAY = ("data_parallel_backend", "distributed_executor_backend")
 
 
+class RunnerProbeFailed:
+    """A runner lookup that ran and failed; ``None`` in the handoff means none ran."""
+
+    def __init__(self, err: BaseException) -> None:
+        why = ": ".join(filter(None, (type(err).__name__, " ".join(str(err).split()))))
+        self.note = f"runner type unresolved ({why}); treated as generate"
+
+
+RunnerLookup = str | RunnerProbeFailed
+
+
 def start_defaults_enabled(environ: Mapping[str, str] | None = None) -> bool:
     raw = (os.environ if environ is None else environ).get(START_DEFAULTS_ENV)
     norm = (raw or "").strip().lower()
@@ -75,6 +86,25 @@ def _probe_platform(res: int | None) -> int | None:
     return 256 if "a100" in name.lower() else 1024
 
 
+def resolve_runner_type(parsed: Any) -> str:
+    """Resolve vLLM's ``runner_type`` for ``--runner auto`` launches."""
+    p = vars(parsed)
+    m = t if isinstance(t := p.get("model_tag"), str) and t.strip() else p.get("model")
+    ns = argparse.Namespace(**{**p, "model": None if isinstance(m, str) and not m.strip() else m})
+    cfg = importlib.import_module("vllm.engine.arg_utils").AsyncEngineArgs.from_cli_args(ns)
+    if rt := _attr(cfg.create_model_config(), "runner_type"):
+        return rt
+    raise ValueError("unusable runner_type")
+
+
+def _headless_is_local(parsed: Any) -> bool:
+    dp, d = _pi(parsed, "data_parallel_size") or 1, _pi(parsed, "data_parallel_size_local", True)
+    ok = d == dp or (getattr(parsed, "data_parallel_size_local", None) is None and dp == 1)
+    ok = ok and _local(parsed, "data_parallel_address") and _local(parsed, "master_addr", True)
+    ok = ok and _local(parsed, "headless_client_handshake_address", True, True)
+    return ok and all(_attr(parsed, k) != "ray" for k in _RAY)
+
+
 def default_max_num_seqs_cap(parsed: Any) -> int:
     tp = _pi(parsed, "tensor_parallel_size") or 1
     return DEFAULT_MAX_NUM_SEQS_MULTI_TP if tp >= 2 else DEFAULT_MAX_NUM_SEQS_TP1
@@ -86,6 +116,7 @@ def apply_start_defaults(
     argv: Sequence[Any] | None = None,
     explicit: bool = False,
     environ: Mapping[str, str] | None = None,
+    runner_out: list[RunnerLookup] | None = None,
 ) -> dict[str, Any]:
     env, cur = os.environ if environ is None else environ, getattr(parsed, "max_num_seqs", _MISSING)
     if not start_defaults_enabled(env) or cur is _MISSING or isinstance(cur, bool) or explicit:
@@ -95,13 +126,11 @@ def apply_start_defaults(
     multi = (_pi(parsed, "nnodes") or 1) > 1 or (d is not None and d < dp)
     multi = multi or any(_pi(parsed, k) for k in _RANKS) or any(g(parsed, k, False) for k in _LB)
     multi = multi or g(parsed, "data_parallel_rank", None) is not None
+    multi = multi or _attr(parsed, "distributed_executor_backend") == "external_launcher"
     if (env.get(START_DEFAULTS_ENV) or "").strip().lower() in ("", "auto") and (multi or headless):
         return {}
     if headless and not multi:
-        ok = d == dp or (g(parsed, "data_parallel_size_local", None) is None and dp == 1)
-        ok = ok and _local(parsed, "data_parallel_address") and _local(parsed, "master_addr", True)
-        ok = ok and _local(parsed, "headless_client_handshake_address", True, True)
-        multi = not (ok and all(_attr(parsed, k) != "ray" for k in _RAY))
+        multi = not _headless_is_local(parsed)
     for a in argv or ():
         if a == "--":
             break
@@ -120,22 +149,25 @@ def apply_start_defaults(
     res = _pi(cur) if cur is not None else None
     if bad or (cur is not None and (not res or res <= cap)):
         return {}
+    rt: str | None = None
     try:
         if not (res := _probe_platform(res)) or res <= cap:
             return {}
         if not (rt := _attr(parsed, "runner_type") or (r if r == "generate" else "")):
-            aea = importlib.import_module("vllm.engine.arg_utils").AsyncEngineArgs
-            ns = argparse.Namespace(**vars(parsed))
-            ns.model = g(ns, "model_tag", None) or g(ns, "model", None)
-            if not (rt := _attr(aea.from_cli_args(ns).create_model_config(), "runner_type")):
-                raise ValueError("unusable runner_type")
+            rt = resolve_runner_type(parsed)
     except Exception as exc:
         if multi:
             msg = f"Multi-node start default probe failed ({exc}); pass shared {_FLAG} on every pod"
             raise ServicerConfigError(f"{msg} or set {START_DEFAULTS_ENV}=off") from exc
         (settle_logging if headless else attach_vllm_logging)()
+        if rt == "":
+            logger.debug("Runner type probe failed (%s)", type(exc).__name__, exc_info=True)
+            if runner_out is not None:
+                runner_out.append(RunnerProbeFailed(exc))
         logger.warning("Start default probe failed (%s); leaving %s unset", exc, _FLAG)
         return {}
+    if runner_out is not None:
+        runner_out.append(rt)
     if rt != "generate":
         return {}
     try:

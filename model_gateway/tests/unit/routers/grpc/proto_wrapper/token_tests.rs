@@ -764,7 +764,7 @@ async fn a_first_token_read_ahead_is_timed_at_its_read_and_not_its_replay() {
         let dispatched = Instant::now().checked_sub(Duration::from_secs(1));
         let dispatched = dispatched.expect("a second of uptime");
         let first = ProtoGenerateResponse::Vllm(Box::new(chunk(0, "ab")));
-        let ahead = ProtoStream::Ahead(Box::new(AheadStream {
+        let ahead = ProtoStream::Ahead(crate::sync_barrier::SyncBox::new(AheadStream {
             inner: stream,
             first: Some(Ok(first)),
             read_at: dispatched + Duration::from_millis(2),
@@ -784,7 +784,7 @@ async fn a_fanned_out_pair_times_its_first_token_at_its_fastest_sample() {
         let dispatched = Instant::now().checked_sub(Duration::from_secs(1));
         let dispatched = dispatched.expect("a second of uptime");
         let held = |inner, text: &str, read_after: u64| {
-            ProtoStream::Ahead(Box::new(AheadStream {
+            ProtoStream::Ahead(crate::sync_barrier::SyncBox::new(AheadStream {
                 inner,
                 first: Some(Ok(ProtoGenerateResponse::Vllm(Box::new(chunk(0, text))))),
                 read_at: dispatched + Duration::from_millis(read_after),
@@ -1071,7 +1071,7 @@ fn ahead_sequence(items: Vec<Result<ProtoGenerateResponse, tonic::Status>>) -> P
     let mut stream = ProtoStream::Fanout(FanoutStream::new(Vec::new()));
     let now = Instant::now();
     for item in items.into_iter().rev() {
-        stream = ProtoStream::Ahead(Box::new(AheadStream {
+        stream = ProtoStream::Ahead(crate::sync_barrier::SyncBox::new(AheadStream {
             inner: stream,
             first: Some(item),
             read_at: now,

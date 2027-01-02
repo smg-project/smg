@@ -114,37 +114,12 @@ def _mock_cuda_platform(
     monkeypatch.setitem(sys.modules, "vllm.platforms", plat_mod)
 
 
-def _mock_runner_resolver(monkeypatch, resolver):
-    class _AsyncEngineArgs:
-        def __init__(self, args):
-            self.args = args
-
-        @classmethod
-        def from_cli_args(cls, args):
-            return cls(args)
-
-        def create_model_config(self):
-            out = resolver(self.args)
-            if isinstance(out, BaseException):
-                raise out
-            return types.SimpleNamespace(runner_type=out)
-
-    for name in ("vllm", "vllm.engine"):
-        if name not in sys.modules:
-            pkg = types.ModuleType(name)
-            pkg.__path__ = []
-            monkeypatch.setitem(sys.modules, name, pkg)
-    arg_mod = types.ModuleType("vllm.engine.arg_utils")
-    arg_mod.AsyncEngineArgs = _AsyncEngineArgs
-    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", arg_mod)
-
-
 @pytest.fixture(autouse=True)
-def _reset_logged(monkeypatch):
+def _reset_logged(monkeypatch, mock_vllm_runner_resolver):
     monkeypatch.setattr(start_defaults, "_logged", set())
     monkeypatch.delenv(START_DEFAULTS_ENV, raising=False)
     _mock_cuda_platform(monkeypatch)
-    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
+    mock_vllm_runner_resolver(lambda _args: "generate")
     loggers = (logging.getLogger("vllm"), logging.getLogger("smg_grpc_servicer"))
     saved = [(lg, list(lg.handlers), lg.level, lg.propagate) for lg in loggers]
     for lg in loggers:
@@ -746,12 +721,17 @@ def test_start_default_log_replays_through_vllm_handlers_after_parse(parser_clas
     assert sd_lines[0].startswith("INFO [start_defaults.py:")
 
 
-def test_plugin_auto_pooling_embedding_model_stays_untouched(parser_class, monkeypatch):
+def test_plugin_auto_pooling_embedding_model_stays_untouched(
+    parser_class, monkeypatch, mock_vllm_runner_resolver
+):
     _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
-    _mock_runner_resolver(
-        monkeypatch,
-        lambda args: "pooling" if "embedding" in (args.model or "").lower() else "generate",
-    )
+    calls = []
+
+    def _resolve(args):
+        calls.append(args.model)
+        return "pooling" if "embedding" in (args.model or "").lower() else "generate"
+
+    mock_vllm_runner_resolver(_resolve)
     # Positional model_tag (real `vllm serve` CLI shape) without --runner.
     parser = parser_class(prog="vllm serve")
     parser.add_argument("model_tag", nargs="?")
@@ -766,15 +746,24 @@ def test_plugin_auto_pooling_embedding_model_stays_untouched(parser_class, monke
     embed = parser.parse_args(["--grpc", "Qwen/Qwen3-Embedding-0.6B"])
     assert embed.max_num_seqs is None
     assert embed.max_cudagraph_capture_size is None
+    # start_defaults resolves runner_type once and shares it with capture_cap.
+    assert calls == ["Qwen/Qwen3-Embedding-0.6B"]
 
     gen = parser.parse_args(["--grpc", "Qwen/Qwen3-8B"])
     assert gen.max_num_seqs == 160
-    assert gen.max_cudagraph_capture_size == 512
+    assert gen.max_cudagraph_capture_size == 1024
+    assert calls == ["Qwen/Qwen3-Embedding-0.6B", "Qwen/Qwen3-8B"]
+
+    # Even with start defaults opted out, capture_cap still probes and skips pooling models.
+    monkeypatch.setenv(START_DEFAULTS_ENV, "off")
+    embed_off = parser.parse_args(["--grpc", "Qwen/Qwen3-Embedding-0.6B"])
+    assert embed_off.max_num_seqs is None
+    assert embed_off.max_cudagraph_capture_size is None
+    assert calls == ["Qwen/Qwen3-Embedding-0.6B", "Qwen/Qwen3-8B", "Qwen/Qwen3-Embedding-0.6B"]
 
 
 def test_failed_memory_probe_logs_warning_and_leaves_window_unset(monkeypatch, caplog):
     _mock_cuda_platform(monkeypatch, memory=RuntimeError("nvml"), capability=(9, 0))
-    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
     with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
         ns = _ns(max_num_seqs=None, tensor_parallel_size=1)
         assert apply_start_defaults(ns, environ={}) == {}
@@ -786,7 +775,6 @@ def test_failed_memory_probe_logs_warning_and_leaves_window_unset(monkeypatch, c
 
 def test_plugin_config_action_equal_to_concrete_parser_default_preserved(parser_class, monkeypatch):
     _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
-    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
 
     class _ConfigAction(argparse.Action):
         def __call__(self, parser, namespace, values, option_string=None):
@@ -803,7 +791,6 @@ def test_plugin_config_action_equal_to_concrete_parser_default_preserved(parser_
 
 def test_plugin_nonpositive_explicit_capture_size_preserved(parser_class, monkeypatch):
     _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
-    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
     for bad in (0, -1):
         parsed = _serve_parser(parser_class, seq_default=None).parse_args(
             ["--grpc", "m", "--max-cudagraph-capture-size", str(bad)]
@@ -821,7 +808,6 @@ def test_plugin_nonpositive_explicit_capture_size_preserved(parser_class, monkey
 
 def test_plugin_multinode_http_and_grpc_pods_agree(parser_class, monkeypatch, capsys):
     _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
-    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
     flags = ["m", "-tp", "16", "--nnodes", "2"]
 
     # Default (auto): HTTP leader and --headless worker both stay uncapped; multi-node gRPC too.
@@ -854,7 +840,9 @@ def test_plugin_multinode_http_and_grpc_pods_agree(parser_class, monkeypatch, ca
     assert dp_api_head.max_num_seqs is None
     assert dp_api_head.max_cudagraph_capture_size is None
     assert dp_leader.max_num_seqs is None
+    assert dp_leader.max_cudagraph_capture_size is None
     assert dp_worker.max_num_seqs is None
+    assert dp_worker.max_cudagraph_capture_size is None
 
     # External-LB / explicitly ranked DP (no --data-parallel-size-local): rank 0 matches rank 1.
     for tp_flags in ([], ["-tp", "2"]):
@@ -897,7 +885,6 @@ def test_plugin_sm10x_blackwell_stays_uncapped_preserving_1024_ceiling(parser_cl
     _mock_cuda_platform(
         monkeypatch, memory=180 * GIB, capability=(10, 0), device_name="NVIDIA B200"
     )
-    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
     tp1 = _serve_parser(parser_class, seq_default=None).parse_args(["--grpc", "m"])
     tp2 = _serve_parser(parser_class, seq_default=None).parse_args(["--grpc", "m", "-tp", "2"])
     assert (tp1.max_num_seqs, tp1.max_cudagraph_capture_size) == (None, None)
@@ -905,7 +892,6 @@ def test_plugin_sm10x_blackwell_stays_uncapped_preserving_1024_ceiling(parser_cl
 
 
 def test_detect_engine_default_matches_vllm_batch_defaults_a100_and_small_gpu(monkeypatch, caplog):
-    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
     _mock_cuda_platform(
         monkeypatch, memory=80 * GIB, capability=(8, 0), device_name="NVIDIA A100-SXM4-80GB"
     )
@@ -926,9 +912,11 @@ def test_detect_engine_default_matches_vllm_batch_defaults_a100_and_small_gpu(mo
     assert t4_tp2.max_num_seqs is None
 
 
-def test_runner_probe_failure_and_missing_arg_utils_fail_closed(monkeypatch, caplog):
+def test_runner_probe_failure_and_missing_arg_utils_fail_closed(
+    monkeypatch, caplog, mock_vllm_runner_resolver
+):
     _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
-    _mock_runner_resolver(monkeypatch, lambda _args: RuntimeError("hf-offline"))
+    mock_vllm_runner_resolver(lambda _args: RuntimeError("hf-offline"))
     with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
         ns = _ns(max_num_seqs=None, runner="auto")
         assert apply_start_defaults(ns, environ={}) == {}
@@ -1012,7 +1000,9 @@ def test_missing_or_non_cuda_platform_does_not_cap_concrete_default(monkeypatch,
     assert non_cuda.max_num_seqs == 1024
 
 
-def test_plugin_opted_in_multinode_rejects_indeterminate_probes(parser_class, monkeypatch, capsys):
+def test_plugin_opted_in_multinode_rejects_indeterminate_probes(
+    parser_class, monkeypatch, capsys, mock_vllm_runner_resolver
+):
     monkeypatch.setenv(START_DEFAULTS_ENV, "on")
     flags = ["m", "-tp", "16", "--nnodes", "2"]
 
@@ -1057,7 +1047,7 @@ def test_plugin_opted_in_multinode_rejects_indeterminate_probes(parser_class, mo
 
     # Worker runner probe failure with --runner auto also fails fast.
     _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
-    _mock_runner_resolver(monkeypatch, lambda _args: RuntimeError("hf-offline"))
+    mock_vllm_runner_resolver(lambda _args: RuntimeError("hf-offline"))
     with pytest.raises(SystemExit) as exc_run:
         _serve_parser(parser_class, seq_default=1024).parse_args(
             [*flags, "--node-rank", "1", "--headless"]
@@ -1066,7 +1056,7 @@ def test_plugin_opted_in_multinode_rejects_indeterminate_probes(parser_class, mo
     assert "hf-offline" in capsys.readouterr().err
 
     # Worker with missing vllm.platforms also fails fast (with healthy runner restored).
-    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
+    mock_vllm_runner_resolver(lambda _args: "generate")
     monkeypatch.delitem(sys.modules, "vllm.platforms", raising=False)
     monkeypatch.delattr(sys.modules["vllm"], "platforms", raising=False)
     with pytest.raises(SystemExit) as exc_imp:
@@ -1291,3 +1281,408 @@ def test_plugin_standalone_headless_probe_warning_reaches_stderr_without_root_ha
 
 def test_dead_detect_wrapper_removed():
     assert not hasattr(start_defaults, "detect_engine_default_max_num_seqs")
+
+
+def test_plugin_multinode_runner_handoff_asymmetric_ranks_agree(
+    parser_class, monkeypatch, mock_vllm_runner_resolver
+):
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    monkeypatch.setenv(capture_cap.CAPTURE_CAP_ENV, "1024")
+    mock_vllm_runner_resolver(
+        lambda args: "pooling" if "embedding" in (args.model or "").lower() else "generate"
+    )
+
+    api_head_argv = [
+        "--grpc",
+        "Qwen/Qwen3-Embedding-0.6B",
+        "-dp",
+        "16",
+        "--data-parallel-size-local",
+        "0",
+    ]
+    worker_argv = [
+        "--headless",
+        "Qwen/Qwen3-Embedding-0.6B",
+        "-dp",
+        "16",
+        "--data-parallel-size-local",
+        "8",
+        "--data-parallel-start-rank",
+        "8",
+    ]
+    leader_argv = [
+        "--grpc",
+        "Qwen/Qwen3-Embedding-0.6B",
+        "-dp",
+        "16",
+        "--data-parallel-size-local",
+        "8",
+    ]
+
+    # Auto runner: inferred pooling from SM90 start_defaults must not diverge from non-CUDA / SM10.
+    _mock_cuda_platform(monkeypatch, is_cuda=False)
+    api_head = _serve_parser(parser_class).parse_args(api_head_argv)
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    worker = _serve_parser(parser_class).parse_args(worker_argv)
+    _mock_cuda_platform(
+        monkeypatch, memory=180 * GIB, capability=(10, 0), device_name="NVIDIA B200"
+    )
+    sm10_leader = _serve_parser(parser_class).parse_args(leader_argv)
+    assert (api_head.max_num_seqs, worker.max_num_seqs, sm10_leader.max_num_seqs) == (
+        None,
+        None,
+        None,
+    )
+    assert (
+        api_head.max_cudagraph_capture_size,
+        worker.max_cudagraph_capture_size,
+        sm10_leader.max_cudagraph_capture_size,
+    ) == (1024, 1024, 1024)
+
+    # Explicit --runner pooling still skips capture cap on every rank regardless of platform.
+    _mock_cuda_platform(monkeypatch, is_cuda=False)
+    api_head_exp = _serve_parser(parser_class).parse_args([*api_head_argv, "--runner", "pooling"])
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    worker_exp = _serve_parser(parser_class).parse_args([*worker_argv, "--runner", "pooling"])
+    _mock_cuda_platform(
+        monkeypatch, memory=180 * GIB, capability=(10, 0), device_name="NVIDIA B200"
+    )
+    leader_exp = _serve_parser(parser_class).parse_args([*leader_argv, "--runner", "pooling"])
+    assert (
+        api_head_exp.max_cudagraph_capture_size,
+        worker_exp.max_cudagraph_capture_size,
+        leader_exp.max_cudagraph_capture_size,
+    ) == (None, None, None)
+
+
+def test_plugin_blank_model_tag_resolves_same_runner_with_and_without_start_defaults(
+    parser_class, monkeypatch, mock_vllm_runner_resolver
+):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    seen = []
+
+    def _resolve(args):
+        seen.append(args.model)
+        return "pooling" if "embedding" in (args.model or "").lower() else "generate"
+
+    mock_vllm_runner_resolver(_resolve)
+
+    def _parser():
+        parser = parser_class(prog="vllm serve")
+        parser.add_argument("model_tag", nargs="?")
+        parser.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
+        parser.add_argument("--grpc", action="store_true", default=False)
+        parser.add_argument("--runner", default="auto")
+        parser.add_argument("--max-num-seqs", type=int, default=None)
+        parser.add_argument("--tensor-parallel-size", "-tp", type=int, default=1)
+        parser.add_argument("--max-cudagraph-capture-size", type=int, default=None)
+        parser.add_argument("--compilation-config", default=_CompilationConfig())
+        return parser
+
+    argv = ["--grpc", "   ", "--model", "Qwen/Qwen3-Embedding-0.6B"]
+    with_sd = _parser().parse_args(argv)
+    monkeypatch.setenv(START_DEFAULTS_ENV, "off")
+    without_sd = _parser().parse_args(argv)
+    assert (with_sd.max_num_seqs, with_sd.max_cudagraph_capture_size) == (None, None)
+    assert (without_sd.max_num_seqs, without_sd.max_cudagraph_capture_size) == (None, None)
+    assert seen == ["Qwen/Qwen3-Embedding-0.6B", "Qwen/Qwen3-Embedding-0.6B"]
+
+
+def test_plugin_failed_runner_lookup_not_retried_by_capture_cap(
+    parser_class, monkeypatch, caplog, mock_vllm_runner_resolver
+):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    calls = []
+
+    def _fail(args):
+        calls.append(args.model)
+        raise RuntimeError("hf-offline")
+
+    mock_vllm_runner_resolver(_fail)
+    with caplog.at_level(logging.INFO, logger="smg_grpc_servicer"):
+        parsed = _serve_parser(parser_class).parse_args(["--grpc", "Qwen/Qwen3-8B"])
+    assert parsed.max_num_seqs is None
+    assert parsed.max_cudagraph_capture_size == 1024
+    assert len(calls) == 1
+    assert any(
+        "CUDA-graph capture cap:" in r.getMessage()
+        and "runner type unresolved (RuntimeError: hf-offline); treated as generate"
+        in r.getMessage()
+        for r in caplog.records
+    )
+
+    # When start_defaults fails during platform memory probe before looking up runner_type,
+    # capture_cap still probes once and skips pooling checkpoints.
+    _mock_cuda_platform(monkeypatch, memory=RuntimeError("nvml"), capability=(9, 0))
+    embed_calls = []
+
+    def _resolve_embed(args):
+        embed_calls.append(args.model)
+        return "pooling"
+
+    mock_vllm_runner_resolver(_resolve_embed)
+    embed = _serve_parser(parser_class).parse_args(["--grpc", "Qwen/Qwen3-Embedding-0.6B"])
+    assert embed.max_num_seqs is None
+    assert embed.max_cudagraph_capture_size is None
+    assert embed_calls == ["Qwen/Qwen3-Embedding-0.6B"]
+
+
+def test_plugin_external_launcher_multinode_agrees_across_ranks(
+    parser_class, monkeypatch, capsys, mock_vllm_runner_resolver
+):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    argv = ["--grpc", "m", "--distributed-executor-backend", "external_launcher"]
+
+    # Default auto mode: external_launcher is multi-node, so healthy and probe-failing ranks agree.
+    mock_vllm_runner_resolver(lambda _args: "generate")
+    ok_rank = _serve_parser(parser_class).parse_args(argv)
+    mock_vllm_runner_resolver(lambda _args: RuntimeError("hf-offline"))
+    fail_rank = _serve_parser(parser_class).parse_args(argv)
+    assert (ok_rank.max_num_seqs, ok_rank.max_cudagraph_capture_size) == (None, None)
+    assert (fail_rank.max_num_seqs, fail_rank.max_cudagraph_capture_size) == (None, None)
+
+    # Explicit =on: healthy rank caps with multi-node 512 ceiling, failing rank fails fast (exit 2).
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    mock_vllm_runner_resolver(lambda _args: "generate")
+    on_ok = _serve_parser(parser_class).parse_args(argv)
+    assert (on_ok.max_num_seqs, on_ok.max_cudagraph_capture_size) == (160, 512)
+    mock_vllm_runner_resolver(lambda _args: RuntimeError("hf-offline"))
+    with pytest.raises(SystemExit) as exc:
+        _serve_parser(parser_class).parse_args(argv)
+    assert exc.value.code == 2
+    assert "hf-offline" in capsys.readouterr().err
+
+
+def test_plugin_standalone_headless_preserves_pooling_handoff_while_unconfirmed_ignores(
+    parser_class, monkeypatch, caplog, mock_vllm_runner_resolver
+):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    monkeypatch.setenv(capture_cap.CAPTURE_CAP_ENV, "1024")
+    mock_vllm_runner_resolver(
+        lambda args: "pooling" if "embedding" in (args.model or "").lower() else "generate"
+    )
+
+    standalone_base = [
+        "Qwen/Qwen3-Embedding-0.6B",
+        "--headless",
+        "--data-parallel-size",
+        "1",
+        "--data-parallel-size-local",
+        "1",
+        "--data-parallel-address",
+        "127.0.0.1",
+        "--data-parallel-rpc-port",
+        "24321",
+    ]
+    for standalone_argv in (
+        standalone_base,
+        [
+            "Qwen/Qwen3-Embedding-0.6B",
+            "--headless",
+            "--data-parallel-size",
+            "2",
+            "--data-parallel-size-local",
+            "2",
+            "--data-parallel-address",
+            "127.0.0.1",
+        ],
+        [
+            "Qwen/Qwen3-Embedding-0.6B",
+            "--headless",
+            "--data-parallel-size",
+            "1",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "[::1]",
+            "--headless-client-handshake-address",
+            "ipc:///tmp/smg.sock",
+        ],
+    ):
+        parsed = _serve_parser(parser_class).parse_args(standalone_argv)
+        assert (parsed.max_num_seqs, parsed.max_cudagraph_capture_size) == (None, None)
+
+    # Without start_defaults, capture_cap still probes confirmed standalone headless workers.
+    monkeypatch.setenv(START_DEFAULTS_ENV, "off")
+    off_parsed = _serve_parser(parser_class).parse_args(standalone_base)
+    assert (off_parsed.max_num_seqs, off_parsed.max_cudagraph_capture_size) == (None, None)
+
+    # Distributed or unconfirmed headless launches still ignore inferred pooling handoffs.
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    for non_standalone_argv in (
+        ["Qwen/Qwen3-Embedding-0.6B", "--headless"],
+        [
+            "Qwen/Qwen3-Embedding-0.6B",
+            "--headless",
+            "--data-parallel-size",
+            "1",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "10.0.0.1",
+        ],
+        [
+            "Qwen/Qwen3-Embedding-0.6B",
+            "--headless",
+            "--data-parallel-size",
+            "2",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "127.0.0.1",
+        ],
+        [*standalone_base, "--nnodes", "2"],
+        [*standalone_base, "--master-addr", "10.0.0.1"],
+        [*standalone_base, "--headless-client-handshake-address", "tcp://10.0.0.1:5555"],
+        [*standalone_base, "--distributed-executor-backend", "ray"],
+        [*standalone_base, "--distributed-executor-backend", "external_launcher"],
+    ):
+        distributed = _serve_parser(parser_class).parse_args(non_standalone_argv)
+        assert (distributed.max_num_seqs, distributed.max_cudagraph_capture_size) == (None, 1024)
+
+    # Explicit --runner pooling still skips capture cap on unconfirmed headless launches.
+    explicit_pool = _serve_parser(parser_class).parse_args(
+        ["Qwen/Qwen3-Embedding-0.6B", "--headless", "--runner", "pooling"]
+    )
+    assert explicit_pool.max_cudagraph_capture_size is None
+
+    # Confirmed standalone headless worker with failed runner probe is not retried by capture_cap.
+    calls = []
+
+    def _fail(args):
+        calls.append(args.model)
+        raise RuntimeError("hf-offline")
+
+    mock_vllm_runner_resolver(_fail)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="smg_grpc_servicer"):
+        failed = _serve_parser(parser_class).parse_args(standalone_base)
+    assert (failed.max_num_seqs, failed.max_cudagraph_capture_size) == (None, 1024)
+    assert len(calls) == 1
+    assert any(
+        "CUDA-graph capture cap:" in r.getMessage()
+        and "(multi-node default); runner type unresolved (RuntimeError: hf-offline); "
+        "treated as generate"
+        in r.getMessage()
+        for r in caplog.records
+    )
+
+    # Standalone headless workers keep the multi-node GPU default (512) on SM 9.0 without knob.
+    monkeypatch.delenv(capture_cap.CAPTURE_CAP_ENV, raising=False)
+    mock_vllm_runner_resolver(lambda _args: "generate")
+    headless_gen = _serve_parser(parser_class).parse_args(
+        [
+            "Qwen/Qwen3-8B",
+            "--headless",
+            "--data-parallel-size",
+            "1",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "127.0.0.1",
+            "--max-num-seqs",
+            "64",
+        ]
+    )
+    assert headless_gen.max_cudagraph_capture_size == 512
+
+
+def test_plugin_multiline_runner_exception_flattens_capture_cap_line_and_logs_debug_traceback(
+    parser_class, monkeypatch, caplog, mock_vllm_runner_resolver
+):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    mock_vllm_runner_resolver(lambda _args: ValueError("bad config\r\ncheck\tmodel"))
+
+    with caplog.at_level(logging.DEBUG, logger="smg_grpc_servicer"):
+        parsed = _serve_parser(parser_class).parse_args(["--grpc", "Qwen/Qwen3-8B"])
+    assert parsed.max_num_seqs is None
+    assert parsed.max_cudagraph_capture_size == 1024
+
+    info_lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO and r.getMessage().startswith("CUDA-graph capture cap:")
+    ]
+    assert len(info_lines) == 1
+    assert "\n" not in info_lines[0] and "\r" not in info_lines[0] and "\t" not in info_lines[0]
+    assert (
+        "runner type unresolved (ValueError: bad config check model); treated as generate"
+        in info_lines[0]
+    )
+
+    debug_tb = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.DEBUG
+        and r.name == "smg_grpc_servicer.vllm.start_defaults"
+        and r.exc_info is not None
+    ]
+    assert len(debug_tb) == 1
+    assert isinstance(debug_tb[0].exc_info[1], ValueError)
+    assert "bad config\r\ncheck\tmodel" in str(debug_tb[0].exc_info[1])
+
+
+def test_plugin_standalone_headless_capture_cap_runner_probe_failure_warns_stderr(
+    parser_class, monkeypatch, capsys, mock_vllm_runner_resolver
+):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    calls: list[str | None] = []
+
+    def _fail(args):
+        calls.append(args.model)
+        raise OSError("hub 429")
+
+    mock_vllm_runner_resolver(_fail)
+    pkg_logger = logging.getLogger("smg_grpc_servicer")
+    note = "runner type unresolved (OSError: hub 429); treated as generate"
+
+    # Default auto mode: start_defaults skips headless, capture_cap probes and warns once with cap.
+    argv_auto = ["--headless", "m", "--data-parallel-address", "127.0.0.1", "--max-num-seqs", "32"]
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        parsed = _serve_parser(parser_class).parse_args(argv_auto)
+        parsed_again = _serve_parser(parser_class).parse_args(argv_auto)
+        err = capsys.readouterr().err
+        handlers = list(pkg_logger.handlers)
+    err_lines = err.splitlines()
+    assert parsed.max_cudagraph_capture_size == 512
+    assert parsed_again.max_cudagraph_capture_size == 512
+    assert len(err_lines) == 1
+    assert "CUDA-graph capture cap: 512," in err_lines[0] and note in err_lines[0]
+    assert handlers == [] and calls == ["m", "m"]
+
+    # Default auto mode with explicit cap env override also emits the applied 1024 cap on stderr.
+    calls.clear()
+    monkeypatch.setenv(capture_cap.CAPTURE_CAP_ENV, "1024")
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        parsed_env = _serve_parser(parser_class, seq_default=None).parse_args(
+            ["--headless", "m", "--data-parallel-address", "127.0.0.1"]
+        )
+        env_err = capsys.readouterr().err
+    env_lines = env_err.splitlines()
+    assert parsed_env.max_cudagraph_capture_size == 1024
+    assert len(env_lines) == 1
+    assert "CUDA-graph capture cap: 1024," in env_lines[0] and note in env_lines[0]
+    assert calls == ["m"]
+
+    # Explicit start_defaults=on: failed handoff warns once about applied capture cap on stderr.
+    calls.clear()
+    capture_cap._logged.clear()
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    argv_handed = ["--headless", "m", "--data-parallel-address", "127.0.0.1"]
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        handed = _serve_parser(parser_class, seq_default=None).parse_args(argv_handed)
+        handed_again = _serve_parser(parser_class, seq_default=None).parse_args(argv_handed)
+        handed_err = capsys.readouterr().err
+        handed_handlers = list(pkg_logger.handlers)
+    assert (handed.max_num_seqs, handed.max_cudagraph_capture_size) == (None, 1024)
+    assert (handed_again.max_num_seqs, handed_again.max_cudagraph_capture_size) == (None, 1024)
+    assert calls == ["m", "m"]
+    assert "Start default probe failed (hub 429)" in handed_err
+    cap_lines = [line for line in handed_err.splitlines() if "CUDA-graph capture cap:" in line]
+    assert len(cap_lines) == 1
+    assert "CUDA-graph capture cap: 1024," in cap_lines[0] and note in cap_lines[0]
+    assert handed_handlers == []

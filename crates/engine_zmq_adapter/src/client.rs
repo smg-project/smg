@@ -35,7 +35,7 @@ use engine_zmq_client::{
         },
         trtllm::TrtllmProtocol,
         vllm::{request::EngineCoreRequest, sampling::EngineCoreSamplingParams, VllmProtocol},
-        EngineLoad, EngineProtocol,
+        EngineLoad, EngineProtocol, StepMetrics, StepTelemetry,
     },
     ConnectedEngine, EngineCount, HandshakeConfig, LoadSignal, StartupBudget,
 };
@@ -2615,6 +2615,22 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.take_cache_hits(),
             ZmqBackend::Sglang(client) => client.take_cache_hits(),
             ZmqBackend::Trtllm(client) => client.take_cache_hits(),
+        }
+    }
+
+    /// [`Client::take_step_metrics`]; empty unless [`Self::keep_cache_hits`] was called.
+    pub fn take_step_metrics(&self) -> Vec<(u32, StepMetrics)> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.take_step_metrics(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// [`Client::step_telemetry`].
+    pub fn step_telemetry(&self, engine_index: u32) -> Option<StepTelemetry> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.step_telemetry(engine_index),
+            _ => None,
         }
     }
 

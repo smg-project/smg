@@ -11,6 +11,9 @@ use crate::common::LEAF_EVICTING;
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
 
+#[path = "interleaving_tests.rs"]
+mod interleaving_tests;
+
 #[path = "hit_state_tests.rs"]
 mod hit_state_tests;
 pub(super) use hit_state_tests::on_hit_gap;

@@ -5,6 +5,8 @@ mod control_plane_key_file_startup_test;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod controller_routers_startup_test;
 mod dp_aware_startup_test;
+#[cfg(unix)]
+mod drain_under_load_startup_test;
 mod health_check_knobs_startup_test;
 mod listener_ports_startup_test;
 mod log_dir_startup_test;
