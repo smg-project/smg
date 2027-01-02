@@ -35,8 +35,8 @@ use crate::{
     connection::{
         backend_tls::PoolTlsPolicyGuard,
         engine::{
-            ConnectionSlot, EngineConnection, EngineConnectionCache, EngineConnector, LoadSource,
-            ZmqLink, NO_ENGINE_CONNECTOR,
+            AdminResult, ConnectionSlot, EngineConnection, EngineConnectionCache, EngineConnector,
+            LoadSource, ZmqLink, NO_ENGINE_CONNECTOR,
         },
         engine_admin::{
             admin_backend_client, admin_grpc_result, admin_http_post, failed, FLUSH_HTTP_TIMEOUT,
@@ -846,92 +846,64 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Flush the KV cache on this worker's backend. `WorkerManager` admin fan-out dispatches
     /// directly per engine group and does not invoke this trait method.
     async fn flush_cache(&self) -> WorkerResult<()> {
-        match self.connection_mode() {
-            ConnectionMode::Http => {
-                let client = admin_http_client(self, "flush_cache")?;
-                admin_http_post(
-                    &client,
-                    self.endpoint_url("/flush_cache"),
-                    self.api_key(),
-                    None,
-                    "flush_cache",
-                    FLUSH_HTTP_TIMEOUT,
-                )
-                .await
-            }
-            ConnectionMode::Grpc | ConnectionMode::Zmq => {
-                let client = admin_backend_client(
-                    self.url(),
-                    "flush_cache",
-                    self.engine_connection().await?,
-                )?;
-                let result = client.flush_cache(0.0).await;
-                admin_grpc_result(self.url(), "flush_cache", result)
-            }
-        }
+        let call = |client: Arc<dyn EngineConnection>| async move { client.flush_cache(0.0).await };
+        admin_call(self, "flush_cache", FLUSH_HTTP_TIMEOUT, || Ok(None), call).await
     }
 
     /// Start a profiling run on this worker's backend. `WorkerManager` admin fan-out dispatches
     /// directly per engine group and does not invoke this trait method.
     async fn start_profile(&self, options: &ProfileOptions) -> WorkerResult<()> {
-        match self.connection_mode() {
-            ConnectionMode::Http => {
-                let body = serde_json::to_value(options).map_err(|e| {
-                    failed(
-                        self.url(),
-                        "start_profile",
-                        format!("failed to serialize profile options: {e}"),
-                    )
-                })?;
-                let client = admin_http_client(self, "start_profile")?;
-                admin_http_post(
-                    &client,
-                    self.endpoint_url("/start_profile"),
-                    self.api_key(),
-                    Some(body),
-                    "start_profile",
-                    PROFILE_HTTP_TIMEOUT,
-                )
-                .await
-            }
-            ConnectionMode::Grpc | ConnectionMode::Zmq => {
-                let client = admin_backend_client(
-                    self.url(),
-                    "start_profile",
-                    self.engine_connection().await?,
-                )?;
-                let result = client.start_profile(options).await;
-                admin_grpc_result(self.url(), "start_profile", result)
-            }
-        }
+        let body = || {
+            serde_json::to_value(options).map(Some).map_err(|e| {
+                let reason = format!("failed to serialize profile options: {e}");
+                failed(self.url(), "start_profile", reason)
+            })
+        };
+        let call =
+            |client: Arc<dyn EngineConnection>| async move { client.start_profile(options).await };
+        admin_call(self, "start_profile", PROFILE_HTTP_TIMEOUT, body, call).await
     }
 
     /// Stop the in-flight profiling run on this worker's backend and export traces.
     /// `WorkerManager` admin fan-out dispatches directly per engine group and does not invoke
     /// this trait method.
     async fn stop_profile(&self) -> WorkerResult<()> {
-        match self.connection_mode() {
-            ConnectionMode::Http => {
-                let client = admin_http_client(self, "stop_profile")?;
-                admin_http_post(
-                    &client,
-                    self.endpoint_url("/stop_profile"),
-                    self.api_key(),
-                    None,
-                    "stop_profile",
-                    PROFILE_HTTP_TIMEOUT,
-                )
-                .await
-            }
-            ConnectionMode::Grpc | ConnectionMode::Zmq => {
-                let client = admin_backend_client(
-                    self.url(),
-                    "stop_profile",
-                    self.engine_connection().await?,
-                )?;
-                let result = client.stop_profile().await;
-                admin_grpc_result(self.url(), "stop_profile", result)
-            }
+        let call = |client: Arc<dyn EngineConnection>| async move { client.stop_profile().await };
+        admin_call(
+            self,
+            "stop_profile",
+            PROFILE_HTTP_TIMEOUT,
+            || Ok(None),
+            call,
+        )
+        .await
+    }
+}
+
+/// One admin call on `worker`'s backend: a POST of `body` to its `/{operation}` route over HTTP,
+/// else `call` on its engine connection. `body` runs only for the POST.
+async fn admin_call<W, F>(
+    worker: &W,
+    operation: &str,
+    timeout: Duration,
+    body: impl FnOnce() -> WorkerResult<Option<serde_json::Value>>,
+    call: impl FnOnce(Arc<dyn EngineConnection>) -> F,
+) -> WorkerResult<()>
+where
+    W: Worker + ?Sized,
+    F: std::future::Future<Output = AdminResult>,
+{
+    match worker.connection_mode() {
+        ConnectionMode::Http => {
+            let body = body()?;
+            let client = admin_http_client(worker, operation)?;
+            let url = worker.endpoint_url(&format!("/{operation}"));
+            admin_http_post(&client, url, worker.api_key(), body, operation, timeout).await
+        }
+        ConnectionMode::Grpc | ConnectionMode::Zmq => {
+            let connection = worker.engine_connection().await?;
+            let client = admin_backend_client(worker.url(), operation, connection)?;
+            admin_grpc_result(worker.url(), operation, call(client).await)
         }
     }
 }
