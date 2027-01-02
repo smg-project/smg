@@ -3398,6 +3398,7 @@ fn relay_transcription_stream(
                         stream_failure::cool_down_if_disconnected(&worker_for_stream, &e);
                         stream_failed = true;
                         charges.record_outcome(worker_for_stream.as_ref(), 502);
+                        worker_error(StatusCode::BAD_GATEWAY);
                         let _ = tx.send(Err(format!("Stream error: {}", cause(&e)))).await;
                         break;
                     }
@@ -3423,12 +3424,19 @@ fn relay_transcription_stream(
             end.report(effective_status.as_u16(), || !stream_failed);
         }
         drop(end);
-        placement::on_relay_commit(move || {
-            if !stream_failed {
-                charges.record_outcome(worker_for_stream.as_ref(), stream_header_status.as_u16());
+        if !stream_failed {
+            let code = stream_header_status.as_u16();
+            let failed = worker_for_stream.is_breaker_failure(code);
+            let record = move || {
+                charges.record_outcome(worker_for_stream.as_ref(), code);
+                worker_error(stream_header_status);
+            };
+            if failed {
+                record();
+            } else {
+                placement::on_relay_commit(record);
             }
-            worker_error(effective_status);
-        });
+        }
         // A client disconnect gets no terminal router metric: it is neither a completed request nor
         // a router or worker failure.
         if client_disconnected {

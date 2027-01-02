@@ -1762,7 +1762,12 @@ fn discarded_retry_relay_finishing_late_does_not_overwrite_winning_relay_commit_
 
 #[test]
 fn deferred_stream_timing_excludes_watcher_commit_delay() {
-    use std::task::{Context, Poll, Waker};
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        task::{Context, Poll, Waker},
+        time::Instant,
+    };
 
     use metrics_exporter_prometheus::PrometheusBuilder;
     use openai_protocol::model_card::ModelCard;
@@ -1833,6 +1838,8 @@ fn deferred_stream_timing_excludes_watcher_commit_delay() {
             let policies_inner = policies.clone();
             let registry_inner = Arc::clone(&registry);
             let handle_inner = handle.clone();
+            let before_sleep = Rc::new(Cell::new(Duration::ZERO));
+            let before_sleep_inner = Rc::clone(&before_sleep);
 
             let _ = placement::watched(&policies, async move {
                 Metrics::record_router_request(
@@ -1861,6 +1868,7 @@ fn deferred_stream_timing_excludes_watcher_commit_delay() {
                 let guard = placed.guard_keeping_end(None);
                 let end = RequestEnd::of(&guard);
                 let mut source = RelaySource::new("m", route, Arc::clone(placed.worker()));
+                let started = Instant::now();
                 source.times = AnswerTimes::sent_now(route, false);
                 let target = TenantUsageTarget::new(Arc::from("team-timing"), "m", route, "chat");
                 let usage = StreamUsageObserver::for_readers(
@@ -1912,6 +1920,7 @@ fn deferred_stream_timing_excludes_watcher_commit_delay() {
                 );
 
                 // Hold the watcher past relay completion before committing.
+                before_sleep_inner.set(started.elapsed());
                 tokio::time::sleep(Duration::from_millis(120)).await;
 
                 let Poll::Ready(Ok(Ok(Some(committed)))) = watched_attempt.as_mut().poll(&mut noop)
@@ -1932,9 +1941,10 @@ fn deferred_stream_timing_excludes_watcher_commit_delay() {
                 .unwrap_or_else(|| panic!("missing generation_duration sum in:\n{page}"))
                 .parse()
                 .expect("generation duration float");
+            let max_secs = before_sleep.get().as_secs_f64();
             assert!(
-                gen_secs < 0.08,
-                "generation duration ({gen_secs:.4}s) must capture relay end, not 120ms watcher delay"
+                gen_secs <= max_secs,
+                "generation duration ({gen_secs:.4}s) must capture relay end (<= {max_secs:.4}s), not 120ms watcher delay"
             );
         });
     });

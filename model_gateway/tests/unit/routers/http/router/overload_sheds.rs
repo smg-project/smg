@@ -1611,12 +1611,13 @@ async fn an_sse_stream_preempted_after_upstream_200_head_and_before_first_byte_a
 fn a_preempted_transcription_stream_suppresses_relay_duration() {
     use std::{
         cell::RefCell,
-        pin::pin,
+        pin::{pin, Pin},
         rc::Rc,
         sync::atomic::AtomicBool,
         task::{Context, Poll, Wake},
     };
 
+    use futures_util::Stream;
     use metrics_exporter_prometheus::PrometheusBuilder;
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
@@ -1628,6 +1629,22 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
     impl Wake for Flag {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct RelayBody {
+        inner: ReceiverStream<Result<Bytes, std::io::Error>>,
+        done: Arc<AtomicBool>,
+    }
+    impl Stream for RelayBody {
+        type Item = Result<Bytes, std::io::Error>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.inner).poll_next(cx)
+        }
+    }
+    impl Drop for RelayBody {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Release);
         }
     }
 
@@ -1663,7 +1680,8 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
     let make_work = |registry: Arc<WorkerRegistry>,
                      policies: PolicyRegistry,
                      relay_worker: Arc<dyn Worker>,
-                     upstream: Rc<RefCell<Option<ChunkTx>>>| async move {
+                     upstream: Rc<RefCell<Option<ChunkTx>>>,
+                     relay_done: Arc<AtomicBool>| async move {
         Metrics::record_router_request(
             metrics_labels::ROUTER_HTTP,
             metrics_labels::BACKEND_REGULAR,
@@ -1694,7 +1712,10 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
         let res = reqwest::Response::from(
             http::Response::builder()
                 .status(StatusCode::OK)
-                .body(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
+                .body(reqwest::Body::wrap_stream(RelayBody {
+                    inner: ReceiverStream::new(rx),
+                    done: relay_done,
+                }))
                 .expect("response"),
         );
         let outcome = RouteOutcome {
@@ -1727,11 +1748,13 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
             policies.set_engine(engine_under(&registry, &document));
 
             let upstream: Rc<RefCell<Option<ChunkTx>>> = Rc::new(RefCell::new(None));
+            let relay_done = Arc::new(AtomicBool::new(false));
             let work = make_work(
                 Arc::clone(&registry),
                 policies.clone(),
                 Arc::clone(&relay_worker),
                 Rc::clone(&upstream),
+                Arc::clone(&relay_done),
             );
             let mut victim = pin!(placement::watched(&policies, work));
             let flag = Arc::new(Flag::default());
@@ -1768,16 +1791,16 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
                 .await
                 .expect("send short chunk");
             drop(tx);
-            until(
-                "transcription relay finishes and drops its worker clone",
-                || Arc::strong_count(&relay_worker) == 1,
-            )
+            until("transcription relay finishes", || {
+                relay_done.load(Ordering::Acquire)
+            })
             .await;
 
             let Poll::Ready(refusal) = victim.as_mut().poll(&mut cx) else {
                 panic!("preemption must resolve PendingFirstFrame");
             };
             assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(Arc::strong_count(&relay_worker), 1);
         });
     });
     let page = handle.render();
@@ -1808,11 +1831,13 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
             policies.set_engine(engine_under(&registry, &document));
 
             let upstream: Rc<RefCell<Option<ChunkTx>>> = Rc::new(RefCell::new(None));
+            let relay_done = Arc::new(AtomicBool::new(false));
             let work = make_work(
                 Arc::clone(&registry),
                 policies.clone(),
                 Arc::clone(&relay_worker),
                 Rc::clone(&upstream),
+                Arc::clone(&relay_done),
             );
             let mut delivered = pin!(placement::watched(&policies, work));
             let flag = Arc::new(Flag::default());
@@ -1826,10 +1851,9 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
                 .await
                 .expect("send short chunk");
             drop(tx);
-            until(
-                "committed transcription relay finishes and drops its worker clone",
-                || Arc::strong_count(&relay_worker) == 1,
-            )
+            until("committed transcription relay finishes", || {
+                relay_done.load(Ordering::Acquire)
+            })
             .await;
 
             assert!(
@@ -1841,6 +1865,7 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
 
             let ok = delivered.await;
             assert_eq!(ok.status(), StatusCode::OK);
+            assert_eq!(Arc::strong_count(&relay_worker), 1);
             let body = BodyExt::collect(ok.into_body())
                 .await
                 .expect("body")

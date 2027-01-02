@@ -2173,3 +2173,296 @@ async fn stalled_streaming_400_stays_preemptible_on_chat_and_transcription() {
         release.notify_waiters();
     }
 }
+
+#[test]
+fn empty_502_transcription_charges_breaker_before_exposing_eof() {
+    use axum::http;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let spec = preempt_spec(30_000, "before_first_byte");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+
+    ::metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let registry = Arc::new(WorkerRegistry::new());
+            let relay_worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://127.0.0.1:26")
+                    .health_config(no_health_check())
+                    .models(vec![ModelCard::new("m")])
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        ..CircuitBreakerConfig::DEFAULT
+                    })
+                    .build(),
+            );
+            registry
+                .register(Arc::clone(&relay_worker))
+                .expect("register worker");
+
+            let policies = engine_registry();
+            policies.set_engine(engine_under(&registry, &spec));
+            tokio::task::yield_now().await;
+
+            let relay_worker_inner = Arc::clone(&relay_worker);
+            let policies_inner = policies.clone();
+            let registry_inner = Arc::clone(&registry);
+            let handle_inner = handle.clone();
+            let response = placement::watched(&policies, async move {
+                let outcome =
+                    Router::begin_route_for(&registry_inner, "/v1/audio/transcriptions", "m", true);
+                let hold = placement::RequestHold::default();
+                let placed = placement::select_single(
+                    &registry_inner,
+                    &policies_inner,
+                    "m",
+                    RoutingPool::HttpRegular,
+                    None,
+                    PlacementInputs {
+                        hold: Some(&hold),
+                        ..PlacementInputs::default()
+                    },
+                    || placement::Stated::nothing().of_caller(0, 0),
+                )
+                .expect("placed");
+                // Keep the preemption wait on the outer watcher, matching a client-supplied rid.
+                let wait = take_requeue_wait(false).expect("not preempted");
+                assert!(wait.is_none());
+
+                let guard = placed.guard_keeping_end(None);
+                let end = placement::RequestEnd::of(&guard);
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+                let upstream = reqwest::Response::from(
+                    http::Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .body(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
+                        .expect("502 response"),
+                );
+                let mut response = relay_transcription_stream(
+                    upstream,
+                    StatusCode::BAD_GATEWAY,
+                    &relay_worker_inner,
+                    end,
+                    guard,
+                    outcome,
+                    Charges::default(),
+                    Instant::now(),
+                );
+                drop(tx);
+
+                // Observe EOF while the outer watcher has not yet committed or run deferred hooks.
+                assert!(
+                    response.body_mut().frame().await.is_none(),
+                    "empty 502 body must reach EOF"
+                );
+                assert_eq!(
+                    relay_worker_inner.circuit_breaker_state(),
+                    CircuitState::Open,
+                    "empty 502 must trip worker breaker before exposing EOF and releasing its load guard"
+                );
+                assert!(
+                    handle_inner
+                        .render()
+                        .lines()
+                        .any(|line| line.starts_with("smg_worker_errors_total{")
+                            && line.ends_with(" 1")),
+                    "empty 502 must record worker error alongside the breaker charge:\n{}",
+                    handle_inner.render()
+                );
+
+                response
+            })
+            .await;
+
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let page = handle.render();
+            let err_rows: Vec<&str> = page
+                .lines()
+                .filter(|line| line.starts_with("smg_worker_errors_total{"))
+                .collect();
+            assert_eq!(err_rows.len(), 1, "{err_rows:?}\n{page}");
+            assert!(err_rows[0].ends_with(" 1"), "{err_rows:?}\n{page}");
+            assert_eq!(relay_worker.circuit_breaker_state(), CircuitState::Open);
+        });
+    });
+}
+
+#[test]
+fn evicted_transcription_reset_records_worker_error_alongside_breaker_charge() {
+    use std::{
+        io::{Error, ErrorKind},
+        task::{Context, Poll, Waker},
+    };
+
+    use axum::http;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let spec = preempt_spec(30_000, "before_first_byte");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    for evict_victim in [true, false] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        ::metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let registry = Arc::new(WorkerRegistry::new());
+                let slot_worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("http://127.0.0.1:27")
+                        .health_config(no_health_check())
+                        .models(vec![ModelCard::new("m")])
+                        .build(),
+                );
+                registry
+                    .register(Arc::clone(&slot_worker))
+                    .expect("register slot worker");
+                let relay_worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("http://127.0.0.1:28")
+                        .health_config(no_health_check())
+                        .models(vec![ModelCard::new("m")])
+                        .circuit_breaker_config(CircuitBreakerConfig {
+                            failure_threshold: 1,
+                            ..CircuitBreakerConfig::DEFAULT
+                        })
+                        .build(),
+                );
+
+                let policies = engine_registry();
+                policies.set_engine(engine_under(&registry, &spec));
+                tokio::task::yield_now().await;
+
+                let (tx, rx) = mpsc::channel::<Result<Bytes, Error>>(1);
+                let upstream = reqwest::Response::from(
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
+                        .expect("200 response"),
+                );
+
+                let relay_worker_inner = Arc::clone(&relay_worker);
+                let policies_inner = policies.clone();
+                let registry_inner = Arc::clone(&registry);
+                let _ = placement::watched(&policies, async move {
+                    let outcome = Router::begin_route_for(
+                        &registry_inner,
+                        "/v1/audio/transcriptions",
+                        "m",
+                        true,
+                    );
+                    let hold = placement::RequestHold::default();
+                    let placed = placement::select_single(
+                        &registry_inner,
+                        &policies_inner,
+                        "m",
+                        RoutingPool::HttpRegular,
+                        None,
+                        PlacementInputs {
+                            hold: Some(&hold),
+                            ..PlacementInputs::default()
+                        },
+                        || placement::Stated::nothing().of_caller(0, 0),
+                    )
+                    .expect("victim placed");
+                    let wait = placement::take_preemptible();
+                    let guard = placed.guard_keeping_end(None);
+                    let end = placement::RequestEnd::of(&guard);
+                    let response = relay_transcription_stream(
+                        upstream,
+                        StatusCode::OK,
+                        &relay_worker_inner,
+                        end,
+                        guard,
+                        outcome,
+                        Charges::default(),
+                        Instant::now(),
+                    );
+                    let work = std::pin::pin!(async move { Ok(Some(response)) });
+                    let mut watched_attempt = std::pin::pin!(placement::watch_attempt(
+                        &policies_inner,
+                        "m",
+                        RoutingPool::HttpRegular,
+                        wait,
+                        work,
+                    ));
+                    let mut noop = Context::from_waker(Waker::noop());
+                    assert!(watched_attempt.as_mut().poll(&mut noop).is_pending());
+
+                    let _high_turn = if evict_victim {
+                        let high_hold = placement::RequestHold::default();
+                        let _ = placement::select_single(
+                            &registry_inner,
+                            &policies_inner,
+                            "m",
+                            RoutingPool::HttpRegular,
+                            None,
+                            PlacementInputs {
+                                hold: Some(&high_hold),
+                                ..PlacementInputs::default()
+                            },
+                            || placement::Stated::nothing().of_caller(0, 100),
+                        );
+                        placement::turn(high_hold, &policies_inner)
+                    } else {
+                        None
+                    };
+
+                    tx.send(Err(Error::new(ErrorKind::ConnectionReset, "upstream reset")))
+                        .await
+                        .expect("send reset");
+                    drop(tx);
+                    until("relay trips breaker on reset", || {
+                        relay_worker_inner.circuit_breaker_state() == CircuitState::Open
+                    })
+                    .await;
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+
+                    let polled = watched_attempt.as_mut().poll(&mut noop);
+                    if evict_victim {
+                        let Poll::Ready(Err(turning)) = polled else {
+                            panic!("eviction must win when PendingFirstFrame polls after reset");
+                        };
+                        drop((turning, placed));
+                    } else {
+                        let Poll::Ready(Ok(Ok(Some(committed)))) = polled else {
+                            panic!("watcher must commit reset error frame when not evicted");
+                        };
+                        drop((committed, placed));
+                    }
+                    Response::new(Body::empty())
+                })
+                .await;
+
+                until("transcription relay drops worker reference", || {
+                    Arc::strong_count(&relay_worker) == 1
+                })
+                .await;
+
+                assert_eq!(relay_worker.circuit_breaker_state(), CircuitState::Open);
+                let page = handle.render();
+                let err_rows: Vec<&str> = page
+                    .lines()
+                    .filter(|line| line.starts_with("smg_worker_errors_total{"))
+                    .collect();
+                assert_eq!(
+                    err_rows.len(),
+                    1,
+                    "evict_victim={evict_victim}: reset must record smg_worker_errors_total alongside breaker charge:\n{page}"
+                );
+                assert!(
+                    err_rows[0].ends_with(" 1"),
+                    "evict_victim={evict_victim}: reset must record smg_worker_errors_total exactly once:\n{page}"
+                );
+            });
+        });
+    }
+}
