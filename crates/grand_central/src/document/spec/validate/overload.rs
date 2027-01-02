@@ -204,7 +204,7 @@ impl PolicySpec {
                     return false;
                 };
                 let built = turned.build_for(catalog, denied_headers, BuildFor::Override(at));
-                if let BuildFor::Application(builds) = &mut purpose {
+                if let BuildFor::Application(builds, ..) = &mut purpose {
                     return builds.check(at, name, built.ok());
                 }
                 built.is_ok()

@@ -2098,7 +2098,7 @@ fn a_named_profiles_generation_shares_its_documents_refusal_blocks() {
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("it validates");
     let named = applied.named.iter().filter_map(|named| named.spec.as_ref());
     let shared: Vec<bool> = named
-        .map(|spec| Arc::ptr_eq(&spec.refusals, &applied.refusals))
+        .map(|spec| Arc::ptr_eq(&spec.shared, &applied.shared))
         .collect();
     assert_eq!(shared, [true], "the one other profile's generation");
 }

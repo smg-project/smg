@@ -53,6 +53,167 @@ pub(crate) type PickerFactory =
     dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Picker>, StageError> + Send + Sync;
 type PickerBuild = Build<dyn Picker, Box<PickerFactory>>;
 
+#[cfg(feature = "in-process")]
+#[cfg_attr(not(any(feature = "wasm", feature = "controller")), expect(dead_code))]
+mod claims {
+    use std::{ptr::from_ref, sync::atomic::AtomicBool};
+
+    use parking_lot::Mutex;
+    use rustc_hash::FxHashMap;
+
+    use super::{Arc, AtomicU64, Ordering};
+
+    type Flag = Arc<AtomicBool>;
+    type Entry = (u64, Flag);
+    type Map = FxHashMap<usize, [Vec<Entry>; 2]>;
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn alive((_, r): &Entry) -> bool {
+        !r.load(Ordering::Acquire)
+    }
+
+    /// Shared membership claim lineage across live generations and copy engines.
+    #[derive(Debug, Default)]
+    pub(crate) struct ClaimHub(Mutex<()>, Mutex<(Map, Option<Arc<Self>>)>);
+
+    impl ClaimHub {
+        fn with_root<R>(hub: &Arc<Self>, f: impl FnOnce(&mut Map) -> R) -> R {
+            let mut cur = Arc::clone(hub);
+            loop {
+                let mut g = cur.1.lock();
+                let Some(next) = g.1.clone() else {
+                    return f(&mut g.0);
+                };
+                drop(g);
+                cur = next;
+            }
+        }
+
+        pub(crate) fn with_build_lock<R>(hub: &Arc<Self>, f: impl FnOnce(&Arc<Self>) -> R) -> R {
+            let mut cur = Arc::clone(hub);
+            loop {
+                let g = cur.0.lock();
+                let Some(next) = cur.1.lock().1.clone() else {
+                    return f(&cur);
+                };
+                drop(g);
+                cur = next;
+            }
+        }
+
+        pub(crate) fn merge(from: &Arc<Self>, into: &Arc<Self>) {
+            let root = |mut h: Arc<Self>| loop {
+                let Some(next) = h.1.lock().1.clone() else {
+                    return h;
+                };
+                h = next;
+            };
+            while !Arc::ptr_eq(from, into) {
+                let (from, into) = (root(Arc::clone(from)), root(Arc::clone(into)));
+                if Arc::ptr_eq(&from, &into) {
+                    return;
+                }
+                let fwd = from_ref(&*from) < from_ref(&*into);
+                let (lo, hi) = if fwd { (&from, &into) } else { (&into, &from) };
+                let (_b1, _b2) = (lo.0.lock(), hi.0.lock());
+                let (mut gf, mut gi) = (lo.1.lock(), hi.1.lock());
+                if !fwd {
+                    std::mem::swap(&mut gf, &mut gi);
+                }
+                if gf.1.is_some() || gi.1.is_some() {
+                    continue;
+                }
+                for (id, [live, copies]) in gf.0.drain() {
+                    let dst = gi.0.entry(id).or_default();
+                    dst[0].extend(live.into_iter().filter(alive));
+                    dst[1].extend(copies.into_iter().filter(alive));
+                    if dst.iter().all(Vec::is_empty) {
+                        gi.0.remove(&id);
+                    }
+                }
+                gf.1 = Some(Arc::clone(&into));
+                return;
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct MembershipClaim(Arc<ClaimHub>, usize, u64, bool, Flag);
+
+    impl MembershipClaim {
+        pub(crate) fn is_owner(&self) -> bool {
+            !self.4.load(Ordering::Acquire)
+                && (self.3
+                    || ClaimHub::with_root(&self.0, |m| {
+                        m.get(&self.1).is_some_and(|[l, c]| {
+                            !l.iter().any(alive)
+                                && c.iter().find(|e| alive(e)).is_some_and(|e| e.0 == self.2)
+                        })
+                    }))
+        }
+
+        pub(crate) fn role(&self) -> u8 {
+            1 + u8::from(self.3)
+        }
+    }
+
+    impl Drop for MembershipClaim {
+        fn drop(&mut self) {
+            ClaimHub::with_root(&self.0, |m| {
+                if let Some(d) = m.get_mut(&self.1) {
+                    d[usize::from(!self.3)].retain(|e| e.0 != self.2 && alive(e));
+                    if d.iter().all(Vec::is_empty) {
+                        m.remove(&self.1);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Routes plugin membership claims during one spec build into its lineage [`ClaimHub`].
+    pub(crate) struct ClaimTrack(pub(crate) Arc<ClaimHub>, bool, Mutex<Vec<Option<Flag>>>);
+
+    impl ClaimTrack {
+        #[cold]
+        #[inline(never)]
+        pub(crate) fn new(hub: &Arc<ClaimHub>, live: bool) -> Arc<Self> {
+            Arc::new(Self(Arc::clone(hub), live, Mutex::default()))
+        }
+
+        pub(crate) fn begin_profile(&self) {
+            self.2.lock().push(None);
+        }
+
+        pub(crate) fn claim(&self, plugin_id: usize) -> MembershipClaim {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let retired = match self.2.lock().last_mut() {
+                Some(slot) => Arc::clone(slot.get_or_insert_with(Arc::default)),
+                None => Arc::default(),
+            };
+            ClaimHub::with_root(&self.0, |m| {
+                let d = m.entry(plugin_id).or_default();
+                d.iter_mut().for_each(|v| v.retain(alive));
+                d[usize::from(!self.1)].push((id, Arc::clone(&retired)));
+            });
+            MembershipClaim(Arc::clone(&self.0), plugin_id, id, self.1, retired)
+        }
+
+        pub(crate) fn take_profiles(&self) -> Vec<Option<Flag>> {
+            let out = std::mem::take(&mut *self.2.lock());
+            if out.iter().any(Option::is_some) {
+                out
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) use claims::*;
+#[cfg(not(feature = "in-process"))]
+pub(crate) struct ClaimTrack;
+
 pub(crate) trait PluginHold {
     fn listens(&self) -> bool;
     fn serves(&self, kind: StageKind) -> bool;
@@ -61,7 +222,7 @@ pub(crate) trait PluginHold {
     fn picker(&self, failure: PluginFailure) -> Box<dyn Picker>;
 }
 
-type PluginHolder = Box<dyn Fn() -> Box<dyn PluginHold> + Send + Sync>;
+type PluginHolder = Box<dyn Fn(Option<Arc<ClaimTrack>>) -> Box<dyn PluginHold> + Send + Sync>;
 
 enum Build<T: ?Sized, F = Infallible> {
     Typed,
@@ -837,13 +998,14 @@ impl StageRegistry {
         #[cfg(feature = "controller")]
         self.loaded.push((name, Arc::<P>::clone(plugin)));
         let plugin = Arc::clone(plugin);
-        let hold = move || -> Box<dyn PluginHold> {
+        let hold = move |claims| -> Box<dyn PluginHold> {
             let asked = Arc::clone(&plugin);
             let serves = Box::new(move |kind| asked.serves(kind));
             Box::new(BuildHold(
                 plugin.hold(),
                 !plugin.observes().is_empty(),
                 serves,
+                claims,
             ))
         };
         self.plugins.push((name, Box::new(hold)));
@@ -877,9 +1039,13 @@ impl StageRegistry {
             .map(|(name, plugin)| (*name, crate::plugins::shown(&**plugin)))
     }
 
-    pub(crate) fn plugin_hold(&self, name: &str) -> Option<Box<dyn PluginHold>> {
+    pub(crate) fn plugin_hold(
+        &self,
+        name: &str,
+        claims: Option<&Arc<ClaimTrack>>,
+    ) -> Option<Box<dyn PluginHold>> {
         let (_, hold) = self.plugins.iter().find(|(held, _)| *held == name)?;
-        Some(hold())
+        Some(hold(claims.cloned()))
     }
 
     fn free(&self, name: &'static str) -> Result<(), StageRegistryError> {

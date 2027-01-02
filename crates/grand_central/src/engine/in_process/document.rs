@@ -786,6 +786,7 @@ impl InProcess {
         let standing = self.document.load_full();
         let (stood, offered) = (standing.spec.generation(), spec.generation());
         if offered <= stood {
+            spec.engine().retire_claims(None);
             self.spec_rejected();
             return Err(StaleGeneration {
                 standing: stood,
@@ -872,6 +873,8 @@ impl InProcess {
         }
         self.keep_bookings(&next);
         self.document.store(next);
+        let (old, cur) = (standing.spec.engine(), self.document.load());
+        old.retire_claims(Some(cur.spec.engine()));
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();

@@ -233,6 +233,8 @@ impl InProcess {
     pub(crate) fn retire(&self) {
         self.applied.store(0, Ordering::Release);
         self.loads.clear_kept();
+        let _held = self.telling.lock();
+        self.document.load().spec.engine().retire_claims(None);
     }
 }
 

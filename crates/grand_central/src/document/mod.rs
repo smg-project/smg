@@ -8,7 +8,7 @@ use serde::de::{
 };
 
 use self::spec::HashDepths;
-use crate::load::signals::SignalColumn;
+use crate::{load::signals::SignalColumn, stages::registry::ClaimTrack};
 
 pub(crate) mod applied;
 #[cfg(feature = "operator")]
@@ -46,7 +46,7 @@ type Build<T> = (T, HashDepths, Arc<[SignalColumn]>);
 
 enum BuildFor<'a, T> {
     Validation,
-    Application(&'a mut NamedBuilds<T>),
+    Application(&'a mut NamedBuilds<T>, Option<&'a Arc<ClaimTrack>>),
     /// A variant of a document whose own build already held every profile to its sent timing.
     Override(usize),
 }

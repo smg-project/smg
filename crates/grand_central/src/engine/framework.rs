@@ -2,6 +2,8 @@
 //! profiles, and the engine that resolves a request to its binding and decides. A scorer or picker
 //! allocates nothing per decision: scratch lives in the per-thread [`Scratch`] the host keeps.
 
+#[cfg(feature = "in-process")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     any::Any,
     collections::HashMap,
@@ -5907,6 +5909,8 @@ pub struct Engine {
     profiles: Vec<Arc<Profile>>,
     #[cfg(feature = "in-process")]
     born: Vec<u64>,
+    #[cfg(feature = "in-process")]
+    pub(crate) claim_retire: Vec<Option<Arc<AtomicBool>>>,
     bindings: Vec<Entry>,
     by_model: Option<Box<ByModel>>,
     every_model: u8,
@@ -7403,6 +7407,8 @@ impl Engine {
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
+            #[cfg(feature = "in-process")]
+            claim_retire: Vec::new(),
             profiles: profiles.into_iter().map(Arc::new).collect(),
             plans,
             bindings,
@@ -7629,11 +7635,11 @@ impl Engine {
             let filters = filters.map(|f| (f.name(), f.needs(), EventSet::NONE, [false; 2]));
             let scorers = of.scorers.iter().map(|w| &w.scorer).map(|s| {
                 let calls = [s.keeps_loads(), s.needs_lifecycle()];
-                (s.name(), s.needs(), s.hears(), calls)
+                (s.name(), s.needs(), s.stable_hears(), calls)
             });
             let picker = &of.picker;
             let calls = [picker.keeps_loads(), picker.needs_lifecycle()];
-            let picker = (picker.name(), picker.needs(), picker.hears(), calls);
+            let picker = (picker.name(), picker.needs(), picker.stable_hears(), calls);
             filters.chain(scorers).chain([picker]).collect::<Vec<_>>()
         };
         let forwarded = |of: &Profile| {
@@ -7702,8 +7708,25 @@ impl Engine {
         self.heard_since = self.carried_hearing(standing, &kept);
         for (at, stood) in kept.into_iter().enumerate() {
             let Some(stood) = stood else { continue };
+            if ids && (!self.claim_retire.is_empty() || !standing.claim_retire.is_empty()) {
+                self.claim_retire.resize(self.profiles.len(), None);
+                let next = standing.claim_retire.get(stood).cloned().flatten();
+                if let Some(old) = std::mem::replace(&mut self.claim_retire[at], next) {
+                    old.store(true, Ordering::Release);
+                }
+            }
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
             self.born[at] = standing.born[stood];
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn retire_claims(&self, kept: Option<&Self>) {
+        for (p, f) in self.profiles.iter().zip(&self.claim_retire) {
+            let kept = kept.is_some_and(|k| k.profiles.iter().any(|n| Arc::ptr_eq(p, n)));
+            if let Some(f) = f.as_ref().filter(|_| !kept) {
+                f.store(true, Ordering::Release);
+            }
         }
     }
 

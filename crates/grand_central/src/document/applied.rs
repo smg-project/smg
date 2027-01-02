@@ -1,6 +1,6 @@
-#[cfg(feature = "in-process")]
-use std::collections::BTreeMap;
 use std::sync::Arc;
+#[cfg(feature = "in-process")]
+use std::{collections::BTreeMap, sync::OnceLock};
 
 #[cfg(feature = "in-process")]
 use smg_worker::identity::basic::Worker;
@@ -20,6 +20,8 @@ use crate::engine::{
     Refusals,
 };
 #[cfg(feature = "in-process")]
+use crate::stages::registry::ClaimHub;
+#[cfg(feature = "in-process")]
 use crate::sync_barrier::SyncBox;
 use crate::{
     document::spec::{
@@ -33,7 +35,7 @@ use crate::{
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
-    stages::registry::StageRegistry,
+    stages::registry::{ClaimTrack, StageRegistry},
 };
 
 #[cfg(feature = "in-process")]
@@ -112,6 +114,11 @@ impl OverloadRoles {
     }
 }
 
+// Kept behind `Arc` so `AppliedSpec` stays `Freeze` (`readonly` on `&AppliedSpec`).
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+struct SpecShared(Refusals, OnceLock<Arc<ClaimHub>>);
+
 /// A decision must load the gateway's vetoes, engine and generation number together from one
 /// [snapshot](crate::store::StoreSnapshot::spec) so the engine and rows agree.
 #[derive(Debug)]
@@ -155,7 +162,7 @@ pub struct AppliedSpec {
     overload_roles: OverloadRoles,
     signal_columns: Arc<[SignalColumn]>,
     #[cfg(feature = "in-process")]
-    refusals: Arc<Refusals>,
+    shared: Arc<SpecShared>,
     #[cfg(feature = "in-process")]
     copied: (Vec<(u32, CopySpec)>, Option<Digest>),
     #[cfg(feature = "controller")]
@@ -183,7 +190,7 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<Self, SpecError> {
-        Self::build(document, catalog, denied_headers, || document.digest())
+        Self::build(document, catalog, denied_headers, None, None)
     }
 
     #[cfg(any(test, feature = "operator"))]
@@ -193,23 +200,30 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<Self, SpecError> {
-        Self::build(document, catalog, denied_headers, || Ok(digest))
+        Self::build(document, catalog, denied_headers, Some(digest), None)
     }
 
     fn build(
         document: &PolicySpec,
         catalog: &StageRegistry,
         denied_headers: &[&str],
-        digest: impl FnOnce() -> Result<Digest, SpecError>,
+        digest: Option<Digest>,
+        prior: Option<Arc<ClaimTrack>>,
     ) -> Result<Self, SpecError> {
         let mut checked = NamedBuilds::new();
+        #[cfg(feature = "in-process")]
+        let track = (!document.plugins.is_empty())
+            .then(|| prior.unwrap_or_else(|| ClaimTrack::new(&Arc::default(), true)));
+        #[cfg(not(feature = "in-process"))]
+        let track = prior;
         let purpose = if cfg!(feature = "in-process") {
-            BuildFor::Application(&mut checked)
+            BuildFor::Application(&mut checked, track.as_ref())
         } else {
             BuildFor::Validation
         };
         let built = document.build_for(catalog, denied_headers, purpose)?;
-        let spec = Self::of(document, digest()?, built);
+        let digest = digest.map_or_else(|| document.digest(), Ok)?;
+        let spec = Self::of(document, digest, built);
         #[cfg(feature = "in-process")]
         let spec = spec.naming(document, catalog, denied_headers, checked);
         #[cfg(feature = "controller")]
@@ -218,7 +232,8 @@ impl AppliedSpec {
             .then(|| document.for_copies())
             .flatten()
         {
-            let built = Self::validate_in(&copies, catalog, denied_headers)?;
+            let copy = track.as_ref().map(|t| ClaimTrack::new(&t.0, false));
+            let built = Self::build(&copies, catalog, denied_headers, None, copy)?;
             for (at, b) in document.bindings.iter().enumerate() {
                 let Some(shadow) = &b.shadow else {
                     continue;
@@ -235,7 +250,30 @@ impl AppliedSpec {
         } else {
             spec
         };
+        #[cfg(feature = "in-process")]
+        let mut spec = spec;
+        #[cfg(feature = "in-process")]
+        if let Some(track) = track {
+            let _ = spec.shared.1.set(Arc::clone(&track.0));
+            spec.engine.claim_retire = track.take_profiles();
+        }
         Ok(spec)
+    }
+
+    /// Validator for [`PolicySpec::for_copies`] sharing this spec's plugin membership lineage.
+    /// Live observers win across reloads; dropping an owning copy hands off to a surviving copy.
+    #[cfg(feature = "in-process")]
+    pub fn copies_validator(
+        &self,
+    ) -> impl Fn(&PolicySpec, &StageRegistry, &[&str]) -> Result<Self, SpecError> + Send + Sync + 'static
+    {
+        let claims = Arc::clone(self.shared.1.get_or_init(Arc::default));
+        move |doc, catalog, denied| {
+            ClaimHub::with_build_lock(&claims, |root| {
+                let copy = ClaimTrack::new(root, false);
+                Self::build(doc, catalog, denied, None, Some(copy))
+            })
+        }
     }
 
     fn of(
@@ -306,7 +344,7 @@ impl AppliedSpec {
             held_base: 0,
             key_sources,
             #[cfg(feature = "in-process")]
-            refusals: Arc::new(Refusals::of(document)),
+            shared: Arc::new(SpecShared(Refusals::of(document), OnceLock::new())),
             #[cfg(feature = "in-process")]
             copied: document.copied_bindings(),
             #[cfg(feature = "controller")]
@@ -342,7 +380,7 @@ impl AppliedSpec {
                     };
                     built.0.inherit_overload_rules(&self.engine);
                     let mut variant = Self::of(&rewritten, digest, built);
-                    variant.refusals = Arc::clone(&self.refusals);
+                    variant.shared = Arc::clone(&self.shared);
                     Some(variant)
                 };
                 named.push(NamedProfile {
@@ -401,7 +439,7 @@ impl AppliedSpec {
             overload_switch: OverloadSwitch::On,
             overload_roles: OverloadRoles::ALL,
             #[cfg(feature = "in-process")]
-            refusals: Arc::default(),
+            shared: Arc::default(),
             #[cfg(feature = "in-process")]
             copied: Default::default(),
             #[cfg(feature = "controller")]
@@ -416,7 +454,7 @@ impl AppliedSpec {
 
     #[cfg(feature = "in-process")]
     pub(crate) fn refusals(&self) -> &Refusals {
-        &self.refusals
+        &self.shared.0
     }
 
     /// The resolved signals, for building cells in the order expected by
@@ -518,6 +556,10 @@ impl AppliedSpec {
             });
             read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
         };
+        // Merge lineages before `Engine::keep_from` drops incoming profiles so copies cannot steal kept claims.
+        let cell = &standing.shared.1;
+        let prev = cell.get_or_init(|| self.shared.1.get().cloned().unwrap_or_default());
+        ClaimHub::merge(self.shared.1.get_or_init(|| Arc::clone(prev)), prev);
         self.engine.keep_from(&standing.engine, same, true);
     }
 

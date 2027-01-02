@@ -6,6 +6,8 @@ use std::sync::Arc;
 use super::config::Failure;
 #[cfg(feature = "controller")]
 use crate::document::spec::Digest;
+#[cfg(feature = "in-process")]
+use crate::stages::registry::MembershipClaim;
 use crate::{
     document::spec::Needs,
     engine::{
@@ -16,7 +18,7 @@ use crate::{
     stages::{
         lifecycle::{EdgeRole, Forwarding, Lifecycle, PluginWalk},
         pickers::Best,
-        registry::{PluginHold, StageKind},
+        registry::{ClaimTrack, PluginHold, StageKind},
     },
     tracking::lease::{
         EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
@@ -128,6 +130,7 @@ pub(crate) struct BuildHold<B>(
     pub(crate) Box<dyn Fn() -> Arc<B>>,
     pub(crate) bool,
     pub(crate) Box<dyn Fn(StageKind) -> bool>,
+    pub(crate) Option<Arc<ClaimTrack>>,
 );
 
 impl<B: BoundPlugin> PluginHold for BuildHold<B> {
@@ -144,11 +147,15 @@ impl<B: BoundPlugin> PluginHold for BuildHold<B> {
     }
 
     fn scorer(&self) -> Box<dyn Scorer> {
-        Box::new(PluginScorer::new((self.0)(), None))
+        let mut stage = PluginScorer::new((self.0)(), None);
+        stage.forwards.claim(self.3.as_deref());
+        Box::new(stage)
     }
 
     fn picker(&self, failure: Failure) -> Box<dyn Picker> {
-        Box::new(PluginPicker::new((self.0)(), None).failing(failure))
+        let mut stage = PluginPicker::new((self.0)(), None).failing(failure);
+        stage.forwards.claim(self.3.as_deref());
+        Box::new(stage)
     }
 }
 
@@ -161,6 +168,8 @@ fn stage_needs<B: BoundPlugin>(bound: &B, fallback: Option<Needs>) -> Needs {
 struct Forwards<B> {
     bound: Arc<B>,
     observes: EventSet,
+    #[cfg(feature = "in-process")]
+    membership: Option<MembershipClaim>,
 }
 
 impl<B: BoundPlugin> Forwards<B> {
@@ -173,7 +182,19 @@ impl<B: BoundPlugin> Forwards<B> {
         Self {
             bound: Arc::clone(bound),
             observes,
+            #[cfg(feature = "in-process")]
+            membership: None,
         }
+    }
+
+    #[cfg_attr(not(feature = "in-process"), expect(clippy::unused_self))]
+    fn claim(&mut self, claims: Option<&ClaimTrack>) {
+        #[cfg(feature = "in-process")]
+        if let Some(claims) = claims.filter(|_| self.observes.contains(EventKind::Membership)) {
+            self.membership = Some(claims.claim(self.bound.plugin_id()));
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = claims;
     }
 }
 
@@ -212,7 +233,7 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
     }
 
     fn on_membership(&self, change: &Membership<'_>) {
-        if self.observes.contains(EventKind::Membership) {
+        if self.hears().contains(EventKind::Membership) {
             self.bound.observe_membership(change);
         }
     }
@@ -224,6 +245,14 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
     }
 
     fn hears(&self) -> EventSet {
+        #[cfg(feature = "in-process")]
+        if self.membership.as_ref().is_some_and(|c| !c.is_owner()) {
+            return self.observes.without(EventSet::of([EventKind::Membership]));
+        }
+        self.observes
+    }
+
+    fn stable_hears(&self) -> EventSet {
         self.observes
     }
 
@@ -234,6 +263,8 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
             self.bound.plugin_id(),
             self.observes,
             self.bound.sized_lease_events(),
+            #[cfg(feature = "in-process")]
+            self.membership.as_ref().map_or(0, MembershipClaim::role),
         );
     }
 }
@@ -578,10 +609,17 @@ macro_rules! forward_lifecycle {
             }
 
             fn hears(&self) -> EventSet {
-                let forwards = self.forwards.observes;
+                let forwards = self.forwards.hears();
                 self.fallback
                     .as_ref()
                     .map_or(forwards, |fallback| forwards.union(fallback.hears()))
+            }
+
+            fn stable_hears(&self) -> EventSet {
+                let forwards = self.forwards.observes;
+                self.fallback
+                    .as_ref()
+                    .map_or(forwards, |fallback| forwards.union(fallback.stable_hears()))
             }
 
             // The plugin outlives the stage, and a fallback does not.

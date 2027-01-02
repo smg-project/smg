@@ -87,8 +87,13 @@ pub trait Lifecycle: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn stable_hears(&self) -> EventSet {
+        self.hears()
+    }
+
+    #[doc(hidden)]
     fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
-        if let Some((idx, fresh)) = walk.enter(self, mask, None, false) {
+        if let Some((idx, fresh)) = walk.enter(self, mask, None, 0) {
             let mut to = Forwarding::new(walk, idx, fresh);
             self.forwards_to(&mut to);
         }
@@ -208,7 +213,7 @@ type NodeKey = (usize, &'static str);
 
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct NodeLabel(bool, &'static str, Option<usize>, u8, bool, bool, u8);
+struct NodeLabel(bool, &'static str, Option<usize>, u8, u8, bool, u8);
 
 #[cfg(feature = "in-process")]
 type GraphNode = (NodeLabel, Vec<(usize, EdgeRole, EventSet)>);
@@ -245,7 +250,7 @@ impl PluginWalk {
         stage: &T,
         mask: EventSet,
         plugin_id: Option<usize>,
-        keeps_loads: bool,
+        keeps_loads: u8,
     ) -> Option<(usize, EventSet)> {
         #[cfg(feature = "in-process")]
         let all = self.graph.is_some();
@@ -266,7 +271,7 @@ impl PluginWalk {
                         idx == 0,
                         key.1,
                         plugin_id,
-                        stage.hears().bits(),
+                        stage.stable_hears().bits(),
                         keeps_loads,
                         stage.needs_lifecycle(),
                         mask.bits(),
@@ -334,7 +339,7 @@ impl PluginWalk {
         id: usize,
         keeps_loads: bool,
     ) -> Option<(usize, EventSet)> {
-        self.enter(stage, mask, Some(id), keeps_loads)
+        self.enter(stage, mask, Some(id), u8::from(keeps_loads))
     }
 
     #[cfg(any(feature = "wasm", feature = "controller"))]
@@ -345,8 +350,11 @@ impl PluginWalk {
         id: usize,
         observes: EventSet,
         sized: EventSet,
+        #[cfg(feature = "in-process")] claimed: u8,
     ) {
-        if let Some((_, fresh)) = self.enter(stage, mask, Some(id), false) {
+        #[cfg(not(feature = "in-process"))]
+        let claimed = 0;
+        if let Some((_, fresh)) = self.enter(stage, mask, Some(id), claimed) {
             #[cfg(feature = "in-process")]
             if self.graph.is_some() {
                 return;
@@ -477,6 +485,10 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
 
     fn hears(&self) -> EventSet {
         (**self).hears()
+    }
+
+    fn stable_hears(&self) -> EventSet {
+        (**self).stable_hears()
     }
 
     fn lasting_part(&self) -> Option<&dyn Lifecycle> {
