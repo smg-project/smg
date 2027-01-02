@@ -2605,9 +2605,12 @@ impl WorkerRuntime {
         self.status_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    #[cfg(feature = "workflow")]
     pub(crate) fn drained_at(&self) -> u64 {
         self.drained_at.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_drained_at(&self, revision: u64) {
+        self.drained_at.store(revision, Ordering::Release);
     }
 
     pub fn revision(&self) -> u64 {

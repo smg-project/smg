@@ -563,8 +563,9 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
         "live gen 1 matches"
     );
 
-    // Non-adopting carry: must retain gen 1, never reset to 0.
+    // Non-adopting carry: must retain gen 1, never reset to 0, and advance revision monotonically.
     assert!(registry.replace(&id, wrap(false, true)));
+    assert_eq!(registry.get(&id).unwrap().revision(), 2);
     assert_eq!(
         check_gen(0),
         Pin::LeftAlone,
@@ -580,6 +581,7 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
         registry.register_or_replace_clearing_drain(wrap(false, true)),
         id
     );
+    assert_eq!(registry.get(&id).unwrap().revision(), 3);
     assert_eq!(
         check_gen(1),
         Pin::LeftAlone,
@@ -595,6 +597,7 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
         registry.register_or_replace_clearing_drain(wrap(false, false)),
         id
     );
+    assert_eq!(registry.get(&id).unwrap().revision(), 4);
     assert_eq!(
         check_gen(0),
         Pin::LeftAlone,
@@ -606,8 +609,9 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
         "runtimeless upsert advances to gen 3"
     );
 
-    // Runtimeless carry: must retain gen 3.
+    // Runtimeless carry: must retain gen 3 and advance revision monotonically.
     assert!(registry.replace(&id, wrap(false, false)));
+    assert_eq!(registry.get(&id).unwrap().revision(), 5);
     assert_eq!(check_gen(0), Pin::LeftAlone);
     assert!(matches!(check_gen(3), Pin::Held { .. }));
 
@@ -617,12 +621,14 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
         Some((WorkerStatus::Pending, WorkerStatus::Draining))
     );
     assert!(registry.replace(&id, wrap_with(false, true, true, WorkerStatus::Ready)));
+    assert_eq!(registry.get(&id).unwrap().revision(), 6);
     assert_eq!(
         registry.get(&id).unwrap().status(),
         WorkerStatus::Draining,
         "non-adopting carry must preserve Draining status"
     );
     assert!(!registry.replace(&id, wrap_with(false, true, false, WorkerStatus::Ready)));
+    assert_eq!(registry.get(&id).unwrap().revision(), 6);
     assert_eq!(
         registry.get(&id).unwrap().status(),
         WorkerStatus::Draining,

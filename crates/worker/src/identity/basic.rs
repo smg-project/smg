@@ -1292,11 +1292,6 @@ impl BasicWorker {
         self.runtime.load_full()
     }
 
-    #[cfg(feature = "workflow")]
-    pub(crate) fn drained_at(&self) -> u64 {
-        self.runtime.load().drained_at()
-    }
-
     /// The handshake is never driven inline: it can take as long as a model load, so callers peek
     /// the cell and report unavailable until the driver lands.
     fn spawn_zmq_connect_driver(&self, cell: &Arc<OnceCell<Arc<dyn EngineConnection>>>) {
@@ -1854,6 +1849,15 @@ impl BasicWorker {
             }
         }
     }
+}
+
+pub(crate) fn worker_runtime(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> {
+    worker.runtime_state().or_else(|| {
+        worker
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .map(BasicWorker::shared_runtime)
+    })
 }
 
 #[async_trait]

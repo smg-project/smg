@@ -1340,117 +1340,140 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_non_adopting_carry_during_sibling_settle_cannot_make_a_drained_rank_ready() {
-        use crate::{
-            connection::engine::EngineConnection,
-            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
-            identity::{basic::ConnectionMode, error::WorkerResult, metadata::WorkerMetadata},
-            runtime::WorkerRuntime,
-            workflow::RemoveFromWorkerRegistryStep,
-        };
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-        struct NonAdoptingWorker {
-            inner: Arc<dyn Worker>,
-            allow_status_write: bool,
+    use crate::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{basic::ConnectionMode, error::WorkerResult, metadata::WorkerMetadata},
+        runtime::WorkerRuntime,
+        workflow::RemoveFromWorkerRegistryStep,
+    };
+
+    struct NonAdoptingWorker {
+        inner: Arc<dyn Worker>,
+        allow_status_write: bool,
+        expose_runtime: bool,
+        expose_basic: bool,
+        fixed_zero_revision: bool,
+        own_revision: Option<AtomicU64>,
+    }
+
+    impl std::fmt::Debug for NonAdoptingWorker {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Debug::fmt(&self.inner, f)
         }
+    }
 
-        impl std::fmt::Debug for NonAdoptingWorker {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                std::fmt::Debug::fmt(&self.inner, f)
-            }
-        }
-
-        #[async_trait]
-        impl Worker for NonAdoptingWorker {
-            fn as_any(&self) -> &dyn std::any::Any {
+    #[async_trait]
+    impl Worker for NonAdoptingWorker {
+        fn as_any(&self) -> &dyn std::any::Any {
+            if self.expose_basic {
                 self.inner.as_any()
+            } else {
+                self
             }
-            fn url(&self) -> &str {
-                self.inner.url()
-            }
-            fn api_key(&self) -> Option<&String> {
-                self.inner.api_key()
-            }
-            fn worker_type(&self) -> &WorkerType {
-                self.inner.worker_type()
-            }
-            fn connection_mode(&self) -> &ConnectionMode {
-                self.inner.connection_mode()
-            }
-            fn status(&self) -> WorkerStatus {
-                self.inner.status()
-            }
-            fn revision(&self) -> u64 {
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn revision(&self) -> u64 {
+            if self.fixed_zero_revision {
+                0
+            } else if let Some(rev) = &self.own_revision {
+                rev.load(Ordering::Acquire)
+            } else {
                 self.inner.revision()
             }
-            fn set_status(&self, status: WorkerStatus) {
-                if self.allow_status_write {
-                    self.inner.set_status(status);
-                }
-            }
-            fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
-                self.inner.runtime_state()
-            }
-            fn inherit_shared_state_from(&self, _other: &dyn Worker) -> bool {
-                false
-            }
-            fn load(&self) -> usize {
-                self.inner.load()
-            }
-            fn increment_load(&self) {
-                self.inner.increment_load();
-            }
-            fn decrement_load(&self) {
-                self.inner.decrement_load();
-            }
-            fn routing_key_load(&self) -> usize {
-                self.inner.routing_key_load()
-            }
-            fn routing_key_inflight(&self, routing_key: &str) -> usize {
-                self.inner.routing_key_inflight(routing_key)
-            }
-            fn increment_routing_key_load(&self, routing_key: &str) {
-                self.inner.increment_routing_key_load(routing_key);
-            }
-            fn decrement_routing_key_load(&self, routing_key: &str) {
-                self.inner.decrement_routing_key_load(routing_key);
-            }
-            fn processed_requests(&self) -> usize {
-                self.inner.processed_requests()
-            }
-            fn increment_processed(&self) {
-                self.inner.increment_processed();
-            }
-            fn metadata(&self) -> &WorkerMetadata {
-                self.inner.metadata()
-            }
-            fn circuit_breaker_state(&self) -> CircuitState {
-                self.inner.circuit_breaker_state()
-            }
-            fn circuit_breaker_can_execute(&self) -> bool {
-                self.inner.circuit_breaker_can_execute()
-            }
-            fn record_circuit_breaker_outcome(&self, success: bool) {
-                self.inner.record_circuit_breaker_outcome(success);
-            }
-            fn resilience(&self) -> &ResolvedResilience {
-                self.inner.resilience()
-            }
-            fn http_client(&self) -> Arc<reqwest::Client> {
-                self.inner.http_client()
-            }
-            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
-                self.inner.http_client_handle_if_initialized()
-            }
-            async fn check_health_async(&self) -> WorkerResult<()> {
-                self.inner.check_health_async().await
-            }
-            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
-                self.inner.engine_connection().await
+        }
+        fn raise_revision_to(&self, floor: u64) {
+            if let Some(rev) = &self.own_revision {
+                rev.fetch_max(floor, Ordering::AcqRel);
             }
         }
+        fn set_status(&self, status: WorkerStatus) {
+            if self.allow_status_write {
+                self.inner.set_status(status);
+            }
+        }
+        fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+            self.expose_runtime
+                .then(|| self.inner.runtime_state())
+                .flatten()
+        }
+        fn inherit_shared_state_from(&self, _other: &dyn Worker) -> bool {
+            false
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_non_adopting_carry_during_sibling_settle_cannot_make_a_drained_rank_ready() {
         let make_non_adopting = |url: &str, disable_hc: bool, allow_status_write: bool| {
             let inner: Arc<dyn Worker> = Arc::new(
                 BasicWorkerBuilder::new(url)
@@ -1466,6 +1489,10 @@ mod tests {
             Arc::new(NonAdoptingWorker {
                 inner,
                 allow_status_write,
+                expose_runtime: true,
+                expose_basic: true,
+                fixed_zero_revision: false,
+                own_revision: None,
             }) as Arc<dyn Worker>
         };
 
@@ -1548,5 +1575,302 @@ mod tests {
                 assert!(registry.get(&r1_id).is_none());
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_non_adopting_carry_cannot_backdate_drain_mark_for_a_stale_nonzero_revision_pin() {
+        let make_non_adopting = |url: &str,
+                                 status: WorkerStatus,
+                                 expose_basic: bool,
+                                 expose_runtime: bool,
+                                 fixed_zero_revision: bool,
+                                 own_revision: bool| {
+            let inner: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .status(status)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        drain_settle_secs: 10,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            Arc::new(NonAdoptingWorker {
+                inner,
+                allow_status_write: true,
+                expose_runtime,
+                expose_basic,
+                fixed_zero_revision,
+                own_revision: own_revision.then(|| AtomicU64::new(0)),
+            }) as Arc<dyn Worker>
+        };
+
+        for (
+            case,
+            use_claim_local,
+            initial_status,
+            expose_basic,
+            expose_runtime,
+            fixed_zero_revision,
+            own_revision,
+            expect_accepted,
+        ) in [
+            (
+                "replace-ready",
+                false,
+                WorkerStatus::Ready,
+                true,
+                true,
+                false,
+                false,
+                true,
+            ),
+            (
+                "claim-local-ready",
+                true,
+                WorkerStatus::Ready,
+                true,
+                true,
+                false,
+                false,
+                true,
+            ),
+            (
+                "replace-predraining",
+                false,
+                WorkerStatus::Draining,
+                true,
+                true,
+                false,
+                false,
+                true,
+            ),
+            (
+                "replace-runtime-only",
+                false,
+                WorkerStatus::Ready,
+                false,
+                true,
+                false,
+                false,
+                true,
+            ),
+            (
+                "replace-runtimeless",
+                false,
+                WorkerStatus::Ready,
+                false,
+                false,
+                false,
+                true,
+                false,
+            ),
+            (
+                "claim-local-runtimeless",
+                true,
+                WorkerStatus::Ready,
+                false,
+                false,
+                false,
+                true,
+                false,
+            ),
+            (
+                "replace-fixed-zero-rev",
+                false,
+                WorkerStatus::Ready,
+                true,
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "claim-local-fixed-zero-rev",
+                true,
+                WorkerStatus::Ready,
+                true,
+                true,
+                true,
+                false,
+                false,
+            ),
+        ] {
+            let url = format!("http://backdate-{case}:8000");
+            let w0 = build_worker(&url, 10, WorkerStatus::Ready);
+            let host = make_host(&[Arc::clone(&w0)]);
+            let registry = Arc::clone(&host.worker_registry);
+            let id = registry.get_id_by_url(&url).expect("w0 registered");
+
+            let w1 = build_worker(&url, 10, WorkerStatus::Ready);
+            assert!(registry.replace(&id, Arc::clone(&w1)));
+            assert_eq!(w1.revision(), 1);
+
+            let mut stale_ctx = make_pinned_context(
+                Arc::clone(&host),
+                vec![Arc::clone(&w1)],
+                HashMap::from([(id.as_str().to_string(), Some(1))]),
+            );
+            assert_eq!(
+                registry.transition_status_if_revision(&id, 1, WorkerStatus::Draining),
+                Some((WorkerStatus::Ready, WorkerStatus::Draining))
+            );
+
+            let w2 = build_worker(&url, 10, WorkerStatus::Ready);
+            assert_eq!(
+                registry.register_or_replace_clearing_drain(Arc::clone(&w2)),
+                id
+            );
+            assert_eq!(
+                registry.transition_status(&id, WorkerStatus::Ready),
+                Some((WorkerStatus::Pending, WorkerStatus::Ready))
+            );
+            assert_eq!(w2.revision(), 2);
+
+            let mut newer_ctx = make_pinned_context(
+                Arc::clone(&host),
+                vec![Arc::clone(&w2)],
+                HashMap::from([(id.as_str().to_string(), Some(2))]),
+            );
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test-only spawn awaited via the JoinHandle below"
+            )]
+            let newer_drain = tokio::spawn(async move {
+                let res = DrainWorkersStep.execute(&mut newer_ctx).await;
+                (res, newer_ctx)
+            });
+
+            tokio::task::yield_now().await;
+            assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
+            assert!(!newer_drain.is_finished(), "{case}: rev-2 settle running");
+
+            let replacement = make_non_adopting(
+                &url,
+                initial_status,
+                expose_basic,
+                expose_runtime,
+                fixed_zero_revision,
+                own_revision,
+            );
+            let replaced = if use_claim_local {
+                registry.replace_claiming_local(&id, replacement, 2)
+            } else {
+                registry.replace(&id, replacement)
+            };
+            assert_eq!(
+                replaced, expect_accepted,
+                "{case}: carry acceptance must match drain-mark and revision preservation"
+            );
+            assert_eq!(
+                registry.get(&id).expect("worker stands").status(),
+                WorkerStatus::Draining
+            );
+
+            assert_eq!(
+                RemoveFromWorkerRegistryStep
+                    .execute(&mut stale_ctx)
+                    .await
+                    .unwrap(),
+                StepResult::Success
+            );
+            assert!(
+                registry.get(&id).is_some(),
+                "{case}: stale rev-1 removal must not delete worker drained at rev 2 before rev-2 settle ends"
+            );
+            assert!(
+                stale_ctx.data.removed_workers.is_empty(),
+                "{case}: stale rev-1 removal must remove nothing"
+            );
+            assert_eq!(
+                registry.get(&id).expect("worker stands").revision(),
+                if expect_accepted { 3 } else { 2 },
+                "{case}: revision must stay monotonic"
+            );
+
+            tokio::time::advance(Duration::from_secs(10)).await;
+            let (res, mut newer_ctx) = newer_drain.await.unwrap();
+            assert_eq!(res.unwrap(), StepResult::Success);
+            assert_eq!(
+                RemoveFromWorkerRegistryStep
+                    .execute(&mut newer_ctx)
+                    .await
+                    .unwrap(),
+                StepResult::Success
+            );
+            assert!(
+                registry.get(&id).is_none(),
+                "{case}: rev-2 removal must remove the worker once its settle ends"
+            );
+            assert_eq!(newer_ctx.data.removed_workers.len(), 1);
+        }
+
+        // Non-adopting carry over a Ready rev-2 worker must also keep revision monotonic so a
+        // later drain cannot record drained_at = 0 and match a stale rev-1 removal.
+        let url = "http://backdate-ready-before-drain:8000";
+        let w0 = build_worker(url, 10, WorkerStatus::Ready);
+        let host = make_host(&[Arc::clone(&w0)]);
+        let registry = Arc::clone(&host.worker_registry);
+        let id = registry.get_id_by_url(url).expect("w0 registered");
+
+        let w1 = build_worker(url, 10, WorkerStatus::Ready);
+        assert!(registry.replace(&id, Arc::clone(&w1)));
+        assert_eq!(w1.revision(), 1);
+        let mut stale_ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&w1)],
+            HashMap::from([(id.as_str().to_string(), Some(1))]),
+        );
+
+        let w2 = build_worker(url, 10, WorkerStatus::Ready);
+        assert!(registry.replace(&id, Arc::clone(&w2)));
+        assert_eq!(w2.revision(), 2);
+
+        let carry = make_non_adopting(url, WorkerStatus::Ready, true, true, false, false);
+        assert!(registry.replace(&id, Arc::clone(&carry)));
+        assert_eq!(registry.get(&id).unwrap().revision(), 3);
+
+        let mut newer_ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&carry)],
+            HashMap::from([(id.as_str().to_string(), Some(3))]),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only spawn awaited via the JoinHandle below"
+        )]
+        let newer_drain = tokio::spawn(async move {
+            let res = DrainWorkersStep.execute(&mut newer_ctx).await;
+            (res, newer_ctx)
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
+        assert!(!newer_drain.is_finished());
+
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut stale_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            registry.get(&id).is_some(),
+            "stale rev-1 removal must not delete non-adopting carry drained at rev 3"
+        );
+        assert!(stale_ctx.data.removed_workers.is_empty());
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (res, mut newer_ctx) = newer_drain.await.unwrap();
+        assert_eq!(res.unwrap(), StepResult::Success);
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut newer_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(registry.get(&id).is_none());
     }
 }

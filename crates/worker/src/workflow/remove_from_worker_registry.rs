@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     identity::{
-        basic::{BasicWorker, Worker},
+        basic::{worker_runtime, Worker},
         endpoint::Endpoint,
     },
     worker::WorkerStatus,
@@ -72,10 +72,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                                     pin_matches(registry, pins, &worker_id, worker.as_ref())
                                         || (worker.status() == WorkerStatus::Draining
                                             && pinned.is_some_and(|rev| {
-                                                worker
-                                                    .as_any()
-                                                    .downcast_ref::<BasicWorker>()
-                                                    .is_none_or(|b| b.drained_at() <= rev)
+                                                worker_runtime(worker.as_ref())
+                                                    .is_none_or(|rt| rt.drained_at() <= rev)
                                             }))
                                 });
                                 if removed.is_none() && registry.get(&worker_id).is_some() {
