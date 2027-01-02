@@ -321,6 +321,134 @@ async fn api_registered_worker_keeps_the_fields_the_spec_accepted() {
     assert_eq!(spec.dp_size, None);
 }
 
+fn configured_push(url: &str) -> WorkerSpec {
+    let mut spec = WorkerSpec::new(url);
+    spec.runtime_type = RuntimeType::Vllm;
+    spec.worker_type = WorkerType::Prefill;
+    spec.kv_connector = Some(NIXL_PUSH_CONNECTOR.to_owned());
+    spec.kv_role = Some("kv_producer".to_owned());
+    spec.kv_engine_id = Some("engine".to_owned());
+    spec.labels = labels_of(&[
+        ("nixl_side_channel_host", "worker"),
+        ("nixl_side_channel_port", "5600"),
+        ("nixl_tp_size", "8"),
+        ("nixl_pp_size", "1"),
+    ]);
+    spec
+}
+
+#[tokio::test]
+async fn nixl_push_registration_checks_the_original_grpc_report() {
+    let report = labels_of(&[
+        ("kv_connector", NIXL_PUSH_CONNECTOR),
+        ("kv_role", "kv_producer"),
+        ("kv_engine_id", "engine"),
+    ]);
+    for field in [
+        "kv_engine_id",
+        "kv_connector",
+        "kv_role",
+        "mismatch",
+        "matching",
+    ] {
+        let spec = configured_push("grpc://worker:8000");
+        let mut data = local_data(spec, ConnectionMode::Grpc, ordinary_host());
+        data.discovered_labels = report.clone();
+        if field == "mismatch" {
+            data.discovered_labels
+                .insert("kv_engine_id".into(), "live".into());
+        } else {
+            data.discovered_labels.remove(field);
+        }
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let result = CreateLocalWorkerStep.execute(&mut ctx).await;
+        if field == "matching" {
+            assert_eq!(result.unwrap(), StepResult::Success);
+            assert!(ctx.data.actual_workers.as_ref().unwrap()[0].kv_engine_id_confirmed());
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("NIXL Push"), "{field}: {error}");
+            assert!(ctx.data.actual_workers.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn nixl_push_registration_refuses_pinned_widths_that_hide_a_conflict() {
+    for field in [
+        "dp_size",
+        "data_parallel_size",
+        "nixl_pp_size",
+        "nixl_tp_size",
+    ] {
+        let mut spec = configured_push("grpc://worker:8000");
+        spec.labels.insert("dp_size".into(), "1".into());
+        let mut data = local_data(spec, ConnectionMode::Grpc, ordinary_host());
+        data.discovered_labels = labels_of(&[
+            ("kv_connector", NIXL_PUSH_CONNECTOR),
+            ("kv_role", "kv_producer"),
+            ("kv_engine_id", "engine"),
+            (field, "2"),
+        ]);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let error = CreateLocalWorkerStep.execute(&mut ctx).await.unwrap_err();
+        assert!(error.to_string().contains("NIXL Push"), "{field}: {error}");
+        assert!(ctx.data.actual_workers.is_none());
+    }
+}
+
+#[tokio::test]
+async fn nixl_push_registration_checks_explicit_dp_before_normalizing_http() {
+    for (rank, width, accepted) in [
+        (None, None, true),
+        (None, Some(1), true),
+        (None, Some(2), false),
+        (Some(0), Some(1), false),
+        (Some(1), Some(2), false),
+    ] {
+        let mut spec = configured_push("http://worker:8000");
+        spec.dp_rank = rank;
+        spec.dp_size = width;
+        let data = local_data(spec, ConnectionMode::Http, ordinary_host());
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let result = CreateLocalWorkerStep.execute(&mut ctx).await;
+        if accepted {
+            assert_eq!(result.unwrap(), StepResult::Success);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("unranked DP=1"));
+            assert!(ctx.data.actual_workers.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_nixl_push_registration_refuses_conflicting_engine_metadata() {
+    for (connector, role, cause) in [
+        ("NixlConnector", "kv_producer", "connector"),
+        (NIXL_PUSH_CONNECTOR, "kv_consumer", "kv_role"),
+    ] {
+        let mut spec = WorkerSpec::new("grpc://worker:8000");
+        spec.runtime_type = RuntimeType::Vllm;
+        spec.worker_type = WorkerType::Prefill;
+        spec.kv_connector = Some(NIXL_PUSH_CONNECTOR.to_owned());
+        spec.kv_role = Some("kv_producer".to_owned());
+        let mut data = local_data(spec, ConnectionMode::Grpc, ordinary_host());
+        data.discovered_labels = labels_of(&[
+            ("kv_connector", connector),
+            ("kv_role", role),
+            ("kv_engine_id", "engine"),
+            ("nixl_side_channel_host", "worker"),
+            ("nixl_side_channel_port", "5600"),
+            ("nixl_tp_size", "8"),
+            ("nixl_pp_size", "1"),
+        ]);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let error = CreateLocalWorkerStep.execute(&mut ctx).await.unwrap_err();
+        assert!(error.to_string().contains(cause), "{error}");
+        assert!(ctx.data.actual_workers.is_none());
+    }
+}
+
 #[tokio::test]
 async fn a_config_label_equal_to_the_engines_value_is_not_recorded_as_discovered() {
     let mut spec = WorkerSpec::new("http://worker:8000");

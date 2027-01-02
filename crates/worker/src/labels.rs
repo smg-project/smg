@@ -8,7 +8,7 @@ use std::{
 pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
 #[cfg(feature = "runtime")]
 use crate::{
-    identity::basic::{Worker, NIXL_CONNECTOR},
+    identity::basic::{Worker, NIXL_CONNECTOR, NIXL_PULL_CONNECTOR},
     pd::encode::{encode_handoff, EncodeHandoff},
     worker::{ConnectionMode, RuntimeType, WorkerSpec, WorkerType},
 };
@@ -209,7 +209,10 @@ pub fn decode_takes_media_identity(worker: &dyn Worker) -> bool {
 #[cfg(feature = "runtime")]
 pub fn worker_takes_stripped_refs_side(worker: &dyn Worker) -> bool {
     decode_takes_media_identity(worker)
-        && worker.metadata().spec.kv_connector.as_deref() == Some(NIXL_CONNECTOR)
+        && matches!(
+            worker.metadata().spec.kv_connector.as_deref(),
+            Some(NIXL_CONNECTOR | NIXL_PULL_CONNECTOR)
+        )
 }
 
 /// Whether `worker` processes media references itself: a gRPC vLLM worker with any

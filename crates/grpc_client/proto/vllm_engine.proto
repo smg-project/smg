@@ -575,6 +575,12 @@ message GetServerInfoResponse {
   // for every other processor and for the Python servicer. Flattened into the
   // `mm_item_detail` worker label.
   bool mm_item_detail = 33;
+
+  // NIXL Push rendezvous for one DP rank. Empty or zero means unknown.
+  string nixl_side_channel_host = 34;
+  uint32 nixl_side_channel_port = 35;
+  uint32 nixl_tp_size = 36;
+  uint32 nixl_pp_size = 37;
 }
 
 // =====================

@@ -837,25 +837,24 @@ impl Default for PeerReadSpec {
     }
 }
 
-/// How strictly a prefill pairs with a decode on their KV-transfer
-/// descriptor. A descriptor component an engine does not report is unknown.
-/// A prepared-input contract is no such component and is judged in every
-/// mode: two workers pair only where both state the same contract or
-/// neither states one, under `off` too.
+/// How strictly a prefill pairs with a decode on their KV-transfer descriptor.
+/// In every mode, both workers must state the same prepared-input contract
+/// or neither may state one. A vLLM NIXL Push worker requires another Push
+/// worker with the same tensor-parallel width, even with a shared protocol.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[expect(clippy::exhaustive_enums, reason = "a caller answers every case")]
 pub enum Pairing {
-    /// Compare nothing of the KV handoff, as if no worker reported any of
-    /// it. Two workers still do not pair where they state different
-    /// prepared-input contracts, or where one alone states a contract.
+    /// Skip optional checks. Wire, prepared-input and NIXL Push requirements still apply.
     Off,
-    /// A known difference in runtime, transport or KV layout refuses the
-    /// pair; unknown components pair with anything.
+    /// Reject known runtime or pairing protocol differences. Unless both workers
+    /// state the same protocol, also reject known transport or KV layout differences.
     #[default]
     Lenient,
-    /// Runtime, transport and KV layout are known on both sides and agree,
-    /// and reported engine versions match.
+    /// Require matching known runtimes and matching protocols if either worker
+    /// states one. A shared protocol skips the remaining checks. Otherwise require
+    /// matching known transports and agreement on every KV layout fact reported
+    /// by either worker. Compare versions only when both workers report one.
     Strict,
 }
 

@@ -137,6 +137,17 @@ impl<'a> Member<'a> {
         known(self.runtime)
     }
 
+    fn nixl_push(&self) -> bool {
+        self.runtime == "vllm"
+            && self
+                .descriptor
+                .transport
+                .as_deref()
+                .is_some_and(|transport| {
+                    transport == "nixl-push" || transport.starts_with("nixl-push-tp")
+                })
+    }
+
     fn offer(&self) -> Offer<'a> {
         (
             runtime_specific(self.wires),
@@ -224,6 +235,12 @@ pub fn mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -> Opt
     let (mine, theirs) = (prefill.descriptor, decode.descriptor);
     if mine.prepared_input != theirs.prepared_input {
         return Some(Mismatch::PreparedInput);
+    }
+    // The worker's normalized Push transport carries the tensor width. The handshake
+    // must agree before a shared protocol or disabled pairing can admit a pair.
+    let push = prefill.nixl_push();
+    if push != decode.nixl_push() || (push && mine.transport != theirs.transport) {
+        return Some(Mismatch::Transport);
     }
     if mode == Pairing::Off {
         return None;

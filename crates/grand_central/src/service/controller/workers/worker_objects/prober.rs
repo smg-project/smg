@@ -12,10 +12,13 @@ use smg_worker::{
         manager::{WorkerManager, WorkerManagerConfig},
         port::{HealthSink, ProbeAnswer},
     },
+    identity::basic::{NIXL_CONNECTOR, NIXL_PULL_CONNECTOR, NIXL_PUSH_CONNECTOR},
     jobs::WorkerJobs,
     registry::{WorkerId as ObjectId, WorkerRegistry},
     settings::UnhealthyRemovalScope,
-    worker::{ConnectionMode, HealthCheckConfig, WorkerStatus as ObjectStatus, WorkerType},
+    worker::{
+        ConnectionMode, HealthCheckConfig, RuntimeType, WorkerStatus as ObjectStatus, WorkerType,
+    },
 };
 use tokio::sync::watch;
 
@@ -74,6 +77,13 @@ impl HealthSink for Counted {
         }
         self.sink
             .probe_outcome(worker_id, passed, revision, launched)
+    }
+
+    fn hold_for_kv_refresh(&self, worker_id: &ObjectId, revision: u64) -> Option<ProbeAnswer> {
+        if let Some(worker) = self.registry.get(worker_id) {
+            self.counts.count(*worker.worker_type(), true);
+        }
+        self.sink.hold_for_kv_refresh(worker_id, revision)
     }
 
     fn connected(
@@ -218,6 +228,21 @@ fn owe_engine_ids(registry: &WorkerRegistry<Members>) {
         let over_grpc = spec.connection_mode == ConnectionMode::Grpc;
         if pairs && over_grpc && spec.kv_connector.is_some() {
             worker.set_kv_engine_id_confirmed(false);
+            // A restored row carries its status but not the previous leader's reason for
+            // withdrawing it. A failed read cannot clear a possible NIXL metadata hold.
+            if matches!(
+                worker.status(),
+                ObjectStatus::NotReady | ObjectStatus::Failed
+            ) && spec.runtime_type == RuntimeType::Vllm
+                && matches!(
+                    spec.kv_connector.as_deref(),
+                    Some(NIXL_CONNECTOR | NIXL_PULL_CONNECTOR | NIXL_PUSH_CONNECTOR)
+                )
+            {
+                if let Some(state) = worker.runtime_state() {
+                    state.require_kv_refresh();
+                }
+            }
         }
     }
 }

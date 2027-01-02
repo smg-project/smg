@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any
 
 from smg_grpc_servicer import mm_shm
@@ -29,13 +31,28 @@ from smg_grpc_servicer.mm_item_limits import MODALITIES, format_item_limits
 from smg_grpc_servicer.pd_pairing import pairing_protocol_from_env
 from smg_grpc_servicer.vllm.config_view import EngineConfigView, ModelSection, token_ids
 from smg_grpc_servicer.vllm.config_view import hf_eos_token_ids as _hf_eos_token_ids
-from smg_grpc_servicer.vllm.kv_transfer import pairing_fields, resolve_pd_connector
+from smg_grpc_servicer.vllm.kv_transfer import (
+    NIXL_PUSH_CONNECTOR,
+    pairing_fields,
+    resolve_pd_connector,
+)
 from smg_grpc_servicer.vllm.mm_salt import engine_accepts_mm_inputs
 
 logger = logging.getLogger(__name__)
 
 # The generation-config sampling defaults `GetModelInfo` advertises.
 SAMPLING_DEFAULT_KEYS = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty")
+
+
+@lru_cache(maxsize=2)
+def warn_missing_nixl_fields(package: str) -> None:
+    logger.warning(
+        "The installed %s cannot advertise all NIXL Push coordinates. "
+        "Upgrade %s or set nixl_side_channel_host, nixl_side_channel_port, "
+        "nixl_tp_size and nixl_pp_size as explicit worker labels.",
+        package,
+        package,
+    )
 
 
 def filtered_sampling_defaults(params: dict | None) -> dict:
@@ -252,6 +269,13 @@ def server_facts(vllm_config: Any) -> dict[str, Any]:
         # pins per request.
         kv_connector, kv_engine_id = resolve_pd_connector(view.kv_transfer.config)
     pairing = pairing_fields(vllm_config)
+    if kv_connector == NIXL_PUSH_CONNECTOR:
+        pairing.update(
+            nixl_side_channel_host=os.environ.get("VLLM_NIXL_SIDE_CHANNEL_HOST", ""),
+            nixl_side_channel_port=int(os.environ.get("VLLM_NIXL_SIDE_CHANNEL_PORT", "5600")),
+            nixl_tp_size=view.parallel.tensor_parallel_size or 0,
+            nixl_pp_size=view.parallel.pipeline_parallel_size or 0,
+        )
     encoder_dtype = pairing.get("model_dtype", "").removeprefix("torch.")
     if encoder_dtype not in {"float32", "float16", "bfloat16"}:
         encoder_dtype = ""

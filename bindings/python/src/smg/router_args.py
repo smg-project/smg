@@ -1326,14 +1326,11 @@ class RouterArgs:
             choices=["off", "lenient", "strict"],
             default=RouterArgs.pd_pairing_mode,
             help=(
-                "How strictly PD placement pairs a prefill with a decode on their KV"
-                " transfer protocol. lenient refuses only a known difference in runtime,"
-                " transport or KV layout (unknown components and engine versions pair"
-                " with anything); strict also refuses unknown components and version"
-                " differences; off compares nothing of it, except prepared-input"
-                " (sglang_prepared_key) compatibility so managed and unmanaged workers"
-                " never mix. On the gRPC wire two known runtimes never pair, in any"
-                " mode: its requests are in the runtime's own message type"
+                "All modes, including off, match sglang_prepared_key and known gRPC runtimes."
+                " vLLM NIXL Push requires two Push workers with the same tensor-parallel width."
+                " lenient rejects known runtime, protocol, transport or KV layout differences."
+                " strict also checks for missing facts and differing reported versions. A shared"
+                " pairing_protocol skips transport, layout and version checks after the Push check."
             ),
         )
         routing_group.add_argument(

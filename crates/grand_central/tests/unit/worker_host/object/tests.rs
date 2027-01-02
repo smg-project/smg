@@ -499,11 +499,41 @@ fn a_pair_rows_connector_label_is_its_objects_connector() {
         let named = (!connector.is_empty()).then_some(connector);
         assert_eq!(spec.kv_connector.as_deref(), named);
         assert_eq!(spec.labels.contains_key("kv_connector"), named.is_none());
+        assert_eq!(spec.kv_role.as_deref(), Some("kv_producer"));
+        assert!(!spec.labels.contains_key("kv_role"));
         assert_eq!(spec.kv_engine_id.as_deref(), Some("engine-1"));
-        let left = named.iter().count() + 1;
+        let left = named.iter().count() + 2;
         assert_eq!(spec.labels.len(), stated.labels.len() - left);
         let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
         assert_eq!(read.labels, stated.labels, "{connector:?}");
+    }
+}
+
+#[test]
+fn nixl_push_workers_keep_their_typed_role_and_endpoint_through_a_row() {
+    for (kind, role) in [
+        (WorkerType::Prefill, "kv_producer"),
+        (WorkerType::Decode, "kv_consumer"),
+    ] {
+        let worker = <BasicWorkerBuilder>::new("grpc://worker:9000")
+            .worker_type(kind)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .kv_connector("NixlPushConnector")
+            .kv_role(role)
+            .kv_engine_id("engine-1")
+            .label("nixl_tp_size", "8")
+            .label("nixl_pp_size", "1")
+            .label("nixl_side_channel_host", "worker")
+            .label("nixl_side_channel_port", "5600")
+            .build();
+        let facts = crate::worker_host::facts(&worker, None);
+        assert_eq!(facts.labels["kv_role"], role);
+        let rebuilt = object(&row(facts));
+        assert_eq!(rebuilt.metadata().spec.kv_role.as_deref(), Some(role));
+        assert_eq!(rebuilt.kv_engine_id().as_deref(), Some("engine-1"));
+        assert_eq!(rebuilt.metadata().nixl_push, worker.metadata().nixl_push);
+        assert!(matches!(rebuilt.metadata().nixl_push, Ok(Some(_))));
     }
 }
 

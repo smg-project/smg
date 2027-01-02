@@ -43,15 +43,12 @@ impl<G: Generation> HealthAdapter<G> {
         self.lead.term() == Some(self.term)
     }
 
-    fn judged(
+    fn publish_status(
         &self,
         worker_id: &ObjectId,
-        passed: bool,
         revision: u64,
-        launched: ObjectStatus,
+        answer: ProbeAnswer,
     ) -> ProbeAnswer {
-        let registry = self.objects.registry().as_ref();
-        let answer = HealthSink::probe_outcome(registry, worker_id, passed, revision, launched);
         let ProbeAnswer::Moved { old, new } = answer else {
             return answer;
         };
@@ -86,7 +83,23 @@ impl<G: Generation> HealthSink for HealthAdapter<G> {
         let Some(built) = judged_at else {
             return ProbeAnswer::Stale;
         };
-        self.judged(worker_id, passed, built, launched)
+        let answer = self
+            .objects
+            .registry()
+            .probe_outcome(worker_id, passed, built, launched);
+        self.publish_status(worker_id, built, answer)
+    }
+
+    fn hold_for_kv_refresh(&self, worker_id: &ObjectId, revision: u64) -> Option<ProbeAnswer> {
+        if !self.leads() {
+            return Some(ProbeAnswer::Stale);
+        }
+        let answer = self
+            .objects
+            .registry()
+            .hold_for_kv_refresh(worker_id, revision)
+            .unwrap_or(ProbeAnswer::Stale);
+        Some(self.publish_status(worker_id, revision, answer))
     }
 
     fn connected(

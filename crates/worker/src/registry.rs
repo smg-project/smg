@@ -35,8 +35,9 @@ use crate::{
     connection::engine::EngineConnector,
     health::{circuit_breaker::CircuitState, liveness},
     identity::{
-        basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+        basic::{ConnectionMode, RuntimeType, Worker, WorkerType, NIXL_PUSH_CONNECTOR},
         endpoint::Endpoint,
+        metadata::NixlPushEndpoint,
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
     labels::shadow_set,
@@ -2060,8 +2061,8 @@ impl<G: Generation> WorkerRegistry<G> {
         self.replace_inner(worker_id, new_worker, None, None, None)
     }
 
-    /// Replace an existing worker and claim local ownership of its URL; `false` when it is gone or
-    /// its revision is not `expected_revision`.
+    /// Replace an existing worker and claim local ownership of its URL. Refuse a stale
+    /// revision or disabling probes during a pending KV refresh.
     pub fn replace_claiming_local(
         &self,
         worker_id: &WorkerId,
@@ -2203,6 +2204,21 @@ impl<G: Generation> WorkerRegistry<G> {
         let entering = Some(Arc::clone(&new_worker));
         let intended_status = new_worker.status();
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
+        // A hold can arrive after the edit was queued without changing the revision.
+        // Disabling probes here would publish Ready with the previous engine's data.
+        if matches!(status_policy, ReplacementStatus::Carry { .. })
+            && health_check_disabled
+            && !old_worker.metadata().health_config.disable_health_check
+            && old_worker
+                .runtime_state()
+                .is_some_and(|state| state.kv_refresh_pending())
+        {
+            tracing::warn!(
+                worker_id = %worker_id.as_str(),
+                "Cannot disable health checks until the worker's KV metadata is refreshed"
+            );
+            return false;
+        }
         let mut promote_to_ready = false;
         let prepare = || {
             if !new_worker.inherit_shared_state_from(&*old_worker) {
@@ -2225,7 +2241,18 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.set_worker_status(new_worker.as_ref(), Some(old_worker.as_ref()), status);
             };
             match status_policy {
-                ReplacementStatus::Inherit => {}
+                ReplacementStatus::Inherit => {
+                    // An unprobed mesh worker can only get a new configuration
+                    // from its owner. A health hint alone never enters this path.
+                    if health_check_disabled
+                        && import.is_some_and(|record| record.from_spec)
+                        && new_worker.metadata().nixl_push.is_ok()
+                    {
+                        if let Some(state) = new_worker.runtime_state() {
+                            state.clear_kv_refresh();
+                        }
+                    }
+                }
                 ReplacementStatus::StartAnew { clear_drain } => {
                     reset_probes();
                     if clear_drain || new_worker.status() != WorkerStatus::Draining {
@@ -2247,9 +2274,19 @@ impl<G: Generation> WorkerRegistry<G> {
                     }
                 }
                 ReplacementStatus::Carry { ready_if_unprobed } => {
-                    if ready_if_unprobed
-                        && health_check_disabled
-                        && new_worker.status() != WorkerStatus::Draining
+                    let status = new_worker.status();
+                    let recovered = old_worker.metadata().nixl_push.is_err()
+                        && status == WorkerStatus::NotReady
+                        && new_worker.runtime_state().is_some_and(|state| {
+                            !state.kv_refresh_pending() && state.consecutive_failures() == 0
+                        });
+                    if new_worker.metadata().nixl_push.is_err() {
+                        if status == WorkerStatus::Ready {
+                            set_status(WorkerStatus::NotReady);
+                        }
+                    } else if ready_if_unprobed
+                        && (health_check_disabled || recovered)
+                        && status != WorkerStatus::Draining
                     {
                         reset_probes();
                         if new_worker.status() != WorkerStatus::Ready {
@@ -2513,6 +2550,8 @@ impl<G: Generation> WorkerRegistry<G> {
 
         let old_status = worker.status();
         let (result, candidate_status) = f(&worker);
+        let candidate_status = candidate_status
+            .filter(|&status| status != WorkerStatus::Ready || worker.metadata().nixl_push.is_ok());
         let transition = match candidate_status {
             Some(new_status) if new_status != old_status => {
                 self.set_worker_status(worker.as_ref(), None, new_status);
@@ -4678,11 +4717,21 @@ struct ImportRecord {
     from_spec: bool,
 }
 
+// Keep the existing WorkerSpec JSON readable by older peers. A publication
+// without pin information treats all Push coordinates as discovered.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MeshSpec<S> {
+    #[serde(flatten)]
+    spec: S,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    nixl_pinned_labels: Vec<String>,
+}
+
 enum PublishedSpec {
     HostLocal,
     Absent,
     Undecodable(serde_json::Error),
-    Spec(Box<crate::worker::WorkerSpec>),
+    Spec(Box<MeshSpec<crate::worker::WorkerSpec>>),
 }
 
 /// A worker as another node published it: what the registry reads of a remote record.
@@ -4694,6 +4743,33 @@ pub struct RemoteWorkerState {
     pub health: bool,
     pub version: u64,
     pub spec: Vec<u8>,
+}
+
+impl RemoteWorkerState {
+    /// Only explicit coordinates may be absent from a legacy servicer's report.
+    pub fn encode_spec(worker: &dyn Worker) -> serde_json::Result<Vec<u8>> {
+        let meta = worker.metadata();
+        let spec = &meta.spec;
+        if spec.connection_mode != ConnectionMode::Grpc
+            || spec.kv_connector.as_deref() != Some(NIXL_PUSH_CONNECTOR)
+            || meta.provider_managed_kv
+        {
+            return serde_json::to_vec(spec);
+        }
+        let nixl_pinned_labels = NixlPushEndpoint::COORDINATES
+            .into_iter()
+            .filter(|&key| {
+                spec.labels
+                    .get(key)
+                    .is_some_and(|v| meta.discovered_labels.get(key) != Some(v))
+            })
+            .map(str::to_owned)
+            .collect();
+        serde_json::to_vec(&MeshSpec {
+            spec,
+            nixl_pinned_labels,
+        })
+    }
 }
 
 impl<G: Generation> WorkerRegistry<G> {
@@ -4763,7 +4839,12 @@ impl<G: Generation> WorkerRegistry<G> {
                     return ((), None);
                 }
                 let target = match (health, existing.status()) {
-                    (true, WorkerStatus::Pending | WorkerStatus::NotReady) => {
+                    // A repeated health hint cannot validate a changed KV endpoint.
+                    (true, WorkerStatus::Pending | WorkerStatus::NotReady)
+                        if !existing
+                            .runtime_state()
+                            .is_some_and(|state| state.kv_refresh_pending()) =>
+                    {
                         Some(WorkerStatus::Ready)
                     }
                     (false, WorkerStatus::Ready) => Some(WorkerStatus::NotReady),
@@ -4917,8 +4998,9 @@ impl<G: Generation> WorkerRegistry<G> {
         if state.spec.is_empty() {
             return PublishedSpec::Absent;
         }
-        match serde_json::from_slice::<crate::worker::WorkerSpec>(&state.spec) {
-            Ok(spec) => {
+        match serde_json::from_slice::<MeshSpec<crate::worker::WorkerSpec>>(&state.spec) {
+            Ok(publication) => {
+                let spec = &publication.spec;
                 if spec.connection_mode == ConnectionMode::Zmq {
                     tracing::debug!(
                         url = %Endpoint::redacted_str(&state.url),
@@ -4928,14 +5010,14 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
                 // InferencePool workers rely on process-local TLS guards and policy material that
                 // never travel in `WorkerSpec`, so they stay host-local.
-                if crate::inference_pool::is_inference_pool_spec(&spec) {
+                if crate::inference_pool::is_inference_pool_spec(spec) {
                     tracing::debug!(
                         url = %Endpoint::redacted_str(&state.url),
                         "Ignoring mesh state for host-local InferencePool worker"
                     );
                     return PublishedSpec::HostLocal;
                 }
-                PublishedSpec::Spec(Box::new(spec))
+                PublishedSpec::Spec(Box::new(publication))
             }
             Err(err) => PublishedSpec::Undecodable(err),
         }
@@ -4946,12 +5028,29 @@ impl<G: Generation> WorkerRegistry<G> {
     fn import_from(
         &self,
         state: &RemoteWorkerState,
-        spec: Option<crate::worker::WorkerSpec>,
+        spec: Option<MeshSpec<crate::worker::WorkerSpec>>,
     ) -> super::identity::basic::BasicWorker {
         use crate::model_card::ModelCard;
 
         let builder: super::identity::builder::BasicWorkerBuilder = match spec {
-            Some(spec) => super::identity::builder::BasicWorkerBuilder::from_spec(spec),
+            Some(MeshSpec {
+                spec,
+                nixl_pinned_labels,
+            }) if spec.connection_mode == ConnectionMode::Grpc
+                && spec.kv_connector.as_deref() == Some(NIXL_PUSH_CONNECTOR) =>
+            {
+                let coordinates = NixlPushEndpoint::COORDINATES
+                    .into_iter()
+                    .filter(|&key| !nixl_pinned_labels.iter().any(|pin| pin == key))
+                    .filter_map(|key| spec.labels.get_key_value(key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                super::identity::builder::BasicWorkerBuilder::from_spec(spec)
+                    .discovered_labels(coordinates)
+            }
+            Some(publication) => {
+                super::identity::builder::BasicWorkerBuilder::from_spec(publication.spec)
+            }
             None => super::identity::builder::BasicWorkerBuilder::new(&state.url)
                 .model(ModelCard::new(&state.model_id)),
         };

@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn nixl_push_patching_a_live_grpc_worker_cannot_change_its_transfer_topology() {
+    let mut standing = full().facts;
+    standing.dp_size = 1;
+    standing.dp_rank = 0;
+    standing.engine_kind = "vllm".to_owned();
+    let request = |key: &str, value: &str| proto::PatchWorkerRequest {
+        labels: [(key.to_owned(), value.to_owned())].into(),
+        ..Default::default()
+    };
+    let push = "NixlPushConnector";
+    assert!(patch(&request("kv_connector", push), &standing).is_err());
+    standing.labels.insert("kv_connector".into(), push.into());
+    standing.labels.insert("nixl_tp_size".into(), "8".into());
+    assert!(patch(&request("nixl_tp_size", "1"), &standing).is_err());
+    assert!(patch(&request("tier", "silver"), &standing).is_ok());
+    let remove = proto::PatchWorkerRequest {
+        remove_labels: vec!["kv_connector".into()],
+        ..Default::default()
+    };
+    assert!(patch(&remove, &standing).is_err());
+}
+
+#[test]
 fn a_patch_merges_the_labels_and_replaces_the_overload_block() {
     let mut standing = full().facts;
     standing.labels.insert("zone".to_owned(), "west".to_owned());

@@ -164,6 +164,8 @@ class ParallelSection:
     (``mp`` unless the config says otherwise)."""
 
     data_parallel_size: int | None
+    tensor_parallel_size: int | None
+    pipeline_parallel_size: int | None
     data_parallel_rank: int
     node_rank_within_dp: int
     data_parallel_backend: str
@@ -173,6 +175,8 @@ class ParallelSection:
         parallel = getattr(vllm_config, "parallel_config", None)
         return cls(
             data_parallel_size=positive_int(getattr(parallel, "data_parallel_size", None)),
+            tensor_parallel_size=positive_int(getattr(parallel, "tensor_parallel_size", None)),
+            pipeline_parallel_size=positive_int(getattr(parallel, "pipeline_parallel_size", None)),
             data_parallel_rank=positive_int(getattr(parallel, "data_parallel_rank", 0)) or 0,
             node_rank_within_dp=getattr(parallel, "node_rank_within_dp", 0),
             data_parallel_backend=getattr(parallel, "data_parallel_backend", "mp"),

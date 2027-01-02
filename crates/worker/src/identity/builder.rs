@@ -11,7 +11,9 @@ use super::{
         WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
-    metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
+    metadata::{
+        resolved_bootstrap_port, DecodingLabels, NixlPushEndpoint, SpecCardIndex, WorkerKeyCheck,
+    },
     running_window::running_window,
 };
 use crate::{
@@ -49,6 +51,8 @@ pub fn rank_url(base: &str, rank: usize) -> String {
 /// with its own ([`ConnectorDefault`]).
 pub struct BasicWorkerBuilder<D = NoConnector> {
     spec: WorkerSpec,
+    kv_report_error: Option<&'static str>,
+    provider_managed_kv: bool,
     key_check: WorkerKeyCheck,
     health_config: Option<HealthCheckConfig>,
     health_endpoint: String,
@@ -92,6 +96,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     pub fn from_spec(spec: WorkerSpec) -> Self {
         Self {
             spec,
+            kv_report_error: None,
+            provider_managed_kv: false,
             key_check: WorkerKeyCheck::default(),
             health_config: None,
             health_endpoint: "/health".to_string(),
@@ -154,6 +160,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .zmq_startup_timeout(metadata.zmq_startup_timeout)
             .status(worker.status());
         builder.discovered_models = metadata.has_discovered_models();
+        builder.kv_report_error = metadata.kv_report_error;
+        builder.provider_managed_kv = metadata.provider_managed_kv;
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
@@ -387,6 +395,18 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// A provider owns this row's KV settings and refreshes them as a unit.
+    pub fn provider_managed_kv(mut self, managed: bool) -> Self {
+        self.provider_managed_kv = managed;
+        self
+    }
+
+    /// A label edit retains a conflicting report until a new report replaces it.
+    pub fn kv_report_error(mut self, error: Option<&'static str>) -> Self {
+        self.kv_report_error = error;
+        self
+    }
+
     /// Set when the gateway hands this worker's engine a grammar: on every turn, or only when the
     /// request asks ([`ConstrainedDecoding`]).
     pub fn constrained_decoding(mut self, policy: ConstrainedDecoding) -> Self {
@@ -496,6 +516,11 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let mut metadata = WorkerMetadata {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
+            nixl_push: self
+                .kv_report_error
+                .map_or_else(|| NixlPushEndpoint::of(&self.spec), Err),
+            kv_report_error: self.kv_report_error,
+            provider_managed_kv: self.provider_managed_kv,
             running_window: running_window(&self.spec.labels, &redacted_url),
             peer_prefix: PeerPrefix::of(&self.spec),
             media_ref_schemes: MediaRefSchemes::of(&self.spec),

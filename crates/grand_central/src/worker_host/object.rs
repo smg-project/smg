@@ -17,6 +17,8 @@ use crate::{
 
 pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
+pub(super) const KV_ROLE_LABEL: &str = "kv_role";
+
 pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
 /// Start at the row's status without host aliases, credentials or an engine connector.
@@ -66,6 +68,7 @@ pub(super) fn builder(
     // Registration drops empty values, but here they must remain labels so `facts` recovers them.
     for (label, field) in [
         (KV_CONNECTOR_LABEL, &mut spec.kv_connector),
+        (KV_ROLE_LABEL, &mut spec.kv_role),
         (KV_ENGINE_ID_LABEL, &mut spec.kv_engine_id),
     ] {
         if spec
@@ -116,6 +119,7 @@ pub(super) fn builder(
         spec.dp_size = Some(usize::from(*dp_size));
     }
     <BasicWorkerBuilder>::from_spec(spec)
+        .provider_managed_kv(matches!(row.maker, crate::store::Registrant::Provider(_)))
         .health_config(checks(health, *drain_settle_secs))
         .status(status(row.status))
 }

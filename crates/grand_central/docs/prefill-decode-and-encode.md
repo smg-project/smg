@@ -79,24 +79,28 @@ A worker reports these facts, and the gateway and the controller read them the s
 |---|---|
 | Runtime | Its registration or its discovery. |
 | KV transport | Its `kv_connector`, or the label `disaggregation_transfer_backend`. |
+| NIXL Push tensor-parallel width | The label `nixl_tp_size`. |
 | KV layout | The labels `kv_cache_dtype`, `page_size`, `attention_backend` and `model_dtype`. |
 | Version | The label `version`. |
 | Pairing protocol | `pairing_protocol`, which the operator sets. |
 
 | `pairing` | What it rejects |
 |---|---|
-| `off` | Nothing: it skips the comparison of these facts. |
+| `off` | Only the incompatibilities that apply in every mode. |
 | `lenient` (the default) | A known difference in the runtime, the transport, the pairing protocol or a KV layout fact. |
 | `strict` | Also a missing runtime or transport, a fact other than the version that one worker alone reports, and different versions when both report one. |
 
 The same setting applies to the pair inside `epd`.
-Two workers that set the same pairing protocol are compared by their runtimes alone: no transport, KV layout or version fact is read.
+Under `lenient` and `strict`, a shared pairing protocol skips the remaining transport, KV layout and version checks.
+The runtime check and the rules below still apply.
 A KV layout fact that neither worker reports is never compared.
 
-Three rules apply under every value:
+These rules apply in every mode.
 
 - An HTTP-only worker pairs only with an HTTP-only worker.
 - Two workers that are not HTTP-only never pair when their known runtimes differ, even under `off`.
+- A vLLM `NixlPushConnector` worker pairs only with another Push worker of the same tensor-parallel width.
+  This excludes Pull workers and workers with no reported connector, even with a shared `pairing_protocol`.
 - Some workers report a prepared-input contract: the form in which an encoder prepares a request's media for the pair.
   A gateway pairs two workers only when both report the same contract or neither reports one, even under `off`.
 
@@ -109,7 +113,7 @@ Under a controller, the gateway uses the `pairing` value of each spec the contro
 The controller pairs workers by what their labels report, and reads the labels as a gateway does, the prepared-input contract among them.
 Its discovery writes the pairing protocol and the KV connector among a found worker's labels.
 A worker registered over the registration RPC takes its runtime from that call's `spec.runtime` field, not from the policy spec.
-For workers whose labels report no transport, use `lenient` or `off`.
+If neither worker reports a transport, use `lenient` or `off`.
 
 ## Pick the decode after the prefill
 

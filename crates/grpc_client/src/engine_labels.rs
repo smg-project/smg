@@ -547,6 +547,26 @@ mod tests {
     }
 
     #[test]
+    fn nixl_push_coordinates_survive_server_info_discovery() {
+        let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
+            kv_connector: "NixlPushConnector".into(),
+            kv_engine_id: "p".into(),
+            nixl_side_channel_host: "p.internal".into(),
+            nixl_side_channel_port: 25600,
+            nixl_tp_size: 8,
+            nixl_pp_size: 1,
+            ..Default::default()
+        }));
+        let labels = info.to_labels();
+        assert_eq!(labels["kv_connector"], "NixlPushConnector");
+        assert_eq!(labels["kv_engine_id"], "p");
+        assert_eq!(labels["nixl_side_channel_host"], "p.internal");
+        assert_eq!(labels["nixl_side_channel_port"], "25600");
+        assert_eq!(labels["nixl_tp_size"], "8");
+        assert_eq!(labels["nixl_pp_size"], "1");
+    }
+
+    #[test]
     fn server_info_to_labels_vllm_carries_the_running_window() {
         let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
             kv_connector: "NixlConnector".to_string(),

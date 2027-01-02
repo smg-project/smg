@@ -174,6 +174,9 @@ fn dispatch_compatible(old: &Laid, new_object: &dyn Worker, new_remainder: &RowR
         && old_spec.bootstrap_host == new_spec.bootstrap_host
         && old_spec.kv_connector.as_deref().filter(|s| !s.is_empty())
             == new_spec.kv_connector.as_deref().filter(|s| !s.is_empty())
+        && old_spec.kv_role.as_deref().filter(|s| !s.is_empty())
+            == new_spec.kv_role.as_deref().filter(|s| !s.is_empty())
+        && old_meta.nixl_push == new_meta.nixl_push
         && kv_engine_id(old.object.as_ref()) == kv_engine_id(new_object)
         && effective_dp_size(old_spec) == effective_dp_size(new_spec)
         && old_meta.http2() == new_meta.http2()

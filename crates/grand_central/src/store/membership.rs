@@ -46,6 +46,12 @@ impl WorkerRow {
     /// Registering over a draining row always starts a new life, so a removal targeting the drained
     /// row misses its successor.
     pub fn compare_new_facts(&self, facts: &WorkerFacts) -> WorkerFactsChange {
+        #[cfg(feature = "worker-host")]
+        if self.maker == Registrant::Control
+            && self.facts.changes_push_endpoint(&facts.labels, true)
+        {
+            return WorkerFactsChange::Another;
+        }
         if self.status == WorkerStatus::Draining {
             WorkerFactsChange::Another
         } else {
@@ -138,6 +144,12 @@ impl WorkerRow {
 
     /// Match the registry's runtime state inheritance.
     pub(super) fn hands_on(&self, facts: &WorkerFacts) -> WorkerStatus {
+        #[cfg(feature = "worker-host")]
+        if self.maker == Registrant::Control
+            && self.facts.changes_push_endpoint(&facts.labels, false)
+        {
+            return WorkerStatus::Pending;
+        }
         if self.status != WorkerStatus::Draining && same_worker(&self.facts, facts) {
             self.status
         } else {
@@ -174,6 +186,43 @@ pub struct FactPastBound {
 }
 
 impl WorkerFacts {
+    /// A live gRPC row cannot lend its engine confirmation to a new Push endpoint.
+    /// Only an upsert can omit a probe-learned ID without clearing it.
+    #[cfg(feature = "worker-host")]
+    pub(crate) fn changes_push_endpoint(
+        &self,
+        labels: &std::collections::BTreeMap<String, String>,
+        keep_omitted_id: bool,
+    ) -> bool {
+        use smg_worker::identity::basic::NIXL_PUSH_CONNECTOR;
+
+        use crate::engine::view::WireModes;
+
+        let pushes = |row: &std::collections::BTreeMap<String, String>| {
+            row.get("kv_connector")
+                .is_some_and(|value| value == NIXL_PUSH_CONNECTOR)
+        };
+        self.wire_modes.contains(WireModes::GRPC)
+            && (pushes(&self.labels) || pushes(labels))
+            && [
+                "kv_connector",
+                "kv_role",
+                "kv_engine_id",
+                "nixl_side_channel_host",
+                "nixl_side_channel_port",
+                "nixl_tp_size",
+                "nixl_pp_size",
+                "dp_size",
+                "data_parallel_size",
+            ]
+            .into_iter()
+            .any(|key| {
+                let value = labels.get(key);
+                !(keep_omitted_id && key == "kv_engine_id" && value.is_none())
+                    && value != self.labels.get(key)
+            })
+    }
+
     /// What a row's numbers are charged in [`Self::weight`].
     pub const NUMBERS: usize = 166;
     /// Wire bytes for nondefault hard demand facts at their widest.

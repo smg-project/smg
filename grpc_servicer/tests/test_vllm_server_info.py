@@ -33,6 +33,7 @@ def _server_info_method(response_type):
     namespace = {
         "vllm_engine_pb2": SimpleNamespace(GetServerInfoResponse=response_type),
         "server_facts": model_info.server_facts,
+        "warn_missing_nixl_fields": model_info.warn_missing_nixl_fields,
         "managed_ranks": managed_ranks,
         "mm_device_do_normalize": model_info.mm_device_do_normalize,
         "mm_item_limits": model_info.mm_item_limits,
@@ -253,3 +254,31 @@ def test_ec_addresses_preserve_managed_global_rank_slots(monkeypatch, ranks):
     assert list(info.ec_zmq_addrs) == [
         f"tcp://127.0.0.1:{9000 + rank * 4}" if rank in ranks else "" for rank in range(2)
     ]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_nixl_push_warns_once_only_for_missing_coordinates(legacy, caplog):
+    response_type = _response_type_without("nixl_tp_size") if legacy else _response_type(False)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype="torch.bfloat16", is_multimodal_model=False),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, tensor_parallel_size=2, pipeline_parallel_size=1
+        ),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="NixlPushConnector",
+            kv_role="kv_producer",
+            engine_id="p",
+            kv_connector_extra_config={},
+        ),
+    )
+    servicer = SimpleNamespace(
+        engine=SimpleNamespace(vllm_config=config), _mm_processor=None, _mm_encoder_budget=0
+    )
+    method = _server_info_method(response_type)
+    model_info.warn_missing_nixl_fields.cache_clear()
+    for _ in range(2):
+        info = asyncio.run(method(servicer, None, None))
+        assert info.kv_connector == "NixlPushConnector"
+        if not legacy:
+            assert info.nixl_tp_size == 2
+    assert caplog.text.count("Upgrade smg-grpc-proto") == int(legacy)

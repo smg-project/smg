@@ -941,6 +941,8 @@ fn only_a_consumer_of_a_pulling_connector_honours_the_claim() {
     for (connector, role) in [
         ("NixlConnector", "kv_consumer"),
         ("NixlConnector", "kv_both"),
+        ("NixlPullConnector", "kv_consumer"),
+        ("NixlPullConnector", "kv_both"),
         ("MooncakeConnector", "kv_consumer"),
         ("MoRIIOConnector", "kv_both"),
     ] {
@@ -962,6 +964,8 @@ fn only_a_consumer_of_a_pulling_connector_honours_the_claim() {
     }
     for (connector, role) in [
         ("NixlConnector", "kv_producer"),
+        ("NixlPullConnector", "kv_producer"),
+        ("NixlPushConnector", "kv_consumer"),
         ("MultiConnector", "kv_producer"),
         ("MooncakeConnector", ""),
         ("LMCacheConnectorV1", "kv_both"),

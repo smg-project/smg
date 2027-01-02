@@ -14,7 +14,16 @@ _MOONCAKE_CONNECTOR = "MooncakeConnector"
 # The connectors that hand a request's KV to the one partner the router names
 # (a rendezvous or side channel per pair): the router tags both sides of such
 # a pair, so the child that carries the handoff is the one it must see.
-_P2P_CONNECTORS = frozenset({_MOONCAKE_CONNECTOR, "NixlConnector", "MoRIIOConnector"})
+NIXL_PUSH_CONNECTOR = "NixlPushConnector"
+_P2P_CONNECTORS = frozenset(
+    {
+        _MOONCAKE_CONNECTOR,
+        "NixlConnector",
+        "NixlPullConnector",
+        NIXL_PUSH_CONNECTOR,
+        "MoRIIOConnector",
+    }
+)
 # The P2P connector whose handoff the gRPC router does not drive (its pipeline
 # refuses a disaggregated request on a worker that names it): beside exactly
 # one store child the store is the mover the router can serve, as it was when
@@ -95,6 +104,13 @@ def _names_mooncake(connector: object, extra_config: object) -> bool:
     )
 
 
+def _effective_connector(name: str, extra: object) -> str:
+    # Only the generic name consults transfer_mode in vLLM's connector factory.
+    if name == "NixlConnector" and isinstance(extra, dict) and extra.get("transfer_mode") == "push":
+        return NIXL_PUSH_CONNECTOR
+    return name
+
+
 def resolve_pd_connector(config: object) -> tuple[str, str]:
     """Resolve the connector and engine id that SMG should report for PD.
 
@@ -115,10 +131,10 @@ def resolve_pd_connector(config: object) -> tuple[str, str]:
     """
     connector = getattr(config, "kv_connector", None) or ""
     engine_id = getattr(config, "engine_id", None) or ""
-    if connector != _MULTI_CONNECTOR:
-        return connector, engine_id
-
     extra_config = getattr(config, "kv_connector_extra_config", None)
+    if connector != _MULTI_CONNECTOR:
+        return _effective_connector(connector, extra_config), engine_id
+
     if not isinstance(extra_config, dict):
         return connector, engine_id
     children = extra_config.get("connectors")
@@ -152,7 +168,9 @@ def resolve_pd_connector(config: object) -> tuple[str, str]:
     mover_engine_id = mover.get("engine_id", engine_id)
     if not isinstance(mover_engine_id, str) or not mover_engine_id:
         return connector, engine_id
-    return mover["kv_connector"], mover_engine_id
+    return _effective_connector(
+        mover["kv_connector"], mover.get("kv_connector_extra_config")
+    ), mover_engine_id
 
 
 def params_from_request(

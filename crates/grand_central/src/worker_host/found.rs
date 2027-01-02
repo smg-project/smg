@@ -18,7 +18,7 @@ use smg_worker::{
 
 use super::{
     membership_writer::Over,
-    object::{is_https_url, role, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
+    object::{is_https_url, role, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL, KV_ROLE_LABEL},
 };
 #[cfg(feature = "controller")]
 use crate::engine::view::Role;
@@ -216,8 +216,13 @@ fn labels(spec: &WorkerSpec, engine_id: Option<String>) -> BTreeMap<String, Stri
         let named = policy.as_label().to_owned();
         labels.insert(ConstrainedDecoding::LABEL.to_owned(), named);
     }
-    if let Some(connector) = spec.kv_connector.as_deref().filter(|name| !name.is_empty()) {
-        labels.insert(KV_CONNECTOR_LABEL.to_owned(), connector.to_owned());
+    for (label, field) in [
+        (KV_CONNECTOR_LABEL, &spec.kv_connector),
+        (KV_ROLE_LABEL, &spec.kv_role),
+    ] {
+        if let Some(value) = field.as_deref().filter(|value| !value.is_empty()) {
+            labels.insert(label.to_owned(), value.to_owned());
+        }
     }
     if let Some(id) = engine_id.filter(|id| !id.is_empty()) {
         labels.insert(KV_ENGINE_ID_LABEL.to_owned(), id);

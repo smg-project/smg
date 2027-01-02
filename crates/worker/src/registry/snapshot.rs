@@ -10,7 +10,10 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
-    identity::running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
+    identity::{
+        basic::NIXL_PUSH_CONNECTOR,
+        running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
+    },
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
     pd::pairing::{PdPairing, PdPairingMode},
     runtime::PoolRoutingSummary,
@@ -482,6 +485,7 @@ impl PoolMemberIndex {
 /// request reads it.
 pub struct RoutingSnapshot {
     members: Workers,
+    without_nixl_push: Option<Arc<Self>>,
     pools: [Workers; RoutingPool::COUNT],
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
     pool_member_indexes: [Option<Arc<PoolMemberIndex>>; RoutingPool::COUNT],
@@ -519,8 +523,16 @@ impl Generation for RoutingSnapshot {
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
+        let push = |worker: &Arc<dyn Worker>| {
+            matches!(
+                worker.worker_type(),
+                WorkerType::Prefill | WorkerType::Decode
+            ) && worker.metadata().spec.kv_connector.as_deref() == Some(NIXL_PUSH_CONNECTOR)
+        };
+        let mut has_push = false;
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
+            has_push |= push(worker);
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
             let wire = Self::wire_of(worker.as_ref());
             let adapter = wire == (RuntimeType::Sglang, ConnectionMode::Grpc);
@@ -630,8 +642,16 @@ impl Generation for RoutingSnapshot {
                 *first.get_or_insert_with(|| model_id.to_owned()) != model_id
             })
         });
+        // Keep member positions, wire indexes and live availability summaries aligned.
+        // A filtered generation contains no Push peers, so it needs no further view.
+        let without_nixl_push = has_push.then(|| {
+            Arc::new(Self::of(
+                members.iter().filter(|w| !push(w)).cloned().collect(),
+            ))
+        });
         Self {
             members,
+            without_nixl_push,
             pools,
             pool_summaries,
             pool_member_indexes,
@@ -711,6 +731,23 @@ impl RoutingSnapshot {
     /// Pre-built O(1) member lookup index for `pool`, or `None` when `pool` is empty.
     pub fn pool_member_index(&self, pool: RoutingPool) -> Option<&Arc<PoolMemberIndex>> {
         self.pool_member_indexes[pool.index()].as_ref()
+    }
+
+    /// Alternate membership for PD requests that cannot use NIXL Push.
+    pub fn without_nixl_push(&self) -> Option<&Arc<Self>> {
+        self.without_nixl_push.as_ref()
+    }
+
+    pub fn has_grpc_pd_pairs(
+        &self,
+        mode: PdPairingMode,
+        wire: Option<(RuntimeType, ConnectionMode)>,
+    ) -> bool {
+        let paired = &self.grpc_decode_windows[mode.index()];
+        match wire {
+            Some(wire) => paired.by_wire.iter().any(|(key, _)| *key == wire),
+            None => !paired.by_runtime.is_empty(),
+        }
     }
 
     /// Whether any HTTP prefill and HTTP decode worker can pair under `mode`.
@@ -2414,6 +2451,59 @@ mod tests {
                 .is_none(),
             "epoch move on a sampled runtime must still abort coherent read"
         );
+    }
+
+    #[test]
+    fn nixl_push_views_share_live_health_and_keep_pair_membership_separate() {
+        use crate::worker::WorkerStatus;
+
+        let make = |url: &str, side, connector: &str| -> Arc<dyn Worker> {
+            let worker = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .worker_type(side)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector(connector)
+                .build();
+            worker.set_status(WorkerStatus::Ready);
+            Arc::new(worker)
+        };
+        let p = make("grpc://p:1", WorkerType::Prefill, "NixlConnector");
+        let d = make("grpc://d:1", WorkerType::Decode, "NixlConnector");
+        let plain = RoutingSnapshot::of(Arc::from([Arc::clone(&p), Arc::clone(&d)]));
+        assert!(plain.without_nixl_push().is_none());
+
+        let mut peers = vec![
+            make("grpc://p:2", WorkerType::Prefill, NIXL_PUSH_CONNECTOR),
+            make("grpc://d:2", WorkerType::Decode, NIXL_PUSH_CONNECTOR),
+        ];
+        let mode = PdPairingMode::Off;
+        let wire = Some((RuntimeType::Vllm, ConnectionMode::Grpc));
+        let crossed = RoutingSnapshot::of(Arc::from([Arc::clone(&p), Arc::clone(&peers[1])]));
+        assert!(!crossed.has_grpc_pd_pairs(mode, wire));
+        assert!(!crossed.has_grpc_pd_pairs(mode, None));
+        let push = RoutingSnapshot::of(peers.clone().into());
+        assert!(push.has_grpc_pd_pairs(mode, wire));
+        assert!(!push
+            .without_nixl_push()
+            .expect("empty view")
+            .has_grpc_pd_pairs(mode, wire));
+
+        peers.extend([p, Arc::clone(&d)]);
+        let mixed = RoutingSnapshot::of(peers.into());
+        let eligible = mixed.without_nixl_push().expect("filtered view");
+        assert!(eligible.has_grpc_pd_pairs(mode, wire));
+        assert!(
+            !eligible.has_grpc_pd_pairs(mode, Some((RuntimeType::Sglang, ConnectionMode::Grpc)))
+        );
+        let pool = RoutingPool::GrpcDecode;
+        assert_eq!(eligible.pool(pool).len(), 1);
+        assert!(Arc::ptr_eq(&eligible.pool(pool)[0], &d));
+        let summary = eligible.pool_summary(pool).expect("live summary");
+        assert!(summary.all_available());
+        assert!(d.set_overloaded(true));
+        assert!(!summary.all_available());
+        assert!(eligible.has_grpc_pd_pairs(mode, None));
     }
 
     #[test]

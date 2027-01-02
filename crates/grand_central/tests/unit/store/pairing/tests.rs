@@ -122,6 +122,35 @@ fn first_of(classes: &PairClasses) -> Vec<Vec<u32>> {
 }
 
 #[test]
+fn nixl_push_controller_pairs_only_equal_widths_even_with_a_shared_protocol() {
+    for wires in [WireModes::HTTP, WireModes::GRPC] {
+        for explicit in [false, true] {
+            let peer = |transport| {
+                let w = worker("vllm").wires(wires).transport(transport);
+                if explicit {
+                    w.protocol("shared")
+                } else {
+                    w
+                }
+            };
+            let fleet = [peer("nixl-push-tp1"), peer("nixl-push-tp8"), peer("nixl")];
+            for mode in MODES {
+                let pairs = derived(&fleet, &fleet, mode);
+                assert_eq!(table_of(&pairs), [vec![1], vec![2], vec![3]], "{mode:?}");
+                assert_eq!(
+                    verdict(&fleet[0], &fleet[1], mode),
+                    Some(Mismatch::Transport)
+                );
+                assert_eq!(
+                    verdict(&fleet[2], &fleet[0], mode),
+                    Some(Mismatch::Transport)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn off_compares_nothing_of_the_handoff() {
     let prefill = worker("rt-a")
         .protocol("x")

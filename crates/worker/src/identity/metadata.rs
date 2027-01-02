@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use crate::{
     health::overload::OverloadThresholds,
     identity::{
-        basic::{card_by_name, index_card_names, shared_card_provider},
+        basic::{card_by_name, index_card_names, shared_card_provider, NIXL_PUSH_CONNECTOR},
         endpoint::Scheme,
         error::{WorkerError, WorkerResult},
     },
@@ -80,6 +80,9 @@ pub struct WorkerMetadata {
     pub overload: OverloadThresholds,
     pub http2: bool,
     pub pd_pairing: PdPairing,
+    pub nixl_push: Result<Option<NixlPushEndpoint>, &'static str>,
+    pub kv_report_error: Option<&'static str>,
+    pub(crate) provider_managed_kv: bool,
     pub discovered_labels: Arc<HashMap<String, String>>,
     /// The worker's constrained-decoding labels (`constrained_decoding`,
     /// `constrained_decoding_start`, `structural_tag_vocabulary`), parsed
@@ -103,6 +106,194 @@ pub struct WorkerMetadata {
     /// label refreshes pick up port changes automatically.
     pub bootstrap_port: Option<u16>,
     pub(crate) spec_card_index: SpecCardIndex,
+}
+
+/// A Push registration names a side channel distinct from the inference and bootstrap ports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixlPushEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub tp: u32,
+}
+
+impl NixlPushEndpoint {
+    pub(crate) const COORDINATES: [&'static str; 5] = [
+        "nixl_side_channel_host",
+        "nixl_side_channel_port",
+        "nixl_tp_size",
+        "nixl_pp_size",
+        "dp_size",
+    ];
+
+    fn role_matches(kind: WorkerType, role: &str) -> bool {
+        matches!(
+            (kind, role),
+            (WorkerType::Prefill, "kv_producer" | "kv_both")
+                | (WorkerType::Decode, "kv_consumer" | "kv_both")
+        )
+    }
+
+    /// A configured connector or role cannot turn an incompatible engine into a Push peer.
+    pub fn check_report(
+        kind: WorkerType,
+        mode: ConnectionMode,
+        connector: Option<&str>,
+        reported: Option<&str>,
+        role: Option<&str>,
+        engine_id: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let pushes = connector == Some(NIXL_PUSH_CONNECTOR);
+        if reported.is_some_and(|name| !name.is_empty() && (name == NIXL_PUSH_CONNECTOR) != pushes)
+        {
+            return Err("NIXL Push setting conflicts with the worker's reported connector");
+        }
+        if pushes && role.is_some_and(|name| !name.is_empty() && !Self::role_matches(kind, name)) {
+            return Err("NIXL Push requires a matching prefill or decode kv_role");
+        }
+        if pushes
+            && mode == ConnectionMode::Grpc
+            && [reported, role, engine_id]
+                .iter()
+                .any(|field| field.is_none_or(|value| value.trim().is_empty()))
+        {
+            return Err(
+                "gRPC NIXL Push requires a reported kv_connector, kv_role and kv_engine_id",
+            );
+        }
+        Ok(())
+    }
+
+    /// An ID-only recovery is safe when the full refresh would leave the transfer configuration
+    /// intact. A provider row carries no per-field provenance, so it waits for the provider to
+    /// reconcile the row. A local registration keeps operator overrides.
+    pub(crate) fn check_recovery(
+        metadata: &WorkerMetadata,
+        report: &HashMap<String, String>,
+    ) -> Result<(), &'static str> {
+        let spec = &metadata.spec;
+        let reported = |key: &str| report.get(key).map(String::as_str);
+        Self::check_report(
+            spec.worker_type,
+            spec.connection_mode,
+            spec.kv_connector.as_deref(),
+            reported("kv_connector"),
+            reported("kv_role"),
+            reported("kv_engine_id"),
+        )?;
+        if spec.kv_connector.as_deref() != Some(NIXL_PUSH_CONNECTOR) {
+            return Ok(());
+        }
+        Self::check_widths(&spec.labels, report)?;
+        let changed = |key: &str, current: Option<&String>| {
+            // Match normalize_grpc_keys: the canonical key wins when both are present.
+            let value = if key == "dp_size" {
+                // An unranked registration may leave the default DP=1 implicit.
+                // check_widths has already rejected any other reported width.
+                if current.is_none() {
+                    return false;
+                }
+                report.get(key).or_else(|| report.get("data_parallel_size"))
+            } else {
+                report.get(key)
+            };
+            (metadata.provider_managed_kv || current == metadata.discovered_labels.get(key))
+                && current != value
+        };
+        // A provider may pin a narrower compatible role than kv_both.
+        // check_report already rejected a role that cannot serve this side.
+        if !metadata.provider_managed_kv && changed("kv_role", spec.kv_role.as_ref()) {
+            return Err("NIXL Push worker changed its discovered KV role");
+        }
+        for key in Self::COORDINATES {
+            if changed(key, spec.labels.get(key)) {
+                return Err(key);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tp_size(spec: &WorkerSpec) -> Option<u32> {
+        Self::tp_width(&spec.labels)
+    }
+
+    fn tp_width(labels: &HashMap<String, String>) -> Option<u32> {
+        labels
+            .get("nixl_tp_size")?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&tp| tp > 0)
+    }
+
+    /// Explicit coordinates can fill gaps in legacy server info, but cannot
+    /// change the number of ranks participating in the transfer.
+    pub fn check_widths(
+        labels: &HashMap<String, String>,
+        report: &HashMap<String, String>,
+    ) -> Result<(), &'static str> {
+        let dp = report
+            .get("dp_size")
+            .or_else(|| report.get("data_parallel_size"));
+        if dp.is_some_and(|n| n.trim() != "1")
+            || report.get("nixl_pp_size").is_some_and(|n| n.trim() != "1")
+        {
+            return Err("NIXL Push requires reported DP=1 and PP=1");
+        }
+        if report.contains_key("nixl_tp_size")
+            && Self::tp_width(report).is_none_or(|tp| Self::tp_width(labels) != Some(tp))
+        {
+            return Err("NIXL Push nixl_tp_size conflicts with the worker's report");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unranked(spec: &WorkerSpec) -> bool {
+        spec.dp_rank.is_none()
+            && spec.dp_size.is_none_or(|size| size == 1)
+            && spec
+                .labels
+                .get("dp_size")
+                .is_none_or(|size| size.trim() == "1")
+    }
+
+    pub(crate) fn of(spec: &WorkerSpec) -> Result<Option<Self>, &'static str> {
+        if spec.kv_connector.as_deref() != Some(NIXL_PUSH_CONNECTOR) {
+            return Ok(None);
+        }
+        if spec.runtime_type != crate::worker::RuntimeType::Vllm
+            || spec.connection_mode == ConnectionMode::Zmq
+        {
+            return Err("NIXL Push requires vLLM over HTTP or gRPC");
+        }
+        if !spec
+            .kv_role
+            .as_deref()
+            .is_some_and(|role| Self::role_matches(spec.worker_type, role))
+        {
+            return Err("NIXL Push requires a matching prefill or decode kv_role");
+        }
+        let label = |name: &str| spec.labels.get(name).map(|v| v.trim());
+        if !Self::unranked(spec) || label("nixl_pp_size") != Some("1") {
+            return Err("NIXL Push requires unranked DP=1 and nixl_pp_size=1");
+        }
+        let tp = Self::tp_size(spec).ok_or("missing or invalid nixl_tp_size")?;
+        let host = label("nixl_side_channel_host")
+            .filter(|host| match url::Host::parse(host) {
+                Ok(url::Host::Ipv4(ip)) => !ip.is_unspecified(),
+                Ok(url::Host::Domain(name)) => !name.contains('*'),
+                _ => false,
+            })
+            .ok_or("expected an IPv4 address or hostname in nixl_side_channel_host")?;
+        let port = label("nixl_side_channel_port")
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|p| *p != 0)
+            .ok_or("missing or invalid nixl_side_channel_port")?;
+        Ok(Some(Self {
+            host: host.to_owned(),
+            port,
+            tp,
+        }))
+    }
 }
 
 /// Engine/operator label carrying a worker's KV/embedding disaggregation bootstrap port

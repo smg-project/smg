@@ -951,6 +951,12 @@ pub(crate) fn patch(
         if labels.len() > LABELS {
             return Err(refused("labels", "a row holds at most 128 labels"));
         }
+        if standing.changes_push_endpoint(&labels, false) {
+            return Err(refused(
+                "labels",
+                "re-register the worker to change its NIXL Push endpoint",
+            ));
+        }
         fits(standing, &labels, "labels")?;
         Some(labels)
     };
