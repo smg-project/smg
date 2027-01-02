@@ -32,15 +32,15 @@ use tracing::{debug, info, warn};
 use super::{
     as_bucket, as_cache_aware, get_healthy_worker_indices,
     manual::{ExecutionBranch, PinState},
-    normalize_model_key, DPRankLoadPolicy, LentTrees, LoadBalancingPolicy, ManualConfig,
-    ManualPolicy, PolicyFactory, SelectWorkerInfo, WorkerRole,
+    normalize_model_key, DPRankLoadPolicy, LoadBalancingPolicy, ManualConfig, ManualPolicy,
+    PolicyFactory, SelectWorkerInfo, WorkerRole,
 };
 use crate::{
     config::types::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
         DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
     },
-    engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels},
+    engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels, lent_trees::LentTrees},
     kv_events::event_monitor::KvEventMonitor,
     mesh::adapters::TreeSyncAdapter,
     middleware::TokenBucket,

@@ -430,6 +430,24 @@ so it need not match `smg_servicer_prompt_tokens_cached_total`, which counts at
 each request's first output. Each scrape adds what the engine reported since
 the one before.
 
+Under the same statistics guard, the vLLM Rust servicer also exports per-rank
+`smg_servicer_preemptions_total` (from `EngineCoreEventType::Preempted`),
+`smg_servicer_eager_steps_total` (from `cudagraph_stats.runtime_mode` `NONE` /
+eager fallback; requires vLLM's `--cudagraph-metrics` and is registered only
+after the engine reports `cudagraph_stats`), the KV-connector transfer families
+`smg_servicer_kv_transfer_duration_seconds`,
+`smg_servicer_kv_transfer_bytes_total`,
+`smg_servicer_kv_transfer_failures_total`, and
+`smg_servicer_kv_transfer_expired_total` (with duration samples dropped past
+the per-rank drain cap counted in
+`smg_servicer_metrics_dropped_total{family="kv_transfer_duration"}`), and
+publishes matching numeric signals on `SchedulerLoad.values` /
+`EngineLoad.values` (`preemptions_total`, and once reported by the engine,
+`eager_steps_total`, `eager_step`, `kv_transfer_latency_ms`,
+`kv_transfer_bytes_total`, `kv_transfer_failures_total`, and
+`kv_transfer_expired_total`, with `age_ms` tracking the observation instant of
+`eager_step` and `kv_transfer_latency_ms`).
+
 ```bash
 vllm serve Qwen/Qwen3-0.6B --grpc --port 50051 --metrics-port 29100
 curl -s http://127.0.0.1:29100/metrics | grep smg_servicer_requests_total
@@ -1015,7 +1033,8 @@ one INFO line naming the applied cap and how to override it:
 - Multi-node launches (`--nnodes > 1`, `--node-rank > 0`, split or externally
   ranked data-parallel `--data-parallel-size-local < --data-parallel-size`,
   `--data-parallel-start-rank > 0`, `--data-parallel-rank`,
-  `--data-parallel-hybrid-lb`, `--data-parallel-external-lb`, and any
+  `--data-parallel-hybrid-lb`, `--data-parallel-external-lb`,
+  `--distributed-executor-backend external_launcher`, and any
   `vllm serve --headless` pod) stay uncapped under the default `auto` mode so
   HTTP leaders, ranked DP peers, and `--headless` worker pods never diverge.
 
@@ -1049,11 +1068,13 @@ GPUs and 512 on single-node pre-SM 9.0 CUDA or non-CUDA (e.g., ROCm) platforms
 (and on legacy non-split configs for multi-node or undetected/failed-probe CUDA
 launches), applied only where it raises the engine's default, for both servicer
 implementations, and logged once at start (`CUDA-graph capture cap: ...`).
-Multi-node launches (`--nnodes > 1`, `--headless`, multi-node DP, or
-`external_launcher`) skip per-process GPU probing so ranks never diverge on
-asymmetric probes; on legacy configs they use the deterministic 512 default
-ceiling (pass `--max-cudagraph-capture-size N` or set
-`SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` on every node to raise them together). On
+Multi-node launches (`--nnodes > 1`, `--headless`, multi-node DP including
+`--data-parallel-size-local 0` API-only heads, explicit `--data-parallel-rank`,
+hybrid/external LB, or `external_launcher`) skip per-process GPU probing (and
+runner probing, except confirmed single-node loopback `--headless` workers) so
+ranks never diverge on asymmetric probes; on legacy configs they use
+the deterministic 512 default ceiling (pass `--max-cudagraph-capture-size N` or
+set `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` on every node to raise them together). On
 vLLM releases that expose split `max_prefill_cudagraph_capture_tokens` and
 `max_decode_cudagraph_capture_requests` fields (vLLM 0.35.0+), the launch writes
 both instead of the deprecated `max_cudagraph_capture_size`: single-node
@@ -1088,7 +1109,10 @@ Kept as given: an explicit `--max-cudagraph-capture-size`,
 the same keys of `--compilation-config`;
 `--enforce-eager` and a `cudagraph_mode` of `NONE` (no graphs); a
 `--speculative-config` (the engine's default adds the uniform-decode sizes an
-explicit cap drops); an HTTP `vllm serve`, which is not this package's launch.
+explicit cap drops); non-generate / pooling runners (`--runner pooling`,
+pooling `--task`/`--convert`, or single-node `--runner auto` checkpoints whose
+`runner_type` is not `generate`); an HTTP `vllm serve`, which is not this
+package's launch.
 
 `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP` is the knob: `auto` (the default: 1024 on
 single-node SM 9.0+ CUDA GPUs, 512 on pre-SM 9.0, ROCm/non-CUDA, multi-node, or

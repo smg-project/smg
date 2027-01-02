@@ -1,3 +1,4 @@
+use engine_zmq_adapter::ZmqEngineClient;
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use smg_grpc_client::trtllm_proto as trt;
 use tonic::Status;
@@ -6,6 +7,7 @@ use super::{State, HEALTHY};
 use crate::{
     load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
     load_tracker::LoadEstimate,
+    servicer::Shared,
 };
 
 pub(super) fn health_check(state: &State) -> trt::HealthCheckResponse {
@@ -124,9 +126,14 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, max_running_requests),
+        |load, figures| reported_entry(&state.shared, load, figures, max_running_requests),
         |dp_rank, max_total_num_tokens| {
-            unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
+            unreported_entry(
+                &state.shared,
+                dp_rank,
+                max_running_requests,
+                max_total_num_tokens,
+            )
         },
     );
     if !client.is_alive() {
@@ -143,25 +150,24 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
     })
 }
 
-/// A `dp_rank` of `None` names the lowest managed rank; no entry before the engine connects or for
-/// an unmanaged rank.
+/// A `dp_rank` of `None` selects the first rank in `ranks` (`0` if empty); an unreported rank
+/// outside `ranks` (or a negative rank) has no entry. Callers filter disconnected engines.
 pub(super) fn rank_load_with_status(
-    state: &State,
+    shared: &Shared,
+    client: &ZmqEngineClient,
+    max_running_requests: i32,
+    ranks: &[i32],
     dp_rank: Option<i32>,
 ) -> Option<(trt::SchedulerLoad, Sample)> {
-    let client = state.shared.live_engine().ok()?;
-    let max_running_requests = state
-        .shared
-        .running_window(state.model.max_running_requests);
-    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
+    let max_running_requests = shared.running_window(max_running_requests);
     rank_entry_with_status(
         |index| crate::load_report::client_sample(client, index),
-        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        &ranks,
+        |rank| shared.kv_capacity_tokens_for_rank(rank),
+        ranks,
         dp_rank,
-        |sample, figures| reported_entry(state, &sample.snapshot, figures, max_running_requests),
+        |sample, figures| reported_entry(shared, &sample.snapshot, figures, max_running_requests),
         |rank, max_total_num_tokens| {
-            unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
+            unreported_entry(shared, rank, max_running_requests, max_total_num_tokens)
         },
     )
 }
@@ -191,7 +197,7 @@ fn entry(
 }
 
 fn reported_entry(
-    state: &State,
+    shared: &Shared,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
     max_running_requests: i32,
@@ -199,16 +205,13 @@ fn reported_entry(
     entry(
         figures,
         max_running_requests,
-        state
-            .shared
-            .loads
-            .estimate(load.dp_rank, load.num_waiting_reqs),
+        shared.loads.estimate(load.dp_rank, load.num_waiting_reqs),
         false,
     )
 }
 
 fn unreported_entry(
-    state: &State,
+    shared: &Shared,
     dp_rank: i32,
     max_running_requests: i32,
     max_total_num_tokens: i32,
@@ -225,7 +228,7 @@ fn unreported_entry(
     entry(
         &zero,
         max_running_requests,
-        state.shared.loads.estimate(dp_rank, i32::MAX),
+        shared.loads.estimate(dp_rank, i32::MAX),
         true,
     )
 }
