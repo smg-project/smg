@@ -536,10 +536,24 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                 let mut uniq = FxHashSet::default();
                 uniq.extend(hs.iter().copied().filter(|&h| env.maps[s].contains_key(h)));
                 let want_left = env.maps[s].len() - uniq.len();
+                let all_singleton_roots = !uniq.is_empty()
+                    && uniq.iter().all(|&h| {
+                        env.maps[s]
+                            .find(h)
+                            .and_then(|(at, g)| env.idx.resolve_from(at, g))
+                            .is_some_and(|(res, _)| {
+                                let (run, _, _) = env.idx.run_writer_and_coverage(res.run);
+                                res.offset == 0 && run.len() == 1
+                            })
+                    });
                 env.idx.apply_removed(w, &hs, &mut env.maps[s]);
                 let clr = env.maps[s].len() != want_left;
                 if clr {
-                    assert!(cap && env.maps[s].is_empty(), "bad clear\n{}", env.tr);
+                    assert!(
+                        cap && !all_singleton_roots && env.maps[s].is_empty(),
+                        "bad clear singletons={all_singleton_roots}\n{}",
+                        env.tr
+                    );
                     env.clears += 1;
                     env.ri.apply_cleared(w);
                     l.clear();
@@ -690,9 +704,14 @@ impl TwinModel {
                     env.tr
                 );
             }
+            let mut seen = FxHashSet::default();
             for (h, _) in map.iter() {
                 let known = self.names[s].contains_key(&h) || self.stale[s].contains_key(&h);
-                assert!(known, "unexpected map entry {h:?}\n{}", env.tr);
+                assert!(
+                    known && seen.insert(h),
+                    "unexpected or duplicate map entry {h:?}\n{}",
+                    env.tr
+                );
             }
         }
     }
@@ -794,7 +813,8 @@ fn adversarial_twins_and_forced_run_id_reuse_match_first_name_oracle() {
                     let cs = tm.stale[s].iter().filter(dead).map(|(&h, _)| h).collect();
                     if let Some(h) = env.pick_stale(s, cs, &mut r) {
                         rp += usize::from(env.hits_reused_run(s, h));
-                        let was_empty = env.maps[s].is_empty();
+                        let was_empty = tm.first[s].is_empty();
+                        assert_eq!(env.maps[s].is_empty(), was_empty, "empty\n{}", env.tr);
                         let (w, ch) = (env.ws[s], fresh_blocks(&[pool.pick(&mut r)], &mut ns));
                         let got = env.idx.apply_stored(w, &ch, Some(h), &mut env.maps[s]);
                         env.tr.3.push(format!("StaleP(w={w},p={h:?})->{got:?}"));
@@ -1115,6 +1135,21 @@ fn deterministic_single_cause_slab_and_arena_cap_pins() {
     check_all(&e8, &l8, &qs);
     drop(e8);
 
+    let mut e8b = Env::new(8, &[0, 1], false);
+    let mut l8b = vec![Ledger::new(); 2];
+    put(&mut e8b, 0, &mut l8b, &[(1, 1)]);
+    exhaust_slab(&mut e8b);
+    exhaust_arena(&mut e8b);
+    let bs8b = [blk(2, content(1, 0))];
+    assert!(e8b
+        .idx
+        .apply_stored(e8b.ws[1], &bs8b, None, &mut e8b.maps[1])
+        .is_ok());
+    e8b.ri.apply_stored(e8b.ws[1], &bs8b, None).expect("ref");
+    record_ledger(&mut l8b[1], None, &bs8b);
+    check_all(&e8b, &l8b, &qs);
+    drop(e8b);
+
     let mut e9 = Env::new(8, &[0], false);
     let mut l9 = vec![Ledger::new(); 1];
     put(&mut e9, 0, &mut l9, &[(1, 1)]);
@@ -1169,10 +1204,29 @@ fn deterministic_single_cause_slab_and_arena_cap_pins() {
         .slab
         .next
         .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    assert_eq!(e11.idx.slab.free.len(), 1);
     let rm11 = [SequenceHash(2), SequenceHash(3)];
     e11.idx.apply_removed(e11.ws[0], &rm11, &mut e11.maps[0]);
+    assert_eq!(e11.idx.slab.free.len(), 0);
     e11.ri.apply_removed(e11.ws[0], &rm11);
     l11[0].retain(|(h, _)| !rm11.contains(h));
     assert!(e11.maps[0].contains_key(SequenceHash(1)) && e11.maps[0].contains_key(SequenceHash(4)));
     check_all(&e11, &l11, &qs);
+    drop(e11);
+
+    // Whole-run singleton removal under exhausted slab and arena retains unrelated singleton root.
+    let mut e12 = Env::new(8, &[0], false);
+    let mut l12 = vec![Ledger::new(); 1];
+    put(&mut e12, 0, &mut l12, &[(1, 1)]);
+    put(&mut e12, 0, &mut l12, &[(2, 2)]);
+    exhaust_slab(&mut e12);
+    exhaust_arena(&mut e12);
+    e12.idx
+        .apply_removed(e12.ws[0], &[SequenceHash(1)], &mut e12.maps[0]);
+    e12.ri.apply_removed(e12.ws[0], &[SequenceHash(1)]);
+    l12[0].retain(|(h, _)| *h != SequenceHash(1));
+    assert!(
+        !e12.maps[0].contains_key(SequenceHash(1)) && e12.maps[0].contains_key(SequenceHash(2))
+    );
+    check_all(&e12, &l12, &qs);
 }
