@@ -39,9 +39,12 @@ pub(crate) enum Admission {
 pub(crate) struct RankState {
     cursor: Cursor,
     incarnation: u64,
+    catch_up_incarnation: u64,
     replay: Option<PendingReplay>,
     degraded: bool,
     fresh: bool,
+    /// An unfinished snapshot dropped or part-filled the rank's blocks: a live batch degrades it.
+    unsettled: bool,
 }
 
 impl RankState {
@@ -52,6 +55,11 @@ impl RankState {
 
     pub(crate) fn incarnation(&self) -> u64 {
         self.incarnation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catch_up_incarnation(&self) -> u64 {
+        self.catch_up_incarnation
     }
 
     /// The cursor to send when (re)subscribing: the last sequence applied, or 0 for none.
@@ -71,9 +79,71 @@ impl RankState {
         self.degraded
     }
 
+    /// Whether the rank is live or degraded. A clean `Initial` rank never has a replay open.
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self.cursor, Cursor::Live(_)) || self.degraded
+    }
+
+    /// Starts the rank over after a sibling's large gap or restart dropped its live blocks: degraded
+    /// if `counted` and active. Keeps `self.incarnation` beside a differing `incarnation` as a
+    /// one-shot catch-up until the rank's next batch, avoiding false restarts on either life.
+    pub(crate) fn reset_after_sibling_gap(&mut self, counted: bool, incarnation: u64) {
+        let was_active = self.is_active();
+        self.reset_sequence();
+        if self.incarnation != 0 && incarnation != self.incarnation {
+            self.catch_up_incarnation = incarnation;
+        }
+        self.degraded = counted && was_active;
+    }
+
+    /// Starts the rank over at a snapshot's first chunk. A `counted` active rank is unsettled until
+    /// a snapshot completes and keeps its incarnation beside a differing snapshot `incarnation` as
+    /// a one-shot catch-up; any other keeps only an incarnation it was heard in.
+    pub(crate) fn start_over_unsettled(&mut self, counted: bool, incarnation: u64) {
+        let unsettled = self.unsettled || (counted && self.is_active());
+        self.reset_sequence();
+        if unsettled {
+            if self.incarnation != 0 && incarnation != self.incarnation {
+                self.catch_up_incarnation = incarnation;
+            }
+        } else if self.incarnation != incarnation {
+            self.incarnation = 0;
+        }
+        self.unsettled = unsettled;
+    }
+
+    /// Starts the rank over when a snapshot is abandoned, keeping its incarnation and any pending
+    /// catch-up stamp, and marks a `counted` active rank unsettled.
+    pub(crate) fn abandon_snapshot(&mut self, counted: bool) {
+        let unsettled = self.unsettled || (counted && self.is_active());
+        let catch_up = self.catch_up_incarnation;
+        self.reset_sequence();
+        self.catch_up_incarnation = catch_up;
+        self.unsettled = unsettled;
+    }
+
+    pub(crate) fn is_unsettled(&self) -> bool {
+        self.unsettled
+    }
+
+    pub(crate) fn settle(&mut self) {
+        self.degraded |= std::mem::take(&mut self.unsettled);
+    }
+
+    /// A completed snapshot speaks for every rank: one it had no chunk of holds nothing.
+    pub(crate) fn snapshot_completed(&mut self) {
+        self.unsettled = false;
+        self.catch_up_incarnation = 0;
+        if self.cursor == Cursor::Initial {
+            self.incarnation = 0;
+        }
+    }
+
     pub(crate) fn clear_pending_replay(&mut self) {
         self.replay = None;
         self.degraded = false;
+        self.unsettled = false;
+        self.catch_up_incarnation = 0;
     }
 
     #[cfg(test)]
@@ -93,29 +163,55 @@ impl RankState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn admit(&mut self, seq: u64, clears: bool, incarnation: u64) -> Admission {
+        self.admit_with(seq, clears, clears, true, incarnation)
+    }
+
+    /// `restart_clear`: the batch has an unowned clear, a restart at or below the cursor.
+    /// `clears_cache`: it has an effective clear (any owner but `kvcr`) on an exclusive index.
+    /// `indexed`: the worker's index takes the batch; no other clear lifts `degraded`.
+    pub(crate) fn admit_with(
+        &mut self,
+        seq: u64,
+        restart_clear: bool,
+        clears_cache: bool,
+        indexed: bool,
+        incarnation: u64,
+    ) -> Admission {
         let fresh = std::mem::replace(&mut self.fresh, false);
+        let catch_up = std::mem::take(&mut self.catch_up_incarnation);
         if incarnation != 0 && self.incarnation != 0 && incarnation != self.incarnation {
-            self.resync_to(seq, incarnation);
-            return Admission::Restart;
+            if incarnation == catch_up {
+                self.incarnation = incarnation;
+            } else {
+                self.resync_to(seq, incarnation);
+                return Admission::Restart;
+            }
         }
         match self.cursor {
             Cursor::Initial => {
                 self.cursor = Cursor::Live(seq);
                 self.track_incarnation(incarnation);
                 self.replay = None;
+                if indexed && clears_cache {
+                    self.degraded = false;
+                }
                 Admission::Apply
             }
             Cursor::Live(last) if last.checked_add(1) == Some(seq) => {
                 self.cursor = Cursor::Live(seq);
                 self.track_incarnation(incarnation);
                 self.replay = None;
+                if indexed && clears_cache {
+                    self.degraded = false;
+                }
                 Admission::Apply
             }
             Cursor::Live(last) if seq <= last => {
                 // Replays never reach below `cursor + 1`, so 0 or 1 under a cursor of 2 or
                 // more is a restarted counter, not a late duplicate.
-                let restarted = clears
+                let restarted = restart_clear
                     || (fresh && seq < last)
                     || (seq <= 1 && seq < last)
                     || last.saturating_sub(seq) >= RESTART_WINDOW;
@@ -144,7 +240,7 @@ impl RankState {
                         let missed = seq - expected;
                         let cleared = missed > GAP_CLEAR_THRESHOLD;
                         self.replay = None;
-                        self.degraded = !cleared;
+                        self.degraded = !(indexed && clears_cache);
                         self.cursor = Cursor::Live(seq);
                         self.track_incarnation(incarnation);
                         Admission::Unrecovered { missed, cleared }
@@ -157,6 +253,7 @@ impl RankState {
     pub(crate) fn resync_to(&mut self, seq: u64, incarnation: u64) {
         self.cursor = Cursor::Live(seq);
         self.incarnation = incarnation;
+        self.catch_up_incarnation = 0;
         self.replay = None;
         self.degraded = false;
         self.fresh = false;
@@ -170,13 +267,13 @@ impl RankState {
         self.cursor = Cursor::Initial;
         self.replay = None;
         self.degraded = false;
+        self.unsettled = false;
+        self.catch_up_incarnation = 0;
     }
 
     pub(crate) fn reset(&mut self) {
-        self.cursor = Cursor::Initial;
+        self.reset_sequence();
         self.incarnation = 0;
-        self.replay = None;
-        self.degraded = false;
     }
 }
 

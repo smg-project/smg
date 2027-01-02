@@ -180,6 +180,6 @@ fn gaps_spanning_to_u64_max_replay_and_recover_without_overflow() {
             cleared: true,
         }
     );
-    assert!(!full_span.is_degraded());
+    assert!(full_span.is_degraded());
     assert_eq!(full_span.cursor(), Cursor::Live(u64::MAX));
 }

@@ -486,10 +486,23 @@ prefix missing from replay is marked in the snapshot, keeping that rank degraded
   own apply path into both the index and `ReferenceIndexer`.
 - **Per-rank admission:** keeps one cursor per `(worker, dp_rank)`:
   - Contiguous batches apply; duplicates skip.
-  - A gap triggers one replay request and is otherwise settled: a small gap keeps blocks and marks
-    the rank degraded; a large gap clears the worker.
-  - Publisher restarts clear worker state; `OUT_OF_RANGE` and `DATA_LOSS` reset everything;
-    snapshot chunks apply as a resync.
+  - A gap triggers one replay request and is otherwise settled: a small gap keeps blocks and a
+    large gap clears the worker; either way the rank stays degraded until a publisher restart, a
+    complete snapshot, a reset, or an indexed effective cache clear on a shared-DP row or a
+    standalone row where no other counted rank is live or degraded. A rank counts if the row
+    indexes its batches; on a row pinned to another rank, rank 0 counts from its first unranked
+    batch until a complete snapshot, a reset or a publisher restart starts the row over (unranked
+    batches of that snapshot or of the new life count). On a standalone row where another counted
+    rank is live or degraded, a large gap in batches the row indexes also marks each such rank
+    degraded, and a cache clear lifts none of them.
+  - Publisher restarts clear worker state and leave a standalone row's other ranks clean, except
+    counted ranks already heard in the new incarnation, which are degraded; on a row pinned to
+    another rank, rank 0 is one only if it sent an unranked batch in that incarnation. A restart
+    seen on a ranked batch the row does not index keeps its blocks; if it is rank 0's and rank 0
+    counts, rank 0 is degraded where the row holds any and stops counting where it holds none.
+  - `OUT_OF_RANGE` and `DATA_LOSS` reset everything; snapshot chunks apply as a resync. An abandoned
+    snapshot leaves its blocks in place: once live batches resume with no new snapshot, each counted
+    rank that was live or degraded before it, or that it had a chunk of, is degraded.
 
 ### Liveness beside the health check
 
@@ -601,7 +614,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_event_gaps_total{outcome}` | Sequence gaps by settlement outcome |
 | `smg_kv_event_resyncs_total{reason}` | Stream rank resyncs by trigger reason |
 | `smg_kv_event_lag_seconds` | Event batch age when applied (omits relay snapshot chunks and replayed batches) |
-| `smg_kv_event_degraded_ranks` | Ranks currently marked degraded after an unreplayed gap |
+| `smg_kv_event_degraded_ranks` | Ranks currently marked degraded: their indexed blocks may be incomplete or stale |
 | `smg_kv_event_subscriptions_total` | Total KV-event stream subscriptions |
 | `smg_worker_stalled{reason}` | Active liveness veto on a worker (`unreachable`, `wedged`); not a transport cooldown, which `smg_worker_state` counts as `unreachable` |
 | `smg_worker_stall_transitions_total` | Times a liveness veto was set on a worker |

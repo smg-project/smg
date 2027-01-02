@@ -10,18 +10,6 @@ async fn assert_a_clear_repairs(bed: &mut Bed) {
     bed.serve(2).await;
     assert_eq!(bed.engine.cache_len(), 8);
     bed.settle().await;
-    assert_equal_but_marked(bed).await;
-}
-
-/// The indexes equal the engine. A cache clear lifts Grand Central's mark while the gateway keeps
-/// its own until a new follower starts.
-async fn assert_equal_but_marked(bed: &mut Bed) {
-    bed.assert_no_phantom();
-    bed.assert_none_missing();
-    bed.assert_degraded(true, false);
-    bed.stop_followers().await;
-    bed.start_followers().await;
-    bed.settle().await;
     bed.assert_exact();
 }
 
@@ -176,7 +164,7 @@ async fn a_publisher_restart_with_a_cleared_cache_rebuilds_the_rank() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_restart_past_the_cursor_with_a_cleared_cache_leaves_only_the_mark() {
+async fn a_restart_past_the_cursor_with_a_cleared_cache_repairs_both_indexes() {
     on_both_wires(Setup::default(), async |bed| {
         let before = bed.lookups();
         let last = bed.last_sequence();
@@ -189,7 +177,7 @@ async fn a_restart_past_the_cursor_with_a_cleared_cache_leaves_only_the_mark() {
             .await;
         bed.settle().await;
         assert_eq!(bed.relay_counts().publisher_restarts, 0);
-        assert_equal_but_marked(bed).await;
+        bed.assert_exact();
     })
     .await;
 }
@@ -216,7 +204,7 @@ async fn a_restart_past_the_cursor_with_a_kept_cache_degrades_the_rank() {
 
 /// Known gap: vLLM sends no clear at its start, so a new engine whose first sequence is past the
 /// cursor reads as lost batches, and the old engine's blocks stay indexed until the next clear.
-/// Only the degraded mark tells of them. SGLang's startup clear removes them.
+/// Only the degraded mark tells of them. SGLang's startup clear removes them and lifts both marks.
 #[tokio::test(start_paused = true)]
 async fn a_new_engine_past_the_cursor_leaves_phantoms_until_a_clear() {
     on_both_wires(Setup::default(), async |bed| {
@@ -231,7 +219,7 @@ async fn a_new_engine_past_the_cursor_leaves_phantoms_until_a_clear() {
         bed.settle().await;
         assert_eq!(bed.phantoms() > 0, bed.wire == Wire::Vllm);
         bed.assert_none_missing();
-        bed.assert_degraded(true, bed.wire == Wire::Vllm);
+        bed.assert_degraded(bed.wire == Wire::Vllm, bed.wire == Wire::Vllm);
         assert_a_clear_repairs(bed).await;
     })
     .await;
