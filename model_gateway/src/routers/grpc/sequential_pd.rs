@@ -17,7 +17,7 @@ use crate::{
             attempt_ledger::AttemptLedger,
             kv_transfer::{
                 connector_mode_for_worker, is_moriio_worker, mooncake_decode_params,
-                mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
+                prefill_params_with_transfer_id, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
             },
             pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{self, CountAtSend, Placed},
@@ -134,17 +134,37 @@ fn apply_refs_media_identity(
 }
 
 #[derive(Clone, Copy, Debug)]
-struct DecodeBound {
+pub(in crate::routers::grpc) struct DecodeBound {
     deadline: Instant,
-    bound: Duration,
+    pub(in crate::routers::grpc) bound: Duration,
 }
 
 impl DecodeBound {
-    fn at(prefills: &Arc<dyn Worker>, prompt_tokens: u64, dispatched: Instant) -> Option<Self> {
+    pub(in crate::routers::grpc) fn at(
+        prefills: &Arc<dyn Worker>,
+        prompt_tokens: u64,
+        dispatched: Instant,
+    ) -> Option<Self> {
         let bound = liveness::decode_side_bound(prefills, prompt_tokens)?;
         // A bound past the clock's range never expires: the side stays unbounded.
         let deadline = dispatched.checked_add(bound)?;
         Some(Self { deadline, bound })
+    }
+
+    pub(in crate::routers::grpc) async fn wait<T>(
+        self,
+        worker: &Arc<dyn Worker>,
+        request_id: &str,
+        mut pending: impl std::future::Future<Output = T> + Unpin,
+    ) -> Option<T> {
+        let mut deadline = self.deadline;
+        let mut voided = Duration::ZERO;
+        loop {
+            if let Ok(result) = tokio::time::timeout_at(deadline.into(), &mut pending).await {
+                return Some(result);
+            }
+            deadline = void_round(deadline, self.bound, &mut voided, worker, request_id)?;
+        }
     }
 }
 
@@ -161,7 +181,7 @@ fn worker_prefilling_before_decode(
     }
 }
 
-fn decode_side_silent(
+pub(in crate::routers::grpc) fn decode_side_silent(
     worker: &Arc<dyn Worker>,
     connection: &'static str,
     request_id: &str,
@@ -188,7 +208,7 @@ fn decode_side_silent(
     ))
 }
 
-fn is_decode_side_silence(status: &tonic::Status) -> bool {
+pub(in crate::routers::grpc) fn is_decode_side_silence(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::DeadlineExceeded
         && status.message().starts_with(DECODE_SIDE_SILENCE_MESSAGE)
 }
@@ -204,17 +224,8 @@ async fn dispatch_decode_within(
     let (Some(bound), Some(worker)) = (bound, worker) else {
         return dispatch.await;
     };
-    let mut deadline = bound.deadline;
-    let mut voided = Duration::ZERO;
-    loop {
-        if let Ok(result) = tokio::time::timeout_at(deadline.into(), &mut dispatch).await {
-            return result;
-        }
-        let Some(later) = void_round(deadline, bound.bound, &mut voided, &worker, &request_id)
-        else {
-            break;
-        };
-        deadline = later;
+    if let Some(result) = bound.wait(&worker, &request_id, &mut dispatch).await {
+        return result;
     }
     retire_pd_side(
         PdSide::Decode,
@@ -599,7 +610,8 @@ impl SequentialPlan {
             }
         }
         if let Some(ref transfer_id) = self.mooncake_transfer_id {
-            prefill_request.set_kv_transfer_params_json(mooncake_prefill_params(transfer_id));
+            prefill_request
+                .set_kv_transfer_params_json(prefill_params_with_transfer_id(transfer_id));
         }
         (prefill_request, decode_request)
     }
@@ -1338,7 +1350,7 @@ mod tests {
     #[test]
     fn mooncake_prefill_params_carry_transfer_id() {
         let value: serde_json::Value =
-            serde_json::from_str(&mooncake_prefill_params("xfer-abc")).unwrap();
+            serde_json::from_str(&prefill_params_with_transfer_id("xfer-abc")).unwrap();
         assert_eq!(value["do_remote_decode"], true);
         assert_eq!(value["do_remote_prefill"], false);
         assert_eq!(value["transfer_id"], "xfer-abc");

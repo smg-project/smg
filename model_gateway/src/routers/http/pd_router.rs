@@ -74,11 +74,12 @@ use crate::{
             header_utils,
             kv_transfer::{
                 carries_moriio_peer_markers, connector_mode_for_worker, is_moriio_worker,
-                mooncake_decode_params, mooncake_prefill_params, moriio_decode_params,
+                is_nixl_push_worker, mooncake_decode_params, moriio_decode_params,
                 moriio_dp_mismatch_error, moriio_endpoint, moriio_prefill_params,
-                moriio_side_channel_error, moriio_write_target_error, validate_moriio_handoff,
-                KvConnectorMode, MoriIoEndpoint, MoriIoTransfer, DATA_PARALLEL_RANK_HEADER,
-                NIXL_PREFILL_KV_PARAMS,
+                moriio_side_channel_error, moriio_write_target_error, nixl_push_pair,
+                nixl_push_unsupported_response, prefill_params_with_transfer_id,
+                validate_moriio_handoff, KvConnectorMode, MoriIoEndpoint, MoriIoTransfer,
+                NixlPushInput, DATA_PARALLEL_RANK_HEADER, NIXL_PREFILL_KV_PARAMS,
             },
             overload,
             pair_index::{PdPairIndex, PdWire},
@@ -98,7 +99,7 @@ use crate::{
                 is_request_timeout, is_retryable_response, request_timeout_response, RetryExecutor,
             },
             serialize_json_sized,
-            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
             sse_rechunk::{find_frame_end, MAX_FRAME_BYTES},
             trim_serialization_slack,
         },
@@ -336,7 +337,12 @@ struct DecodeSideFacts {
     holds_kv_params: bool,
 }
 
-trait PdRoute: GenerationRequest {
+impl NixlPushInput for GenerateRequest {}
+impl NixlPushInput for CreateMessageRequest {}
+impl NixlPushInput for ResponsesRequest {}
+impl NixlPushInput for RerankRequest {}
+
+trait PdRoute: GenerationRequest + NixlPushInput {
     const ROUTE: &'static str;
 
     fn batch_size(&self) -> Option<usize>;
@@ -796,7 +802,9 @@ impl PDRouter {
     /// reserves its estimate once, before any dispatch, and the one answer
     /// the dispatch paths converge on resolves the reservation once
     /// (`tenant_rate_limit`), as the regular HTTP router's typed route does.
-    async fn execute_dual_dispatch<T: TenantCharge + Serialize + GenerationRequest>(
+    async fn execute_dual_dispatch<
+        T: TenantCharge + Serialize + GenerationRequest + NixlPushInput,
+    >(
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: Option<&TenantRequestMeta>,
@@ -921,7 +929,7 @@ impl PDRouter {
         clippy::too_many_arguments,
         reason = "an attempt carries the state its request's attempts share"
     )]
-    async fn execute_dual_dispatch_attempt<T: Serialize + TenantCharge>(
+    async fn execute_dual_dispatch_attempt<T: Serialize + TenantCharge + NixlPushInput>(
         &self,
         attempt: u32,
         headers: Option<&HeaderMap>,
@@ -933,20 +941,20 @@ impl PDRouter {
     ) -> Response {
         // Admission may queue the request, so the selection inputs are copied
         // out of the lease's synchronous view first.
-        let (text, tokens, rid_key, cache_namespace) = lease.with_view(|view| {
+        let (text, tokens, rid_key, cache_namespace, supports_push) = lease.with_view(|view| {
             (
                 view.text.map(str::to_string),
                 view.tokens.map(Vec::from),
                 view.rid_key.map(str::to_string),
                 view.cache_namespace,
+                view.request.supports_nixl_push(),
             )
         });
         let sticky_key = self.policy_registry.sticky_key(headers, rid_key.as_deref());
         // The selection may wait for admission, so the filter is built here and not through
         // `AttemptLedger::with_candidate_filter`.
         let admits = |worker: &dyn Worker| ledger.admits(worker);
-        let candidate_filter: Option<CandidateFilter<'_>> =
-            if attempt == 0 { None } else { Some(&admits) };
+        let candidate_filter = (attempt != 0).then_some(&admits as CandidateFilter<'_>);
         let model_id = context.model_id;
         let (policies, caller) = (&self.policy_registry, context.caller);
         // Copied out: the selection may wait for admission.
@@ -976,6 +984,7 @@ impl PDRouter {
                     missed: None,
                     paid_admission,
                     paid_admission_kept: None,
+                    exclude_nixl_push: !supports_push,
                     one_decode_room: placement::OneDecodeRoom::Never,
                 },
                 sticky_key,
@@ -990,6 +999,18 @@ impl PDRouter {
         let ((prefill, decode), guards) = match selected {
             Ok(admitted) => admitted,
             Err(e) => {
+                if !supports_push {
+                    let mode = self.policy_registry.pd_pairing_mode();
+                    if self.pd_snapshot(model_id).is_some_and(|snapshot| {
+                        let routing = snapshot.routing();
+                        routing.has_http_pd_pairs(mode)
+                            && routing
+                                .without_nixl_push()
+                                .is_some_and(|eligible| !eligible.has_http_pd_pairs(mode))
+                    }) {
+                        return nixl_push_unsupported_response();
+                    }
+                }
                 return self.report_refusal(
                     "PDRouter::execute_dual_dispatch_attempt",
                     context.model_id,
@@ -1029,10 +1050,23 @@ impl PDRouter {
         let raw_body_len = header_utils::content_length(headers);
         let callers = self.policy_registry.callers();
 
+        let push = match nixl_push_pair(prefill.as_ref(), decode.as_ref(), None) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                Metrics::record_pd_kv_transfer_failure();
+                warn!("vLLM PD (NIXL Push) over HTTP: {reason}");
+                return error::service_unavailable(
+                    "nixl_push_pair_misconfigured",
+                    "the selected prefill/decode pair is not configured for NIXL Push",
+                );
+            }
+        };
+
         // A MoRI-IO decode engine never recomputes the prompt, so a MoRI-IO
         // decode side alone takes the checked MoRI-IO path, whatever the prefill.
-        if prefill.metadata().spec.runtime_type == RuntimeType::Vllm
-            || is_moriio_worker(decode.as_ref())
+        if push.is_none()
+            && (prefill.metadata().spec.runtime_type == RuntimeType::Vllm
+                || is_moriio_worker(decode.as_ref()))
         {
             let mode = if is_moriio_worker(decode.as_ref()) {
                 KvConnectorMode::MoriIo
@@ -1075,26 +1109,22 @@ impl PDRouter {
                     let mut body = RawBody::parse(&bytes).map_err(serialization_error)?;
                     body.set_model(to_raw_value(context.model_id).map_err(serialization_error)?);
 
-                    // The KV handoff is single-consumer: with n>1 each decode fan-out child would
-                    // pull, and the first completion frees the prefill blocks under its siblings.
-                    let relay = Self::sampling_n(&body) <= 1;
+                    // A single KV block list cannot be claimed by multiple prompts or samples.
+                    let relay = !Self::handoff_fanout(&context, &body);
                     if mode == KvConnectorMode::MoriIo {
                         if let Some(refusal) = Self::moriio_refusal(&context, headers, &body) {
                             return Err(refusal);
                         }
                     }
+                    if !relay {
+                        body.remove("kv_transfer_params");
+                    }
                     let mut prefill_body = body.clone();
                     Self::sanitize_prefill_for_kv_handoff(&mut prefill_body, context.route)
                         .map_err(serialization_error)?;
                     if mode == KvConnectorMode::MoriIo {
-                        // The connector hands KV over only when the prefill stops at its one-token
-                        // cap, so an EOS or stop match must not end the side first.
-                        prefill_body.insert(
-                            "ignore_eos",
-                            to_raw_value(&true).map_err(serialization_error)?,
-                        );
-                        prefill_body.remove("stop");
-                        prefill_body.remove("stop_token_ids");
+                        Self::require_length_finish(&mut prefill_body)
+                            .map_err(serialization_error)?;
                     }
                     if relay {
                         let params = match (&mode, &transfer_id, moriio_decode) {
@@ -1102,7 +1132,7 @@ impl PDRouter {
                                 RawValue::from_string(NIXL_PREFILL_KV_PARAMS.to_owned()).ok()
                             }
                             (KvConnectorMode::Mooncake { .. }, Some(id), _) => {
-                                RawValue::from_string(mooncake_prefill_params(id)).ok()
+                                RawValue::from_string(prefill_params_with_transfer_id(id)).ok()
                             }
                             (KvConnectorMode::MoriIo, Some(id), Some(decode)) => {
                                 RawValue::from_string(moriio_prefill_params(id, decode, dp_rank))
@@ -1194,7 +1224,14 @@ impl PDRouter {
                         ledger,
                     )
                     .await;
-                let response = self.settle_attempt(ledger, model_id, [&prefill, &decode], response);
+                let response = self.settle_attempt(
+                    ledger,
+                    model_id,
+                    !supports_push,
+                    [&prefill, &decode],
+                    true,
+                    response,
+                );
                 Self::join_tried(tried, [&prefill, &decode], &response);
                 return issuing(response);
             }
@@ -1203,8 +1240,9 @@ impl PDRouter {
             let (keeps_the_shape, ask, asked, placed);
             let again: Option<AskAgain<'_>> = if asks {
                 keeps_the_shape = |worker: &dyn Worker| {
-                    // This prefill was told of no transfer: never a MoRI-IO decode.
+                    // This prefill was told of no transfer.
                     !is_moriio_worker(worker)
+                        && !is_nixl_push_worker(worker)
                         && candidate_filter.is_none_or(|accepts| accepts(worker))
                 };
                 let inputs = PlacementInputs {
@@ -1223,7 +1261,7 @@ impl PDRouter {
                     missed: None,
                     ..Default::default()
                 };
-                let pairs = || self.pd_pairs(model_id);
+                let pairs = || self.eligible_pairs(model_id, true);
                 let noted = |(moved, guard): DecodeMoved| {
                     if let Some(moved) = &moved {
                         *moved_to.lock() = Some(Arc::clone(moved.worker()));
@@ -1275,11 +1313,30 @@ impl PDRouter {
                 .await;
             let moved_to = moved_to.into_inner();
             let decode = moved_to.as_ref().unwrap_or(&decode);
-            let response = self.settle_attempt(ledger, model_id, [&prefill, decode], response);
+            let response = self.settle_attempt(
+                ledger,
+                model_id,
+                !supports_push,
+                [&prefill, decode],
+                decode_facts.relay,
+                response,
+            );
             Self::join_tried(tried, [&prefill, decode], &response);
             return issuing(response);
         }
 
+        let push_headers = if let Some(pair) = &push {
+            let id = match HeaderValue::from_str(&pair.request_id) {
+                Ok(value) => value,
+                Err(e) => return Self::handle_serialization_error(e),
+            };
+            let mut outgoing = headers.cloned().unwrap_or_default();
+            outgoing.insert("x-request-id", id);
+            Some(outgoing)
+        } else {
+            None
+        };
+        let headers = push_headers.as_ref().or(headers);
         let sides =
             lease.serialize_sides_with(|view| -> Result<(Vec<u8>, Vec<u8>), Box<Response>> {
                 let serialization_error =
@@ -1293,6 +1350,38 @@ impl PDRouter {
                 // The prefill and decode workers only know the canonical name, so
                 // forward that, not the alias the client sent.
                 body.set_model(to_raw_value(context.model_id).map_err(serialization_error)?);
+
+                if let Some(push) = push {
+                    if !supports_push || Self::handoff_fanout(&context, &body) {
+                        return Err(Box::new(nixl_push_unsupported_response()));
+                    }
+                    body.insert(
+                        "request_id",
+                        to_raw_value(&push.request_id).map_err(serialization_error)?,
+                    );
+                    let mut prefill_body = body.clone();
+                    Self::sanitize_prefill_for_kv_handoff(&mut prefill_body, context.route)
+                        .map_err(serialization_error)?;
+                    Self::require_length_finish(&mut prefill_body).map_err(serialization_error)?;
+                    prefill_body.insert(
+                        "kv_transfer_params",
+                        RawValue::from_string(push.prefill_params).map_err(serialization_error)?,
+                    );
+                    body.insert(
+                        "kv_transfer_params",
+                        RawValue::from_string(push.decode_params).map_err(serialization_error)?,
+                    );
+                    if context.is_stream && usage::asks_frame(context.route, callers) {
+                        context.keeps_frame =
+                            body.ask_usage_frame().map_err(serialization_error)?;
+                    }
+                    return Ok((
+                        prefill_body
+                            .to_bytes(raw_body_len)
+                            .map_err(serialization_error)?,
+                        body.to_bytes(raw_body_len).map_err(serialization_error)?,
+                    ));
+                }
 
                 let mut prefill_rank = prefill.dp_rank().map(|rank| rank as isize);
                 let mut decode_rank = decode.dp_rank().map(|rank| rank as isize);
@@ -1385,7 +1474,14 @@ impl PDRouter {
             head_success_recorded(&response),
             own_failure(&response),
         );
-        let response = self.settle_attempt(ledger, model_id, [&prefill, &decode], response);
+        let response = self.settle_attempt(
+            ledger,
+            model_id,
+            !supports_push,
+            [&prefill, &decode],
+            true,
+            response,
+        );
         Self::join_tried(tried, [&prefill, &decode], &response);
         issuing(response)
     }
@@ -1468,6 +1564,15 @@ impl PDRouter {
                 cause(&e)
             ),
         };
+        Self::refusal_answer(side, status, retry_after, detail)
+    }
+
+    fn refusal_answer(
+        side: PdSide,
+        status: StatusCode,
+        retry_after: Option<HeaderValue>,
+        detail: String,
+    ) -> Response {
         let mut answer = side.answer(SidePhase::Start, status, detail);
         if let Some(value) = retry_after {
             answer.headers_mut().insert(RETRY_AFTER, value);
@@ -1496,7 +1601,9 @@ impl PDRouter {
         &self,
         ledger: &AttemptLedger,
         model_id: &str,
+        exclude_nixl_push: bool,
         pair: [&Arc<dyn Worker>; 2],
+        prefill_dispatched: bool,
         mut response: Response,
     ) -> Response {
         let Some(side) = own_failure(&response).filter(|_| is_definitive_failure(&response)) else {
@@ -1507,7 +1614,7 @@ impl PDRouter {
             PdSide::Prefill => (prefill, decode),
             PdSide::Decode => (decode, prefill),
         };
-        let pairs = self.pd_pairs(model_id);
+        let pairs = self.eligible_pairs(model_id, exclude_nixl_push);
         let pairs_without = |gone: &Arc<dyn Worker>| {
             let free = |worker: &Arc<dyn Worker>| {
                 worker.base_url() != gone.base_url()
@@ -1520,8 +1627,9 @@ impl PDRouter {
                 .zip(&pairs.partners)
                 .any(|(candidate, partners)| free(candidate) && partners.iter().any(&free))
         };
-        let left = [answered, partner]
-            .into_iter()
+        // Changing an unused prefill would replay the same decode-only request.
+        let left = std::iter::once(answered)
+            .chain(prefill_dispatched.then_some(partner))
             .find(|&worker| pairs_without(worker));
         mark_failed_side(&mut response, left.unwrap_or(answered).as_ref());
         let pool = left.map(|_| pairs.prefill_pool.iter().chain(pairs.decode_pool.iter()));
@@ -1722,7 +1830,7 @@ impl PDRouter {
         enum DispatchError {
             Transport(PdSide, reqwest::Error),
             Prefill(Response),
-            Decode(reqwest::Response),
+            Refused(PdSide, reqwest::Response),
         }
         enum PrefillResult {
             Buffered(Option<Bytes>),
@@ -1730,8 +1838,12 @@ impl PDRouter {
         }
         let dispatch_start = Instant::now();
         let (prefill_guard, count) = prefill_ahead.sent();
+        let push = is_nixl_push_worker(prefill.as_ref());
+        if push {
+            Metrics::record_pd_kv_connector_mode(metrics_labels::KV_CONNECTOR_NIXL_PUSH);
+        }
         let prefill_fut = async {
-            let resp = send_with_stale_conn_retry(prefill_request)
+            let resp = send_with_stale_conn_retry_if(prefill_request, || !push)
                 .await
                 .map_err(|e| {
                     // The prefill's guard stands in this future alone: its failed call is told
@@ -1741,7 +1853,13 @@ impl PDRouter {
                         .report(below_http_status(&e).as_u16(), || false);
                     DispatchError::Transport(PdSide::Prefill, e)
                 })?;
-            if context.is_stream && !context.return_logprob && resp.status().is_success() {
+            // Cancel the waiting decode on a Push refusal before reading any
+            // error detail. A stalled proxy body must not mask this status.
+            if push && !resp.status().is_success() {
+                prefill_guard.end().report(resp.status().as_u16(), || true);
+                return Err(DispatchError::Refused(PdSide::Prefill, resp));
+            }
+            if context.is_stream && !context.return_logprob && resp.status().is_success() && !push {
                 let prefill = Arc::clone(&prefill);
                 let charges = ledger.charges().clone();
                 let model_id = context.model_id.to_string();
@@ -1791,7 +1909,7 @@ impl PDRouter {
                 ));
             }
             let result = self
-                .process_prefill_response(resp, prefill.url(), context.return_logprob)
+                .process_prefill_response(resp, prefill.url(), context.return_logprob, push)
                 .await;
             if let Ok((consumed, _)) = &result {
                 if consumed.is_server_error() {
@@ -1825,11 +1943,11 @@ impl PDRouter {
             Ok(PrefillResult::Buffered(body))
         };
         let decode_fut = async {
-            let resp = send_with_stale_conn_retry(decode_request)
+            let resp = send_with_stale_conn_retry_if(decode_request, || !push)
                 .await
                 .map_err(|e| DispatchError::Transport(PdSide::Decode, e))?;
             if !resp.status().is_success() {
-                return Err(DispatchError::Decode(resp));
+                return Err(DispatchError::Refused(PdSide::Decode, resp));
             }
             Ok((dispatch_start.elapsed(), resp))
         };
@@ -1874,10 +1992,24 @@ impl PDRouter {
                 return answer;
             }
             Err(DispatchError::Prefill(response)) => return response,
-            Err(DispatchError::Decode(response)) => {
-                RequestEnd::of(&decode_guard).report(response.status().as_u16(), || true);
-                return Self::decode_refused(decode.as_ref(), response, self.max_payload_size)
-                    .await;
+            Err(DispatchError::Refused(side, response)) => {
+                let status = response.status();
+                if side == PdSide::Decode {
+                    RequestEnd::of(&decode_guard).report(status.as_u16(), || true);
+                }
+                if !push {
+                    return Self::decode_refused(decode.as_ref(), response, self.max_payload_size)
+                        .await;
+                }
+                let retry_after = response.headers().get(RETRY_AFTER).cloned();
+                return tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    Self::side_refused(side, response, self.max_payload_size),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Self::refusal_answer(side, status, retry_after, status.to_string())
+                });
             }
         };
 
@@ -1983,6 +2115,14 @@ impl PDRouter {
         Ok(())
     }
 
+    // MoRI-IO requires a length finish. Push uses the same one-token prefill.
+    fn require_length_finish(body: &mut RawBody<'_>) -> serde_json::Result<()> {
+        body.insert("ignore_eos", to_raw_value(&true)?);
+        body.remove("stop");
+        body.remove("stop_token_ids");
+        Ok(())
+    }
+
     fn moriio_pair(
         prefill: &dyn Worker,
         decode: &dyn Worker,
@@ -2022,6 +2162,23 @@ impl PDRouter {
             .then(|| self.moriio_dp_turn.fetch_add(1, Ordering::Relaxed) % decode.dp_size)
     }
 
+    fn handoff_fanout(context: &PDRequestContext<'_>, body: &RawBody<'_>) -> bool {
+        // Every n>1 child or batched prompt would claim the one prefill's KV,
+        // and beam search builds sampling params without the handoff.
+        let is_true = |key: &str| {
+            body.get(key)
+                .is_some_and(|v| serde_json::from_str::<bool>(v.get()).unwrap_or(false))
+        };
+        let embeds_batch = body
+            .get("prompt_embeds")
+            .and_then(|v| serde_json::from_str::<Vec<serde::de::IgnoredAny>>(v.get()).ok())
+            .is_some_and(|embeds| embeds.len() > 1);
+        Self::sampling_n(body) > 1
+            || context.batch_size.is_some_and(|n| n > 1)
+            || embeds_batch
+            || is_true("use_beam_search")
+    }
+
     fn moriio_refusal(
         context: &PDRequestContext<'_>,
         headers: Option<&HeaderMap>,
@@ -2036,21 +2193,7 @@ impl PDRouter {
                 ),
             )));
         }
-        // Every n>1 child or batched prompt would claim the one prefill's KV,
-        // and beam search builds sampling params without the handoff.
-        let is_true = |key: &str| {
-            body.get(key)
-                .is_some_and(|v| serde_json::from_str::<bool>(v.get()).unwrap_or(false))
-        };
-        let embeds_batch = body
-            .get("prompt_embeds")
-            .and_then(|v| serde_json::from_str::<Vec<serde::de::IgnoredAny>>(v.get()).ok())
-            .is_some_and(|embeds| embeds.len() > 1);
-        if Self::sampling_n(body) > 1
-            || context.batch_size.is_some_and(|n| n > 1)
-            || embeds_batch
-            || is_true("use_beam_search")
-        {
+        if Self::handoff_fanout(context, body) {
             return Some(Box::new(error::bad_request(
                 "moriio_fanout_unsupported",
                 "n>1, batched prompts and beam search cannot share one MoRI-IO KV handoff",
@@ -2159,7 +2302,7 @@ impl PDRouter {
             harvested
         } else {
             debug!(
-                "vLLM PD over HTTP: n>1 fan-out cannot consume a KV handoff; \
+                "vLLM PD over HTTP: fan-out cannot consume a KV handoff; \
                  dispatching to decode only"
             );
             let mut prefill_ahead = prefill_ahead;
@@ -2799,21 +2942,34 @@ impl PDRouter {
 
     /// Both pools derive from one snapshot's pair index; separate lookups could pair workers that
     /// never coexisted. A gRPC or ZMQ worker must never be selectable.
-    fn pd_pairs(&self, model_id: &str) -> Arc<PdPairIndex> {
-        let is_unknown_model = model_id == UNKNOWN_MODEL_ID;
-        let mode = self.policy_registry.pd_pairing_mode();
-        let by_model = self
-            .worker_registry
-            .model_routing_snapshot(model_id)
-            .map(|snapshot| snapshot.pd_pairs(PdWire::Http, mode));
-        match by_model {
-            Some(index) if !is_unknown_model || index.can_pair() => index,
-            _ if is_unknown_model => self
-                .worker_registry
-                .get_routing_snapshot(UNKNOWN_MODEL_ID)
-                .pd_pairs(PdWire::Http, mode),
-            _ => Arc::new(PdPairIndex::empty(PdWire::Http)),
+    fn pd_snapshot(&self, model_id: &str) -> Option<Arc<ModelWorkerSnapshot>> {
+        let by_model = self.worker_registry.model_routing_snapshot(model_id);
+        if model_id == UNKNOWN_MODEL_ID
+            && !by_model.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .routing()
+                    .has_http_pd_pairs(self.policy_registry.pd_pairing_mode())
+            })
+        {
+            return Some(self.worker_registry.get_routing_snapshot(UNKNOWN_MODEL_ID));
         }
+        by_model
+    }
+
+    fn eligible_pairs(&self, model_id: &str, exclude_nixl_push: bool) -> Arc<PdPairIndex> {
+        self.pd_snapshot(model_id).map_or_else(
+            || Arc::new(PdPairIndex::empty(PdWire::Http)),
+            |snapshot| {
+                snapshot
+                    .for_pd(exclude_nixl_push)
+                    .pd_pairs(PdWire::Http, self.policy_registry.pd_pairing_mode())
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn pd_pairs(&self, model_id: &str) -> Arc<PdPairIndex> {
+        self.eligible_pairs(model_id, false)
     }
 
     #[cold]
@@ -2825,7 +2981,7 @@ impl PDRouter {
         inputs: PlacementInputs<'_>,
         stated: placement::Stated,
     ) -> Option<placement::AskPair<'k>> {
-        let pairs = self.pd_pairs(model_id);
+        let pairs = self.eligible_pairs(model_id, inputs.exclude_nixl_push);
         asking.ask_pair(
             &self.worker_registry,
             &self.policy_registry,
@@ -2847,7 +3003,7 @@ impl PDRouter {
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<(Placed, Placed), Box<PairFailure>> {
         debug!("Selecting PD pair: model_id={:?}", model_id);
-        let pairs = self.pd_pairs(model_id);
+        let pairs = self.eligible_pairs(model_id, inputs.exclude_nixl_push);
         let pair = placement::select_pair(
             &self.worker_registry,
             &self.policy_registry,
@@ -3045,11 +3201,29 @@ impl PDRouter {
         }
     }
 
+    fn push_prefill_completed(body: &[u8]) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Completion<'a> {
+            #[serde(borrow)]
+            choices: [Choice<'a>; 1],
+            error: Option<serde::de::IgnoredAny>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Choice<'a> {
+            finish_reason: &'a str,
+        }
+
+        serde_json::from_slice::<Completion<'_>>(body).is_ok_and(|reply| {
+            reply.error.is_none() && matches!(reply.choices[0].finish_reason, "stop" | "length")
+        })
+    }
+
     async fn process_prefill_response(
         &self,
         prefill_response: reqwest::Response,
         prefill_url: &str,
         return_logprob: bool,
+        require_complete: bool,
     ) -> Result<(StatusCode, Option<Bytes>), Response> {
         let prefill_status = prefill_response.status();
 
@@ -3067,16 +3241,37 @@ impl PDRouter {
             .await);
         }
 
+        let failed = |e: &reqwest::Error| {
+            if is_request_timeout(e) {
+                return request_timeout_response(format!(
+                    "Failed to read prefill response: {}",
+                    cause(e)
+                ));
+            }
+            let mut answer =
+                PdSide::Prefill.answer(SidePhase::Stream, below_http_status(e), cause(e));
+            answer.extensions_mut().insert(OwnFailure(PdSide::Prefill));
+            answer
+        };
         let mut consumed = prefill_status;
-        let prefill_body = if return_logprob {
+        let prefill_body = if return_logprob || require_complete {
             match read_body_capped(prefill_response.bytes_stream(), self.max_payload_size).await {
-                Ok(body) => Some(body),
+                Ok(body) if require_complete && !Self::push_prefill_completed(&body) => {
+                    let mut answer = PdSide::Prefill.answer(
+                        SidePhase::Stream,
+                        StatusCode::BAD_GATEWAY,
+                        "NIXL Push prefill returned no successful completion",
+                    );
+                    answer.extensions_mut().insert(OwnFailure(PdSide::Prefill));
+                    return Err(answer);
+                }
+                Ok(body) => return_logprob.then_some(body),
                 Err(BodyReadError::TooLarge) => {
                     let mut answer = worker_body_too_large(self.max_payload_size, prefill_url);
                     answer.extensions_mut().insert(OwnFailure(PdSide::Prefill));
                     return Err(answer);
                 }
-                Err(BodyReadError::Transport(e)) if is_request_timeout(&e) => {
+                Err(BodyReadError::Transport(e)) if !require_complete && is_request_timeout(&e) => {
                     warn!(
                         worker = Endpoint::redacted_str(prefill_url),
                         "Failed to read prefill response body for logprobs: {}",
@@ -3085,18 +3280,13 @@ impl PDRouter {
                     None
                 }
                 Err(BodyReadError::Transport(e)) => {
+                    let purpose = if return_logprob { " for logprobs" } else { "" };
                     error!(
                         worker = Endpoint::redacted_str(prefill_url),
-                        "Failed to read prefill response body for logprobs: {}",
+                        "Failed to read prefill response body{purpose}: {}",
                         cause(&e)
                     );
-                    let mut answer = PdSide::Prefill.answer(
-                        SidePhase::Stream,
-                        StatusCode::BAD_GATEWAY,
-                        cause(&e),
-                    );
-                    answer.extensions_mut().insert(OwnFailure(PdSide::Prefill));
-                    return Err(answer);
+                    return Err(failed(&e));
                 }
             }
         } else {
@@ -3949,10 +4139,11 @@ mod tests {
                     hearing_pairs_on, placing, stock_engine_on, Heard, Refusing,
                 },
                 prefill_load::PrefillLoadGuard,
+                request_lease::test_probe::DropProbeRequest,
                 sse::SSE_CHANNEL_BUFFER,
             },
             grpc::backend_client::BasicWorkerBuilder,
-            http::test_support,
+            http::{router::body_sizes::WalkedRequest, test_support},
         },
         server::http_client_builder,
         tenant::TenantKey,
@@ -7281,6 +7472,481 @@ mod tests {
         );
     }
 
+    const PUSH_COMPLETE: &str = r#"{"choices":[{"finish_reason":"length"}]}"#;
+
+    fn register_nixl_push_pair(router: &PDRouter, prefill: String, decode: String) {
+        register_push_pair_with_client(router, prefill, decode, None);
+    }
+
+    fn register_push_pair_with_client(
+        router: &PDRouter,
+        prefill: String,
+        decode: String,
+        client: Option<Arc<reqwest::Client>>,
+    ) {
+        for (url, worker_type, role, name) in [
+            (prefill, WorkerType::Prefill, "kv_producer", "prefill"),
+            (decode, WorkerType::Decode, "kv_consumer", "decode"),
+        ] {
+            let mut builder = BasicWorkerBuilder::new(url);
+            if let Some(client) = &client {
+                builder = builder.http_client(Arc::clone(client));
+            }
+            let worker = builder
+                .worker_type(worker_type)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("NixlPushConnector")
+                .kv_role(role)
+                .kv_engine_id(name)
+                .label("nixl_side_channel_host", name)
+                .label("nixl_side_channel_port", "25600")
+                .label("nixl_tp_size", "2")
+                .label("nixl_pp_size", "1")
+                .build();
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router.worker_registry.register_or_replace(Arc::new(worker));
+        }
+    }
+
+    #[tokio::test]
+    async fn nixl_push_http_placement_skips_the_wrong_tensor_parallel_size() {
+        for router in [classic_pd_router(), create_test_pd_router()] {
+            let (p, _) = spawn_recording_stub(PUSH_COMPLETE).await;
+            let (d, right) = spawn_recording_stub("{}").await;
+            let (other, wrong) = spawn_recording_stub("{}").await;
+            let mismatch = BasicWorkerBuilder::new(other)
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("NixlPushConnector")
+                .kv_role("kv_consumer")
+                .kv_engine_id("wide")
+                .label("nixl_side_channel_host", "wide")
+                .label("nixl_side_channel_port", "25600")
+                .label("nixl_tp_size", "8")
+                .label("nixl_pp_size", "1")
+                .build();
+            mismatch.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(mismatch));
+            register_nixl_push_pair(&router, p, d);
+            for _ in 0..4 {
+                assert_eq!(chat_through(&router, false).await.status(), StatusCode::OK);
+            }
+            assert_eq!(right.lock().unwrap().len(), 4);
+            assert!(wrong.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn nixl_push_http_sends_both_sides_before_prefill_answers() {
+        let both = Arc::new(tokio::sync::Barrier::new(2));
+        let stub = || {
+            let (tx, rx) = mpsc::channel(1);
+            let both = Arc::clone(&both);
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let both = Arc::clone(&both);
+                    let tx = tx.clone();
+                    async move {
+                        tx.send((headers, body)).await.unwrap();
+                        both.wait().await;
+                        ([(CONTENT_TYPE, "application/json")], PUSH_COMPLETE)
+                    }
+                },
+            ));
+            (app, rx)
+        };
+        let (p, mut prefill) = stub();
+        let (d, mut decode) = stub();
+        let router = create_test_pd_router();
+        register_nixl_push_pair(&router, spawn_stub(p).await, spawn_stub(d).await);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("caller"));
+        let chat = serde_json::from_value(json!({
+            "model": "m", "max_completion_tokens": 128, "stop": ["end"],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        }))
+        .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            router.route_chat(Some(&headers), &tenant, Arc::new(chat), UNKNOWN_MODEL_ID),
+        )
+        .await
+        .expect("decode must start before prefill answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(recorder
+            .handle()
+            .render()
+            .lines()
+            .any(|line| line == r#"smg_pd_kv_connector_mode_total{mode="nixl_push"} 1"#));
+        let (ph, p) = prefill.recv().await.unwrap();
+        let (dh, d) = decode.recv().await.unwrap();
+        assert_eq!(ph["x-request-id"], dh["x-request-id"]);
+        assert_ne!(ph["x-request-id"], "caller");
+        assert_eq!(p["request_id"], ph["x-request-id"].to_str().unwrap());
+        assert_eq!(p["request_id"], d["request_id"]);
+        assert_eq!(p["max_completion_tokens"], 1);
+        assert!(p.get("stop").is_none());
+        assert_eq!(p["stream"], false);
+        assert_eq!(d["max_completion_tokens"], 128);
+        assert_eq!(d["stop"], json!(["end"]));
+        let (send, recv) = (&p["kv_transfer_params"], &d["kv_transfer_params"]);
+        assert_eq!(send["do_remote_decode"], true);
+        assert_eq!(recv["do_remote_prefill"], true);
+        assert_eq!(recv["remote_host"], "prefill");
+        assert_eq!(recv["remote_request_id"], d["request_id"]);
+        assert_eq!(send["transfer_id"], recv["transfer_id"]);
+        assert!(send["transfer_id"].is_string());
+    }
+
+    #[tokio::test]
+    async fn nixl_push_http_yields_to_pull_for_unsupported_inputs() {
+        let router = create_test_pd_router();
+        let (p, push_prefill) = spawn_recording_stub("{}").await;
+        let (d, push_decode) = spawn_recording_stub("{}").await;
+        register_nixl_push_pair(&router, p, d);
+        let (p, pull_prefill) = spawn_recording_stub(
+            r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#,
+        )
+        .await;
+        let (d, pull_decode) = spawn_recording_stub("{}").await;
+        for worker in sequential_pair(p, d) {
+            router.worker_registry.register_or_replace(worker);
+        }
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        for body in [
+            json!({"model": "m", "prompt": "hi", "n": 2}),
+            json!({"model": "m", "prompt": ["one", "two"]}),
+            json!({"model": "m", "prompt": ["one", "two"],
+                "kv_transfer_params": {"remote_block_ids": [1, 2]}}),
+            json!({"model": "m", "prompt": "hi", "use_beam_search": true}),
+        ] {
+            let request = serde_json::from_value(body).unwrap();
+            let response = router
+                .route_completion(None, &tenant, request, UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert!(push_prefill.lock().unwrap().is_empty());
+        assert!(push_decode.lock().unwrap().is_empty());
+        assert!(pull_prefill.lock().unwrap().is_empty());
+        let decoded = pull_decode.lock().unwrap();
+        assert_eq!(decoded.len(), 4);
+        assert!(decoded
+            .iter()
+            .all(|(_, body)| body.get("kv_transfer_params").is_none()));
+    }
+
+    #[tokio::test]
+    async fn nixl_push_crossed_connectors_are_a_placement_failure_with_pairing_off() {
+        let policies = engine_registry().with_pd_pairing_mode(PdPairingMode::Off);
+        stock_engine_on(&policies, "round_robin");
+        let router = PDRouter {
+            policy_registry: Arc::new(policies),
+            ..create_test_pd_router()
+        };
+        let (p, prefill) = spawn_recording_stub("{}").await;
+        let (d, decode) = spawn_recording_stub("{}").await;
+        let [pull, _] = sequential_pair(p, d.clone());
+        let push = BasicWorkerBuilder::new(d)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("NixlPushConnector")
+            .kv_role("kv_consumer")
+            .kv_engine_id("decode")
+            .label("nixl_side_channel_host", "decode")
+            .label("nixl_side_channel_port", "25600")
+            .label("nixl_tp_size", "2")
+            .label("nixl_pp_size", "1")
+            .build();
+        push.set_status(openai_protocol::worker::WorkerStatus::Ready);
+        router.worker_registry.register_or_replace(pull);
+        router.worker_registry.register_or_replace(Arc::new(push));
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request = serde_json::from_value(json!({"model":"m","prompt":"hi","n":2})).unwrap();
+        let response = router
+            .route_completion(None, &tenant, request, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(prefill.lock().unwrap().is_empty());
+        assert!(decode.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nixl_push_unused_prefills_do_not_authorize_a_decode_retry() {
+        let router = quick_retry_router();
+        let (d, decoded) = refusing_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let (p1, first) = spawn_recording_stub("{}").await;
+        let (p2, second) = spawn_recording_stub("{}").await;
+        let [prefill, decode] = sequential_pair(p1, d.clone());
+        let [alternate, _] = sequential_pair(p2, d);
+        for worker in [prefill, alternate, decode] {
+            router.worker_registry.register_or_replace(worker);
+        }
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request = serde_json::from_value(json!({"model":"m","prompt":["one","two"]})).unwrap();
+        let response = router
+            .route_completion(None, &tenant, request, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(decoded.lock().unwrap().len(), 1);
+        assert!(first.lock().unwrap().is_empty());
+        assert!(second.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nixl_push_http_retry_keeps_the_only_eligible_decoders_error() {
+        let router = quick_retry_router();
+        let (p, push_prefill) = spawn_recording_stub("{}").await;
+        let (d, push_decode) = spawn_recording_stub("{}").await;
+        register_nixl_push_pair(&router, p, d);
+        let (p, _) = spawn_recording_stub("{}").await;
+        let (d, decoded) = refusing_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        for worker in sequential_pair(p, d) {
+            router.worker_registry.register_or_replace(worker);
+        }
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request =
+            serde_json::from_value(json!({"model": "m", "prompt": "hi", "n": 2})).unwrap();
+        let response = router
+            .route_completion(None, &tenant, request, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(decoded.lock().unwrap().len(), 1);
+        assert!(push_prefill.lock().unwrap().is_empty());
+        assert!(push_decode.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nixl_push_http_refuses_unsupported_inputs_before_dispatch() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (p, prefill) = spawn_recording_stub("{}").await;
+        let (d, decode) = spawn_recording_stub("{}").await;
+        let router = create_test_pd_router();
+        register_nixl_push_pair(&router, p, d);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        for body in [
+            json!({"model": "m", "prompt": "hi", "n": 2}),
+            json!({"model": "m", "prompt": "hi", "kv_transfer_params": {}}),
+            json!({"model": "m", "prompt": "hi", "prompt_embeds": "AAAA"}),
+        ] {
+            let request = serde_json::from_value(body).unwrap();
+            let response = router
+                .route_completion(None, &tenant, request, UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        for part in [
+            json!({"type": "image_url", "image_url": {"url":"https://example.com/image"}}),
+            json!({"type": "input_audio", "input_audio": {"data":"AAAA", "format":"wav"}}),
+            json!({"type": "prompt_embeds", "data": "AAAA"}),
+        ] {
+            let request = serde_json::from_value(json!({
+                "model":"m", "messages":[{"role":"user","content":[part]}]
+            }))
+            .unwrap();
+            let response = router
+                .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(prefill.lock().unwrap().is_empty());
+        assert!(decode.lock().unwrap().is_empty());
+        assert!(!recorder
+            .handle()
+            .render()
+            .contains("smg_pd_kv_connector_mode_total"));
+    }
+
+    #[tokio::test]
+    async fn nixl_push_http_prefill_body_timeout_ends_the_request() {
+        for logprobs in [false, true] {
+            let mut router = create_test_pd_router();
+            router.retry_config = RetryConfig {
+                max_retries: 3,
+                initial_backoff_ms: 1,
+                max_backoff_ms: 2,
+                ..Default::default()
+            };
+            let (decode, seen) = spawn_recording_stub("{}").await;
+            let client = http_client_builder()
+                .timeout(std::time::Duration::from_secs(1))
+                .build()
+                .unwrap();
+            register_push_pair_with_client(
+                &router,
+                spawn_stalled_body_stub().await,
+                decode,
+                Some(Arc::new(client)),
+            );
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let chat = serde_json::from_value(json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "logprobs": logprobs,
+            }))
+            .unwrap();
+            let response = router
+                .route_chat(None, &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(
+                error::extract_error_code_from_response(&response),
+                "call_upstream_timeout"
+            );
+            assert!(!is_retryable_response(&response));
+            assert_eq!(taken(&seen).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn nixl_push_http_a_stalled_error_body_cannot_hide_a_refusal() {
+        for side in [PdSide::Prefill, PdSide::Decode] {
+            let refusal = spawn_stub(axum::Router::new().fallback(|| async {
+                let body = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+                (
+                    StatusCode::BAD_REQUEST,
+                    [(RETRY_AFTER, "7")],
+                    Body::from_stream(body),
+                )
+            }))
+            .await;
+            let peer =
+                spawn_stub(axum::Router::new().fallback(std::future::pending::<StatusCode>)).await;
+            let router = single_attempt_router();
+            match side {
+                PdSide::Prefill => register_nixl_push_pair(&router, refusal, peer),
+                PdSide::Decode => register_nixl_push_pair(&router, peer, refusal),
+            }
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                chat_through(&router, false),
+            )
+            .await
+            .expect("a refusal must not wait for the body or the other worker");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[RETRY_AFTER], "7");
+            assert_eq!(response.extensions().get::<OwnFailure>().unwrap().0, side);
+        }
+    }
+
+    #[tokio::test]
+    async fn nixl_push_http_incomplete_prefill_cancels_pending_decode() {
+        assert!(PDRouter::push_prefill_completed(
+            br#"{"choices":[{"finish_reason":"stop"}]}"#
+        ));
+        for (streamed, prefill) in [
+            (false, faulty_stub(Fault::CutAfterHead).await.0),
+            (true, faulty_stub(Fault::CutAfterHead).await.0),
+            (true, spawn_recording_stub("").await.0),
+            (false, spawn_recording_stub(r#"{"choices":[]}"#).await.0),
+            (
+                true,
+                spawn_recording_stub(r#"{"choices":[{"finish_reason":"abort"}]}"#)
+                    .await
+                    .0,
+            ),
+            (
+                false,
+                spawn_recording_stub(r#"{"error":{},"choices":[{"finish_reason":"length"}]}"#)
+                    .await
+                    .0,
+            ),
+        ] {
+            let router = single_attempt_router();
+            let decode =
+                spawn_stub(axum::Router::new().fallback(std::future::pending::<StatusCode>)).await;
+            register_nixl_push_pair(&router, prefill, decode);
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                chat_through(&router, streamed),
+            )
+            .await
+            .expect("decode cannot finish without prefill");
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                response.extensions().get::<OwnFailure>().unwrap().0,
+                PdSide::Prefill
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nixl_push_http_retries_both_workers_with_fresh_ids() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        for failed in [PdSide::Prefill, PdSide::Decode] {
+            let (tx, mut peer) = mpsc::channel(2);
+            let healthy = spawn_stub(axum::Router::new().fallback(
+                move |axum::Json(body): axum::Json<Value>| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send(body).await.unwrap();
+                        ([(CONTENT_TYPE, "application/json")], PUSH_COMPLETE)
+                    }
+                },
+            ))
+            .await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let flaky = format!("http://{}", listener.local_addr().unwrap());
+            let router = quick_retry_router();
+            match failed {
+                PdSide::Prefill => register_nixl_push_pair(&router, flaky, healthy),
+                PdSide::Decode => register_nixl_push_pair(&router, healthy, flaky),
+            }
+            let server = async {
+                let mut first = None;
+                for attempt in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let mut size = None;
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(length) = line.strip_prefix("content-length: ") {
+                            size = Some(length.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                    let mut bytes = vec![0; size.unwrap()];
+                    socket.read_exact(&mut bytes).await.unwrap();
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    let id = &body["request_id"];
+                    if let Some(previous) = &first {
+                        assert_ne!(id, previous, "one side was replayed after a complete POST");
+                    }
+                    let other = peer.recv().await.unwrap();
+                    assert_eq!(id, &other["request_id"]);
+                    assert_eq!(
+                        body["kv_transfer_params"]["transfer_id"],
+                        other["kv_transfer_params"]["transfer_id"]
+                    );
+                    first = Some(id.clone());
+                    if attempt == 1 {
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{PUSH_COMPLETE}",
+                            PUSH_COMPLETE.len()
+                        );
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                    socket.shutdown().await.unwrap();
+                }
+            };
+            let ((), response) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(server, chat_through(&router, false))
+            })
+            .await
+            .expect("retry must dispatch a fresh pair");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
     #[tokio::test]
     async fn vllm_pd_dispatches_sequentially_with_nixl_relay() {
         let (prefill_url, prefill_seen) = spawn_recording_stub(
@@ -8971,12 +9637,15 @@ mod tests {
         );
     }
 
+    impl NixlPushInput for DropProbeRequest {}
+    impl NixlPushInput for WalkedRequest {}
+
     #[tokio::test]
     async fn pd_disabled_retries_release_parsed_request_before_upstream_responds() {
         use std::sync::atomic::Ordering;
 
         use crate::routers::common::request_lease::test_probe::{
-            spawn_immediate_stub, spawn_release_gated_stub, DropProbeRequest,
+            spawn_immediate_stub, spawn_release_gated_stub,
         };
 
         let probe = Arc::new(());
@@ -10378,8 +11047,6 @@ mod tests {
         tenant: Option<&TenantRequestMeta>,
         caller: &TenantRequestMeta,
     ) -> (usize, StatusCode) {
-        use crate::routers::http::router::body_sizes::WalkedRequest;
-
         let context = PDRequestContext {
             route: "/generate",
             batch_size: None,

@@ -85,6 +85,7 @@ pub mod metrics_labels {
     pub const KV_CONNECTOR_MOONCAKE: &str = "mooncake";
     pub const KV_CONNECTOR_MORIIO: &str = "moriio";
     pub const KV_CONNECTOR_NIXL: &str = "nixl";
+    pub const KV_CONNECTOR_NIXL_PUSH: &str = "nixl_push";
     pub const KV_CONNECTOR_PASSTHROUGH: &str = "passthrough";
     pub const KV_CONNECTOR_STORE: &str = "store";
 

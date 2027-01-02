@@ -1,16 +1,25 @@
 use std::borrow::Cow;
 
-use serde_json::{value::RawValue, Value};
+use axum::response::Response;
+use openai_protocol::{
+    chat::{ChatCompletionRequest, ChatMessage, MessageContent},
+    common::ContentPart,
+    completion::CompletionRequest,
+};
+use serde_json::{value::RawValue, Map, Value};
 use smg_worker::{
-    identity::basic::{
-        Worker, DEFAULT_BOOTSTRAP_PORT, MOONCAKE_CONNECTOR, MORIIO_CONNECTOR, MORIIO_MODE_LABEL,
-        NIXL_CONNECTOR,
+    identity::{
+        basic::{
+            Worker, DEFAULT_BOOTSTRAP_PORT, MOONCAKE_CONNECTOR, MORIIO_CONNECTOR,
+            MORIIO_MODE_LABEL, NIXL_CONNECTOR, NIXL_PULL_CONNECTOR, NIXL_PUSH_CONNECTOR,
+        },
+        metadata::NixlPushEndpoint,
     },
     pd::pairing::{connector_profile, KvTransferProfile},
 };
 use tracing::warn;
 
-use crate::observability::metrics::metrics_labels;
+use crate::{observability::metrics::metrics_labels, routers::error};
 
 pub(crate) const NIXL_PREFILL_KV_PARAMS: &str =
     r#"{"do_remote_decode":true,"do_remote_prefill":false}"#;
@@ -53,13 +62,130 @@ pub(crate) fn kv_connector_mode(
             // Empty means unknown (forces the legacy fallback)
             engine_id: kv_engine_id.filter(|s| !s.is_empty()).map(str::to_string),
         },
-        Some(NIXL_CONNECTOR) => KvConnectorMode::Nixl,
+        Some(NIXL_CONNECTOR | NIXL_PULL_CONNECTOR) => KvConnectorMode::Nixl,
         Some(MORIIO_CONNECTOR) => KvConnectorMode::MoriIo,
         Some(connector) if connector_profile(connector) == KvTransferProfile::Store => {
             KvConnectorMode::Store
         }
         _ => KvConnectorMode::Passthrough,
     }
+}
+
+pub(crate) trait NixlPushInput {
+    fn supports_nixl_push(&self) -> bool {
+        false
+    }
+}
+
+pub(crate) fn supports_nixl_push_options(other: &Map<String, Value>) -> bool {
+    !other.contains_key("kv_transfer_params")
+        && !other.contains_key("prompt_embeds")
+        && other.get("use_beam_search") != Some(&Value::Bool(true))
+}
+
+impl NixlPushInput for CompletionRequest {
+    fn supports_nixl_push(&self) -> bool {
+        self.choices() == 1 && self.prompt.len() == 1 && supports_nixl_push_options(&self.other)
+    }
+}
+
+impl NixlPushInput for ChatCompletionRequest {
+    fn supports_nixl_push(&self) -> bool {
+        self.choices() == 1
+            && supports_nixl_push_options(&self.other)
+            && self.messages.iter().all(|message| {
+                let content = match message {
+                    ChatMessage::Assistant { audio: Some(_), .. } => return false,
+                    ChatMessage::System { content, .. }
+                    | ChatMessage::User { content, .. }
+                    | ChatMessage::Tool { content, .. }
+                    | ChatMessage::Developer { content, .. }
+                    | ChatMessage::Root { content, .. }
+                    | ChatMessage::Assistant {
+                        content: Some(content),
+                        ..
+                    } => content,
+                    ChatMessage::Assistant { content: None, .. } | ChatMessage::Function { .. } => {
+                        return true
+                    }
+                };
+                match content {
+                    MessageContent::Text(_) => true,
+                    MessageContent::Parts(parts) => parts.iter().all(|part| {
+                        matches!(part, ContentPart::Text { .. } | ContentPart::Refusal { .. })
+                    }),
+                }
+            })
+    }
+}
+
+pub(crate) fn is_nixl_push_worker(worker: &dyn Worker) -> bool {
+    worker.metadata().spec.kv_connector.as_deref() == Some(NIXL_PUSH_CONNECTOR)
+}
+
+pub(crate) fn nixl_push_unsupported_response() -> Response {
+    error::bad_request(
+        "nixl_push_request_unsupported",
+        "NIXL Push requires one text-only prompt, one sample and gateway-managed KV parameters",
+    )
+}
+
+fn push_endpoint(worker: &dyn Worker) -> Result<(&NixlPushEndpoint, String), String> {
+    let meta = worker.metadata();
+    let invalid = |reason: &str| format!("{}: {reason}", worker.redacted_url());
+    let endpoint = meta
+        .nixl_push
+        .as_ref()
+        .map_err(|why| invalid(why))?
+        .as_ref()
+        .ok_or_else(|| invalid("expected a NixlPushConnector worker"))?;
+    let engine_id = worker
+        .kv_engine_id()
+        .filter(|id| !id.trim().is_empty() && worker.kv_engine_id_confirmed())
+        .ok_or_else(|| invalid("missing or unconfirmed kv_engine_id"))?;
+    Ok((endpoint, engine_id))
+}
+
+pub(crate) struct NixlPush {
+    pub(crate) request_id: String,
+    pub(crate) prefill_params: String,
+    pub(crate) decode_params: String,
+}
+
+/// Validate both sides even when PD pairing is disabled. Decode registers its own
+/// address with prefill, so both engines need a reachable NIXL side channel.
+pub(crate) fn nixl_push_pair(
+    prefill: &dyn Worker,
+    decode: &dyn Worker,
+    attempt_id: Option<&str>,
+) -> Result<Option<NixlPush>, String> {
+    if !is_nixl_push_worker(prefill) && !is_nixl_push_worker(decode) {
+        return Ok(None);
+    }
+    let (p, prefill_id) = push_endpoint(prefill)?;
+    let (d, decode_id) = push_endpoint(decode)?;
+    if prefill.connection_mode() != decode.connection_mode() || p.tp != d.tp {
+        return Err("NIXL Push requires matching transports and tensor parallel sizes".into());
+    }
+    if prefill_id == decode_id || (p.host == d.host && p.port == d.port) {
+        return Err("NIXL Push requires distinct engine IDs and side channels".into());
+    }
+
+    // vLLM 0.35 matches registrations by base request ID. Give each attempt
+    // its own ID so a late write cannot match a retry or another caller.
+    let request_id = attempt_id.map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
+    let transfer_id = format!("xfer-{request_id}");
+    let decode_params = serde_json::json!({
+        "do_remote_prefill": true, "do_remote_decode": false, "transfer_id": transfer_id,
+        "remote_engine_id": prefill_id, "remote_host": p.host, "remote_port": p.port,
+        "remote_request_id": request_id, "tp_size": p.tp, "pp_size": 1,
+    })
+    .to_string();
+    Ok(Some(NixlPush {
+        request_id,
+        prefill_params: prefill_params_with_transfer_id(&transfer_id),
+        decode_params,
+    }))
 }
 
 /// Worker labels carrying a MoRI-IO engine's side channel. HTTP vLLM workers report none, so the
@@ -496,7 +622,7 @@ pub(crate) fn mints_kv_engine_id(worker: &dyn Worker) -> bool {
     matches!(worker_kv_engine_id(worker), Ok(Some(_)))
 }
 
-pub(crate) fn mooncake_prefill_params(transfer_id: &str) -> String {
+pub(crate) fn prefill_params_with_transfer_id(transfer_id: &str) -> String {
     serde_json::json!({
         "do_remote_decode": true,
         "do_remote_prefill": false,

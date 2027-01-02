@@ -36,6 +36,17 @@ use crate::routers::{
 
 const MODEL: &str = "decode-window-model";
 
+impl WorkerSelectionStage {
+    fn widest_decode_short_of(
+        &self,
+        model_id: &str,
+        pin: Option<WireConstraint>,
+        rooms_on: impl Fn(RuntimeType) -> usize,
+    ) -> Option<(usize, usize)> {
+        self.widest_eligible_decode_short_of(model_id, pin, false, rooms_on)
+    }
+}
+
 #[derive(Debug)]
 struct DynamicCountedWorker {
     inner: BasicWorker,

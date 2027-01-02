@@ -1,7 +1,69 @@
-use smg_worker::identity::basic::{BasicWorker, WorkerType};
+use smg_worker::identity::basic::{BasicWorker, ConnectionMode, RuntimeType, WorkerType};
 
 use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+fn push_worker(name: &str, role: &str) -> BasicWorkerBuilder {
+    BasicWorkerBuilder::new(format!("http://{name}:8000"))
+        .worker_type(if name == "prefill" {
+            WorkerType::Prefill
+        } else {
+            WorkerType::Decode
+        })
+        .runtime_type(RuntimeType::Vllm)
+        .kv_connector(NIXL_PUSH_CONNECTOR)
+        .kv_role(role)
+        .kv_engine_id(name)
+        .label("nixl_side_channel_host", name)
+        .label("nixl_side_channel_port", "25600")
+        .label("nixl_tp_size", "8")
+        .label("nixl_pp_size", "1")
+}
+
+#[test]
+fn nixl_push_needs_a_matched_pair_even_without_pairing_checks() {
+    let p = push_worker("prefill", "kv_producer").build();
+    let d = || push_worker("decode", "kv_consumer");
+    for invalid in [
+        d().kv_connector(NIXL_CONNECTOR),
+        d().kv_role("kv_producer"),
+        d().kv_engine_id("prefill"),
+        d().label("nixl_tp_size", "4"),
+        d().label("nixl_pp_size", "2"),
+        d().label("nixl_side_channel_host", "0.0.0.0"),
+        d().label("nixl_side_channel_port", "65536"),
+        d().label("nixl_side_channel_port", "0"),
+        d().label("dp_size", "2"),
+        d().dp_config(0, 2),
+        d().connection_mode(ConnectionMode::Zmq),
+    ] {
+        assert!(nixl_push_pair(&p, &invalid.build(), None).is_err());
+    }
+    let pull = d().kv_connector(NIXL_PULL_CONNECTOR).build();
+    assert!(nixl_push_pair(&pull, &d().build(), None).is_err());
+    assert!(nixl_push_pair(&pull, &pull, None).unwrap().is_none());
+    assert_eq!(connector_mode_for_worker(&pull), KvConnectorMode::Nixl);
+}
+
+#[test]
+fn nixl_push_retry_gets_a_fresh_id_and_the_current_prefill_engine() {
+    let p = push_worker("prefill", "kv_producer").build();
+    let d = push_worker("decode", "kv_both").build();
+    let attempt = || nixl_push_pair(&p, &d, None).unwrap().unwrap();
+    let first = attempt();
+    p.set_kv_engine_id_confirmed(false);
+    assert!(nixl_push_pair(&p, &d, None).is_err());
+    p.refresh_kv_engine_id(Some("restarted".into()));
+    p.set_kv_engine_id_confirmed(true);
+    let retry = attempt();
+    assert_ne!(first.request_id, retry.request_id);
+    let params: Value = serde_json::from_str(&retry.decode_params).unwrap();
+    assert_eq!(params["remote_engine_id"], "restarted");
+    assert_eq!(params["remote_request_id"], retry.request_id);
+    assert_eq!(params["remote_port"], 25600);
+    assert_eq!(params["tp_size"], 8);
+    assert!(params.get("remote_block_ids").is_none());
+}
 
 #[test]
 fn mooncake_decode_params_bracket_an_ipv6_bootstrap_host() {

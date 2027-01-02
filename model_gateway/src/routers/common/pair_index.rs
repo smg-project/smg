@@ -1,5 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
+use rustc_hash::FxHashSet;
 use smg_grand_central::engine::{LentList, PairSide, PartnerClasses, PublishedList};
 use smg_worker::{
     identity::basic::Worker,
@@ -46,7 +47,7 @@ impl PdWire {
     }
 
     /// A known runtime difference on a runtime-specific wire takes precedence in every mode; `Off`
-    /// skips KV handoff checks but still requires matching prepared-input contracts.
+    /// still requires matching prepared inputs and the NIXL Push handshake.
     fn mismatch(
         self,
         prefill: &PdPairing,
@@ -121,20 +122,21 @@ impl PdPairIndex {
         let mut by_descriptor: Vec<(&PdPairing, Workers)> = Vec::new();
         let mut prefill: Vec<Arc<dyn Worker>> = Vec::new();
         let mut partners: Vec<Workers> = Vec::new();
+        let mut reasons = Vec::new();
         for worker in prefill_pool.iter() {
             let descriptor = worker.pd_pairing();
             let list = match by_descriptor.iter().find(|(d, _)| *d == descriptor) {
                 Some((_, list)) => Arc::clone(list),
                 None => {
-                    let pairs = |d: &Arc<dyn Worker>| {
-                        wire.mismatch(descriptor, d.pd_pairing(), mode).is_none()
-                    };
-                    let list: Workers =
-                        if mode == PdPairingMode::Off && decode_pool.iter().all(pairs) {
-                            Arc::clone(&decode_pool)
-                        } else {
-                            decode_pool.iter().filter(|d| pairs(d)).cloned().collect()
+                    let list = compatible_decodes(&decode_pool, |d| {
+                        let Some(reason) = wire.mismatch(descriptor, d.pd_pairing(), mode) else {
+                            return true;
                         };
+                        if prefill.is_empty() && !reasons.contains(&reason) {
+                            reasons.push(reason);
+                        }
+                        false
+                    });
                     by_descriptor.push((descriptor, Arc::clone(&list)));
                     list
                 }
@@ -145,10 +147,17 @@ impl PdPairIndex {
             }
         }
         let refusal = (prefill.is_empty() && !prefill_pool.is_empty() && !decode_pool.is_empty())
-            .then(|| PairingRefusal {
-                prefill: pairing_keys(&prefill_pool),
-                decode: pairing_keys(&decode_pool),
-                mismatches: pairing_mismatches(&prefill_pool, &decode_pool, wire, mode),
+            .then(|| {
+                let prefills = by_descriptor.iter().map(|&(descriptor, _)| descriptor);
+                let decodes: FxHashSet<_> = decode_pool.iter().map(|d| d.pd_pairing()).collect();
+                let mut mismatches: Vec<_> =
+                    reasons.into_iter().map(PairingMismatch::describe).collect();
+                mismatches.sort_unstable();
+                PairingRefusal {
+                    prefill: pairing_keys(prefills),
+                    decode: pairing_keys(decodes.into_iter()),
+                    mismatches,
+                }
             });
         Self {
             wire,
@@ -272,31 +281,22 @@ impl<'a, K: Copy + PartialEq, T: Copy> LastList<'a, K, T> {
     }
 }
 
-fn pairing_keys(pool: &[Arc<dyn Worker>]) -> Vec<String> {
-    let mut keys: Vec<String> = pool.iter().map(|w| w.pd_pairing().key()).collect();
+fn compatible_decodes(pool: &Workers, mut pairs: impl FnMut(&Arc<dyn Worker>) -> bool) -> Workers {
+    let Some(first_miss) = pool.iter().position(|d| !pairs(d)) else {
+        return Arc::clone(pool);
+    };
+    pool[..first_miss]
+        .iter()
+        .chain(pool[first_miss + 1..].iter().filter(|d| pairs(d)))
+        .cloned()
+        .collect()
+}
+
+fn pairing_keys<'a>(descriptors: impl Iterator<Item = &'a PdPairing>) -> Vec<String> {
+    let mut keys: Vec<String> = descriptors.map(PdPairing::key).collect();
     keys.sort();
     keys.dedup();
     keys
-}
-
-fn pairing_mismatches(
-    prefill: &[Arc<dyn Worker>],
-    decode: &[Arc<dyn Worker>],
-    wire: PdWire,
-    mode: PdPairingMode,
-) -> Vec<String> {
-    let mut mismatches: Vec<String> = prefill
-        .iter()
-        .flat_map(|p| {
-            decode
-                .iter()
-                .filter_map(move |d| wire.mismatch(p.pd_pairing(), d.pd_pairing(), mode))
-        })
-        .map(PairingMismatch::describe)
-        .collect();
-    mismatches.sort();
-    mismatches.dedup();
-    mismatches
 }
 
 #[cfg(test)]
@@ -402,6 +402,62 @@ mod tests {
         )]);
         let index = PdPairIndex::build(prefill, decode, PdWire::Grpc, PdPairingMode::Lenient);
         assert!(Arc::ptr_eq(&index.partners[0], &index.partners[1]));
+    }
+
+    #[test]
+    fn compatible_decodes_checks_each_candidate_once_and_keeps_pool_order() {
+        let pool: Workers = Arc::from([
+            worker("grpc://a", WorkerType::Decode, None),
+            worker("grpc://b", WorkerType::Decode, None),
+            worker("grpc://c", WorkerType::Decode, None),
+        ]);
+        for mask in 0..8 {
+            let mut seen = Vec::new();
+            let list = compatible_decodes(&pool, |worker| {
+                let i = seen.len();
+                seen.push(Arc::clone(worker));
+                mask & (1 << i) != 0
+            });
+            assert_eq!(urls(&seen), urls(&pool));
+            let expected: Vec<_> = urls(&pool)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, url)| (mask & (1 << i) != 0).then_some(url))
+                .collect();
+            assert_eq!(urls(&list), expected);
+            assert_eq!(Arc::ptr_eq(&list, &pool), mask == 7);
+        }
+    }
+
+    #[test]
+    fn repeated_version_mismatches_do_not_allocate_a_reason_per_pair() {
+        let pool = |role, version: &str| -> Workers {
+            (0..128)
+                .map(|i| {
+                    let w = BasicWorkerBuilder::new(format!("grpc://{version}:{i}"))
+                        .worker_type(role)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::Vllm)
+                        .kv_connector("NixlConnector")
+                        .label("version", version)
+                        .build();
+                    Arc::new(w) as Arc<dyn Worker>
+                })
+                .collect()
+        };
+        let p = pool(WorkerType::Prefill, "1");
+        let d = pool(WorkerType::Decode, "2");
+        let index = PdPairIndex::build(
+            Arc::clone(&p),
+            Arc::clone(&d),
+            PdWire::Grpc,
+            PdPairingMode::Strict,
+        );
+        let reason = index.refusal.expect("strict version mismatch");
+        assert_eq!(reason.mismatches, ["version"]);
+        assert!(reason.mismatches.capacity() < p.len());
+        let index = PdPairIndex::build(p, Arc::clone(&d), PdWire::Grpc, PdPairingMode::Lenient);
+        assert!(index.partners.iter().all(|peers| Arc::ptr_eq(peers, &d)));
     }
 
     #[test]

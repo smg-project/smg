@@ -134,6 +134,7 @@ pub enum KvConnector {
     #[default]
     Mooncake,
     Nixl,
+    NixlPush,
     MoriIo,
 }
 
@@ -142,6 +143,7 @@ impl KvConnector {
         match self {
             Self::Mooncake => "MooncakeConnector",
             Self::Nixl => "NixlConnector",
+            Self::NixlPush => "NixlPushConnector",
             Self::MoriIo => "MoRIIOConnector",
         }
     }
@@ -153,10 +155,11 @@ impl std::str::FromStr for KvConnector {
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw {
             "mooncake" | "MooncakeConnector" => Ok(Self::Mooncake),
-            "nixl" | "NixlConnector" => Ok(Self::Nixl),
+            "nixl" | "NixlConnector" | "NixlPullConnector" => Ok(Self::Nixl),
+            "nixl-push" | "NixlPushConnector" => Ok(Self::NixlPush),
             "moriio" | "MoRIIOConnector" => Ok(Self::MoriIo),
             other => Err(format!(
-                "--kv-connector must be mooncake|nixl|moriio, got {other}"
+                "--kv-connector must be mooncake|nixl|nixl-push|moriio, got {other}"
             )),
         }
     }
@@ -1534,9 +1537,9 @@ pub fn usage() -> String {
                                 completion, the tokenspeed and sglang wires' encoder service); each\n\
                                 advertises the role in its server info (disaggregation_mode; kv_role and\n\
                                 ec_role behind their connectors on the vllm wire)\n\
-       --kv-connector <mooncake|nixl|moriio>  KV transfer connector for disaggregated HTTP\n\
+       --kv-connector <mooncake|nixl|nixl-push|moriio>  KV transfer connector for disaggregated HTTP\n\
                                 and vLLM gRPC prefill hand-off and vLLM gRPC server info (default\n\
-                                mooncake; also takes MooncakeConnector|NixlConnector|MoRIIOConnector;\n\
+                                mooncake; also takes MooncakeConnector|NixlConnector|NixlPushConnector|MoRIIOConnector;\n\
                                 needs --worker-type prefill or decode; ZMQ prefill does not emit\n\
                                 kv_transfer_params yet; overridden by --server-arg\n\
                                 kv_connector=... and POST /admin/info/{port})\n\
@@ -3765,6 +3768,8 @@ mod tests {
             ("MooncakeConnector", KvConnector::Mooncake),
             ("nixl", KvConnector::Nixl),
             ("NixlConnector", KvConnector::Nixl),
+            ("nixl-push", KvConnector::NixlPush),
+            ("NixlPushConnector", KvConnector::NixlPush),
             ("moriio", KvConnector::MoriIo),
             ("MoRIIOConnector", KvConnector::MoriIo),
         ] {
@@ -3788,7 +3793,7 @@ mod tests {
             "other",
         ])
         .expect_err("unknown connector")
-        .contains("--kv-connector must be mooncake|nixl|moriio"));
+        .contains("--kv-connector must be mooncake|nixl|nixl-push|moriio"));
         assert!(parse(&["--http-count", "1", "--kv-connector", "nixl"])
             .expect_err("connector without role")
             .contains("needs --worker-type prefill or decode"));

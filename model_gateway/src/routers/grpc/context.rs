@@ -57,6 +57,7 @@ use crate::{
         common::{
             attempt_ledger::AttemptLedger,
             cache_namespace::{CacheNamespace, PrefillImagePrefix},
+            kv_transfer::is_nixl_push_worker,
             pd_admission::PdAdmissionGuard,
             placement::{CountAtSend, Placed, RequestEnd, RequestHold, SharedEnd, Stated},
             prefill_load::{PrefillAhead, PrefillLoadGuard},
@@ -307,6 +308,7 @@ pub(crate) struct RoutingSnapshot {
     pub cache_partition: CachePartitionDemand,
     pub runtime_pin: Option<WireConstraint>,
     pub compiled_reading: bool,
+    pub nixl_push_unsupported: bool,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
@@ -1539,6 +1541,13 @@ impl WorkerSelection {
             } => Some((prefill, decode.worker())),
             Self::Single { .. } => None,
         }
+    }
+
+    pub(crate) fn uses_nixl_push(&self) -> bool {
+        matches!(self, Self::Disaggregated { .. })
+            && self
+                .workers()
+                .any(|worker| is_nixl_push_worker(worker.as_ref()))
     }
 
     pub fn prefill_worker(&self) -> Option<&Arc<dyn Worker>> {

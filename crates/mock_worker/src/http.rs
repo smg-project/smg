@@ -9265,6 +9265,11 @@ mod tests {
                 "http:prefill-nixl",
             ),
             (
+                KvConnector::NixlPush,
+                json!({"do_remote_decode": true, "do_remote_prefill": false, "transfer_id": "xfer-1"}),
+                "http:prefill-nixl-push",
+            ),
+            (
                 KvConnector::MoriIo,
                 json!({
                     "do_remote_decode": true,
@@ -9332,7 +9337,7 @@ mod tests {
                     };
                     let id = last["id"].as_str().expect("id");
                     match connector {
-                        KvConnector::Mooncake => {
+                        KvConnector::Mooncake | KvConnector::NixlPush => {
                             assert!(last.get("kv_transfer_params").is_none(), "{last}");
                         }
                         KvConnector::Nixl => {

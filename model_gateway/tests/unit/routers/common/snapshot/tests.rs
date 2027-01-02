@@ -16,6 +16,32 @@ use crate::routers::{
     grpc::backend_client::BasicWorkerBuilder,
 };
 
+#[test]
+fn nixl_push_exclusion_publishes_both_partner_indexes_before_the_first_request() {
+    let make = |url: &str, side, connector: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(side)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector(connector)
+                .build(),
+        )
+    };
+    let snapshot = ModelWorkerSnapshot::of(Arc::from([
+        make("http://p1:1", WorkerType::Prefill, "NixlPushConnector"),
+        make("http://d1:1", WorkerType::Decode, "NixlPushConnector"),
+        make("http://p2:1", WorkerType::Prefill, "NixlConnector"),
+        make("http://d2:1", WorkerType::Decode, "NixlConnector"),
+    ]));
+    let view = snapshot.0.without_nixl_push.as_ref().unwrap();
+    for wire in [PdWire::Http, PdWire::Grpc] {
+        for slot in &view.0.pd_pairs[wire.index()] {
+            let pairs = slot.get().expect("index built at publication");
+            assert_eq!(pairs.prefill_pool.len(), usize::from(wire == PdWire::Http));
+        }
+    }
+}
+
 fn worker_with_a_window(url: &str, model: &str, window: u32) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)

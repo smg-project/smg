@@ -42,6 +42,9 @@ use crate::{
                 is_definitive_failure, mark_failed_side, mark_upstream_answer, AttemptLedger,
                 Charges,
             },
+            kv_transfer::{
+                is_nixl_push_worker, nixl_push_pair, nixl_push_unsupported_response, NixlPush,
+            },
             pd_admission,
             pd_failure::{deregistered_response, PdSide, SidePhase},
             placement::{CountAtSend, Placed, RequestEnd},
@@ -62,15 +65,22 @@ use crate::{
             },
             multimodal::ec_push::PushCleanup,
             proto_wrapper::{
-                DispatchBooking, FanoutStream, FirstItem, PrefillTicket, ProtoEmbedRequest,
-                ProtoGenerateRequest, ProtoGenerateResponse, ProtoRequest, ProtoStream,
+                cleanup_generate_request_shm, DispatchBooking, FanoutStream, FirstItem,
+                PrefillTicket, ProtoEmbedRequest, ProtoGenerateRequest, ProtoGenerateResponse,
+                ProtoRequest, ProtoStream,
             },
-            sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
+            sequential_pd::{
+                decode_side_silent, execute_sequential_pd, is_decode_side_silence,
+                DecodeBehindPrefill, DecodeBound, SequentialPlan,
+            },
             utils::{
                 account_pd_side_failure,
                 isolation::unfinished,
                 stream_failure::{cool_down_if_disconnected, cool_down_stream, UpstreamClass},
-                tonic_ext::{is_receive_bound_refusal, LogStatus, TonicResultExt, TonicStatusExt},
+                tonic_ext::{
+                    is_receive_bound_refusal, is_the_engines_own_report, LogStatus, TonicResultExt,
+                    TonicStatusExt,
+                },
             },
             zmq_client::CacheSessionHeaders,
         },
@@ -275,9 +285,10 @@ pub(crate) fn execute_plan<'a>(
         {
             Some(decode) => {
                 let never_fits = || {
-                    selection.widest_decode_short_of(
+                    selection.widest_eligible_decode_short_of(
                         &ctx.model_id,
                         ctx.routing.runtime_pin,
+                        ctx.routing.nixl_push_unsupported,
                         |runtime| plan_sub_requests_on(&execution_plan, Some(runtime)),
                     )
                 };
@@ -347,6 +358,7 @@ pub(crate) fn execute_plan<'a>(
             grouped_dp_sticky,
         );
         let namespace = ctx.routing.cache_namespace;
+        stamp_nixl_push_attempt(&mut execution_plan, workers);
         let plan = &mut execution_plan;
         selection.name_peers(plan, workers, &ctx.model_id, namespace, PEER_LOOKUPS);
         // The Prefill admission slot worker selection took for this attempt. It
@@ -695,8 +707,19 @@ impl PrefillSend for SubRequestLoad {
     }
 }
 
+fn stamp_nixl_push_attempt(plan: &mut ExecutionPlan, workers: &WorkerSelection) {
+    if let ExecutionPlan::PrefillDecode(request) | ExecutionPlan::EncodePrefillDecode { request } =
+        plan
+    {
+        if workers.uses_nixl_push() {
+            request.set_request_id(uuid::Uuid::now_v7().to_string());
+        }
+    }
+}
+
 fn decode_guard_is_made_ahead(plan: &ExecutionPlan, workers: &WorkerSelection) -> bool {
     workers.decode().is_some_and(Placed::owed_behind_prefill)
+        && !workers.uses_nixl_push()
         && match plan {
             ExecutionPlan::PrefillDecode(_) | ExecutionPlan::EncodePrefillDecode { .. } => true,
             ExecutionPlan::Batch { kind, .. } => matches!(
@@ -804,8 +827,36 @@ pub(super) async fn execute_pd_dispatch(
     };
     let streaming = proto_request.stream();
     let batch_dispatched_at = prefill.batch_dispatched_at();
-    let result = match protocol.dispatch {
-        PdDispatch::Sequential => {
+    let (p, d) = workers
+        .prefill_worker()
+        .zip(workers.decode_worker())
+        .ok_or_else(pd_selection_missing)?;
+    let push = nixl_push_pair(p.as_ref(), d.as_ref(), Some(proto_request.request_id())).map_err(
+        |reason| {
+            cleanup_generate_request_shm(&proto_request);
+            Metrics::record_pd_kv_transfer_failure();
+            warn!("vLLM PD (NIXL Push) over gRPC: {reason}");
+            error::service_unavailable(
+                "nixl_push_pair_misconfigured",
+                "the selected prefill/decode pair is not configured for NIXL Push",
+            )
+        },
+    )?;
+    let result = match (push, protocol.dispatch) {
+        (Some(push), _) => {
+            let requests = nixl_push_requests(proto_request, workers, push, encode.is_some())?;
+            execute_parallel_pd(
+                requests,
+                clients,
+                workers,
+                prefill.sent(),
+                ledger,
+                encode,
+                prepared_deadline,
+            )
+            .await
+        }
+        (None, PdDispatch::Sequential) => {
             let plan = SequentialPlan::decide(&proto_request, workers, language_model_reads_grids)?;
             execute_sequential_pd(
                 plan,
@@ -821,7 +872,7 @@ pub(super) async fn execute_pd_dispatch(
             )
             .await
         }
-        PdDispatch::Parallel => {
+        (None, PdDispatch::Parallel) => {
             let (prefill_guard, count) = prefill.sent();
             match pd_fanout_width(&proto_request, protocol) {
                 Some(n) => {
@@ -840,7 +891,7 @@ pub(super) async fn execute_pd_dispatch(
                 }
                 None => {
                     execute_parallel_pd(
-                        proto_request,
+                        parallel_pd_requests(proto_request, workers),
                         clients,
                         workers,
                         (prefill_guard, count),
@@ -980,7 +1031,7 @@ async fn execute_fanout_pd(
             let mut clients = clients.clone();
             async move {
                 execute_parallel_pd(
-                    sub,
+                    parallel_pd_requests(sub, workers),
                     &mut clients,
                     workers,
                     sent,
@@ -1425,6 +1476,12 @@ pub(super) async fn execute_batch_dispatch(
             workers.take_count(),
         ),
         ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode => {
+            if workers.uses_nixl_push() {
+                return Err(error::bad_request(
+                    "nixl_push_batch_unsupported",
+                    "NIXL Push requires one prompt per request",
+                ));
+            }
             let prefill = require_prefill_guard(prefill_guard)?;
             prefill.ahead_of_its_send(|| {
                 pd_batch_refusal(&requests, workers, language_model_reads_grids)
@@ -1949,7 +2006,7 @@ async fn await_prepared_prefill(
 }
 
 async fn execute_parallel_pd(
-    proto_request: ProtoGenerateRequest,
+    (mut prefill_request, mut decode_request): (ProtoGenerateRequest, ProtoGenerateRequest),
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
     (prefill_guard, count): (PrefillLoadGuard, CountAtSend),
@@ -1957,7 +2014,7 @@ async fn execute_parallel_pd(
     encode: Option<EncodeWatch>,
     prepared_deadline: Option<tokio::time::Instant>,
 ) -> Result<ExecutionResult, Response> {
-    let streaming = proto_request.stream();
+    let streaming = decode_request.stream();
     let runtime = workers
         .disaggregated_runtime_type()
         .map(|r| r.as_str())
@@ -1965,7 +2022,6 @@ async fn execute_parallel_pd(
     let (prefill_client, decode_client) =
         clients.disaggregated_or_mismatch("execute_parallel_pd")?;
 
-    let (mut prefill_request, mut decode_request) = parallel_pd_requests(proto_request, workers);
     let prepared = ProtoGenerateRequest::split_prepared(&mut prefill_request, &mut decode_request)
         .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?
         .map(|timeout| {
@@ -2044,6 +2100,7 @@ async fn execute_parallel_pd(
     let (prefill_count, decode_count) = (counts.next(), counts.next());
     let prefill_cooled = prefill_worker.cloned();
     let decode_cooled = workers.decode_worker().cloned();
+    let push = workers.uses_nixl_push();
     let mut prefill_dispatch: SideDispatch = Box::pin(dispatch_prefill_within(
         PrefillWait {
             bound: bound.clone(),
@@ -2053,6 +2110,9 @@ async fn execute_parallel_pd(
             let count = prefill_count.unwrap_or_default();
             let sent = prefill_client.generate_with_cache_session(prefill_request, None, count);
             let mut stream = cool_down_stream(sent.await, prefill_cooled.as_ref())?;
+            if push {
+                require_push_response(&mut stream, PdSide::Prefill).await?;
+            }
             if let Some(tx) = prepared_prefill {
                 relay_prefill_layout(stream.next(), tx).await?;
             }
@@ -2141,7 +2201,24 @@ async fn execute_parallel_pd(
         cool_down_stream(sent.await, decode_cooled.as_ref())
     });
 
-    let handoff_to = bound.as_ref().and(prefill_worker);
+    let pd_timing = PdTiming {
+        prefill_start,
+        decode_sent: prefill_start,
+        runtime,
+    };
+    if push {
+        return dispatch_push_pair(
+            &sides,
+            prefill_dispatch,
+            decode_dispatch,
+            prefill_guard,
+            prefill_ticket,
+            pd_timing,
+            bound.map(|b| b.partner_bound),
+        )
+        .await;
+    }
+    let handoff_to = prefill_worker.filter(|_| bound.is_some());
     match dispatch_pd_sides(
         prefill_dispatch,
         decode_dispatch,
@@ -2159,11 +2236,7 @@ async fn execute_parallel_pd(
                 PrefillWait { bound, encode },
                 prefill_ticket,
                 prefill_guard,
-                PdTiming {
-                    prefill_start,
-                    decode_sent: prefill_start,
-                    runtime,
-                },
+                pd_timing,
             )
             .await
         }
@@ -2223,6 +2296,233 @@ fn sglang_media_reuse_key(req: &ProtoGenerateRequest, workers: &WorkerSelection)
     let key = prefill.metadata().spec.labels.get(media_contract::LABEL)?;
     (!key.is_empty() && decode.metadata().spec.labels.get(media_contract::LABEL) == Some(key))
         .then(|| key.clone())
+}
+
+// Headers alone do not confirm a live Push peer. Keep the first item for the normal reader.
+async fn require_push_response(
+    stream: &mut ProtoStream,
+    side: PdSide,
+) -> Result<(), tonic::Status> {
+    use smg_grpc_client::vllm_proto::generate_response::Response::{Chunk, Complete};
+
+    loop {
+        if let Some(status) = stream.first_failure_ahead().await {
+            return Err(status);
+        }
+        let Some(ProtoGenerateResponse::Vllm(reply)) = stream.ahead_response() else {
+            return Err(tonic::Status::data_loss(
+                "NIXL Push worker returned no output",
+            ));
+        };
+        match &reply.response {
+            Some(Complete(done)) if matches!(done.finish_reason.as_str(), "stop" | "length") => {
+                return Ok(());
+            }
+            Some(Chunk(chunk)) if side == PdSide::Decode => {
+                if !chunk.token_ids.is_empty() {
+                    return Ok(());
+                }
+                // vLLM can emit an empty delta immediately before an abort.
+                let _ = stream.next().await;
+            }
+            _ => {
+                return Err(tonic::Status::data_loss(
+                    "NIXL Push worker returned no usable output",
+                ))
+            }
+        }
+    }
+}
+
+// vLLM can send headers with the first token. Until then, dropping the
+// dispatch resets the RPC while prefill may still be writing decode's KV.
+struct PendingPushDecode<'a> {
+    dispatch: Option<SideDispatch>,
+    receipt: smg_grpc_client::channel::SendReceipt,
+    worker: &'a Arc<dyn Worker>,
+    connection: &'static str,
+    bound: Duration,
+    retirement: Retirement,
+}
+
+impl PendingPushDecode<'_> {
+    async fn open(&mut self) -> StreamResult {
+        let call = self.dispatch.as_mut().ok_or_else(|| {
+            tonic::Status::internal("NIXL Push decode dispatch already completed")
+        })?;
+        let result = self.receipt.track(call).await;
+        self.dispatch = None;
+        result
+    }
+}
+
+impl Drop for PendingPushDecode<'_> {
+    fn drop(&mut self) {
+        let Some(dispatch) = self.dispatch.take() else {
+            return;
+        };
+        // Polling a queued call after client departure could start decode alone.
+        if !self.receipt.sent() {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            warn!("Cannot retire pending NIXL Push decode outside the Tokio runtime");
+            return;
+        }
+        retire_pd_side_until(
+            PdSide::Decode,
+            self.connection,
+            Arc::clone(self.worker),
+            dispatch,
+            self.retirement.clone(),
+            Some(tokio::time::Instant::now() + self.bound),
+        );
+    }
+}
+
+async fn dispatch_push_pair(
+    sides: &PdSides<'_>,
+    mut prefill: SideDispatch,
+    decode: SideDispatch,
+    guard: PrefillLoadGuard,
+    ticket: Option<PrefillTicket>,
+    pd_timing: PdTiming,
+    plain_bound: Option<Duration>,
+) -> Result<ExecutionResult, Response> {
+    let workers = sides.workers;
+    let p = workers.prefill_worker().ok_or_else(pd_selection_missing)?;
+    let d = workers.decode_worker().ok_or_else(pd_selection_missing)?;
+    Metrics::record_pd_kv_connector_mode(metrics_labels::KV_CONNECTOR_NIXL_PUSH);
+    // Match the collected reader: an engine-reported finish error on a
+    // non-streaming request is a request failure, not a worker failure.
+    let sample = |error: &tonic::Status| sides.streaming || !is_the_engines_own_report(error);
+    let decode_failure = |error: tonic::Status| {
+        if let Some(status) = error.breaker_status().filter(|_| sample(&error)) {
+            workers.record_outcome_decode(sides.ledger, status);
+        }
+        pd_side_error(PdSide::Decode, sides.decode_label, &error, workers)
+    };
+
+    let max_wait = smg_grpc_client::abort_on_drop::DEFERRED_ABORT_MAX_WAIT;
+    let bound = plain_bound
+        .filter(|_| !sides.streaming)
+        .unwrap_or(max_wait)
+        .min(max_wait);
+    let mut pending = PendingPushDecode {
+        dispatch: Some(decode),
+        receipt: Default::default(),
+        worker: d,
+        connection: sides.decode_label,
+        bound,
+        retirement: Retirement::ClientLeft,
+    };
+    let mut opened = None;
+    let mut first = Box::pin(async {
+        let stream = pending.open().await?.defer_abort_within(bound);
+        require_push_response(opened.insert(stream), PdSide::Decode).await
+    });
+    let (result, answered) = tokio::select! {
+        biased;
+        result = &mut first => {
+            result.map_err(decode_failure)?;
+            p.note_prefill_handoff();
+            (prefill.await, true)
+        }
+        result = &mut prefill => (result, false),
+    };
+    let mut prefill = match result {
+        Ok(stream) => stream.tracked_prefill_side_booked(Arc::clone(p), ticket),
+        Err(error) => {
+            drop(first);
+            if is_prefill_silence(&error) || is_decode_silence(&error) {
+                pending.retirement = Retirement::PartnerSilent;
+            } else {
+                pending.dispatch = None;
+                if let Some(stream) = opened {
+                    drop(stream.defer_abort_within(Duration::ZERO));
+                }
+            }
+            if sample(&error) {
+                record_silence_outcome(workers, sides.ledger, &error);
+                tell_sampled_prefill_failure(&guard, &error);
+            }
+            return Err(pd_side_error(
+                PdSide::Prefill,
+                sides.prefill_label,
+                &error,
+                workers,
+            ));
+        }
+    };
+    // Account the buffered completion now. The collector still needs its cache counts.
+    prefill.first_response().await;
+    workers.record_outcome_prefill(sides.ledger, 200);
+    guard.end().report(200, || true);
+    drop(guard);
+
+    let result = if answered {
+        Ok(())
+    } else {
+        let limit = sides
+            .streaming
+            .then(|| DecodeBound::at(p, sides.prompt_tokens, Instant::now()))
+            .flatten();
+        match limit {
+            Some(bound) => bound
+                .wait(d, &sides.request_id, &mut first)
+                .await
+                .unwrap_or_else(|| {
+                    Err(decode_side_silent(
+                        d,
+                        sides.decode_label,
+                        &sides.request_id,
+                        sides.prompt_tokens,
+                        bound.bound,
+                        "handoff",
+                    ))
+                }),
+            None => first.as_mut().await,
+        }
+    };
+    drop(first);
+    if result.is_err() {
+        pending.retirement = Retirement::HandoffSilent;
+    }
+    result.map_err(decode_failure)?;
+    let decode = opened.ok_or_else(pd_selection_missing)?;
+    Ok(ExecutionResult::PrefillDecode {
+        prefill,
+        decode: Box::new(decode),
+        prefill_guards: vec![None],
+        pd_timing,
+        prefill_input_logprobs: None,
+    })
+}
+
+fn nixl_push_requests(
+    request: ProtoGenerateRequest,
+    workers: &WorkerSelection,
+    push: NixlPush,
+    has_encoder: bool,
+) -> Result<(ProtoGenerateRequest, ProtoGenerateRequest), Response> {
+    if !request.is_vllm()
+        || request.sampling_n() > 1
+        || request.has_kv_transfer_params()
+        || request.has_mm_inputs()
+        || request.has_vllm_media_refs()
+        || request.awaits_encode()
+        || has_encoder
+    {
+        cleanup_generate_request_shm(&request);
+        return Err(nixl_push_unsupported_response());
+    }
+    let (mut prefill, mut decode) = parallel_pd_requests(request, workers);
+    prefill.sanitize_sampling_for_prefill(1);
+    prefill.set_stream(false);
+    debug_assert_eq!(prefill.request_id(), push.request_id);
+    prefill.set_kv_transfer_params_json(push.prefill_params);
+    decode.set_kv_transfer_params_json(push.decode_params);
+    Ok((prefill, decode))
 }
 
 fn parallel_pd_requests(
@@ -2365,8 +2665,7 @@ fn parallel_side_failed_first(
 ) -> Response {
     let workers = sides.workers;
     let status = error.breaker_status();
-    // Only the side that answered is recorded: `retire_pd_side` records the abandoned one when it
-    // answers, and a prefill partner behind an encode watch records nothing.
+    // Charge only the side that answered. A retired call records its own outcome.
     let (label, partner_label, partner_worker) = match side {
         PdSide::Prefill => {
             record_silence_outcome(workers, sides.ledger, error);
@@ -2612,7 +2911,9 @@ fn pd_side_error(
             return prefill_silence_response(error, prefill);
         }
     }
-    if side == PdSide::Prefill && is_decode_silence(error) {
+    if (side == PdSide::Prefill && is_decode_silence(error))
+        || (side == PdSide::Decode && is_decode_side_silence(error))
+    {
         if let Some(decode) = workers.decode_worker() {
             let mut response = decode_silence_response(error, decode);
             owe_decode_end(&mut response, workers, || error.end_status());
@@ -2658,6 +2959,7 @@ pub(crate) enum Retirement {
     PartnerSilent,
     Silent,
     HandoffSilent,
+    ClientLeft,
 }
 
 impl Retirement {
@@ -2667,27 +2969,27 @@ impl Retirement {
             Self::PartnerSilent => "its partner fell silent",
             Self::Silent => "its silence bound passed",
             Self::HandoffSilent => "its first-token bound passed during the handoff",
+            Self::ClientLeft => "its client left during the handoff",
         }
     }
 
     fn defer_abort(&self) -> bool {
-        matches!(self, Self::PartnerSilent | Self::HandoffSilent)
+        matches!(
+            self,
+            Self::PartnerSilent | Self::HandoffSilent | Self::ClientLeft
+        )
     }
 
     fn charges(&self) -> Option<&Charges> {
         match self {
             Self::PartnerFailed(charges) => Some(charges),
-            Self::PartnerSilent | Self::Silent | Self::HandoffSilent => None,
+            Self::PartnerSilent | Self::Silent | Self::HandoffSilent | Self::ClientLeft => None,
         }
     }
 }
 
 /// Dropping the abandoned side's stream as soon as it arrives is the only thing that releases its
 /// engine-side room early.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the abandoned PD side is retired off the request path; its dispatch is bounded by the engine's own deadline"
-)]
 pub(crate) fn retire_pd_side(
     side: PdSide,
     connection: &'static str,
@@ -2695,8 +2997,37 @@ pub(crate) fn retire_pd_side(
     dispatch: SideDispatch,
     retirement: Retirement,
 ) {
+    retire_pd_side_until(side, connection, worker, dispatch, retirement, None);
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the abandoned PD side is retired off the request path under the engine or deferred-abort deadline"
+)]
+fn retire_pd_side_until(
+    side: PdSide,
+    connection: &'static str,
+    worker: Arc<dyn Worker>,
+    dispatch: SideDispatch,
+    retirement: Retirement,
+    deadline: Option<tokio::time::Instant>,
+) {
     tokio::spawn(async move {
-        let result = dispatch.await;
+        // A pending Push call shares one deferred-abort budget across headers and the first item.
+        let result = match deadline {
+            Some(at) => match tokio::time::timeout_at(at, dispatch).await {
+                Ok(result) => result,
+                Err(_) => {
+                    warn!(
+                        side = side.name(),
+                        worker = worker.redacted_url(),
+                        "PD abort deadline passed before headers"
+                    );
+                    return;
+                }
+            },
+            None => dispatch.await,
+        };
         if let (Some(charges), Some(status)) = (
             retirement.charges(),
             result.breaker_status().filter(|_| result.is_err()),
@@ -2713,7 +3044,12 @@ pub(crate) fn retire_pd_side(
                     "Aborting the room of an abandoned PD side"
                 );
                 if retirement.defer_abort() {
-                    drop(stream.defer_abort_until_first_item());
+                    match deadline {
+                        Some(at) => drop(stream.defer_abort_within(
+                            at.saturating_duration_since(tokio::time::Instant::now()),
+                        )),
+                        None => drop(stream.defer_abort_until_first_item()),
+                    }
                 } else {
                     drop(stream);
                 }
@@ -3222,13 +3558,15 @@ pub(crate) async fn dispatch_prefill_within(
         ) {
             Ok(more) => deadline = Instant::now() + more,
             Err(verdict) => {
-                retire_pd_side(
-                    PdSide::Prefill,
-                    connection,
-                    Arc::clone(&worker),
-                    dispatch,
-                    Retirement::Silent,
-                );
+                if !is_nixl_push_worker(worker.as_ref()) {
+                    retire_pd_side(
+                        PdSide::Prefill,
+                        connection,
+                        Arc::clone(&worker),
+                        dispatch,
+                        Retirement::Silent,
+                    );
+                }
                 return Err(verdict);
             }
         }
@@ -3587,6 +3925,191 @@ pub(crate) mod tests {
         }
     }
 
+    fn nixl_push_workers() -> WorkerSelection {
+        let worker = |name: &str, role, kv_role: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://{name}:8000"))
+                    .worker_type(role)
+                    .runtime_type(RuntimeType::Vllm)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .kv_connector("NixlPushConnector")
+                    .kv_role(kv_role)
+                    .kv_engine_id(name)
+                    .label("nixl_side_channel_host", name)
+                    .label("nixl_side_channel_port", "15600")
+                    .label("nixl_tp_size", "4")
+                    .label("nixl_pp_size", "1")
+                    .build(),
+            )
+        };
+        WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill: worker("prefill", WorkerType::Prefill, "kv_producer"),
+            decode: worker("decode", WorkerType::Decode, "kv_consumer").into(),
+            runtime_type: RuntimeType::Vllm,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nixl_push_silence_cancels_a_decode_still_waiting_to_send() {
+        for prefill_silent in [true, false] {
+            let workers = nixl_push_workers();
+            let ledger = AttemptLedger::default();
+            let request = ProtoGenerateRequest::Vllm(Box::default());
+            let sides = PdSides::of(&workers, &ledger, &request, true);
+            let prefill: SideDispatch = if prefill_silent {
+                fails_now(PREFILL_SILENCE_MESSAGE)
+            } else {
+                // Prefill has answered. Exercise the decode handoff timeout instead.
+                Box::pin(async { Ok(ProtoStream::Fanout(FanoutStream::new(Vec::new()))) })
+            };
+            let (sender, mut closed) = oneshot::channel::<()>();
+            let decode: SideDispatch = Box::pin(async move {
+                let _pending = sender;
+                std::future::pending().await
+            });
+            let start = Instant::now();
+            let timing = PdTiming {
+                prefill_start: start,
+                decode_sent: start,
+                runtime: "vllm",
+            };
+            let result = dispatch_push_pair(
+                &sides,
+                prefill,
+                decode,
+                classic_ahead(&workers).sent().0,
+                None,
+                timing,
+                None,
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(
+                matches!(closed.try_recv(), Err(oneshot::error::TryRecvError::Closed)),
+                "retirement must never start a queued decode"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nixl_push_silence_drops_the_outstanding_prefill() {
+        let workers = nixl_push_workers();
+        let active = Arc::new(());
+        let pending = Arc::clone(&active);
+        let dispatch: SideDispatch = Box::pin(async move {
+            let _guard = pending;
+            std::future::pending().await
+        });
+        let result = dispatch_prefill_within(
+            PrefillWait {
+                bound: Some(three_second_bound()),
+                encode: None,
+            },
+            dispatch,
+            workers.prefill_worker().cloned(),
+            None,
+            metrics_labels::CONNECTION_GRPC,
+            "silent".to_owned(),
+            256,
+        )
+        .await;
+        assert!(is_prefill_silence(&failure(result)));
+        assert_eq!(Arc::strong_count(&active), 1);
+    }
+
+    #[test]
+    fn nixl_push_grpc_preserves_decode_and_uses_the_same_id_on_both_sides() {
+        let workers = nixl_push_workers();
+        let pair = |id: &str| {
+            nixl_push_pair(
+                workers.prefill_worker().unwrap().as_ref(),
+                workers.decode_worker().unwrap().as_ref(),
+                Some(id),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let mut request = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+            request_id: "caller".into(),
+            stream: true,
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(128),
+                n: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let attempt = || {
+            let mut plan = ExecutionPlan::PrefillDecode(request.clone());
+            stamp_nixl_push_attempt(&mut plan, &workers);
+            let (ids, complete) = trace_engine_ids(&mut plan, Some(&workers));
+            assert!(complete);
+            let ExecutionPlan::PrefillDecode(proto) = plan else {
+                panic!("expected a prefill/decode plan")
+            };
+            let push = pair(proto.request_id());
+            let (p, d) = nixl_push_requests(proto, &workers, push, false).unwrap();
+            assert_eq!(ids, [p.request_id()]);
+            assert_eq!(p.request_id(), d.request_id());
+            (p, d)
+        };
+        let (first, decode) = attempt();
+        let (retry, _) = attempt();
+        assert_ne!(first.request_id(), retry.request_id());
+        let (ProtoGenerateRequest::Vllm(p), ProtoGenerateRequest::Vllm(d)) = (first, decode) else {
+            panic!("expected a vLLM pair")
+        };
+        assert_ne!(p.request_id, "caller");
+        assert_eq!(p.request_id, d.request_id);
+        assert!(!p.stream && d.stream);
+        assert_eq!(p.sampling_params.unwrap().max_tokens, Some(1));
+        assert_eq!(d.sampling_params.unwrap().max_tokens, Some(128));
+        let send: serde_json::Value =
+            serde_json::from_str(&p.kv_transfer_params_json.unwrap()).unwrap();
+        let recv: serde_json::Value =
+            serde_json::from_str(&d.kv_transfer_params_json.unwrap()).unwrap();
+        assert_eq!(send["transfer_id"], recv["transfer_id"]);
+        assert_eq!(recv["remote_request_id"], d.request_id);
+        assert_eq!(recv["remote_host"], "prefill");
+        assert_eq!(recv["tp_size"], 4);
+        assert_eq!(recv["remote_port"], 15600);
+        request.set_sampling_n(2);
+        assert!(nixl_push_requests(request.clone(), &workers, pair("test"), false).is_err());
+        request.set_sampling_n(1);
+        request.set_kv_transfer_params_json("{}".to_owned());
+        assert!(nixl_push_requests(request, &workers, pair("test"), false).is_err());
+
+        #[cfg(target_os = "linux")]
+        {
+            use crate::routers::grpc::proto_wrapper::{
+                mm_shm_dev_writable, write_tokenspeed_shm_with,
+            };
+            if !mm_shm_dev_writable() {
+                return;
+            }
+            let handle = write_tokenspeed_shm_with(4, |out| {
+                out.copy_from_slice(b"test");
+                Ok(())
+            })
+            .unwrap();
+            let path = std::path::Path::new("/dev/shm").join(&handle.name);
+            assert!(path.exists());
+            let proto = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+                mm_inputs: Some(vllm::MultimodalInputs {
+                    pixel_values: Some(vllm::TensorData {
+                        payload: Some(vllm::tensor_data::Payload::Shm(handle)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            assert!(nixl_push_requests(proto, &workers, pair("test"), false).is_err());
+            assert!(!path.exists());
+        }
+    }
+
     #[test]
     fn tokenspeed_parallel_pd_forwards_selected_ranks_without_changing_the_room() {
         for (p_rank, p_size, d_rank, d_size) in [
@@ -3860,6 +4383,44 @@ pub(crate) mod tests {
             assert!(is_retryable_response(&failed), "{reason:?}");
             assert!(!is_definitive_failure(&failed), "{reason:?}");
         }
+    }
+
+    #[test]
+    fn nixl_push_malformed_response_keeps_the_only_decoder_retryable() {
+        assert_push_side_retryable(
+            PdSide::Decode,
+            &tonic::Status::data_loss("response before the end of the upload"),
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
+
+    #[test]
+    fn nixl_push_proxy_refusal_on_either_side_keeps_the_only_pair_retryable() {
+        for side in [PdSide::Prefill, PdSide::Decode] {
+            assert_push_side_retryable(
+                side,
+                &tonic::Status::unavailable("HTTP 503"),
+                http::StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+    }
+
+    fn assert_push_side_retryable(
+        side: PdSide,
+        status: &tonic::Status,
+        expected: http::StatusCode,
+    ) {
+        let workers = nixl_push_workers();
+        let prefill = workers.prefill_worker().unwrap();
+        let decode = workers.decode_worker().unwrap();
+        let ledger = AttemptLedger::default();
+        let mut response = pd_side_error(side, metrics_labels::CONNECTION_GRPC, status, &workers);
+        assert_eq!(response.status(), expected);
+        assert!(!is_definitive_failure(&response));
+        ledger.settle(&mut response, workers.workers(), [prefill, decode]);
+        assert!(ledger.admits(prefill.as_ref()));
+        assert!(ledger.admits(decode.as_ref()));
+        assert!(is_retryable_response(&response));
     }
 
     #[test]
@@ -8755,6 +9316,7 @@ pub(crate) mod tests {
             cache_partition: CachePartitionDemand::default(),
             runtime_pin: None,
             compiled_reading: false,
+            nixl_push_unsupported: false,
         };
         let wire = WireConstraint {
             runtime: RuntimeType::Vllm,

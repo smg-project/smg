@@ -742,6 +742,9 @@ impl RequestPipeline {
                     let _ = placement::restore_preemptible(w);
                 }
             }
+            // A retry may find individual candidates but no compatible Push pair.
+            // Keep the worker's answer until placement succeeds.
+            let mut push_answer: Option<Box<Response>> = None;
             let policies = &self.stages.worker_selection.policy_registry;
             let mut plan = Some(plan);
             let mut spec = Some(spec);
@@ -785,6 +788,17 @@ impl RequestPipeline {
                         }
                     }
                 };
+                if let Some(answer) = push_answer.take() {
+                    if dctx.workers.is_none()
+                        && matches!(&ran, Err(response) if response.status() == http::StatusCode::SERVICE_UNAVAILABLE)
+                    {
+                        self.record_error(metrics_endpoint, &dctx.model_id, &answer);
+                        if let Some(endpoint) = metrics_endpoint {
+                            self.record_retries_exhausted(endpoint);
+                        }
+                        return Err(*answer);
+                    }
+                }
                 let mut failure = match ran {
                     Ok(Some(response)) => {
                         if let Some(endpoint) = metrics_endpoint {
@@ -820,8 +834,12 @@ impl RequestPipeline {
                 dctx.ledger.charge_pending(&failure);
                 dctx.load_guards = None;
                 dctx.pd_prefill_guard = None;
-                if let Some(workers) = dctx.workers.as_ref() {
-                    let pools = self.retry_pools(&dctx.model_id, dctx.wire);
+                let may_retry_on_push = if let Some(workers) = dctx.workers.as_ref() {
+                    let (pools, has_push) = self.retry_pools(
+                        &dctx.model_id,
+                        dctx.wire,
+                        dctx.routing.nixl_push_unsupported,
+                    );
                     let decided_on = dctx.constraint_decided_on;
                     let scope = scope_of_meta(dctx.caller.as_ref());
                     dctx.ledger.settle(
@@ -841,7 +859,10 @@ impl RequestPipeline {
                                         .admits(worker.as_ref(), &dctx.model_id)
                             }),
                     );
-                }
+                    has_push
+                } else {
+                    false
+                };
 
                 // The attempt's failure is the request's answer unless a retry
                 // follows: counted once, here, under its class and reason, as
@@ -889,6 +910,9 @@ impl RequestPipeline {
                     }
                     if let Some(decode) = workers.decode() {
                         dctx.pd_stated = decode.stated();
+                        if may_retry_on_push && attempt_ledger::closes_retry_window(&failure) {
+                            push_answer = Some(Box::new(failure));
+                        }
                     }
                 }
 
@@ -904,18 +928,28 @@ impl RequestPipeline {
         }
     }
 
-    fn retry_pools(&self, model_id: &str, wire: WireConstraint) -> Vec<Candidates> {
+    fn retry_pools(
+        &self,
+        model_id: &str,
+        wire: WireConstraint,
+        exclude_nixl_push: bool,
+    ) -> (Vec<Candidates>, bool) {
         let pools: &[RoutingPool] = match self.mode {
             Mode::Regular => &[RoutingPool::GrpcPipelineRegular],
             Mode::PrefillDecode | Mode::EncodePrefillDecode => {
                 &[RoutingPool::GrpcPrefill, RoutingPool::GrpcDecode]
             }
         };
-        let snapshot = self.worker_registry.canonical_generation(model_id);
-        pools
+        let snapshot = self
+            .worker_registry
+            .canonical_generation(model_id)
+            .for_pd(exclude_nixl_push);
+        let has_push = snapshot.routing().without_nixl_push().is_some();
+        let pools = pools
             .iter()
             .map(|pool| Candidates::of(&snapshot, *pool, Some(wire)))
-            .collect()
+            .collect();
+        (pools, has_push)
     }
 
     fn routed_response(ctx: &DispatchContext, mut response: Response) -> Response {
