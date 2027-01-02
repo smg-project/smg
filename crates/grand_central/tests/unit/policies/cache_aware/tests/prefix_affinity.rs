@@ -1184,9 +1184,9 @@ fn backlogged_shallow_holder_spreads_agent_turns_across_busy_queue_free_peers_wh
     let order = kept(base_pool.len() as u32);
     let mut front_out = vec![0.0; base_pool.len()];
     let (_, front) = stage.score_front(&front_facts, &base_pool, &order, &order, &mut front_out);
-    assert_eq!(front, ScoreFront::At(0));
+    assert_eq!(front, ScoreFront::Unsaid);
     assert_eq!(front_out[0], 0.0);
-    assert!(front_out[1..].iter().all(|&s| s == 0.5));
+    assert!(front_out[1..].iter().all(|&s| s == 1.0));
     #[cfg(feature = "in-process")]
     {
         let mut front_scratch = Scratch::new();
@@ -1588,9 +1588,9 @@ fn mixed_pool_spill_targets_only_queue_free_peers_and_respects_cool_holders() {
         &order,
         &mut out,
     );
-    assert_eq!(front, ScoreFront::At(0));
+    assert_eq!(front, ScoreFront::At(1));
     assert_eq!(out[0], 0.0, "hot holder is demoted");
-    assert_eq!(out[1], 0.5, "only queue-free peer remains eligible");
+    assert_eq!(out[1], 1.0, "only queue-free peer lifts to 1.0");
     assert!(
         out[2..].iter().all(|&s| s == 0.0),
         "queued non-holders must be demoted during spill, got {:?}",
@@ -1804,4 +1804,466 @@ fn out_of_scope_drawn_and_tree_paths_do_not_probe_holder_load() {
             "{label}: out-of-scope path must not probe holder load"
         );
     }
+}
+
+#[test]
+fn busy_spill_reads_each_compared_load_at_most_once() {
+    use crate::tracking::dispatch_credit::SentSettings;
+
+    const BLOCK: u32 = 576;
+    static HASHES: [u64; 16] = [1; 16];
+
+    let stage = affinity(None)
+        .with_backend_queue(Some(Arc::new(DispatchCredit::new(SentSettings::default()))));
+    let make_pool = |n: u32, over_gate_row: Option<u32>| -> Vec<Candidate> {
+        (0..n)
+            .map(|row| {
+                let in_flight = if over_gate_row == Some(row) { 300 } else { 10 };
+                let mut c = candidate(row, in_flight, 0).0;
+                c.load_sampled_at_micros = 1_000_000;
+                c.load = Some(LoadRow {
+                    queue_complete: true,
+                    running: in_flight,
+                    queued: u32::from(row == 0) * 5,
+                    waiting_uncached_tokens: if row == 0 { 40_970 } else { 0 },
+                    live_rate: 26_000,
+                    ..LoadRow::default()
+                });
+                c
+            })
+            .collect()
+    };
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 1,
+        predicted_blocks: 0,
+    }];
+    let tree = Some(TreeMatch {
+        matched: BLOCK,
+        of: BLOCK * 2,
+        counted: true,
+    });
+
+    // Whole-pool rank (16 and 64 rows, named and column) reads each row's load once.
+    for n in [16u32, 64] {
+        let pool = make_pool(n, None);
+        let order = kept(n);
+        let mut out = vec![0.0; n as usize];
+        let named_facts = RequestFacts {
+            model: "m",
+            block_hashes: &HASHES[..4],
+            block_size: BLOCK,
+            prompt_tokens: BLOCK * 4,
+            now_micros: 1_001_000,
+            seed: 11,
+            named: Some(named(&holders, &[], false)),
+            ..RequestFacts::default()
+        };
+        LOAD_READS.set(0);
+        stage.score_front(&named_facts, &pool, &order, &order, &mut out);
+        assert_eq!(out[0], 0.0, "whole-pool n={n}: hot holder must spill");
+        assert_eq!(
+            LOAD_READS.get(),
+            n as usize,
+            "whole-pool named rank (n={n}) must not rescan loads during spill"
+        );
+
+        let mut col = vec![AffinityFacts::default(); n as usize];
+        col[0].overlap_blocks = 1;
+        let col_facts = RequestFacts {
+            model: "m",
+            block_hashes: &HASHES[..4],
+            block_size: BLOCK,
+            prompt_tokens: BLOCK * 4,
+            now_micros: 1_001_000,
+            seed: 11,
+            affinity: &col,
+            ..RequestFacts::default()
+        };
+        LOAD_READS.set(0);
+        stage.score(&col_facts, &pool, &order, &mut out);
+        assert_eq!(out[0], 0.0, "column n={n}: hot holder must spill");
+        assert_eq!(
+            LOAD_READS.get(),
+            n as usize,
+            "whole-pool column rank (n={n}) must not rescan loads during spill"
+        );
+    }
+
+    // Non-drawn rank_tree reads each row's load once during spill.
+    let pool16 = make_pool(16, None);
+    let order16 = kept(16);
+    let mut out16 = vec![0.0; 16];
+    let mut tree_named = named(&holders, &[], false);
+    tree_named.tree = tree;
+    let tree_facts = RequestFacts {
+        model: "m",
+        block_hashes: &HASHES[..2],
+        block_size: BLOCK,
+        prompt_tokens: BLOCK * 2,
+        now_micros: 1_001_000,
+        seed: 13,
+        named: Some(tree_named),
+        ..RequestFacts::default()
+    };
+    LOAD_READS.set(0);
+    stage.score_front(&tree_facts, &pool16, &order16, &order16, &mut out16);
+    assert_eq!(out16[0], 0.0, "non-drawn tree: hot holder must spill");
+    assert_eq!(
+        LOAD_READS.get(),
+        16,
+        "non-drawn rank_tree must not rescan loads during spill"
+    );
+
+    // Drawn rank_drawn and rank_tree never reread the holder and skip 0.0 over-gate rows.
+    let pool_with_over = make_pool(16, Some(15));
+    for (label, use_tree) in [("rank_drawn", false), ("drawn rank_tree", true)] {
+        let mut drawn_named = named(&holders, &[], true);
+        drawn_named.mean_in_flight = Some(10.0);
+        if use_tree {
+            drawn_named.tree = tree;
+        }
+        let drawn_facts = RequestFacts {
+            model: "m",
+            block_hashes: &HASHES[..4],
+            block_size: BLOCK,
+            prompt_tokens: BLOCK * 4,
+            now_micros: 1_001_000,
+            seed: 15,
+            named: Some(drawn_named),
+            ..RequestFacts::default()
+        };
+        LOAD_READS.set(0);
+        stage.score_front(
+            &drawn_facts,
+            &pool_with_over,
+            &order16,
+            &order16,
+            &mut out16,
+        );
+        assert_eq!(out16[0], 0.0, "{label}: hot holder must spill");
+        assert_eq!(out16[15], 0.0, "{label}: over-gate peer stays 0.0");
+        assert_eq!(
+            LOAD_READS.get(),
+            15,
+            "{label}: must read holder and each 0.5 peer once, skipping 0.0 rows"
+        );
+    }
+
+    // Deep multi-turn hit on drawn path does not scan peers at all.
+    let deep_holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 10,
+        predicted_blocks: 0,
+    }];
+    let mut deep_named = named(&deep_holders, &[], true);
+    deep_named.mean_in_flight = Some(10.0);
+    let deep_facts = RequestFacts {
+        model: "m",
+        block_hashes: &HASHES[..12],
+        block_size: BLOCK,
+        prompt_tokens: BLOCK * 12,
+        now_micros: 1_001_000,
+        seed: 17,
+        named: Some(deep_named),
+        ..RequestFacts::default()
+    };
+    LOAD_READS.set(0);
+    stage.score(&deep_facts, &pool16, &order16, &mut out16);
+    assert_eq!(out16[0], 1.0, "deep holder stays sticky");
+    assert_eq!(
+        LOAD_READS.get(),
+        1,
+        "deep drawn hit must probe only its holder and skip peer loads"
+    );
+}
+
+#[test]
+fn mixed_report_spill_prioritizes_confirmed_free_peers_without_demoting_unreported() {
+    use crate::tracking::{
+        dispatch_credit::SentSettings,
+        lease::{Lease, Side},
+    };
+
+    const BLOCK: u32 = 576;
+    const SAMPLE_AT: u64 = 1_000_000;
+    static HASHES: [u64; 4] = [1; 4];
+
+    let row_with = |row: u32, in_flight: u32, load: Option<LoadRow>| -> Candidate {
+        let mut c = candidate(row, in_flight, 0).0;
+        c.load_sampled_at_micros = if load.is_some() { SAMPLE_AT } else { 0 };
+        c.load = load;
+        c
+    };
+    let hot = LoadRow {
+        queue_complete: true,
+        running: 10,
+        queued: 5,
+        waiting_uncached_tokens: 40_970,
+        live_rate: 26_000,
+        ..LoadRow::default()
+    };
+    let free_load = |running: u32| LoadRow {
+        queue_complete: true,
+        running,
+        live_rate: 26_000,
+        ..LoadRow::default()
+    };
+    let partial = LoadRow {
+        queue_complete: false,
+        running: 10,
+        live_rate: 26_000,
+        ..LoadRow::default()
+    };
+    let queued = LoadRow {
+        queue_complete: true,
+        running: 10,
+        queued: 2,
+        waiting_uncached_tokens: 10_000,
+        live_rate: 26_000,
+        ..LoadRow::default()
+    };
+
+    // Row 0: hot holder, Row 1: confirmed free (running=135), Row 2: unreported (in_flight=10),
+    // Row 3: partial report, Row 4: confirmed queued (low least-load cost).
+    let pool = [
+        row_with(0, 10, Some(hot)),
+        row_with(1, 10, Some(free_load(135))),
+        row_with(2, 10, None),
+        row_with(3, 10, Some(partial)),
+        row_with(4, 10, Some(queued)),
+    ];
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 1,
+        predicted_blocks: 0,
+    }];
+    let facts_for = |now_micros: u64, seed: u64, drawn: bool, with_tree: bool| {
+        let mut rows = named(&holders, &[], drawn);
+        if drawn {
+            rows.mean_in_flight = Some(10.0);
+        }
+        if with_tree {
+            rows.tree = Some(TreeMatch {
+                matched: BLOCK,
+                of: BLOCK * 2,
+                counted: true,
+            });
+        }
+        RequestFacts {
+            model: "m",
+            block_hashes: &HASHES,
+            block_size: BLOCK,
+            prompt_tokens: BLOCK * 4,
+            now_micros,
+            seed,
+            named: Some(rows),
+            ..RequestFacts::default()
+        }
+    };
+
+    let stage = affinity(None)
+        .with_backend_queue(Some(Arc::new(DispatchCredit::new(SentSettings::default()))));
+    let order = kept(pool.len() as u32);
+    for (label, drawn, with_tree) in [
+        ("rank", false, false),
+        ("rank_drawn", true, false),
+        ("rank_tree", false, true),
+        ("drawn rank_tree", true, true),
+    ] {
+        let mut out = [0.0; 5];
+        let (_, front) = stage.score_front(
+            &facts_for(SAMPLE_AT + 500, 1, drawn, with_tree),
+            &pool,
+            &order,
+            &order,
+            &mut out,
+        );
+        assert_eq!(
+            front,
+            ScoreFront::At(1),
+            "{label}: sole free peer lifts to 1.0"
+        );
+        assert_eq!(
+            out,
+            [0.0, 1.0, 0.5, 0.5, 0.0],
+            "{label}: confirmed free=1.0, unreported/partial=0.5, hot/confirmed-queued=0.0"
+        );
+    }
+
+    // End-to-end: confirmed-free peer wins first; unreported/partial rank above queued/hot;
+    // once the sole free peer carries an unreflected send, the next arrival stays on the holder.
+    let engine = built_in();
+    let dec1 = engine.decide(
+        &facts_for(SAMPLE_AT + 1_000, 2, false, false),
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let targets1: Vec<_> = dec1
+        .pick()
+        .expect("a pick")
+        .targets
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(
+        targets1[0].position, 1,
+        "confirmed queue-free peer must beat lower-cost unreported and queued peers"
+    );
+    let mid: Vec<u32> = targets1[1..3].iter().map(|t| t.position).collect();
+    assert!(
+        mid.contains(&2) && mid.contains(&3),
+        "unreported and partial peers must stay ahead of confirmed queued/hot peers, got {mid:?}"
+    );
+    let lease = Lease {
+        issued_micros: SAMPLE_AT + 1_000,
+        tokens: BLOCK * 4,
+        ..Lease::default()
+    };
+    engine.on_dispatched(&lease, &targets1[0], Side::Single, 0);
+
+    let pick2 = engine
+        .decide(
+            &facts_for(SAMPLE_AT + 1_500, 3, false, false),
+            &PoolFacts::default(),
+            &pool,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("target")
+        .position;
+    assert_eq!(
+        pick2, 0,
+        "after crediting the sole free peer, next arrival stays on holder"
+    );
+
+    // Two skewed free peers + unreported + queued: spreads across both free peers once each,
+    // demoting the credited peer without demoting the unreported peer, then pauses on holder.
+    let two_free = [
+        row_with(0, 10, Some(hot)),
+        row_with(1, 10, Some(free_load(115))),
+        row_with(2, 10, Some(free_load(135))),
+        row_with(3, 10, None),
+        row_with(4, 10, Some(queued)),
+    ];
+    let eng2 = built_in();
+    let t1 = *eng2
+        .decide(
+            &facts_for(SAMPLE_AT + 1_000, 4, false, false),
+            &PoolFacts::default(),
+            &two_free,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )
+        .pick()
+        .expect("pick 1")
+        .targets
+        .first()
+        .expect("target 1");
+    assert_eq!(t1.position, 1);
+    eng2.on_dispatched(&lease, &t1, Side::Single, 0);
+
+    let t2 = *eng2
+        .decide(
+            &facts_for(SAMPLE_AT + 1_200, 5, false, false),
+            &PoolFacts::default(),
+            &two_free,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )
+        .pick()
+        .expect("pick 2")
+        .targets
+        .first()
+        .expect("target 2");
+    assert_eq!(
+        t2.position, 2,
+        "second untouched free peer wins before unreported"
+    );
+    eng2.on_dispatched(
+        &Lease {
+            issued_micros: SAMPLE_AT + 1_200,
+            tokens: BLOCK * 4,
+            ..Lease::default()
+        },
+        &t2,
+        Side::Single,
+        0,
+    );
+
+    let t3 = eng2
+        .decide(
+            &facts_for(SAMPLE_AT + 1_400, 6, false, false),
+            &PoolFacts::default(),
+            &two_free,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )
+        .pick()
+        .expect("pick 3")
+        .targets
+        .first()
+        .expect("target 3")
+        .position;
+    assert_eq!(
+        t3, 0,
+        "third arrival stays on holder once both free peers are credited"
+    );
+
+    // When a cool deepest holder remains, it keeps 1.0, free and unreported stay 0.5,
+    // and only the hot holder and confirmed queued peer drop to 0.0.
+    let cool_holders = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 1,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 1,
+            overlap_blocks: 1,
+            predicted_blocks: 0,
+        },
+    ];
+    let cool_pool = [
+        row_with(0, 10, Some(hot)),
+        row_with(
+            1,
+            10,
+            Some(LoadRow {
+                queue_complete: true,
+                running: 10,
+                queued: 1,
+                waiting_uncached_tokens: 500,
+                live_rate: 26_000,
+                ..LoadRow::default()
+            }),
+        ),
+        row_with(2, 10, Some(free_load(135))),
+        row_with(3, 10, None),
+        row_with(4, 10, Some(queued)),
+    ];
+    let cool_facts = RequestFacts {
+        model: "m",
+        block_hashes: &HASHES,
+        block_size: BLOCK,
+        prompt_tokens: BLOCK * 4,
+        now_micros: SAMPLE_AT + 500,
+        seed: 7,
+        named: Some(named(&cool_holders, &[], false)),
+        ..RequestFacts::default()
+    };
+    let mut cool_out = [0.0; 5];
+    let (_, cool_front) = stage.score_front(&cool_facts, &cool_pool, &order, &order, &mut cool_out);
+    assert_eq!(cool_front, ScoreFront::At(1));
+    assert_eq!(
+        cool_out,
+        [0.0, 1.0, 0.5, 0.5, 0.0],
+        "cool holder keeps 1.0; free and unreported stay 0.5; hot and confirmed queued drop to 0.0"
+    );
 }

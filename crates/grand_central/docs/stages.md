@@ -273,7 +273,7 @@ With no gateway-local requests on the holder, it yields to an idle peer when wai
 That idle peer must have no local requests and report no running or queued requests.
 
 For single requests on up to 64 compared rows, a holder also yields when waiting uncached tokens exceed eight times its held price and 1,024.
-Only compared peers under the spill bounds reporting an empty queue (`queued == 0`, `waiting_uncached_tokens == 0`) with no unreflected send remain eligible to take the spill.
+Confirmed queue-free peers (`queued == 0`, `waiting_uncached_tokens == 0`) with no unreflected send take priority over unreported peers, while confirmed queued or credited peers drop.
 Active KV limits, `decay`, `temperature`, `proportional`, `spill.prefix_margin_tokens`, or `accounting_ttl_ms` under `source: merged` turn this second rule off.
 Missing or partial reports trigger neither rule.
 Other scorer sequences do not opt into these rules by reading load reports for another purpose.
