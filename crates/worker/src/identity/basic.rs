@@ -1629,7 +1629,7 @@ impl BasicWorker {
                 let view: Arc<dyn Worker> = Arc::new(self.liveness_view());
                 liveness::clear_deferred_wedged(&view, Some(&shared_runtime), true);
             }
-            shared_runtime.discard_deferred_wedged(true);
+            shared_runtime.discard_deferred_wedged(true, same_engine);
         }
         if !same_engine {
             shared_runtime.forget_load_records();

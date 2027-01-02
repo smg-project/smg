@@ -1933,29 +1933,27 @@ impl WorkerRuntime {
         c & HOLD_MASK == 0 && c & GEN_MASK != 0
     }
 
-    pub(crate) fn discard_deferred_wedged(&self, advance_slot: bool) {
-        let m = [!(GEN_MASK | DRAINED_BIT), SLOT_MASK][usize::from(advance_slot)];
-        self.update_deferred(|c| Some((c & m).wrapping_add(u64::from(advance_slot) << 52)));
+    pub(crate) fn discard_deferred_wedged(&self, advance_slot: bool, keep_gen: bool) {
+        let s = self.engine_stall_gen.load(Ordering::Acquire);
+        let k = keep_gen && self.liveness_veto() == Some(StallReason::Wedged);
+        let g = |c| u64::from(k && c & GEN_MASK > s) * GEN_MASK;
+        let m = |c| [!(GEN_MASK | DRAINED_BIT), SLOT_MASK | g(c)][usize::from(advance_slot)];
+        self.update_deferred(|c| Some((c & m(c)).wrapping_add(u64::from(advance_slot) << 52)));
     }
 
-    pub(crate) fn take_deferred_wedged(&self, stall: Duration, confirmed: bool) -> bool {
+    pub(crate) fn take_deferred_wedged(&self, stall: Duration, force: bool) -> bool {
         let hot = !self.contact_failure_active() || self.contact_age() < stall;
         let ok = self.liveness_veto() == Some(StallReason::Wedged) && hot;
         let s = self.engine_stall_gen.load(Ordering::Acquire);
-        let h = u64::from(!confirmed) * HOLD_MASK;
+        let h = u64::from(!force) * HOLD_MASK;
         ok && self.update_deferred(|c| (c & h == 0 && c & GEN_MASK > s).then_some(c & !GEN_MASK))
     }
 
-    pub(crate) fn defer_drained(&self, stall: Duration) -> bool {
-        self.tracked_load() == 0 && !self.engine_stalled() && self.defer_wedged(None, stall)
-    }
-
     pub(crate) fn defer_wedged(&self, stall_gen: Option<u64>, stall: Duration) -> bool {
-        if stall_gen.is_some_and(|g| self.engine_stall_gen.load(Ordering::Acquire) > g) {
-            return false;
-        }
+        let g = |g| self.engine_stall_gen.load(Ordering::Acquire) <= g;
+        let ok = stall_gen.map_or_else(|| self.tracked_load() == 0 && !self.engine_stalled(), g);
         let (mut now, a) = (false, stall_gen.map(|g| g.saturating_add(1).min(GEN_MASK)));
-        self.update_deferred(|c| {
+        ok && self.update_deferred(|c| {
             let h = !self.contact_failure_active() || self.contact_age() < stall;
             #[cfg(test)]
             tests::fire_defer_wedged_hook(c & HOLD_MASK != 0);
@@ -1967,8 +1965,7 @@ impl WorkerRuntime {
     }
 
     pub(crate) fn enter_load_record(&self, live: impl FnOnce() -> bool) -> Option<(u64, u64)> {
-        let _contact = self.contact_lock.lock();
-        let mut slot = 0;
+        let (_contact, mut slot) = (self.contact_lock.lock(), 0);
         let f = |c| {
             slot = c & SLOT_MASK;
             (c & HOLD_MASK != HOLD_MASK).then_some(c + HOLD_UNIT)
@@ -1981,8 +1978,7 @@ impl WorkerRuntime {
     pub(crate) fn leave_load_record(&self, slot: u64) -> u8 {
         let mut m = 0;
         let ok = self.update_deferred(|c| {
-            let n = c.wrapping_sub(HOLD_UNIT);
-            let z = n & HOLD_MASK == 0;
+            let (n, z) = (c.wrapping_sub(HOLD_UNIT), c & HOLD_MASK == HOLD_UNIT);
             m = u8::from(z && n & GEN_MASK != 0) | (u8::from(z && n & DRAINED_BIT != 0) << 1);
             let out = n & !(u64::from(z) * DRAINED_BIT);
             (c & SLOT_MASK == slot && c & HOLD_MASK != 0).then_some(out)
@@ -1995,7 +1991,7 @@ impl WorkerRuntime {
         if self.move_fact(STALL, next) & STALL_REASON_MASK == next {
             return false;
         }
-        self.discard_deferred_wedged(false);
+        self.discard_deferred_wedged(false, false);
         *since = (reason == Some(StallReason::Unreachable))
             .then(super::health::liveness::now_ms)
             .unwrap_or(u64::MAX);
@@ -2371,9 +2367,7 @@ impl WorkerRuntime {
     ) -> bool {
         let expected = expected_failure_seq & FAILURE_SEQ_MASK;
         let contact = self.contact_lock.lock();
-        if !still_live()
-            || self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK != expected
-        {
+        if !still_live() || self.contact_failure_seq() != expected {
             return false;
         }
         self.last_contact_ms
@@ -2529,12 +2523,12 @@ impl WorkerRuntime {
     }
 
     pub fn note_engine_stall(&self, stalled: bool) {
-        self.commit_engine_stall(stalled, None);
+        self.commit_engine_stall(stalled, false, None);
     }
 
-    pub(crate) fn commit_engine_stall(&self, stalled: bool, gen: Option<u64>) {
+    pub(crate) fn commit_engine_stall(&self, stalled: bool, wedged: bool, gen: Option<u64>) {
         self.engine_stalled.store(stalled, Ordering::Relaxed);
-        if stalled {
+        if stalled || wedged {
             let g = gen.unwrap_or_else(|| self.load_report_seq.fetch_add(1, Ordering::AcqRel) + 1);
             self.engine_stall_gen.fetch_max(g, Ordering::Release);
             let clear = |c| c & !(DRAINED_BIT | (u64::from(c & GEN_MASK <= g) * GEN_MASK));

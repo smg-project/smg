@@ -6292,16 +6292,21 @@ mod tests {
         token_thread.join().unwrap();
 
         assert!(new1.inherit_shared_state_from(old1.as_ref()));
-        old1.abort_background_tasks();
-        resume_tx.send(()).unwrap();
-        load_thread.join().unwrap();
-
-        liveness::sweep(&new1);
         assert_eq!(
             new1.stall_reason(),
             None,
             "rejected rank-64 report must not invalidate token progress during same-engine key rotation"
         );
+        assert!(!rt1.engine_stalled());
+        assert!(new1.published_available());
+        assert!(new1.is_available());
+
+        old1.abort_background_tasks();
+        resume_tx.send(()).unwrap();
+        load_thread.join().unwrap();
+
+        liveness::sweep(&new1);
+        assert_eq!(new1.stall_reason(), None);
         assert!(!rt1.engine_stalled());
         assert!(new1.published_available());
         assert!(new1.is_available());
@@ -6565,6 +6570,249 @@ mod tests {
         assert!(!w.published_available());
         assert!(!w.is_available());
         assert!(rt.transport_failure_pending());
+    }
+
+    #[tokio::test]
+    async fn queue_based_wedged_veto_invalidates_older_token_across_key_rotation_and_guard_drop() {
+        use crate::{identity::basic::tests::LIVENESS_GUARD_HOOK, worker::WorkerSpec};
+
+        let build = |url: &str, engine: &str, key: &str| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            spec.api_key = Some(key.to_string());
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+
+        let url1 = "grpc://w-queue-wedge-rot:9000";
+        let old1 = build(url1, "grpc://eng-queue-wedge-rot:9000", "k1");
+        let new1 = build(url1, "grpc://eng-queue-wedge-rot:9000", "k2");
+        registry.register(Arc::clone(&old1)).expect("register old1");
+        let rt1 = old1.runtime_state().unwrap();
+        rt1.note_load_record();
+
+        let (tok_paused_tx, tok_paused_rx) = std_mpsc::channel();
+        let (tok_resume_tx, tok_resume_rx) = std_mpsc::channel();
+        let (old1_tok, rt1_tok) = (Arc::clone(&old1), Arc::clone(&rt1));
+        let token_thread = std::thread::spawn(move || {
+            LIVENESS_GUARD_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    tok_paused_tx.send(()).unwrap();
+                    tok_resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("token resumed");
+                }));
+            });
+            liveness::on_token_progress_on(&rt1_tok, &old1_tok, liveness::now_ms());
+            LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        tok_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("token paused after capturing generation 0");
+
+        rt1.note_tracked_started_at(1);
+        rt1.set_progress_stamps_for_test(1);
+
+        let (after_tx, after_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
+        let post_sink: Arc<dyn PushedLoadSink> = Arc::new(PostPushPausingLoadSink {
+            inner: Arc::clone(&monitor) as Arc<dyn PushedLoadSink>,
+            after_push: Mutex::new(Some(after_tx)),
+            resume: Mutex::new(Some(resume_rx)),
+        });
+        let old1_load = Arc::clone(&old1);
+        let p1 = Arc::clone(&post_sink);
+        let handle = tokio::runtime::Handle::current();
+        let load_thread = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&p1);
+            let avail = parking_lot::Mutex::new(());
+            let sub = WorkerSubscription {
+                worker: &old1_load,
+                worker_url: old1_load.url(),
+                roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                    Arc::clone(&old1_load),
+                ]))),
+                role: Role::<Said>::Loads,
+                model_id: "m",
+                load_sink: Some(&sink),
+                wake: None,
+                avail: &avail,
+                incarnation: AtomicU64::new(0),
+            };
+            let load = EngineLoad {
+                running_requests: 1,
+                waiting_requests: 1,
+                engine_silence_ms: None,
+                load_only: true,
+                ..Default::default()
+            };
+            let batch = KvEventBatch {
+                sequence_number: 1,
+                dp_rank: Some(0),
+                load: Some(load.clone()),
+                ..Default::default()
+            };
+            let now = Instant::now();
+            Rounds::forward_record(&sub, &batch, &load, now, now);
+        });
+        after_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("queue-based Wedged report committed and holding guard");
+
+        assert_eq!(old1.stall_reason(), Some(StallReason::Wedged));
+        assert!(
+            !rt1.engine_stalled(),
+            "queue-based Wedged veto must not set engine_stalled"
+        );
+
+        tok_resume_tx.send(()).unwrap();
+        token_thread.join().unwrap();
+
+        assert!(new1.inherit_shared_state_from(old1.as_ref()));
+        assert_eq!(
+            new1.stall_reason(),
+            Some(StallReason::Wedged),
+            "same-engine key rotation must not clear newer queue-based Wedged veto with older token"
+        );
+        assert!(
+            !rt1.engine_stalled(),
+            "recording queue veto generation must keep engine_stalled false"
+        );
+        assert!(!new1.published_available());
+        assert!(!new1.is_available());
+
+        old1.abort_background_tasks();
+        resume_tx.send(()).unwrap();
+        load_thread.join().unwrap();
+
+        assert_eq!(new1.stall_reason(), Some(StallReason::Wedged));
+        assert!(!rt1.engine_stalled());
+
+        rt1.note_tracked_ended();
+        liveness::sweep(&new1);
+        assert_eq!(
+            new1.stall_reason(),
+            None,
+            "drained sweep must still clear queue-based Wedged once tracked load drains"
+        );
+        assert!(new1.published_available());
+        assert!(new1.is_available());
+
+        let url2 = "grpc://w-queue-wedge-drop:9000";
+        let w2 = build(url2, "grpc://eng-queue-wedge-drop:9000", "k1");
+        registry.register(Arc::clone(&w2)).expect("register w2");
+        let rt2 = w2.runtime_state().unwrap();
+        rt2.note_load_record();
+
+        let (tok2_paused_tx, tok2_paused_rx) = std_mpsc::channel();
+        let (tok2_resume_tx, tok2_resume_rx) = std_mpsc::channel();
+        let (w2_tok, rt2_tok) = (Arc::clone(&w2), Arc::clone(&rt2));
+        let token_thread2 = std::thread::spawn(move || {
+            LIVENESS_GUARD_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    tok2_paused_tx.send(()).unwrap();
+                    tok2_resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("second token resumed");
+                }));
+            });
+            liveness::on_token_progress_on(&rt2_tok, &w2_tok, liveness::now_ms());
+            LIVENESS_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        tok2_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second token paused after capturing generation 0");
+
+        rt2.note_tracked_started_at(1);
+        rt2.set_progress_stamps_for_test(1);
+
+        let (after2_tx, after2_rx) = std_mpsc::channel();
+        let (resume2_tx, resume2_rx) = std_mpsc::channel();
+        let post_sink2: Arc<dyn PushedLoadSink> = Arc::new(PostPushPausingLoadSink {
+            inner: Arc::clone(&monitor) as Arc<dyn PushedLoadSink>,
+            after_push: Mutex::new(Some(after2_tx)),
+            resume: Mutex::new(Some(resume2_rx)),
+        });
+        let w2_load = Arc::clone(&w2);
+        let p2 = Arc::clone(&post_sink2);
+        let handle2 = tokio::runtime::Handle::current();
+        let load_thread2 = std::thread::spawn(move || {
+            let _enter = handle2.enter();
+            let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&p2);
+            let avail = parking_lot::Mutex::new(());
+            let sub = WorkerSubscription {
+                worker: &w2_load,
+                worker_url: w2_load.url(),
+                roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                    Arc::clone(&w2_load),
+                ]))),
+                role: Role::<Said>::Loads,
+                model_id: "m",
+                load_sink: Some(&sink),
+                wake: None,
+                avail: &avail,
+                incarnation: AtomicU64::new(0),
+            };
+            let load = EngineLoad {
+                running_requests: 1,
+                waiting_requests: 1,
+                engine_silence_ms: None,
+                load_only: true,
+                ..Default::default()
+            };
+            let batch = KvEventBatch {
+                sequence_number: 1,
+                dp_rank: Some(0),
+                load: Some(load.clone()),
+                ..Default::default()
+            };
+            let now = Instant::now();
+            Rounds::forward_record(&sub, &batch, &load, now, now);
+        });
+        after2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second queue-based Wedged report committed and holding guard");
+
+        tok2_resume_tx.send(()).unwrap();
+        token_thread2.join().unwrap();
+
+        resume2_tx.send(()).unwrap();
+        load_thread2.join().unwrap();
+
+        assert_eq!(
+            w2.stall_reason(),
+            Some(StallReason::Wedged),
+            "LoadGuard drop must not clear newer queue-based Wedged veto with older token"
+        );
+        assert!(!rt2.engine_stalled());
+        assert!(!w2.published_available());
+        assert!(!w2.is_available());
+
+        liveness::on_token_progress_on(&rt2, &w2, liveness::now_ms());
+        assert_eq!(
+            w2.stall_reason(),
+            None,
+            "fresh token arriving after queue-based Wedged veto must still clear it"
+        );
+        assert!(w2.published_available());
+        assert!(w2.is_available());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
