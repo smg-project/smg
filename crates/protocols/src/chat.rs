@@ -4295,25 +4295,19 @@ fn push_part_marker(buffer: &mut String, part: &ContentPart) {
 /// [`PART_DIGEST_BYTES`] at most. It reads the reference, never the media.
 fn part_digest(part: &ContentPart) -> u64 {
     let mut budget = PART_DIGEST_BYTES;
-    let (kind, reference) = match part {
-        ContentPart::ImageUrl { image_url } => ("image_url", image_url.url.as_str()),
-        ContentPart::AudioUrl { audio_url } => ("audio_url", audio_url.url.as_str()),
-        ContentPart::InputAudio { input_audio } => ("input_audio", input_audio.data.as_str()),
-        ContentPart::VideoUrl { video_url } => ("video_url", video_url.url.as_str()),
+    let (kind, reference, fold): (_, _, fn(u64, &str, &mut usize) -> u64) = match part {
+        ContentPart::ImageUrl { image_url } => ("image_url", image_url.url.as_str(), fold_url),
+        ContentPart::AudioUrl { audio_url } => ("audio_url", audio_url.url.as_str(), fold_url),
+        ContentPart::InputAudio { input_audio } => {
+            ("input_audio", input_audio.data.as_str(), fold_sampled)
+        }
+        ContentPart::VideoUrl { video_url } => ("video_url", video_url.url.as_str(), fold_url),
         ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
-            ("text", text.as_str())
+            ("text", text.as_str(), fold_sampled)
         }
         ContentPart::Unknown(fields) => return fold_members(FNV_OFFSET, fields, &mut budget),
     };
-    let state = fnv1a(FNV_OFFSET, kind.as_bytes());
-    if matches!(
-        part,
-        ContentPart::ImageUrl { .. } | ContentPart::AudioUrl { .. } | ContentPart::VideoUrl { .. }
-    ) {
-        fold_url(state, reference, &mut budget)
-    } else {
-        fold_sampled(state, reference, &mut budget)
-    }
+    fold(fnv1a(FNV_OFFSET, kind.as_bytes()), reference, &mut budget)
 }
 
 /// The complete (non-streamed) answer of the chat completions route, object
@@ -6289,6 +6283,34 @@ mod tests {
         assert_eq!(
             key_of("https://storage.googleapis.com/b/p.jpg?x-goog-meta-variant=preview&X-Goog-Expires=3600&X-Goog-Signature=aaa"),
             key_of("https://storage.googleapis.com/b/p.jpg?x-goog-meta-variant=preview")
+        );
+    }
+
+    #[test]
+    fn routing_text_strips_s3_express_session_token() {
+        let key_of = |url: &str| -> String {
+            let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": url}},
+                ]}]
+            }))
+            .unwrap();
+            chat.routing_text()
+        };
+        let base = "https://bkt--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/a.jpg";
+        let signed_a = format!(
+            "{base}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260101T000000Z&X-Amz-S3session-Token=sessA&X-Amz-Signature=aaa"
+        );
+        let signed_b = format!(
+            "{base}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260101T000500Z&x-amz-s3session-token=sessB&X-Amz-Signature=bbb"
+        );
+        let unsigned = key_of(base);
+        assert_eq!(key_of(&signed_a), unsigned);
+        assert_eq!(key_of(&signed_b), unsigned);
+        assert_ne!(
+            key_of(&format!("{base}?X-Amz-S3session-Token=sessA")),
+            key_of(&format!("{base}?X-Amz-S3session-Token=sessB"))
         );
     }
 }

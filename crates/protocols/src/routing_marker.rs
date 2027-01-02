@@ -266,8 +266,17 @@ fn is_v4_suffix(suffix: &str, extra: &[&str]) -> bool {
 
 fn is_signed_param(providers: u8, name: &str) -> bool {
     (providers & AWS_V4 != 0
-        && strip_prefix_ignore_ascii_case(name, b"x-amz-")
-            .is_some_and(|s| is_v4_suffix(s, &["content-sha256", "region-set", "security-token"])))
+        && strip_prefix_ignore_ascii_case(name, b"x-amz-").is_some_and(|s| {
+            is_v4_suffix(
+                s,
+                &[
+                    "content-sha256",
+                    "region-set",
+                    "s3session-token",
+                    "security-token",
+                ],
+            )
+        }))
         || (providers & GCS_V4 != 0
             && strip_prefix_ignore_ascii_case(name, b"x-goog-")
                 .is_some_and(|s| is_v4_suffix(s, &[])))
