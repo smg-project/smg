@@ -55,6 +55,10 @@ pub const MAMBA_MAX_STATES_PER_PATH_LABEL: &str = "mamba_max_states_per_path";
 pub const HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL: &str = "hybrid_cache_checkpoints_level";
 pub const HYBRID_CACHE_CHECKPOINT_POLICY_LABEL: &str = "hybrid_cache_checkpoint_policy";
 
+/// Recurrent-state cap spellings in precedence order when both come from the same source.
+pub const MAMBA_STATE_CAP_LABELS: [&str; 2] =
+    [MAMBA_PATH_STATE_CAP_LABEL, MAMBA_MAX_STATES_PER_PATH_LABEL];
+
 const MAMBA_CACHE_LABELS: [&str; 5] = [
     USES_MAMBA_RADIX_CACHE_LABEL,
     MAMBA_PATH_STATE_CAP_LABEL,
@@ -587,6 +591,8 @@ mod tests {
     fn mamba_state_inference_follows_cap_level_and_policy_rules() {
         let cases: &[(&[(&str, &str)], bool)] = &[
             (&[], false),
+            (&[("mamba_path_state_cap", "1")], false),
+            (&[("hybrid_cache_checkpoints_level", "2")], false),
             (
                 &[
                     ("uses_mamba_radix_cache", "false"),
@@ -645,6 +651,14 @@ mod tests {
                 &[
                     ("uses_mamba_radix_cache", "true"),
                     ("mamba_path_state_cap", "-1"),
+                    ("hybrid_cache_checkpoints_level", "2"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("uses_mamba_radix_cache", "true"),
+                    ("mamba_max_states_per_path", "-1"),
                     ("hybrid_cache_checkpoints_level", "2"),
                 ],
                 false,

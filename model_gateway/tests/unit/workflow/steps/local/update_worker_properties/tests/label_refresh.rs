@@ -111,3 +111,21 @@ fn a_context_window_the_operator_set_stays_the_only_window_when_the_engine_names
         "the engine's window under the preferred name is not added beside the operator's limit"
     );
 }
+
+#[test]
+fn a_mamba_state_cap_the_operator_set_stays_the_only_cap_when_the_engine_names_the_other() {
+    let discovered = labels_of(&[("uses_mamba_radix_cache", "true")]);
+    let current = labels_of(&[
+        ("uses_mamba_radix_cache", "true"),
+        ("mamba_max_states_per_path", "-1"),
+    ]);
+    let fresh = labels_of(&[
+        ("uses_mamba_radix_cache", "true"),
+        ("mamba_path_state_cap", "1"),
+    ]);
+    assert_eq!(
+        refreshed_labels(&current, &discovered, &fresh),
+        current,
+        "the engine's cap under the canonical name must not reappear beside the operator's alias"
+    );
+}

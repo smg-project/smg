@@ -2415,6 +2415,133 @@ async fn valid_configured_mamba_cache_override_replaces_discovered_label() {
     );
 }
 
+#[tokio::test]
+async fn discovered_out_of_range_mamba_cache_labels_are_preserved_without_operator_override() {
+    let host = ordinary_host();
+    let spec = WorkerSpec::new("http://worker-m:8000");
+    let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+    data.discovered_labels = labels_of(&[
+        ("served_model_name", "m"),
+        ("hybrid_cache_checkpoints_level", "4"),
+        ("hybrid_cache_checkpoint_policy", "none"),
+    ]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    assert_eq!(
+        ctx.data
+            .final_labels
+            .get("hybrid_cache_checkpoints_level")
+            .map(String::as_str),
+        Some("4")
+    );
+    assert_eq!(
+        ctx.data
+            .final_labels
+            .get("hybrid_cache_checkpoint_policy")
+            .map(String::as_str),
+        Some("none")
+    );
+}
+
+#[tokio::test]
+async fn configured_mamba_cap_alias_overrides_discovered_canonical_spelling() {
+    use crate::labels::{infers_mamba_state, infers_mamba_state_labels};
+
+    let host = ordinary_host();
+    let mut spec = WorkerSpec::new("http://worker-m:8000");
+    spec.labels = labels_of(&[("mamba_max_states_per_path", "-1")]);
+    let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+    data.discovered_labels = labels_of(&[
+        ("served_model_name", "m"),
+        ("uses_mamba_radix_cache", "true"),
+        ("mamba_path_state_cap", "1"),
+    ]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    CreateLocalWorkerStep
+        .execute(&mut ctx)
+        .await
+        .expect("valid alternate cap spelling must succeed");
+    assert!(!ctx.data.final_labels.contains_key("mamba_path_state_cap"));
+    assert_eq!(
+        ctx.data
+            .final_labels
+            .get("mamba_max_states_per_path")
+            .map(String::as_str),
+        Some("-1")
+    );
+    let worker = &ctx.data.actual_workers.as_ref().unwrap()[0];
+    assert!(!infers_mamba_state(worker.as_ref()));
+
+    let reverse = merge_labels(
+        &labels_of(&[
+            ("uses_mamba_radix_cache", "true"),
+            ("mamba_max_states_per_path", "1"),
+        ]),
+        &labels_of(&[("mamba_path_state_cap", "-1")]),
+    );
+    assert!(!reverse.contains_key("mamba_max_states_per_path"));
+    assert_eq!(
+        reverse.get("mamba_path_state_cap").map(String::as_str),
+        Some("-1")
+    );
+    assert!(!infers_mamba_state_labels(|k| {
+        reverse.get(k).map(String::as_str)
+    }));
+
+    let both_discovered = merge_labels(
+        &labels_of(&[
+            ("uses_mamba_radix_cache", "true"),
+            ("mamba_path_state_cap", "1"),
+            ("mamba_max_states_per_path", "-1"),
+        ]),
+        &HashMap::new(),
+    );
+    assert_eq!(
+        both_discovered
+            .get("mamba_path_state_cap")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        both_discovered
+            .get("mamba_max_states_per_path")
+            .map(String::as_str),
+        Some("-1")
+    );
+    assert!(infers_mamba_state_labels(|k| {
+        both_discovered.get(k).map(String::as_str)
+    }));
+
+    let both_configured = merge_labels(
+        &labels_of(&[
+            ("uses_mamba_radix_cache", "true"),
+            ("mamba_path_state_cap", "2"),
+        ]),
+        &labels_of(&[
+            ("mamba_path_state_cap", "1"),
+            ("mamba_max_states_per_path", "-1"),
+        ]),
+    );
+    assert_eq!(
+        both_configured
+            .get("mamba_path_state_cap")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        both_configured
+            .get("mamba_max_states_per_path")
+            .map(String::as_str),
+        Some("-1")
+    );
+    assert!(infers_mamba_state_labels(|k| {
+        both_configured.get(k).map(String::as_str)
+    }));
+}
+
 fn class_labels_from(labels: &[(&str, &str)]) -> (HashMap<u32, String>, u32) {
     let spec = WorkerSpec::new("http://worker:8080");
     let card = build_model_card("m", &spec, &labels_of(labels), &HashMap::new());

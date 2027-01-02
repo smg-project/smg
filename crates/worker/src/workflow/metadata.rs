@@ -64,7 +64,6 @@ pub(super) struct ServerInfo {
     /// `max_running_requests`.
     pub enable_dp_attention: Option<bool>,
     pub uses_mamba_radix_cache: Option<bool>,
-    pub mamba_path_state_cap: Option<i64>,
     pub mamba_max_states_per_path: Option<i64>,
     pub hybrid_cache_checkpoints_level: Option<u32>,
     pub hybrid_cache_checkpoint_policy: Option<String>,

@@ -962,6 +962,8 @@ mod tests {
 
     #[test]
     fn server_info_to_labels_sglang_carries_recurrent_state_cache_labels() {
+        use smg_worker::labels::infers_mamba_state_labels;
+
         let bool_value = |b: bool| prost_types::Value {
             kind: Some(prost_types::value::Kind::BoolValue(b)),
         };
@@ -971,7 +973,45 @@ mod tests {
         let str_value = |s: &str| prost_types::Value {
             kind: Some(prost_types::value::Kind::StringValue(s.to_string())),
         };
-        let hybrid = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+        let resolved_dict_hybrid =
+            ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+                server_args: Some(prost_types::Struct {
+                    fields: BTreeMap::from([
+                        ("uses_mamba_radix_cache".to_string(), bool_value(true)),
+                        ("hybrid_cache_checkpoints_level".to_string(), num_value(2.0)),
+                        (
+                            "hybrid_cache_checkpoint_policy".to_string(),
+                            str_value("decode"),
+                        ),
+                    ]),
+                }),
+                ..Default::default()
+            }))
+            .to_labels();
+        assert_eq!(
+            resolved_dict_hybrid
+                .get("uses_mamba_radix_cache")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(!resolved_dict_hybrid.contains_key("mamba_path_state_cap"));
+        assert_eq!(
+            resolved_dict_hybrid
+                .get("hybrid_cache_checkpoints_level")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            resolved_dict_hybrid
+                .get("hybrid_cache_checkpoint_policy")
+                .map(String::as_str),
+            Some("decode")
+        );
+        assert!(infers_mamba_state_labels(|k| {
+            resolved_dict_hybrid.get(k).map(String::as_str)
+        }));
+
+        let servicer_derived = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
             server_args: Some(prost_types::Struct {
                 fields: BTreeMap::from([
                     ("uses_mamba_radix_cache".to_string(), bool_value(true)),
@@ -987,25 +1027,14 @@ mod tests {
         }))
         .to_labels();
         assert_eq!(
-            hybrid.get("uses_mamba_radix_cache").map(String::as_str),
-            Some("true")
-        );
-        assert_eq!(
-            hybrid.get("mamba_path_state_cap").map(String::as_str),
+            servicer_derived
+                .get("mamba_path_state_cap")
+                .map(String::as_str),
             Some("1")
         );
-        assert_eq!(
-            hybrid
-                .get("hybrid_cache_checkpoints_level")
-                .map(String::as_str),
-            Some("2")
-        );
-        assert_eq!(
-            hybrid
-                .get("hybrid_cache_checkpoint_policy")
-                .map(String::as_str),
-            Some("decode")
-        );
+        assert!(infers_mamba_state_labels(|k| {
+            servicer_derived.get(k).map(String::as_str)
+        }));
 
         let plain = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
             server_args: Some(prost_types::Struct {
