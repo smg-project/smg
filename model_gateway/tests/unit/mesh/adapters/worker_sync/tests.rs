@@ -11,6 +11,8 @@ use tokio::{sync::mpsc::error::TryRecvError, time::sleep};
 use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
+mod bounded_decode;
+
 fn worker_namespace(mesh: &MeshKV) -> Arc<CrdtNamespace> {
     mesh.configure_crdt_prefix(PREFIX, MergeStrategy::LastWriterWins)
 }

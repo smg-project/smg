@@ -7,6 +7,8 @@ use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
 
 use super::*;
 
+mod bounded_decode;
+
 fn td_namespace(mesh: &MeshKV) -> Arc<StreamNamespace> {
     mesh.configure_stream_prefix(
         PREFIX,
