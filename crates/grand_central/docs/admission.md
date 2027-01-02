@@ -9,7 +9,7 @@ What the table still lists is not built.
 | Part of this page | What the target design does with it |
 |---|---|
 | [What a load limit is not](#what-a-load-limit-is-not) | When role limits take precedence over a worker's overload flag. |
-| [A scheduler by band](#a-scheduler-by-band), on preemption | The engine puts an evicted request whose client received nothing back in its queue, but an SMG gateway still answers 503. |
+| [A scheduler by band](#a-scheduler-by-band), on preemption | The engine puts an evicted victim back in its queue; on a `single` binding, over gRPC (without a client `rid`), a standalone gateway re-queues, while other paths answer 503. |
 | [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec, and under its own spec only with `--router-selector` or a mesh. |
 | [The SMG gateway](#the-smg-gateway) | Under any spec the gateway's own prefill admission and decode admission do not apply. Main refuses the prefill admission beside `--policy-spec` alone. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. Main refuses the three of row 42 beside `--policy-spec`. |
@@ -1163,7 +1163,8 @@ Decision 57 gave the block these three parts.
   Its host's wait ends with the refusal `preempted`, with a hint of one second, and the host ends the stream with an error.
   The wait ends so too where the engine can file no ticket for a put-back.
 
-- **An SMG gateway** answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under the code `policy_preempted`.
+- **An SMG gateway** re-queues a victim evicted before its first byte on a `single` binding, over gRPC, unless it names its own `rid` (for remaining `timeout_ms`).
+  HTTP, `pd-pair`, `epd`, client-`rid`, refused put-back, and controller paths answer 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under `policy_preempted`.
   It consents for a request's first placing call that places, under its handler's watch.
   A tool loop behind its first model call, and a request that it places again, are never put out.
 
