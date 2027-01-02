@@ -306,6 +306,60 @@ fn a_body_whose_producer_told_of_a_failure_counts_as_a_failed_body() {
 }
 
 #[test]
+fn a_body_carrying_a_told_stream_failure_signal_counts_as_a_failed_body() {
+    use smg_external_router::sse::StreamFailureSignal;
+
+    for (told, error_code) in [(true, "stream_error"), (false, "")] {
+        let rendered = render(|handle| async move {
+            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            let signal = StreamFailureSignal::default();
+            let slot = Arc::new(Mutex::new(Some(Body::from_stream(ReceiverStream::new(rx)))));
+            let carried = signal.clone();
+            let app = Router::new()
+                .route(
+                    "/stream",
+                    get(move || {
+                        let body = slot.lock().expect("slot").take().expect("once");
+                        let carried = carried.clone();
+                        async move {
+                            let mut response = Response::new(body);
+                            carried.carry(&mut response);
+                            response
+                        }
+                    }),
+                )
+                .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
+            let response = app.oneshot(request("/stream")).await.expect("response");
+            let mut body = response.into_body();
+            tx.send(Ok(Bytes::from_static(b"data: {}\n\n")))
+                .await
+                .expect("send");
+            assert!(body.frame().await.expect("a frame").is_ok());
+            if told {
+                signal.tell();
+            }
+            tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n")))
+                .await
+                .expect("send");
+            drop(tx);
+            assert!(body.frame().await.expect("a frame").is_ok());
+            assert!(body.frame().await.is_none(), "SSE body ends cleanly");
+            assert_eq!(
+                responses(&handle.render(), "/stream"),
+                sample("200", error_code),
+                "told: {told}"
+            );
+            drop(body);
+        });
+        assert_eq!(
+            responses(&rendered, "/stream"),
+            sample("200", error_code),
+            "told: {told}: {rendered}"
+        );
+    }
+}
+
+#[test]
 fn a_body_that_fails_under_an_error_head_keeps_a_gateway_error_code_the_head_carried() {
     // A relayed error head carries no gateway code: the failure names it.
     let rendered = render(|_| async {

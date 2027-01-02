@@ -108,15 +108,25 @@ pub(crate) async fn text_of(response: Response) -> String {
     String::from_utf8(bytes.to_vec()).expect("utf-8")
 }
 
+pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) -> SocketAddr {
+    answering_with_type(status, Some("application/json"), body, cut_short).await
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) -> SocketAddr {
+pub(crate) async fn answering_with_type(
+    status: u16,
+    content_type: Option<&'static str>,
+    body: &str,
+    cut_short: bool,
+) -> SocketAddr {
     let status = StatusCode::from_u16(status).expect("a status code");
     let declared = body.len() + usize::from(cut_short);
+    let ct_header = content_type.map_or_else(String::new, |ct| format!("content-type: {ct}\r\n"));
     let answer = format!(
-        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+        "HTTP/1.1 {status}\r\n{ct_header}\
          content-length: {declared}\r\nconnection: close\r\n\r\n{body}"
     );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
