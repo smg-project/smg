@@ -1,6 +1,6 @@
 # Testing
 
-This page is for a contributor who runs the crate's tests on a host other than Linux.
+This page is for a contributor who runs the crate's tests on a host other than Linux, or who fuzzes its policy spec.
 
 ## The tests that start a leader and its standby
 
@@ -27,3 +27,10 @@ sudo ifconfig lo0 alias 127.0.0.2 up
 
 The alias lasts until the Mac restarts.
 `sudo ifconfig lo0 -alias 127.0.0.2` removes it sooner.
+
+## Fuzzing the policy spec
+
+`fuzz/` holds coverage-guided fuzz targets that read a policy spec the way a host reads its spec file.
+Each input is refused with a message, or validates and makes one decision, without a panic.
+The folder is a Cargo workspace of its own on a nightly toolchain, and a nightly workflow runs its targets for a bounded time.
+How a target runs, what it checks and how a crash is filed are in [the fuzz crate's README](../fuzz/README.md).
