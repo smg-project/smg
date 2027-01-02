@@ -494,7 +494,9 @@ async fn mesh_startup_seeds_auto_bound_until_gossip_converges() {
         tokio::task::yield_now().await;
     }
     assert_eq!(bucket.available_tokens(), 1152.0, "seeded before any peer");
-    assert!(logs_contain("--mesh-peer-urls"));
+    assert!(logs_contain(
+        "Admission bound: shared across 4 gateways, from --mesh-peer-urls"
+    ));
 
     let alive = |name: &str, addr: &str| {
         (
@@ -611,4 +613,79 @@ async fn mesh_startup_seed_drops_when_dead_peer_finishes_first_probe() {
         tokio::task::yield_now().await;
     }
     assert_eq!(bucket.available_tokens(), 1536.0);
+}
+
+#[traced_test]
+#[tokio::test(start_paused = true)]
+async fn mesh_startup_seed_logs_retirement_when_sole_peer_fails() {
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let mut config = discovering(&[]);
+    config.grand_central = false;
+    config.health_check.disable_health_check = true;
+    let context = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("a context"),
+    );
+    let bucket = context.rate_limiter.as_ref().expect("rate limiter");
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .status(WorkerStatus::Ready)
+                .label("max_running_requests", "5120")
+                .build(),
+        ))
+        .expect("register");
+    for _ in 0..8 {
+        if bucket.available_tokens() == 4608.0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let state = mesh_of(&[("g1", "10.0.0.1:39527")]);
+    let sought = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&sought);
+    let (notify, changes) = watch::channel(0u64);
+    let named = Some(MeshFeed {
+        self_name: "g1".to_owned(),
+        sought: Box::new(move || {
+            let done = flag.load(Ordering::Acquire);
+            (done, (!done).then(|| NonZeroU32::new(2).unwrap()))
+        }),
+        changes,
+        members: MemberTable::new(Arc::clone(&state), "g1"),
+    });
+    let _tasks = start_discovery(
+        None,
+        None,
+        &context,
+        Some(Arc::clone(&state)),
+        named,
+        Some(39527),
+        CountSource::Mesh,
+    )
+    .await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 2304.0);
+    assert!(logs_contain("--mesh-peer-urls"));
+    assert!(!logs_contain("bootstrap gateway count seed retired"));
+
+    sought.store(true, Ordering::Release);
+    notify.send_modify(|v| *v += 1);
+    for _ in 0..8 {
+        if bucket.available_tokens() == 4608.0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 4608.0);
+    assert!(logs_contain("bootstrap gateway count seed retired"));
+    assert!(logs_contain(
+        "Admission bound: shared across 2 gateways, from --mesh-peer-urls"
+    ));
 }

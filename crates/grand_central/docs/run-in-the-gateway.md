@@ -358,7 +358,7 @@ The count never falls under 1.
 Under a router selector, `auto` does not count gateways outside it that share the workers: write the share as a number there.
 
 Where an admission follows `share: auto`, `/readiness` answers 503 until the first count, with the reason `no count of gateways yet`.
-A fleet that starts together counts 1 at each gateway until its peers turn Ready, so for those seconds the parts sum to more than the whole.
+Under Kubernetes discovery, a fleet that starts together counts 1 at each gateway until its peers turn Ready, so for those seconds the parts sum to more than the whole.
 
 A gateway that starts while the Kubernetes API is unreachable turns ready once its watch lists the pods.
 One whose Kubernetes client settings cannot be read never turns ready, with or without a mesh.

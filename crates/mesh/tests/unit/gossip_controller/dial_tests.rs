@@ -1676,6 +1676,87 @@ async fn a_stalled_literal_join_ping_times_out_and_sets_all_peers_sought() {
 }
 
 #[tokio::test]
+async fn a_stalled_restart_probe_during_initial_sweep_times_out_and_sets_all_peers_sought() {
+    use crate::membership::{write_member, Write, DISCOVERED};
+
+    let dead = non_listening_socket();
+    let dead_addr = dead.local_addr().expect("dead join peer");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let stalled_addr = listener.local_addr().expect("bound");
+    let (b, b_table, _) = serving_member("B", vec![dead_addr, stalled_addr]).await;
+    let d_down = NodeState {
+        name: "D".into(),
+        address: stalled_addr.to_string(),
+        status: NodeStatus::Down as i32,
+        version: 2,
+        metadata: HashMap::from([(DISCOVERED.into(), Vec::new())]),
+    };
+    let d_stale_alive = NodeState {
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        metadata: HashMap::new(),
+        ..d_down.clone()
+    };
+    {
+        let mut table = b_table.write();
+        table.insert("D".into(), d_down);
+        write_member(&mut table, "B", Write::Peer(d_stale_alive));
+    }
+    assert!(
+        super::restart_targets(&b_table.read(), "B")
+            .next()
+            .is_some(),
+        "D must be a non-live restart target"
+    );
+    let all_sought = Arc::new(AtomicBool::new(false));
+    let (membership_tx, mut membership_rx) = watch::channel(0u64);
+    let b = b
+        .with_all_peers_sought(Arc::clone(&all_sought))
+        .with_membership_watch(Arc::new(membership_tx));
+    let sought = Arc::clone(&b.peers_sought);
+    let (headers_tx, headers_rx) = oneshot::channel();
+    let (cancelled_tx, cancelled_rx) = oneshot::channel();
+    run_beside(b, async {
+        tokio::select! {
+            ended = serve_headers_then_stall(listener, headers_tx, cancelled_tx) => {
+                panic!("stalled peer stopped unexpectedly: {ended:?}");
+            }
+            () = async {
+                tokio::time::timeout(Duration::from_secs(5), headers_rx)
+                    .await
+                    .expect("stalled restart target sent headers on odd round")
+                    .expect("headers signal");
+                assert!(!all_sought.load(Ordering::Acquire));
+                let cancel_deadline = tokio::time::Instant::now()
+                    + super::PING_TIMEOUT
+                    + Duration::from_secs(2);
+                tokio::time::timeout_at(cancel_deadline, cancelled_rx)
+                    .await
+                    .expect("stalled restart probe cancelled within PING_TIMEOUT")
+                    .expect("cancel signal");
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !all_sought.load(Ordering::Acquire) {
+                        membership_rx.changed().await.expect("watch open");
+                    }
+                })
+                .await
+                .expect("all_peers_sought set after stalled restart probe timed out");
+                assert!(sought.load(Ordering::Acquire));
+                assert!(
+                    super::restart_targets(&b_table.read(), "B")
+                        .next()
+                        .is_none(),
+                    "timed-out restart hint must be retired"
+                );
+            } => {}
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn unconfirmed_discovery_does_not_retire_join_peer_in_round_targets_or_introduce() {
     use crate::{is_discovered, membership::DISCOVERED};
 

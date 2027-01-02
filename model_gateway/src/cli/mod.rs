@@ -2128,7 +2128,7 @@ struct IntegrationArgs {
 
     /// Where to join, as `ip:port` or `host:port` of other members' mesh listeners, space- or
     /// comma-separated. Each entry is dialed under its retry backoff until it
-    /// answers live or a live member is held there, even while other members
+    /// answers live or a confirmed member is held there, even while other members
     /// are live; with no live member, all entries are dialed in turn. On
     /// Kubernetes `--router-selector` finds the members instead. A host is looked up again and again.
     #[arg(long, num_args = 0.., value_delimiter = ',')]

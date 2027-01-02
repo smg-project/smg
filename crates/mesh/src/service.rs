@@ -35,8 +35,8 @@ pub struct MeshServerConfig {
     pub self_name: String,
     pub bind_addr: SocketAddr,
     pub advertise_addr: SocketAddr,
-    /// Join peers (`--mesh-peer-urls`) dialed under independent backoff until each answers live
-    /// or a live member is held at its address; with no live peer, all entries rotate in turn.
+    /// Join peers (`--mesh-peer-urls`) dialed under independent backoff until each answers live or
+    /// a confirmed member is held at its address; with no live peer, all entries rotate in turn.
     pub init_peers: Vec<SocketAddr>,
     pub mtls_config: Option<MTLSConfig>,
 }
@@ -205,7 +205,7 @@ impl MeshServerBuilder {
     }
 
     /// Adds join peers by `host:port` name. Each is looked up again and again, and the addresses
-    /// that no live member holds are dialed.
+    /// that no confirmed member holds are dialed.
     pub fn with_init_peer_names(mut self, names: Vec<String>) -> Self {
         self.init_peer_names = names;
         self

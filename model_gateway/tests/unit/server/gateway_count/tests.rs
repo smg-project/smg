@@ -356,6 +356,27 @@ fn a_bootstrap_seed_drops_to_live_membership_when_all_join_peers_are_sought() {
 }
 
 #[test]
+#[traced_test]
+fn a_direct_startup_seed_logs_retirement_when_all_join_peers_fail() {
+    let seed = NonZeroU32::new(4);
+    let alone = table(&[("g1", NodeStatus::Alive)]);
+    let (unseeded, unseeded_told) = told_source();
+    unseeded.mesh_count(&alone, "g1", (true, None));
+    assert_eq!(*unseeded_told.lock(), [1]);
+    assert!(!logs_contain("bootstrap gateway count seed retired"));
+
+    let (source, told) = told_source();
+    let source = source.with_seeded(true);
+    source.mesh_count(&alone, "g1", (false, seed));
+    assert!(told.lock().is_empty());
+    assert!(!logs_contain("bootstrap gateway count seed retired"));
+
+    source.mesh_count(&alone, "g1", (true, None));
+    assert_eq!(*told.lock(), [1]);
+    assert!(logs_contain("bootstrap gateway count seed retired"));
+}
+
+#[test]
 fn one_source_states_the_count_and_a_controller_comes_first() {
     let selecting = MeshDiscoveryConfig {
         router_selector: [("role".to_owned(), "router".to_owned())].into(),

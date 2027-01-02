@@ -62,6 +62,11 @@ impl GatewayCount {
         }
     }
 
+    pub(crate) fn with_seeded(self, seeded: bool) -> Self {
+        self.floored.set(seeded);
+        self
+    }
+
     pub(crate) fn counted(&self, count: NonZeroU32) {
         self.counted_by(count, self.by);
     }

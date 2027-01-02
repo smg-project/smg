@@ -2097,13 +2097,15 @@ async fn start_discovery(
     let mesh = mesh_cluster_state.zip(mesh_feed);
     let mesh = mesh.filter(|_| source == CountSource::Mesh);
     if let Some(((state, feed), tell)) = mesh.zip(tell.clone()) {
+        let mut seeded = false;
         if let Some(bound) = &app_context.auto_bound {
             if let Some(seed) = (feed.sought)().1 {
-                info!("Seeding admission bound to {seed} from --mesh-peer-urls");
+                info!("Admission bound: shared across {seed} gateways, from --mesh-peer-urls");
                 bound.set_gateways(seed);
+                seeded = true;
             }
         }
-        let count = GatewayCount::new("the mesh", tell);
+        let count = GatewayCount::new("the mesh", tell).with_seeded(seeded);
         let handle = count_by_mesh(count, state, feed.self_name, feed.sought, feed.changes);
         let name = "The mesh's count of gateways";
         discovery_tasks.0.push(supervise_discovery(name, handle));
