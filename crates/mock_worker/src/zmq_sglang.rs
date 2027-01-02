@@ -1412,6 +1412,7 @@ mod tests {
             .expect("send add");
 
             let mut loads = Vec::new();
+            let mut generated = 0usize;
             loop {
                 let frames = timeout(TEST_TIMEOUT, t.output_socket.recv())
                     .await
@@ -1419,10 +1420,24 @@ mod tests {
                     .expect("recv ok")
                     .into_vec();
                 let batch = SglangProtocol::decode_batch(&frames, layout).expect("decode batch");
-                let done = batch
-                    .outputs
-                    .iter()
-                    .any(|o| o.request_id.as_str() == rid && o.finish_reason.is_some());
+                let mut done = false;
+                for out in &batch.outputs {
+                    if out.request_id.as_str() == rid {
+                        generated += out.output_ids.len();
+                        if out.finish_reason.is_some() {
+                            assert_eq!(
+                                out.finish_reason.as_deref(),
+                                Some("length"),
+                                "{rid}: expected normal length finish, not abort"
+                            );
+                            assert_eq!(
+                                generated, 1,
+                                "{rid}: expected 1 generated token before accepting load"
+                            );
+                            done = true;
+                        }
+                    }
+                }
                 loads.push(batch.load);
                 if done {
                     return loads;

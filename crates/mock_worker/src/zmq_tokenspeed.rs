@@ -2478,7 +2478,18 @@ mod tests {
             let decoded =
                 TokenSpeedProtocol::decode_batch(&frames, &r.layout).expect("decode batch");
             assert_eq!(decoded.outputs.len(), 1);
-            assert_eq!(decoded.outputs[0].request_id.as_str(), rid);
+            let out = &decoded.outputs[0];
+            assert_eq!(out.request_id.as_str(), rid);
+            assert_eq!(
+                out.finish_reason.as_deref(),
+                Some("length"),
+                "{rid}: expected normal length finish, not abort"
+            );
+            assert_eq!(
+                out.output_ids.len(),
+                1,
+                "{rid}: expected 1 generated token before accepting load"
+            );
             decoded.load.expect("realistic TokenSpeed load")
         }
 
