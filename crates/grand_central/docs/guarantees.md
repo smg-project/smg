@@ -134,7 +134,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - A watch page's first row passes at any size.
 
-- A file remembers a lease that its dispatch deadline, or (for a single) a repeat marked `again`, took off the file.
+- A file remembers a lease that its dispatch deadline, or a repeat marked `again`, took off the file.
   The two bounds hold together: 120 seconds, while the file has a place for the lease.
   [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
 
@@ -483,19 +483,20 @@ A pick carries a **lease** that books its worker.
   The crate's client says so for an encode request that its controller placed.
 
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight.
-  So is a single lease that a repeat marked `again` ended.
+  So is a lease whose last side a repeat marked `again` ended.
   A dispatch said in that time files it again.
 
 - A repeat's lease never takes a place from a deadline's.
   At the bound, dead places leave first, then the oldest live repeat of the gateway with the most.
-  An off-file `Hello` page forgets what it remembers of a repeat's lease and restores from the page.
+  A `Hello` page ends that difference, except for a side a repeat ended behind a live partner.
 
-- Like a deadline-ended lease, a repeat-ended single recovered late trues up no token-limit charge.
+- Like a deadline-ended lease, a repeat-ended lease recovered late trues up no token-limit charge.
 
 - A pair is filed again by its prefill's dispatch, or by its decode's while that side waited or stood chosen: a parallel dispatch reports the decode first.
   One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
 
 - Each side that waited then books its worker again, a chosen decode books its worker at its dispatch, and the request is counted until its end.
+  Where a repeat ended it, no later repeat ends a side that waits so, unless a `Hello`'s page listed it since.
 
 - A pair with a side in flight stays on file and is remembered too: a decode a call issued, or a prefill whose decode was sent first.
   A dispatch of the side given up, said in that time, takes that side up again on file.
@@ -746,7 +747,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A prefill listed with no decode is read and not restored.
 
 - A pair the controller holds takes the dispatch its page states for a side that waits and for a decode that stands chosen.
-  So does a side the dispatch deadline ended while the pair's other side was in flight, while its file remembers the lease.
+  So does a side the dispatch deadline ended behind a live partner, while its file remembers the lease or where a repeat filed the pair again.
 
 - A pair the controller remembers with a prefill that still waits reads that prefill as ended where the pages list its decode alone.
   The decode's dispatch then files the pair under the pick its file remembers.

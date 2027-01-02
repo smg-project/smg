@@ -6,7 +6,10 @@ use super::{
     },
     *,
 };
-use crate::{service::proto::completed::Class, store::Hand};
+use crate::{
+    service::proto::completed::Class,
+    store::{Hand, Listed},
+};
 
 fn full_at_two_pairs() -> Bed {
     full_at([1, 4])
@@ -465,37 +468,46 @@ fn a_duplicate_single_side_release_keeps_an_issued_pairs_preemption_offer_alive(
 
 #[test]
 fn a_late_prefill_dispatch_restores_an_expired_pairs_preemption_offer_in_the_same_generation() {
-    for sends in [[1, 4], [4, 1]] {
+    let ends = ["deadline", "repeat", "page", "sent in part", "due, page"];
+    for case in 0..10 {
+        let (sends, end) = ([[1, 4], [4, 1]][case % 2], ends[case / 2]);
         let bed = one_each_bed(full_document(sends));
-        let store = &bed.0;
-        let hand = open(store, GATEWAY);
-        let session = session_of(store, GATEWAY);
-
+        let (store, hand, session) = (&bed.0, open(&bed.0, GATEWAY), session_of(&bed.0, GATEWAY));
         let (lease, decode) = pair_of(&bed, 1, false);
-        assert!(decode.is_some(), "{sends:?}: both sides stand issued");
-        assert_eq!(kept_outs(store), 1, "{sends:?}: offer kept after filing");
-
+        assert!(decode.is_some() && kept_outs(store) == 1, "{sends:?}");
         let sides = store.sides(GATEWAY, lease.id).expect("pair on file");
         let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
-        assert_eq!(store.expire(after_ttl).len(), 1, "{sends:?}: pair expires");
+        if case < 2 {
+            assert_eq!(store.expire(after_ttl).len(), 1, "{sends:?}: pair expires");
+        } else {
+            assert!(store.asked_again(GATEWAY, sides.record.request, after_ttl));
+        }
+        if case / 2 == 2 {
+            assert_eq!(store.remember(sides, [false; 2], after_ttl), Listed::Laid);
+        }
         assert_eq!(kept_outs(store), 0, "{sends:?}: expiry drops offer");
 
-        let frame = sent(&lease, proto::Side::Prefill, 0);
-        lifecycle::dispatched(store, &hand, &frame, after_ttl + Duration::from_secs(1))
-            .expect("late prefill dispatch reads");
-        pass(store);
+        let send = |side, t| {
+            lifecycle::dispatched(store, &hand, &sent(&lease, side, 0), t).expect("reads");
+            pass(store);
+        };
+        let at = after_ttl + Duration::from_secs(1);
+        if case / 2 == 4 {
+            send(proto::Side::Decode, at);
+            let due = at + Duration::from_secs(6);
+            assert_eq!(store.expire(due).len(), 1);
+            let want = Listed::Sent([Some(0), None], [0; 2]);
+            assert_eq!(store.remember(sides, [true; 2], due), want);
+            send(proto::Side::Prefill, due);
+        } else {
+            send(proto::Side::Prefill, at);
+            if case / 2 == 3 {
+                assert_eq!(store.remember(sides, [true, false], at), Listed::OnFile);
+            }
+        }
         let ticket = ticket_of(&pair_answered(&bed, arrival(2), false));
-        assert_eq!(
-            session.take_named(),
-            [lease.id.0],
-            "{sends:?}: higher-priority arrival evicts the revived pair"
-        );
-        assert_eq!(
-            kept_outs(store),
-            1,
-            "{sends:?}: revived pair stays listed until its last word"
-        );
-
+        assert_eq!(session.take_named(), [lease.id.0], "{sends:?}, {end}");
+        assert_eq!(kept_outs(store), 1, "{sends:?}: stays listed");
         let prefill = given_up(&lease, proto::Side::Prefill, lease.booked);
         completed(store, &hand, &prefill).expect("prefill cancels");
         let decode = proto::Released {
@@ -504,11 +516,7 @@ fn a_late_prefill_dispatch_restores_an_expired_pairs_preemption_offer_in_the_sam
         };
         lifecycle::released(store, &hand, &decode).expect("decode abandons");
         assert_eq!(counted_out(store), Some(1), "{sends:?}: eviction counted");
-        assert_eq!(
-            turned(store, GATEWAY),
-            [ticket],
-            "{sends:?}: evicting the revived pair hands the turn to the arrival"
-        );
+        assert_eq!(turned(store, GATEWAY), [ticket], "{sends:?}: hands turn");
         assert_eq!(kept_outs(store), 0, "{sends:?}: no offer left behind");
     }
 

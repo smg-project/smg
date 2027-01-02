@@ -40,7 +40,6 @@ impl Kept {
         (self.canary, self.prefill_row, self.held_tokens, self.named)
     }
 
-    #[cfg(feature = "controller")]
     pub(super) const fn again(&self) -> bool {
         matches!(self.kind, Kind::Repeat)
     }
@@ -57,10 +56,11 @@ struct Tables {
     order: VecDeque<(Instant, Key)>,
     /// Live deadline-ended leases in `leases`.
     ordered: usize,
-    /// The places repeats made. At the bound they leave ahead of those in `order`.
-    repeats: VecDeque<(Instant, Key)>,
-    /// Live repeat-ended leases in `leases` by gateway.
-    repeated: FxHashMap<GatewayId, usize>,
+    /// Per-gateway repeat queues sorted by `ended` paired with each gateway's live repeat count
+    /// in `leases`; evicted ahead of `order` at the bound.
+    repeats: FxHashMap<GatewayId, (VecDeque<(Instant, Key)>, usize)>,
+    /// Sum of queue lengths across `repeats`.
+    repeat_places: usize,
     #[cfg(feature = "controller")]
     offers: FxHashMap<Key, KeptOffer>,
 }
@@ -102,15 +102,31 @@ fn reclaim_dead(
     queue.len() < before
 }
 
+fn keep_trimmed(q: &mut VecDeque<(Instant, Key)>) -> bool {
+    if q.is_empty() {
+        return false;
+    }
+    if q.capacity() > q.len() * 4 {
+        q.shrink_to(q.len() * 2);
+    }
+    true
+}
+
 impl Tables {
     fn places(&self) -> usize {
-        self.order.len() + self.repeats.len()
+        debug_assert_eq!(
+            self.repeat_places,
+            self.repeats.values().map(|(q, _)| q.len()).sum::<usize>()
+        );
+        self.order.len() + self.repeat_places
     }
 
     fn first_ended(&self) -> Option<Instant> {
-        [self.order.front(), self.repeats.front()]
+        let repeats = self.repeats.values().filter_map(|(q, _)| q.front());
+        self.order
+            .front()
             .into_iter()
-            .flatten()
+            .chain(repeats)
             .map(|&(at, _)| at)
             .min()
     }
@@ -125,11 +141,8 @@ impl Tables {
         match kind {
             Kind::Order => self.ordered -= 1,
             Kind::Repeat => {
-                if let Some(n) = self.repeated.get_mut(&gateway) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.repeated.remove(&gateway);
-                    }
+                if let Some((_, live)) = self.repeats.get_mut(&gateway) {
+                    *live -= 1;
                 }
             }
             #[cfg(feature = "controller")]
@@ -205,7 +218,9 @@ impl Remembered {
             }
         }
         let places = self.0.as_deref().map_or(0, Tables::places);
-        if places >= REMEMBERED && !self.let_dead_order_go() && !self.let_most_repeated_go() {
+        let incoming = again.then_some(key.0);
+        if places >= REMEMBERED && !self.let_dead_order_go() && !self.let_most_repeated_go(incoming)
+        {
             if again {
                 return false;
             }
@@ -214,8 +229,10 @@ impl Remembered {
         let tables = self.0.get_or_insert_with(Box::default);
         let asks = tables.first_ended().is_none_or(|first| ended < first);
         if again {
-            insert_sorted(&mut tables.repeats, (ended, key));
-            *tables.repeated.entry(key.0).or_default() += 1;
+            let (queue, live) = tables.repeats.entry(key.0).or_default();
+            insert_sorted(queue, (ended, key));
+            *live += 1;
+            tables.repeat_places += 1;
         } else {
             insert_sorted(&mut tables.order, (ended, key));
             tables.ordered += 1;
@@ -264,6 +281,14 @@ impl Remembered {
         if let Some(old) = tables.leases.insert(key, Box::new(kept)) {
             tables.uncount(key.0, old.kind);
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn keep_held(&mut self, key: Key, again: bool, at: Option<Instant>) -> bool {
+        self.take(&key).is_some_and(|k| {
+            let at = at.unwrap_or(k.ended);
+            self.keep_as(key, k.sides, (k.keyed, again), k.said(), at)
+        })
     }
 
     #[cfg(feature = "controller")]
@@ -334,16 +359,26 @@ impl Remembered {
             let Some(t) = &mut self.0 else {
                 break;
             };
-            let (r, f) = (pop(&mut t.repeats), pop(&mut t.order));
-            if let Some(p) = r {
-                t.let_go(p, Kind::Repeat);
-            }
-            if let Some(p) = f {
-                t.let_go(p, Kind::Order);
-            }
-            if r.is_none() && f.is_none() {
+            let Some(p) = pop(&mut t.order) else {
                 break;
-            }
+            };
+            t.let_go(p, Kind::Order);
+        }
+        if let Some(t) = self.0.as_deref_mut() {
+            let mut left = places;
+            t.repeats.retain(|_, (q, live)| {
+                for p in (0..left).map_while(|_| pop(q)) {
+                    t.repeat_places -= 1;
+                    left -= 1;
+                    if live_in(&t.leases, p, Kind::Repeat) {
+                        t.leases.remove(&p.1);
+                        *live -= 1;
+                        #[cfg(feature = "controller")]
+                        t.offers.remove(&p.1);
+                    }
+                }
+                keep_trimmed(q)
+            });
         }
         self.clear_spent();
     }
@@ -363,23 +398,38 @@ impl Remembered {
     }
 
     /// Reclaims dead or duplicate repeat slots first; else the gateway with the most live repeats
-    /// gives up its oldest.
-    fn let_most_repeated_go(&mut self) -> bool {
+    /// gives up its oldest (tie-break: incoming gateway, then smallest gateway id).
+    fn let_most_repeated_go(&mut self, incoming: Option<GatewayId>) -> bool {
         let Some(t) = self.0.as_mut().filter(|t| !t.repeats.is_empty()) else {
             return false;
         };
-        if t.repeats.len() != t.repeated.values().sum::<usize>()
-            && reclaim_dead(&mut t.repeats, &t.leases, Kind::Repeat)
-        {
+        let mut freed = 0;
+        t.repeats.retain(|_, (q, live)| {
+            if q.len() != *live {
+                let before = q.len();
+                reclaim_dead(q, &t.leases, Kind::Repeat);
+                freed += before - q.len();
+            }
+            keep_trimmed(q)
+        });
+        if freed != 0 {
+            t.repeat_places -= freed;
             return true;
         }
-        let at = t
-            .repeated
+        if let Some((&victim, _)) = t
+            .repeats
             .iter()
-            .max_by_key(|&(_, n)| n)
-            .and_then(|(&g, _)| t.repeats.iter().position(|(_, k)| k.0 == g));
-        if let Some(place) = t.repeats.remove(at.unwrap_or(0)) {
-            t.let_go(place, Kind::Repeat);
+            .max_by_key(|&(&g, (_, live))| (*live, Some(g) == incoming, std::cmp::Reverse(g.0)))
+        {
+            if let Some((q, _)) = t.repeats.get_mut(&victim) {
+                if let Some(place) = q.pop_front() {
+                    if !keep_trimmed(q) {
+                        t.repeats.remove(&victim);
+                    }
+                    t.repeat_places -= 1;
+                    t.let_go(place, Kind::Repeat);
+                }
+            }
         }
         true
     }
@@ -400,8 +450,13 @@ impl Remembered {
             let stays = |gateway: &GatewayId| gone.binary_search(gateway).is_err();
             tables.leases.retain(|(gateway, _), _| stays(gateway));
             tables.order.retain(|(_, key)| stays(&key.0));
-            tables.repeats.retain(|(_, key)| stays(&key.0));
-            tables.repeated.retain(|gateway, _| stays(gateway));
+            tables.repeats.retain(|gateway, (queue, _)| {
+                let keep = stays(gateway);
+                if !keep {
+                    tables.repeat_places -= queue.len();
+                }
+                keep
+            });
             tables.ordered = tables
                 .leases
                 .values()

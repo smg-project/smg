@@ -228,7 +228,7 @@ fn a_waiting_lease_on_file_past_its_deadline_waits_on_for_the_dispatch_its_page_
     };
     for id in [1, 2] {
         let owed = bed.store.remember(page(id), [true, false], due);
-        assert_eq!(owed, Listed::Sent([Some(0), None]));
+        assert_eq!(owed, Listed::Sent([Some(0), None], [0; 2]));
     }
     assert_eq!(bed.told(), []);
     let mut issued = lease(GATEWAY, 3, due);

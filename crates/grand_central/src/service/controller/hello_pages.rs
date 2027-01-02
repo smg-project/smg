@@ -549,16 +549,16 @@ pub(crate) fn restore(
         };
         let (id, pair) = (page.record.lease.id, page.decode.is_some());
         let laid = store.remember(page, sent, now);
-        if let Listed::Sent(places) = laid {
+        if let Listed::Sent(places, since) = laid {
             let own = if pair { Side::Prefill } else { Side::Single };
-            for (side, place) in [own, Side::Decode].into_iter().zip(places) {
+            for ((side, place), since) in [own, Side::Decode].into_iter().zip(places).zip(since) {
                 let Some(target_index) = place else {
                     continue;
                 };
                 let dispatch = Dispatch {
                     target_index,
                     side,
-                    ..Dispatch::default()
+                    since_decision_micros: since,
                 };
                 store.hand(hand, id, Said::Dispatched(dispatch, now));
             }
