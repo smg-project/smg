@@ -1,5 +1,12 @@
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex, PoisonError},
+};
+
+use tokio::sync::Notify;
+
 use super::{
-    watch, Arc, Copies, Duration, GrpcCopy, LiveMirror, MirrorPair, PairState, Placed,
+    watch, Arc, Copies, Duration, GrpcCopy, LiveGuard, LiveMirror, MirrorPair, PairState, Placed,
     SemaphorePermit,
 };
 
@@ -24,16 +31,52 @@ pub(crate) async fn send_grpc_with_fallback(
         }
         .into(),
     };
+    let watches = (&pair, cut_rx, copies.epoch_tx.subscribe(), copies.epoch());
     copies
-        .send_grpc(
-            placed,
-            grpc,
-            sticky,
-            bytes,
-            (&pair, cut_rx),
-            (false, fallback),
-        )
+        .send_grpc(placed, grpc, sticky, bytes, watches, (false, fallback))
         .await
+}
+
+type CopyGate = (Arc<Notify>, Arc<Notify>);
+
+static BEFORE_COPY_ATTEMPT: LazyLock<Mutex<HashMap<usize, CopyGate>>> =
+    LazyLock::new(Mutex::default);
+
+/// Holds the next `dispatch_attempt` for `copies` right before `copy_attempt`.
+pub(crate) fn pause_before_copy_attempt(
+    copies: &Copies,
+) -> (Arc<Notify>, Arc<Notify>, CopyGateGuard) {
+    let key = std::ptr::from_ref(copies) as usize;
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    BEFORE_COPY_ATTEMPT
+        .lock()
+        .expect("gate lock")
+        .insert(key, (Arc::clone(&arrived), Arc::clone(&release)));
+    (arrived, Arc::clone(&release), CopyGateGuard(key, release))
+}
+
+pub(crate) struct CopyGateGuard(usize, Arc<Notify>);
+
+impl Drop for CopyGateGuard {
+    fn drop(&mut self) {
+        let _ = BEFORE_COPY_ATTEMPT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+        self.1.notify_one();
+    }
+}
+
+pub(crate) async fn before_copy_attempt(copies: &Copies) {
+    let key = std::ptr::from_ref(copies) as usize;
+    let gate = BEFORE_COPY_ATTEMPT.lock().expect("gate lock").remove(&key);
+    if let Some((arrived, release)) = gate {
+        let wait = release.notified();
+        tokio::pin!(wait);
+        wait.as_mut().enable();
+        arrived.notify_one();
+        wait.await;
+    }
 }
 
 /// The places and the bytes that no copy to the set that a `shadow` names by `labels` holds.
@@ -78,6 +121,11 @@ pub(crate) fn copy_tree_chars(copies: &Copies, set: &str, model: &str) -> usize 
 /// Whether every pair in `live` has crossed the collected inspection cap.
 pub(crate) fn is_oversized(live: &LiveMirror) -> bool {
     !live.0.is_empty() && live.0.iter().all(|pair| pair.state.lock().oversized)
+}
+
+/// Watch receiver handles currently alive for `guard`'s epoch.
+pub(crate) fn live_guard_receiver_count(guard: &LiveGuard) -> usize {
+    guard._end.receiver_count()
 }
 
 /// The rows of a rendered page that start with `family`, sorted.

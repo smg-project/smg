@@ -11,6 +11,8 @@ use crate::mesh::discovery::MeshDiscoveryConfig;
 /// Slow safety read in case a membership notice is missed.
 const MESH_SAFETY_READ_PERIOD: Duration = Duration::from_secs(30);
 
+pub(crate) type MeshSeek = (bool, Option<NonZeroU32>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CountSource {
     Controller,
@@ -45,6 +47,8 @@ pub(crate) struct GatewayCount {
     by: &'static str,
     tell: Box<dyn Fn(NonZeroU32) + Send>,
     told: Cell<Option<NonZeroU32>>,
+    converged: Cell<bool>,
+    floored: Cell<bool>,
 }
 
 impl GatewayCount {
@@ -53,25 +57,33 @@ impl GatewayCount {
             by,
             tell: Box::new(tell),
             told: Cell::new(None),
+            converged: Cell::new(false),
+            floored: Cell::new(false),
         }
     }
 
+    pub(crate) fn with_seeded(self, seeded: bool) -> Self {
+        self.floored.set(seeded);
+        self
+    }
+
     pub(crate) fn counted(&self, count: NonZeroU32) {
+        self.counted_by(count, self.by);
+    }
+
+    fn counted_by(&self, count: NonZeroU32, by: &str) {
         let before = self.told.replace(Some(count));
         if before == Some(count) {
             return;
         }
         let before = before.map_or_else(|| "none".to_owned(), |told| told.to_string());
-        info!(
-            "The count of gateways moves from {before} to {count}, by {}",
-            self.by
-        );
+        info!("The count of gateways moves from {before} to {count}, by {by}");
         (self.tell)(count);
     }
 
     /// Only the first count waits for a confirmed peer or a completed search.
     /// Later rounds count this gateway even while discoveries are pending.
-    fn mesh_count(&self, state: &ClusterState, self_name: &str, sought: bool) {
+    fn mesh_count(&self, state: &ClusterState, self_name: &str, (sought, seed): MeshSeek) {
         let state = state.read();
         let own = state.get(self_name).map(|node| node.address.as_str());
         let mut addresses = HashSet::new();
@@ -94,7 +106,18 @@ impl GatewayCount {
         }
         let others = u32::try_from(addresses.len()).unwrap_or(u32::MAX);
         drop(state);
-        self.counted(NonZeroU32::MIN.saturating_add(others));
+        let live = NonZeroU32::MIN.saturating_add(others);
+        let floor = seed.filter(|&n| !self.converged.get() && live < n);
+        if let Some(floor) = floor {
+            self.floored.set(true);
+            self.counted_by(floor, "the mesh's configured peers (--mesh-peer-urls)");
+        } else {
+            self.converged.set(true);
+            if self.floored.replace(false) {
+                info!("The mesh's bootstrap gateway count seed retired (live {live})");
+            }
+            self.counted(live);
+        }
     }
 }
 
@@ -102,7 +125,7 @@ pub(crate) fn count_by_mesh(
     count: GatewayCount,
     state: ClusterState,
     self_name: String,
-    sought: impl Fn() -> bool + Send + 'static,
+    sought: impl Fn() -> MeshSeek + Send + 'static,
     mut changes: watch::Receiver<u64>,
 ) -> task::JoinHandle<()> {
     #[expect(

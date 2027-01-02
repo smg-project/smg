@@ -33,6 +33,8 @@ async fn placeholder_preparation_records_whether_the_language_model_reads_the_gr
     assert!(PlaceholderTokens::default().language_model_reads_grids());
     assert!(!PlaceholderTokens::default().resizes_source_images());
     assert!(!PlaceholderTokens::worker_only().resizes_source_images());
+    assert!(!PlaceholderTokens::default().resizes_low_detail_images());
+    assert!(!PlaceholderTokens::worker_only().resizes_low_detail_images());
     let families = [
         (
             "org/minimax-m3",
@@ -40,6 +42,7 @@ async fn placeholder_preparation_records_whether_the_language_model_reads_the_gr
             serde_json::json!({"model_type": "minimax_m3_vl"}),
             false,
             true,
+            false,
         ),
         (
             "org/qwen2-vl",
@@ -47,9 +50,18 @@ async fn placeholder_preparation_records_whether_the_language_model_reads_the_gr
             serde_json::json!({"model_type": "qwen2_vl", "image_token_id": 151655}),
             true,
             false,
+            false,
+        ),
+        (
+            "org/DeepSeek-V4.1-Flash-1214",
+            &[("<｜deepseek_image｜>", 129264)],
+            serde_json::json!({"model_type": "deepseek_v41", "image_token_id": 129264}),
+            true,
+            false,
+            true,
         ),
     ];
-    for (model_id, tokens, config, reads, resizes) in families {
+    for (model_id, tokens, config, reads, resizes, low_detail) in families {
         let registry = Arc::new(MultimodalConfigRegistry::new());
         registry.insert(
             "tok".to_string(),
@@ -82,6 +94,11 @@ async fn placeholder_preparation_records_whether_the_language_model_reads_the_gr
             "{model_id}"
         );
         assert_eq!(placeholders.resizes_source_images(), resizes, "{model_id}");
+        assert_eq!(
+            placeholders.resizes_low_detail_images(),
+            low_detail,
+            "{model_id}"
+        );
     }
 }
 

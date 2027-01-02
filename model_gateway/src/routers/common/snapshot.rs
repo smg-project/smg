@@ -287,8 +287,7 @@ impl ModelWorkerSnapshot {
                 let facts = stated_facts(&workers);
                 let summary = self.0.routing.pool_summary(pool).cloned();
                 let index = self.0.routing.pool_member_index(pool).cloned();
-                PublishedList::stating_with_summary(workers, facts, summary)
-                    .with_member_index(index)
+                PublishedList::stating_shared(workers, facts, summary).with_member_index(index)
             })
             .lent()
     }
@@ -333,7 +332,16 @@ impl Generation for ModelWorkerSnapshot {
     }
 
     fn again(&self) -> Self {
-        Self::from_routing(Arc::clone(&self.0.routing))
+        let mut next = Self::from_routing(Arc::clone(&self.0.routing));
+        for (dst, src) in next.0.lent.iter_mut().zip(&self.0.lent) {
+            if let Some(list) = src.get() {
+                let _ = dst.set(list.again());
+            }
+        }
+        if let Some(ring) = self.0.hash_ring.get() {
+            let _ = next.0.hash_ring.set(Arc::clone(ring));
+        }
+        next
     }
 
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {

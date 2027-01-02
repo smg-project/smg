@@ -713,3 +713,240 @@ fn parent_digest_prefers_valid_gap_digest_over_mismatched_live_peer_digest() {
         (3, 1, 0)
     );
 }
+
+#[test]
+fn explicit_salt_matching_lora_name_does_not_treat_explicit_peer_as_inferred() {
+    let (out, _) = normalize_all(vec![one(vec![
+        with(
+            store_on("CPU", &[1100], Some(9100), &[1, 2, 3, 4]),
+            "lora_name",
+            json!("X"),
+        ),
+        with(
+            with(
+                store_on("GPU", &[1100], None, &[1, 2, 3, 4]),
+                "lora_name",
+                json!("Y"),
+            ),
+            "cache_salt",
+            json!("X"),
+        ),
+        store_on("CPU", &[1101], Some(1100), &[5, 6, 7, 8]),
+    ])]);
+    assert_eq!(ns_of(&out[0].events[2]), (Some("X"), None));
+}
+
+#[test]
+fn explicit_partial_disambiguates_inferred_record_on_duplicate_replay_and_cross_tier_lookup() {
+    let (out, _) = normalize_all(vec![one(vec![
+        with(
+            store_on("GPU", &[1110, 1111], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            "extra_keys",
+            json!([["L"], ["L"]]),
+        ),
+        remove_on("GPU", &[1110]),
+        with(
+            store_on("GPU", &[1111], Some(1110), &[5, 6, 7, 8]),
+            "lora_name",
+            json!("L"),
+        ),
+        store_on("GPU", &[1112], Some(1111), &[9, 10, 11, 12]),
+        store_on("CPU", &[1113], Some(1111), &[13, 14, 15, 16]),
+        with(
+            store_on("GPU", &[1120, 1121], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            "extra_keys",
+            json!([["L", "S"], ["L", "S"]]),
+        ),
+        remove_on("GPU", &[1120]),
+        with(
+            store_on("GPU", &[1121], Some(1120), &[5, 6, 7, 8]),
+            "lora_name",
+            json!("L"),
+        ),
+        store_on("GPU", &[1122], Some(1121), &[9, 10, 11, 12]),
+        store_on("CPU", &[1123], Some(1121), &[13, 14, 15, 16]),
+        with(
+            store_on("GPU", &[1130], None, &[1, 2, 3, 4]),
+            "extra_keys",
+            json!([["L"]]),
+        ),
+        with(
+            store_on("CPU", &[1130], Some(9130), &[1, 2, 3, 4]),
+            "lora_name",
+            json!("L"),
+        ),
+        store_on("CPU", &[1131], Some(1130), &[5, 6, 7, 8]),
+        with(
+            store_on("GPU", &[1140], None, &[1, 2, 3, 4]),
+            "extra_keys",
+            json!([["L", "S"]]),
+        ),
+        with(
+            store_on("CPU", &[1140], Some(9140), &[1, 2, 3, 4]),
+            "lora_name",
+            json!("L"),
+        ),
+        store_on("CPU", &[1141], Some(1140), &[5, 6, 7, 8]),
+    ])]);
+    assert_eq!(ns_of(&out[0].events[3]), (Some("L"), None));
+    assert_eq!(ns_of(&out[0].events[4]), (Some("L"), None));
+    assert_eq!(ns_of(&out[0].events[8]), (Some("L"), Some("S")));
+    assert_eq!(ns_of(&out[0].events[9]), (Some("L"), Some("S")));
+    assert_eq!(ns_of(&out[0].events[12]), (Some("L"), None));
+    assert_eq!(ns_of(&out[0].events[15]), (Some("L"), Some("S")));
+}
+
+#[test]
+fn unresolved_local_live_partial_falls_back_to_resolved_peer_gap_namespace() {
+    let mut n = Normalizer::new();
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![
+            with(
+                with(
+                    store_on("GPU", &[1150, 1151], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+                    "lora_name",
+                    json!("L"),
+                ),
+                "cache_salt",
+                json!("S"),
+            ),
+            remove_on("GPU", &[1150]),
+        ]),
+        0,
+        &mut id,
+    );
+    n.clear_gap_blocks(Some(0));
+    let out = normalize(
+        &mut n,
+        one(vec![
+            with(
+                store_on("CPU", &[1151], Some(1150), &[5, 6, 7, 8]),
+                "lora_name",
+                json!("L"),
+            ),
+            store_on("CPU", &[1152], Some(1151), &[9, 10, 11, 12]),
+        ]),
+        5,
+        &mut id,
+    );
+    assert_eq!(ns_of(&out.events[1]), (Some("L"), Some("S")));
+}
+
+#[test]
+fn local_inferred_gap_entry_disambiguates_against_explicit_peer_gap_entry() {
+    let mut n = Normalizer::new();
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![
+            with(
+                store_on("GPU", &[1160], None, &[1, 2, 3, 4]),
+                "extra_keys",
+                json!([["L", "S"]]),
+            ),
+            with(
+                with(
+                    store_on("CPU", &[1160], None, &[1, 2, 3, 4]),
+                    "lora_name",
+                    json!("L"),
+                ),
+                "cache_salt",
+                json!("S"),
+            ),
+        ]),
+        0,
+        &mut id,
+    );
+    n.clear_gap_blocks(Some(0));
+    let out = normalize(
+        &mut n,
+        one(vec![
+            store_on("GPU", &[1161], Some(1160), &[5, 6, 7, 8]),
+            with(
+                store_on("GPU", &[1162], Some(1160), &[9, 10, 11, 12]),
+                "cache_salt",
+                json!("override"),
+            ),
+        ]),
+        5,
+        &mut id,
+    );
+    assert_eq!(ns_of(&out.events[0]), (Some("L"), Some("S")));
+    assert_eq!(ns_of(&out.events[1]), (None, Some("override")));
+}
+
+#[test]
+fn unresolved_nameless_parent_propagates_unresolved_status_to_main_child() {
+    let nameless_b = with(
+        with(
+            with(
+                store_on("CPU", &[1171], Some(1170), &[5, 6, 7, 8]),
+                "group_idx",
+                Value::Null,
+            ),
+            "kv_cache_spec_kind",
+            json!("sliding_window"),
+        ),
+        "lora_name",
+        json!("L"),
+    );
+    let (out, _) = normalize_all(vec![one(vec![
+        nameless_b,
+        store_on("CPU", &[1172], Some(1171), &[9, 10, 11, 12]),
+        with(
+            with(
+                store_on(
+                    "GPU",
+                    &[1170, 1171, 1172],
+                    None,
+                    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+                ),
+                "lora_name",
+                json!("L"),
+            ),
+            "cache_salt",
+            json!("S"),
+        ),
+        store_on("DISK", &[1173], Some(1172), &[13, 14, 15, 16]),
+    ])]);
+    assert_eq!(ns_of(&out[0].events[1]), (Some("L"), None));
+    assert_eq!(ns_of(&out[0].events[3]), (Some("L"), Some("S")));
+}
+
+#[test]
+fn parent_digest_prefers_valid_nameless_digest_over_mismatched_live_peer_digest() {
+    let tokens: Vec<u32> = (51..=58).collect();
+    let chain = sglang_chain(&tokens, 4, None);
+    let (s0, s1) = (chain[0].1, chain[1].1);
+    let nameless_root = with(
+        with(
+            store_on("GPU", &[s0], None, &tokens[0..4]),
+            "group_idx",
+            Value::Null,
+        ),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let mut n = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![
+            nameless_root,
+            store_on("CPU", &[s0], None, &[99, 99, 99, 99]),
+            store_on("GPU", &[s1], Some(s0), &tokens[4..8]),
+        ]),
+        0,
+        &mut id,
+    );
+    assert_eq!(
+        (
+            n.counts().hash_checked,
+            n.counts().hash_mismatch,
+            n.counts().hash_unverifiable
+        ),
+        (3, 1, 0)
+    );
+}
