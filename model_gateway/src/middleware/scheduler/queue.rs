@@ -5,7 +5,7 @@ use smg_auth::RequestId;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{engine::SchedulerPermit, Class};
+use super::{permit::SchedulerPermit, Class};
 use crate::middleware::fifo::Fifo;
 
 /// A request waiting in a class queue; only a granted permit is sent on `permit_tx`, since

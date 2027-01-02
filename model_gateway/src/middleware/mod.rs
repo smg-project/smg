@@ -10,6 +10,7 @@ mod fifo;
 pub mod inert;
 pub mod logging;
 pub mod messages_errors;
+mod messages_route;
 pub mod metrics;
 pub mod request_id;
 pub mod request_start;
