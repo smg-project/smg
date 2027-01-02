@@ -29,7 +29,8 @@ use tracing_subscriber::{
     Layer,
 };
 
-use super::events::get_module_path as events_module_path;
+/// The target of [`super::events`], whose events the filter exports.
+pub(super) const EVENTS_TARGET: &str = "smg::observability::events";
 
 /// Initialize `TRACER` and `PROVIDER` before publishing `true` with Release. Readers use
 /// Acquire. At shutdown, publish `false` only after the provider shutdown attempt.
@@ -44,7 +45,7 @@ fn get_allowed_targets() -> &'static [&'static str; 3] {
         [
             "smg::otel-trace",
             "smg::observability::otel_trace",
-            events_module_path(),
+            EVENTS_TARGET,
         ]
     })
 }

@@ -376,8 +376,9 @@ impl HttpsListenerHandle {
         self.active_connections.load(Ordering::Acquire)
     }
 
-    fn subscribe(&self) -> watch::Receiver<ShutdownSignal> {
-        self.tx.subscribe()
+    /// Consumes this handle clone (dropping its sender) for the listener's receiver and counter.
+    fn into_listener_side(self) -> (watch::Receiver<ShutdownSignal>, Arc<AtomicUsize>) {
+        (self.tx.subscribe(), self.active_connections)
     }
 }
 
@@ -465,9 +466,7 @@ pub(crate) fn prepare_https_listener(
     } = params;
     tcp_listener.set_nonblocking(true)?;
     let tcp_listener = TokioTcpListener::from_std(tcp_listener)?;
-    let shutdown_rx = handle.subscribe();
-    let active_connections = Arc::clone(&handle.active_connections);
-    drop(handle);
+    let (shutdown_rx, active_connections) = handle.into_listener_side();
     let ready = ReadyHttpsListener {
         tcp_listener,
         local_addr,
