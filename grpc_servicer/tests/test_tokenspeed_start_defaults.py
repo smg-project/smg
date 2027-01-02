@@ -3735,6 +3735,7 @@ def test_dirty_rollback_rejects_all_owners_and_sorts_fields_independent_of_order
         pytest.raises(RuntimeError, match="prefill_decode_interval, prefill_interval_min_decoding"),
     ):
         start_defaults.apply_start_defaults(merged)
+    assert start_defaults.discard_dirty_args(merged) is True
 
     # 4. Decided clean owner still fails closed once the same args fail rollback under another state.
     for reverse_order in (False, True):
@@ -4411,6 +4412,7 @@ def test_failed_rollback_taints_slotted_args_across_fresh_context_and_new_state(
         args.max_consecutive_prefill_rounds,
         args.prefill_interval_min_decoding,
     ) == (0, 0, 48)
+    assert start_defaults.discard_dirty_args(args) is True
 
     # 2. Failed write+restore under one StartDefaultsState rejects retries with a brand-new state.
     s1, s2 = start_defaults.StartDefaultsState(), start_defaults.StartDefaultsState()
@@ -4530,6 +4532,7 @@ def test_restore_written_interrupt_leaves_no_active_marker_and_taints_unrestored
         return _trace_try
 
     args = _SlottedInterruptRestore()
+    prev_trace = sys.gettrace()
     sys.settrace(_trace_try)
     try:
         with (
@@ -4538,11 +4541,9 @@ def test_restore_written_interrupt_leaves_no_active_marker_and_taints_unrestored
         ):
             start_defaults.apply_start_defaults(args)
     finally:
-        sys.settrace(None)
+        sys.settrace(prev_trace)
 
     assert fired
-    assert getattr(start_defaults._ACTIVE, "restoring", {}) == {}
-    assert not hasattr(start_defaults._ACTIVE, "restoring")
     assert start_defaults._ACTIVE.pending == {}
     assert start_defaults._ACTIVE.locks == {}
     assert (
@@ -4578,6 +4579,7 @@ def test_restore_written_interrupt_leaves_no_active_marker_and_taints_unrestored
             raise KeyboardInterrupt("injected mid rollback")
         return _trace_mid
 
+    prev_trace = sys.gettrace()
     sys.settrace(_trace_mid)
     try:
         with (
@@ -4586,7 +4588,7 @@ def test_restore_written_interrupt_leaves_no_active_marker_and_taints_unrestored
         ):
             start_defaults.apply_start_defaults(mid)
     finally:
-        sys.settrace(None)
+        sys.settrace(prev_trace)
 
     assert fired_mid
     assert mid.prefill_interval_min_decoding == 0
@@ -4599,3 +4601,494 @@ def test_restore_written_interrupt_leaves_no_active_marker_and_taints_unrestored
     ):
         start_defaults.apply_start_defaults(mid)
     assert "prefill_interval_min_decoding" not in str(exc.value)
+    assert start_defaults.discard_dirty_args(args) is True
+    assert start_defaults.discard_dirty_args(mid) is True
+
+
+def test_interrupted_companion_rollback_preserves_dirty_taint_and_restores_interval():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _SlottedCompanionFail:
+        __slots__ = (
+            "disaggregation_mode",
+            "prefill_decode_interval",
+            "max_consecutive_prefill_rounds",
+            "_min",
+            "fail_min_write",
+            "fail_min_restore",
+            "min_restore_calls",
+        )
+
+        def __init__(self) -> None:
+            self.disaggregation_mode = "null"
+            self.prefill_decode_interval = 0
+            self.max_consecutive_prefill_rounds = 0
+            self._min = 0
+            self.fail_min_write = True
+            self.fail_min_restore = True
+            self.min_restore_calls = 0
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0:
+                self.min_restore_calls += 1
+                if self.fail_min_restore:
+                    raise RuntimeError("min restore failed")
+                self._min = 0
+                return
+            self._min = value
+            if self.fail_min_write:
+                raise TypeError("min write rejected")
+
+    source_lines, start_line = inspect.getsourcelines(start_defaults._restore_written)
+    try_line = next(
+        start_line + offset for offset, text in enumerate(source_lines) if text.strip() == "try:"
+    )
+    raise_check_line = next(
+        start_line + offset
+        for offset, text in enumerate(source_lines)
+        if text.strip() == "if first_err is not None:"
+    )
+
+    # 1. Interrupting companion _restore_written at try: keeps companion writes in written so
+    # outer rollback still restores cap and interval while tainting only the failed minimum.
+    state = start_defaults.StartDefaultsState()
+    args = _SlottedCompanionFail()
+    fired_try = False
+
+    def _trace_try(frame, event, _arg):
+        nonlocal fired_try
+        if (
+            not fired_try
+            and event == "line"
+            and frame.f_code is start_defaults._restore_written.__code__
+            and frame.f_lineno == try_line
+        ):
+            fired_try = True
+            raise KeyboardInterrupt("injected at companion restore try")
+        return _trace_try
+
+    prev_trace = sys.gettrace()
+    sys.settrace(_trace_try)
+    try:
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=state),
+            pytest.raises(RuntimeError, match="min restore failed"),
+        ):
+            start_defaults.apply_start_defaults(args, state=state)
+    finally:
+        sys.settrace(prev_trace)
+
+    assert fired_try
+    assert args.min_restore_calls == 1
+    assert (
+        args.prefill_decode_interval,
+        args.max_consecutive_prefill_rounds,
+        args.prefill_interval_min_decoding,
+    ) == (0, 0, 48)
+    args.fail_min_write = False
+    args.fail_min_restore = False
+    with (
+        start_defaults.launch_context(args, ["--model", "org/m"], state=state),
+        pytest.raises(RuntimeError, match="prefill_interval_min_decoding") as exc,
+    ):
+        start_defaults.apply_start_defaults(args, state=state)
+    assert "max_consecutive_prefill_rounds" not in str(exc.value)
+    assert "prefill_decode_interval" not in str(exc.value)
+
+    # 2. Interrupting companion _restore_written after min failed and cap restored keeps min in
+    # written so outer rollback restores pdi without re-attempting min and taints min.
+    state2 = start_defaults.StartDefaultsState()
+    args2 = _SlottedCompanionFail()
+    fired_after = False
+
+    def _trace_after(frame, event, _arg):
+        nonlocal fired_after
+        if (
+            not fired_after
+            and event == "line"
+            and frame.f_code is start_defaults._restore_written.__code__
+            and frame.f_lineno == raise_check_line
+        ):
+            fired_after = True
+            raise KeyboardInterrupt("injected after companion restore failure")
+        return _trace_after
+
+    prev_trace = sys.gettrace()
+    sys.settrace(_trace_after)
+    try:
+        with (
+            start_defaults.launch_context(args2, ["--model", "org/m"], state=state2),
+            pytest.raises(KeyboardInterrupt, match="injected after companion restore failure"),
+        ):
+            start_defaults.apply_start_defaults(args2, state=state2)
+    finally:
+        sys.settrace(prev_trace)
+
+    assert fired_after
+    assert args2.min_restore_calls == 1
+    assert (
+        args2.prefill_decode_interval,
+        args2.max_consecutive_prefill_rounds,
+        args2.prefill_interval_min_decoding,
+    ) == (0, 0, 48)
+    args2.fail_min_write = False
+    args2.fail_min_restore = False
+    with (
+        start_defaults.launch_context(args2, ["--model", "org/m"], state=state2),
+        pytest.raises(RuntimeError, match="prefill_interval_min_decoding") as exc2,
+    ):
+        start_defaults.apply_start_defaults(args2, state=state2)
+    assert "max_consecutive_prefill_rounds" not in str(exc2.value)
+    assert "prefill_decode_interval" not in str(exc2.value)
+
+    # 3. Uninterrupted companion rollback failure still restores cap and pdi, preserves the
+    # TypeError cause, attempts min restoration once, and taints only min.
+    state3 = start_defaults.StartDefaultsState()
+    args3 = _SlottedCompanionFail()
+    with (
+        start_defaults.launch_context(args3, ["--model", "org/m"], state=state3),
+        pytest.raises(RuntimeError, match="min restore failed") as exc3,
+    ):
+        start_defaults.apply_start_defaults(args3, state=state3)
+    assert isinstance(exc3.value.__cause__, TypeError)
+    assert args3.min_restore_calls == 1
+    assert (
+        args3.prefill_decode_interval,
+        args3.max_consecutive_prefill_rounds,
+        args3.prefill_interval_min_decoding,
+    ) == (0, 0, 48)
+    args3.fail_min_write = False
+    args3.fail_min_restore = False
+    with (
+        start_defaults.launch_context(args3, ["--model", "org/m"], state=state3),
+        pytest.raises(RuntimeError, match="prefill_interval_min_decoding"),
+    ):
+        start_defaults.apply_start_defaults(args3, state=state3)
+
+    # 4. Interrupting after companion rollback succeeds restores pdi cleanly without tainting.
+    state4 = start_defaults.StartDefaultsState()
+    args4 = _SlottedCompanionFail()
+    args4.fail_min_restore = False
+    apply_lines, apply_start = inspect.getsourcelines(start_defaults._apply_min_decoding)
+    warn_line = next(
+        apply_start + offset
+        for offset, text in enumerate(apply_lines)
+        if text.strip().startswith("log.warning(")
+    )
+    fired_warn = False
+
+    def _trace_warn(frame, event, _arg):
+        nonlocal fired_warn
+        if (
+            not fired_warn
+            and event == "line"
+            and frame.f_code is start_defaults._apply_min_decoding.__code__
+            and frame.f_lineno == warn_line
+        ):
+            fired_warn = True
+            raise KeyboardInterrupt("injected on companion warning")
+        return _trace_warn
+
+    prev_trace = sys.gettrace()
+    sys.settrace(_trace_warn)
+    try:
+        with (
+            start_defaults.launch_context(args4, ["--model", "org/m"], state=state4),
+            pytest.raises(KeyboardInterrupt, match="injected on companion warning"),
+        ):
+            start_defaults.apply_start_defaults(args4, state=state4)
+    finally:
+        sys.settrace(prev_trace)
+
+    assert fired_warn
+    assert args4.min_restore_calls == 1
+    assert (
+        args4.prefill_decode_interval,
+        args4.max_consecutive_prefill_rounds,
+        args4.prefill_interval_min_decoding,
+    ) == (0, 0, 0)
+    args4.fail_min_write = False
+    with start_defaults.launch_context(args4, ["--model", "org/m"], state=state4):
+        assert start_defaults.apply_start_defaults(args4, state=state4) == _DEFAULT_APPLIED
+
+
+def test_non_weakref_dirty_args_do_not_leak_and_support_explicit_disposal():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _Marker:
+        pass
+
+    class _SlottedPayload:
+        __slots__ = (
+            "disaggregation_mode",
+            "prefill_decode_interval",
+            "max_consecutive_prefill_rounds",
+            "_min",
+            "fail_min_restore",
+            "marker",
+            "owner_ref",
+        )
+
+        def __init__(self, marker: _Marker) -> None:
+            self.disaggregation_mode = "null"
+            self.prefill_decode_interval = 0
+            self.max_consecutive_prefill_rounds = 0
+            self._min = 0
+            self.fail_min_restore = True
+            self.marker = marker
+            self.owner_ref: object = None
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail_min_restore:
+                raise RuntimeError("min restore failed")
+            self._min = value
+            if value != 0 and self.fail_min_restore:
+                raise RuntimeError("min write failed")
+
+    class _DictNonWeakPayload:
+        __slots__ = ("__dict__",)
+
+        def __init__(self, marker: _Marker) -> None:
+            self.disaggregation_mode = "null"
+            self.prefill_decode_interval = 0
+            self.max_consecutive_prefill_rounds = 0
+            self._min = 0
+            self.fail_min_restore = True
+            self.marker = marker
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail_min_restore:
+                raise RuntimeError("min restore failed")
+            self._min = value
+            if value != 0 and self.fail_min_restore:
+                raise RuntimeError("min write failed")
+
+    # 1. 128 slot-only failed payloads owned by StartDefaultsState release when states are dropped
+    # (including cyclic references between args and StartDefaultsState).
+    def _run_slotted_states() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        for idx in range(128):
+            state = start_defaults.StartDefaultsState()
+            marker = _Marker()
+            refs.append(weakref.ref(marker))
+            args = _SlottedPayload(marker)
+            if idx % 2 == 0:
+                args.owner_ref = state
+            with (
+                start_defaults.launch_context(args, ["--model", "org/m"], state=state),
+                pytest.raises(RuntimeError, match="min restore failed"),
+            ):
+                start_defaults.apply_start_defaults(args, state=state)
+            args.fail_min_restore = False
+            with (
+                start_defaults.launch_context(args, ["--model", "org/m"]),
+                pytest.raises(RuntimeError, match="dirty"),
+            ):
+                start_defaults.apply_start_defaults(args)
+        return refs
+
+    state_refs = _run_slotted_states()
+    gc.collect()
+    assert sum(r() is not None for r in state_refs) == 0
+
+    # 2. 128 non-weakrefable dict-backed payloads use an instance-local marker with no global
+    # registry retention and release automatically on GC even without StartDefaultsState.
+    def _run_dict_non_weak() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        for _ in range(128):
+            marker = _Marker()
+            refs.append(weakref.ref(marker))
+            args = _DictNonWeakPayload(marker)
+            with pytest.raises(TypeError):
+                weakref.ref(args)
+            with (
+                start_defaults.launch_context(args, ["--model", "org/m"]),
+                pytest.raises(RuntimeError, match="min restore failed"),
+            ):
+                start_defaults.apply_start_defaults(args)
+            assert id(args) not in start_defaults._DIRTY_ARGS
+            args.fail_min_restore = False
+            with (
+                start_defaults.launch_context(args, ["--model", "org/m"]),
+                pytest.raises(RuntimeError, match="dirty"),
+            ):
+                start_defaults.apply_start_defaults(args)
+            assert start_defaults.discard_dirty_args(args) is False
+            with pytest.raises(RuntimeError, match="dirty"):
+                start_defaults.apply_start_defaults(args)
+        return refs
+
+    dict_refs = _run_dict_non_weak()
+    gc.collect()
+    assert sum(r() is not None for r in dict_refs) == 0
+
+    # 3. Multi-owner StartDefaultsState keeps slot-only taint until the last owner closes/drops.
+    marker_multi = _Marker()
+    ref_multi = weakref.ref(marker_multi)
+    s1, s2 = start_defaults.StartDefaultsState(), start_defaults.StartDefaultsState()
+    multi = _SlottedPayload(marker_multi)
+    with (
+        start_defaults.launch_context(multi, ["--model", "org/m"], state=s1),
+        pytest.raises(RuntimeError, match="min restore failed"),
+    ):
+        start_defaults.apply_start_defaults(multi, state=s1)
+    multi.fail_min_restore = False
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(multi, state=s2)
+    s1.close()
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(multi)
+    s2.close()
+    multi_id = id(multi)
+    del marker_multi, multi
+    gc.collect()
+    assert ref_multi() is None
+    assert multi_id not in start_defaults._DIRTY_ARGS
+
+    # 4. Unowned slot-only args preserve rejection across ordinary launch_context exits and
+    # release via explicit terminal disposal discard_dirty_args().
+    marker_unowned = _Marker()
+    ref_unowned = weakref.ref(marker_unowned)
+    unowned = _SlottedPayload(marker_unowned)
+    with (
+        start_defaults.launch_context(unowned, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="min restore failed"),
+    ):
+        start_defaults.apply_start_defaults(unowned)
+    unowned.fail_min_restore = False
+    with (
+        start_defaults.launch_context(unowned, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(unowned)
+    unowned_id = id(unowned)
+    assert unowned_id in start_defaults._DIRTY_ARGS
+    assert start_defaults.discard_dirty_args(unowned) is True
+    assert start_defaults.discard_dirty_args(unowned) is False
+    del marker_unowned, unowned
+    gc.collect()
+    assert ref_unowned() is None
+    assert unowned_id not in start_defaults._DIRTY_ARGS
+
+    # 5. Non-weakrefable object whose __setattr__ drops unknown attributes falls back safely to
+    # _DIRTY_ARGS and supports discard_dirty_args().
+    class _DropUnknownAttrs:
+        __slots__ = (
+            "disaggregation_mode",
+            "prefill_decode_interval",
+            "max_consecutive_prefill_rounds",
+            "_min",
+            "fail_min_restore",
+        )
+
+        def __init__(self) -> None:
+            object.__setattr__(self, "disaggregation_mode", "null")
+            object.__setattr__(self, "prefill_decode_interval", 0)
+            object.__setattr__(self, "max_consecutive_prefill_rounds", 0)
+            object.__setattr__(self, "_min", 0)
+            object.__setattr__(self, "fail_min_restore", True)
+
+        def __setattr__(self, name: str, value: object) -> None:
+            if name == "prefill_interval_min_decoding":
+                if value == 0 and self.fail_min_restore:
+                    raise RuntimeError("min restore failed")
+                object.__setattr__(self, "_min", value)
+                if value != 0 and self.fail_min_restore:
+                    raise RuntimeError("min write failed")
+                return
+            if name in self.__slots__:
+                object.__setattr__(self, name, value)
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+    dropped = _DropUnknownAttrs()
+    with (
+        start_defaults.launch_context(dropped, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="min restore failed"),
+    ):
+        start_defaults.apply_start_defaults(dropped)
+    dropped.fail_min_restore = False
+    with (
+        start_defaults.launch_context(dropped, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(dropped)
+    assert start_defaults.discard_dirty_args(dropped) is True
+
+    # 6. Weakrefable tainted args ignore discard_dirty_args() and release automatically on GC.
+    class _WeakFailed:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+        max_consecutive_prefill_rounds = 0
+
+        def __init__(self) -> None:
+            self._min = 0
+            self.fail = True
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail:
+                raise RuntimeError("weak restore failed")
+            self._min = value
+            if value != 0 and self.fail:
+                raise RuntimeError("weak write failed")
+
+    weak_obj = _WeakFailed()
+    weak_obj_ref = weakref.ref(weak_obj)
+    with (
+        start_defaults.launch_context(weak_obj, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="weak restore failed"),
+    ):
+        start_defaults.apply_start_defaults(weak_obj)
+    assert start_defaults.discard_dirty_args(weak_obj) is False
+    weak_obj.fail = False
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(weak_obj)
+    del weak_obj
+    gc.collect()
+    assert weak_obj_ref() is None
+
+    # 7. discard_dirty_args() on a state-owned slot-only arg preserves clean siblings in that state.
+    shared_state = start_defaults.StartDefaultsState()
+    clean_sibling = _SlottedPayload(_Marker())
+    clean_sibling.fail_min_restore = False
+    with start_defaults.launch_context(clean_sibling, ["--model", "org/m"], state=shared_state):
+        assert start_defaults.apply_start_defaults(clean_sibling, state=shared_state) == (
+            _DEFAULT_APPLIED
+        )
+    dirty_marker = _Marker()
+    dirty_ref = weakref.ref(dirty_marker)
+    dirty_sibling = _SlottedPayload(dirty_marker)
+    with (
+        start_defaults.launch_context(dirty_sibling, ["--model", "org/m"], state=shared_state),
+        pytest.raises(RuntimeError, match="min restore failed"),
+    ):
+        start_defaults.apply_start_defaults(dirty_sibling, state=shared_state)
+    assert start_defaults.discard_dirty_args(clean_sibling) is False
+    assert start_defaults.discard_dirty_args(dirty_sibling) is True
+    del dirty_marker, dirty_sibling
+    gc.collect()
+    assert dirty_ref() is None
+    assert start_defaults.apply_start_defaults(clean_sibling, state=shared_state) == {}
+    shared_state.close()

@@ -27,12 +27,18 @@ _SKIP_FLAGS = ("encoder_only", "is_embedding", "prefill_single_round")
 _GATE_FIELDS = ("prefill_attempt_interval", "prefill_any_attempt_interval")
 _SCHED_MODS = ("tokenspeed_engine.scheduler", "tokenspeed_scheduler.tokenspeed_scheduler_ext")
 _WHY = "two decode steps per prefill chunk shorten pauses (may raise TTFT for long prompts)"
+_DIRTY_ATTR = "_smg_start_defaults_dirty"
 
 
 @dataclasses.dataclass(slots=True)
 class _Entry:
     stated: frozenset[str] | None = None
     decided: bool = False
+    owner: weakref.ref[StartDefaultsState] | None = None
+
+
+class _DirtyMark(frozenset):
+    pass
 
 
 @dataclasses.dataclass(slots=True)
@@ -50,7 +56,7 @@ class _ActiveArgs(threading.local):
 _STATE_LOCK = threading.RLock()
 _ARG_LOCKS: dict[int, _ArgLock] = {}
 _WEAK_STATE: dict[int, tuple[weakref.ref[Any], _Entry]] = {}
-_DIRTY_ARGS: dict[int, tuple[weakref.ref[Any] | None, Any, set[str]]] = {}
+_DIRTY_ARGS: dict[int, tuple[str, Any, set[str]]] = {}
 _LAUNCH_STATE: ContextVar[tuple[tuple[Any, _Entry, _Entry | None], ...]] = ContextVar(
     "_LAUNCH_STATE", default=()
 )
@@ -74,8 +80,17 @@ class StartDefaultsState:
             key = id(args)
             if (entry := self._entries.get(key)) is not None:
                 return entry[1]
-            self._entries[key] = (args, state := _Entry())
+            self._entries[key] = (args, state := _Entry(owner=weakref.ref(self)))
             return state
+
+    def close(self) -> None:
+        """Release tracked non-weakrefable args and dirty records bound only to this state."""
+        with _STATE_LOCK:
+            keys, sid, dirty = tuple(self._entries), id(self), _DIRTY_ARGS
+            self._entries.clear()
+            for k in keys:
+                if (r := dirty.get(k)) and r[0] == "owners" and r[1].pop(sid, None) and not r[1]:
+                    del dirty[k]
 
 
 def _drop_weak(key: int, ref: weakref.ref[Any]) -> None:
@@ -217,12 +232,10 @@ def detect_compute_capability() -> tuple[int, int] | None:
         except ImportError:
             t = sys.modules.get("torch")
             c, hip = getattr(t, "cuda", None), getattr(getattr(t, "version", None), "hip", None)
-            init = getattr(c, "is_initialized", None)
-            cap = (
-                c.get_device_capability()
-                if not hip and c is not None and callable(init) and init() and c.is_available()
-                else None
-            )
+            ci = getattr(c, "is_initialized", None)
+            cap = None
+            if c is not None and not hip and callable(ci) and ci() and c.is_available():
+                cap = c.get_device_capability()
         else:
             p = cp() if callable(cp) else cp
             nv = getattr(p, "is_nvidia", False)
@@ -264,77 +277,116 @@ class _Write:
     old: Any
     new: Any
     done: bool = False
+    failed: bool = False
 
 
-def _same_value(a: Any, b: Any) -> bool:
-    return a is b or (type(a) is type(b) and bool(a == b))
+def _dirty_mark(args: Any) -> _DirtyMark | None:
+    with suppress(Exception):
+        return m if type(m := object.__getattribute__(args, _DIRTY_ATTR)) is _DirtyMark else None
+    return None
 
 
-def _restore_attr(args: Any, attr: str, old: Any, *, force: bool) -> None:
-    if not force:
-        try:
-            if _same_value(getattr(args, attr), old):
-                return
-        except Exception:
-            pass
-    setattr(args, attr, old)
-
-
-def _drop_dirty(key: int, ref: weakref.ref[Any]) -> None:
+def _drop_dirty(key: int, token: Any, sid: int | None = None) -> None:
     with _STATE_LOCK:
-        if _DIRTY_ARGS.get(key, (None,))[0] is ref:
+        rec = _DIRTY_ARGS.get(key)
+        if rec and sid is None and rec[0] == "ref" and rec[1] is token:
             del _DIRTY_ARGS[key]
+        elif rec and sid is not None and rec[0] == "owners" and rec[1].get(sid) is token:
+            del rec[1][sid]
+            if not rec[1]:
+                del _DIRTY_ARGS[key]
 
 
-def _dirty_attrs(args: Any) -> set[str]:
+def _dirty_matches(key: int, rec: tuple[str, Any, set[str]], args: Any) -> bool:
+    k, h, _ = rec
+    if k != "owners":
+        return (h() if k == "ref" else h) is args
+    return any((st := r()) and st._entries.get(key, (None,))[0] is args for r in h.values())
+
+
+def _bind_owners(key: int, owners: dict[int, Any], args: Any, states: Iterable[Any]) -> None:
+    for st in states:
+        st._for_args(args)
+        if (old := owners.get(sid := id(st))) is None or old() is not st:
+            owners[sid] = weakref.ref(st, lambda r, k=key, s=sid: _drop_dirty(k, r, s))
+
+
+def _owner_states(args: Any, state: Any, pending: Any = None) -> set[StartDefaultsState]:
+    raw = [o for obj, _, o in _LAUNCH_STATE.get() if obj is args and o]
+    raw += list(pending.values()) if pending else []
+    sts = {x.owner() for x in raw if isinstance(x, _Entry) and x.owner}
+    sts |= {x for x in (*raw, state) if isinstance(x, StartDefaultsState)}
+    return {st for st in sts if st is not None}
+
+
+def _dirty_attrs(args: Any, state: StartDefaultsState | None = None) -> set[str]:
     with _STATE_LOCK:
-        rec = _DIRTY_ARGS.get(id(args))
-        if rec is None:
-            return set()
-        ref, obj, attrs = rec
-        owner = obj if ref is None else ref()
-        return set(attrs) if owner is args else set()
+        if (rec := _DIRTY_ARGS.get(key := id(args))) and _dirty_matches(key, rec, args):
+            if rec[0] == "owners":
+                _bind_owners(key, rec[1], args, _owner_states(args, state))
+            return set(rec[2])
+    return set(mark) if (mark := _dirty_mark(args)) else set()
 
 
-def _mark_dirty(args: Any, attrs: Iterable[str]) -> None:
-    names = set(attrs)
-    if not names:
+def _mark_dirty(args: Any, attrs: Iterable[str], states: Iterable[Any] = ()) -> None:
+    if not (names := set(attrs)):
         return
-    with _STATE_LOCK:
-        key = id(args)
-        if (rec := _DIRTY_ARGS.get(key)) is not None:
-            ref, obj, existing = rec
-            if (obj if ref is None else ref()) is args:
-                existing |= names
+    key, ref = id(args), None
+    with suppress(TypeError):
+        ref = weakref.ref(args, lambda r, k=key: _drop_dirty(k, r))
+    if ref is None:
+        mark = _DirtyMark((_dirty_mark(args) or frozenset()) | names)
+        with suppress(Exception):
+            object.__setattr__(args, _DIRTY_ATTR, mark)
+            if _dirty_mark(args) is mark:
                 return
-        try:
-            ref = weakref.ref(args, lambda r, k=key: _drop_dirty(k, r))
-            _DIRTY_ARGS[key] = (ref, None, names)
-        except TypeError:
-            _DIRTY_ARGS[key] = (None, args, names)
+    with _STATE_LOCK:
+        if (rec := _DIRTY_ARGS.get(key)) and _dirty_matches(key, rec, args):
+            rec[2].update(names)
+        else:
+            holder: Any = ref if ref is not None else ({} if states else args)
+            kind = "ref" if ref is not None else ("owners" if states else "pin")
+            _DIRTY_ARGS[key] = (rec := (kind, holder, names))
+        if rec[0] == "owners":
+            _bind_owners(key, rec[1], args, states)
 
 
-def _dirty_args_error(attrs: set[str]) -> RuntimeError:
-    names = ", ".join(sorted(attrs))
-    return RuntimeError(
-        f"Start-default rollback left arguments dirty ({names}); pass fresh ServerArgs"
-    )
+def discard_dirty_args(args: Any) -> bool:
+    """Release process-global rollback-failure tracking for discarded slot-only ``args``."""
+    with _STATE_LOCK:
+        rec = _DIRTY_ARGS.get(key := id(args))
+        if not rec or rec[0] == "ref" or not _dirty_matches(key, rec, args):
+            return False
+        for ref in list(rec[1].values()) if rec[0] == "owners" else ():
+            if (st := ref()) and st._entries.get(key, (None,))[0] is args:
+                del st._entries[key]
+        del _DIRTY_ARGS[key]
+        return True
 
 
-def _restore_written(args: Any, entries: list[_Write], cause: BaseException) -> None:
+def _restore_written(args: Any, entries: list[_Write], cause: Any, *, start: int = 0) -> None:
     first_err: BaseException | None = None
     restored: set[int] = set()
     try:
-        for item in reversed(entries):
+        for item in reversed(entries[start:]):
+            if item.failed:
+                continue
             try:
-                _restore_attr(args, item.attr, item.old, force=item.done)
+                if not item.done:
+                    with suppress(Exception):
+                        cur, old = getattr(args, item.attr), item.old
+                        if cur is old or (type(cur) is type(old) and bool(cur == old)):
+                            restored.add(id(item))
+                            continue
+                setattr(args, item.attr, item.old)
             except BaseException as err:
+                item.failed = True
                 if first_err is None:
                     first_err = err
             else:
                 restored.add(id(item))
     finally:
-        entries[:] = [item for item in entries if id(item) not in restored]
+        entries[start:] = [item for item in entries[start:] if id(item) not in restored]
     if first_err is not None:
         raise first_err from cause
 
@@ -364,13 +416,7 @@ def _apply_min_decoding(args: Any, stated: Any, written: list[_Write], log: Any)
             setattr(args, attr, new_v)
             item.done = True
         except (AttributeError, TypeError) as error:
-            rollback = written[1:]
-            try:
-                del written[1:]
-                _restore_written(args, rollback, error)
-            except BaseException:
-                _mark_dirty(args, (w.attr for w in rollback))
-                raise
+            _restore_written(args, written, error, start=1)
             msg = "Start default --%s %s cannot be set on %s; keeping %r"
             log.warning(msg, attr.replace("_", "-"), new_v, type(args).__name__, old_v)
             return
@@ -447,8 +493,11 @@ def apply_start_defaults(
                 if state is not None:
                     pending[id(state)] = state
             return {}
-        if dirty := _dirty_attrs(args):
-            raise _dirty_args_error(dirty)
+        if dirty := _dirty_attrs(args, state):
+            names = ", ".join(sorted(dirty))
+            raise RuntimeError(
+                f"Start-default rollback left arguments dirty ({names}); pass fresh ServerArgs"
+            )
         entries = _tracked_entries(args, state)
         with _STATE_LOCK:
             if any(entry.decided for entry in entries):
@@ -468,8 +517,10 @@ def apply_start_defaults(
                     written.append(pdi)
                     args.prefill_decode_interval = val
                     pdi.done = True
-                except (AttributeError, TypeError) as error:
+                except BaseException as error:
                     _restore_written(args, written, error)
+                    if not isinstance(error, (AttributeError, TypeError)):
+                        raise
                     cls = type(args).__name__
                     log.warning(
                         "Start default %s %s cannot be set on %s; keeping %r",
@@ -478,9 +529,6 @@ def apply_start_defaults(
                         cls,
                         cur,
                     )
-                except BaseException as error:
-                    _restore_written(args, written, error)
-                    raise
                 else:
                     validating = False
                     try:
@@ -489,14 +537,13 @@ def apply_start_defaults(
                             validating = True
                             validate()
                             validating = False
-                        done = {item.attr: item.new for item in written}
-                        flags = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in done.items())
-                        md = done.get(_MIN_ATTR)
+                        applied = {item.attr: item.new for item in written}
+                        flags = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in applied.items())
+                        md = applied.get(_MIN_ATTR)
                         why = _WHY if md is None else f"two decode steps once {md}+ requests decode"
                         ov = f"{_FLAG} {kept}" + ("" if md is None else f" or {_MIN_FLAG} 0")
                         opt = f"pass {ov} to override or {START_DEFAULTS_ENV}=off to opt out"
                         log.info("Start default: %s (%s; %s)", flags, why, opt)
-                        applied = done
                         written.clear()
                     except BaseException as error:
                         _restore_written(args, written, error)
@@ -506,7 +553,7 @@ def apply_start_defaults(
         finally:
             _ACTIVE.pending.pop(arg_id, None)
             if written:
-                _mark_dirty(args, (item.attr for item in written))
+                _mark_dirty(args, (w.attr for w in written), _owner_states(args, state, pending))
         with _STATE_LOCK:
             for entry in entries:
                 entry.decided = True
