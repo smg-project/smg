@@ -2930,7 +2930,7 @@ def test_restore_attr_force_and_readback_error_fallback_paths():
     assert bool_mut._min == 0
 
 
-def test_incomplete_rollback_tracks_unresolved_and_repairs_or_rejects_retry():
+def test_incomplete_rollback_taints_args_and_rejects_every_retry():
     from smg_grpc_servicer.tokenspeed import start_defaults
 
     class _MutatingFailingRestoreSetter:
@@ -3057,7 +3057,7 @@ def test_incomplete_rollback_tracks_unresolved_and_repairs_or_rejects_retry():
     assert fresh_slotted.prefill_interval_min_decoding == 48
 
 
-def test_unresolved_rollback_preserves_caller_corrected_settings():
+def test_dirty_rollback_rejects_retry_without_overwriting_caller_settings():
     from smg_grpc_servicer.tokenspeed import start_defaults
 
     class _MutatingFailingRestoreSetter:
@@ -3122,7 +3122,7 @@ def test_unresolved_rollback_preserves_caller_corrected_settings():
     ) == (3, 2, 32)
 
 
-def test_unresolved_rollback_shared_across_reentrant_and_multi_state_owners():
+def test_dirty_taint_shared_across_reentrant_and_multi_state_owners():
     from smg_grpc_servicer.tokenspeed import start_defaults
 
     class _SlottedCapRestoreFail:
@@ -3931,3 +3931,522 @@ def test_dirty_reentrant_participant_on_fresh_call_fails_closed(caplog):
     off_args.reenter_in_pdi_getter = False
     with pytest.raises(RuntimeError, match="dirty"):
         start_defaults.apply_start_defaults(off_args, state=fresh)
+
+
+def test_dirty_reentrant_guard_defers_rejection_during_rollback(caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _SlottedRollbackReentry:
+        __slots__ = (
+            "disaggregation_mode",
+            "_pdi",
+            "_cap",
+            "_min",
+            "fail_cap_restore",
+            "fail_pdi_type_error",
+            "fail_min_type_error",
+            "fail_validate",
+            "validate_reenter",
+            "validate_swallow",
+            "validate_wrap_value_error",
+            "pdi_restore_reenter",
+            "cap_restore_reenter",
+            "validate_calls",
+        )
+
+        def __init__(self) -> None:
+            self.disaggregation_mode = "null"
+            self._pdi = 0
+            self._cap = 0
+            self._min = 0
+            self.fail_cap_restore = False
+            self.fail_pdi_type_error = False
+            self.fail_min_type_error = False
+            self.fail_validate = False
+            self.validate_reenter: start_defaults.StartDefaultsState | None = None
+            self.validate_swallow = False
+            self.validate_wrap_value_error = False
+            self.pdi_restore_reenter: start_defaults.StartDefaultsState | None = None
+            self.cap_restore_reenter: start_defaults.StartDefaultsState | None = None
+            self.validate_calls = 0
+
+        @property
+        def prefill_decode_interval(self) -> int:
+            return self._pdi
+
+        @prefill_decode_interval.setter
+        def prefill_decode_interval(self, value: int) -> None:
+            if value == 0 and self.pdi_restore_reenter is not None:
+                start_defaults.apply_start_defaults(self, state=self.pdi_restore_reenter)
+            self._pdi = value
+            if value != 0 and self.fail_pdi_type_error:
+                raise TypeError("pdi read-only")
+
+        @property
+        def max_consecutive_prefill_rounds(self) -> int:
+            return self._cap
+
+        @max_consecutive_prefill_rounds.setter
+        def max_consecutive_prefill_rounds(self, value: int) -> None:
+            if value == 0 and self.fail_cap_restore:
+                raise RuntimeError("cap restore failed")
+            if value == 0 and self.cap_restore_reenter is not None:
+                start_defaults.apply_start_defaults(self, state=self.cap_restore_reenter)
+            self._cap = value
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value != 0 and self.fail_min_type_error:
+                raise TypeError("min read-only")
+            self._min = value
+
+        def validate_prefill_delay(self) -> None:
+            self.validate_calls += 1
+            if self.validate_reenter is not None:
+                try:
+                    start_defaults.apply_start_defaults(self, state=self.validate_reenter)
+                except RuntimeError:
+                    if self.validate_wrap_value_error:
+                        raise ValueError("rejected") from None
+                    if not self.validate_swallow:
+                        raise
+            if self.fail_validate:
+                raise ValueError("rejected")
+
+    def _taint_pair(args: _SlottedRollbackReentry):
+        p1, p2 = start_defaults.StartDefaultsState(), start_defaults.StartDefaultsState()
+        args.fail_cap_restore = True
+        args.fail_validate = True
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=p1),
+            pytest.raises(RuntimeError, match="cap restore failed"),
+        ):
+            start_defaults.apply_start_defaults(args, state=p2)
+        args.fail_cap_restore = False
+        args.fail_validate = False
+        args.max_consecutive_prefill_rounds = 0
+        args.validate_calls = 0
+        return p1, p2
+
+    # 1. Clean state re-entering in pdi setter during rollback after validator visited dirty p2.
+    for swallow, wrap in ((True, True), (True, False), (False, False)):
+        args = _SlottedRollbackReentry()
+        _, p2 = _taint_pair(args)
+        fresh, clean_rb, brand_new = (start_defaults.StartDefaultsState() for _ in range(3))
+        args.validate_reenter = p2
+        args.validate_swallow = swallow
+        args.validate_wrap_value_error = wrap
+        args.pdi_restore_reenter = clean_rb
+        caplog.clear()
+        with (
+            caplog.at_level(logging.INFO),
+            start_defaults.launch_context(args, ["--model", "org/m"], state=fresh),
+            pytest.raises(RuntimeError, match="dirty") as exc,
+        ):
+            start_defaults.apply_start_defaults(args, state=fresh)
+        if wrap:
+            assert isinstance(exc.value.__cause__, ValueError)
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (0, 0, 0)
+        assert not any("Start default:" in r.message for r in caplog.records)
+        assert not any("Skipping start default" in r.message for r in caplog.records)
+
+        args.validate_reenter = None
+        args.pdi_restore_reenter = None
+        for owner in (fresh, p2, clean_rb):
+            with pytest.raises(RuntimeError, match="dirty"):
+                start_defaults.apply_start_defaults(args, state=owner)
+        # Because rollback restored 0/0/0, a brand-new state validates instead of adopting 2/0/0.
+        args.validate_calls = 0
+        with start_defaults.launch_context(args, ["--model", "org/m"], state=brand_new):
+            assert start_defaults.apply_start_defaults(args, state=brand_new) == _DEFAULT_APPLIED
+        assert args.validate_calls == 1
+
+    # 2. Direct dirty re-entry in pdi setter during rollback after clean validation ValueError.
+    args = _SlottedRollbackReentry()
+    _, p2 = _taint_pair(args)
+    fresh = start_defaults.StartDefaultsState()
+    args.fail_validate = True
+    args.pdi_restore_reenter = p2
+    caplog.clear()
+    with (
+        caplog.at_level(logging.INFO),
+        start_defaults.launch_context(args, ["--model", "org/m"], state=fresh),
+        pytest.raises(RuntimeError, match="dirty") as exc,
+    ):
+        start_defaults.apply_start_defaults(args, state=fresh)
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert (
+        args.prefill_decode_interval,
+        args.max_consecutive_prefill_rounds,
+        args.prefill_interval_min_decoding,
+    ) == (0, 0, 0)
+    assert not any("Skipping start default" in r.message for r in caplog.records)
+    args.fail_validate = False
+    args.pdi_restore_reenter = None
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(args, state=fresh)
+
+    # 3. Companion rollback re-entering dirty p2 restores cap and pdi cleanly before rejecting.
+    args = _SlottedRollbackReentry()
+    _, p2 = _taint_pair(args)
+    fresh, clean_rb = start_defaults.StartDefaultsState(), start_defaults.StartDefaultsState()
+    args.fail_min_type_error = True
+    args.cap_restore_reenter = p2
+    args.pdi_restore_reenter = clean_rb
+    caplog.clear()
+    with (
+        caplog.at_level(logging.INFO),
+        start_defaults.launch_context(args, ["--model", "org/m"], state=fresh),
+        pytest.raises(RuntimeError, match="dirty") as exc,
+    ):
+        start_defaults.apply_start_defaults(args, state=fresh)
+    assert isinstance(exc.value.__cause__, TypeError)
+    assert (
+        args.prefill_decode_interval,
+        args.max_consecutive_prefill_rounds,
+        args.prefill_interval_min_decoding,
+    ) == (0, 0, 0)
+    assert not any("cannot be set" in r.message for r in caplog.records)
+    assert not any("Start default:" in r.message for r in caplog.records)
+    args.fail_min_type_error = False
+    args.cap_restore_reenter = None
+    args.pdi_restore_reenter = None
+    for owner in (fresh, p2, clean_rb):
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(args, state=owner)
+
+    # 4. pdi TypeError rollback re-entering dirty p2 restores pdi cleanly and skips warning.
+    args = _SlottedRollbackReentry()
+    _, p2 = _taint_pair(args)
+    fresh = start_defaults.StartDefaultsState()
+    args.fail_pdi_type_error = True
+    args.pdi_restore_reenter = p2
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING),
+        start_defaults.launch_context(args, ["--model", "org/m"], state=fresh),
+        pytest.raises(RuntimeError, match="dirty") as exc,
+    ):
+        start_defaults.apply_start_defaults(args, state=fresh)
+    assert isinstance(exc.value.__cause__, TypeError)
+    assert args.prefill_decode_interval == 0
+    assert not any("cannot be set" in r.message for r in caplog.records)
+    args.fail_pdi_type_error = False
+    args.pdi_restore_reenter = None
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(args, state=fresh)
+
+
+def test_dirty_getter_reentry_checked_before_writing_defaults(caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _SlottedHookedReentry:
+        __slots__ = (
+            "_pdi",
+            "_cap",
+            "_min",
+            "fail_cap_restore",
+            "fail_min_restore",
+            "fail_validate",
+            "reenter_state",
+            "reenter_hook",
+            "writes",
+            "min_reads",
+            "validate_calls",
+        )
+
+        def __init__(self) -> None:
+            self._pdi = 0
+            self._cap = 0
+            self._min = 0
+            self.fail_cap_restore = False
+            self.fail_min_restore = False
+            self.fail_validate = False
+            self.reenter_state: start_defaults.StartDefaultsState | None = None
+            self.reenter_hook: str | None = None
+            self.writes: list[tuple[str, int]] = []
+            self.min_reads = 0
+            self.validate_calls = 0
+
+        def _maybe_reenter(self, hook: str) -> None:
+            if self.reenter_hook == hook and self.reenter_state is not None:
+                try:
+                    start_defaults.apply_start_defaults(self, state=self.reenter_state)
+                except RuntimeError:
+                    pass
+
+        @property
+        def disaggregation_mode(self) -> str:
+            self._maybe_reenter("disaggregation_mode")
+            return "null"
+
+        @property
+        def prefill_decode_interval(self) -> int:
+            self._maybe_reenter("pdi_get")
+            return self._pdi
+
+        @prefill_decode_interval.setter
+        def prefill_decode_interval(self, value: int) -> None:
+            self.writes.append(("pdi", value))
+            self._maybe_reenter("pdi_set")
+            self._pdi = value
+
+        @property
+        def max_consecutive_prefill_rounds(self) -> int:
+            return self._cap
+
+        @max_consecutive_prefill_rounds.setter
+        def max_consecutive_prefill_rounds(self, value: int) -> None:
+            if value == 0 and self.fail_cap_restore:
+                raise RuntimeError("cap restore failed")
+            self.writes.append(("cap", value))
+            self._maybe_reenter("cap_set")
+            self._cap = value
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            self.min_reads += 1
+            self._maybe_reenter("min_get")
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail_min_restore:
+                raise RuntimeError("min restore failed")
+            self.writes.append(("min", value))
+            self._min = value
+
+        @property
+        def validate_prefill_delay(self):
+            self._maybe_reenter("validate_get")
+
+            def _validate() -> None:
+                self.validate_calls += 1
+                if self.fail_validate:
+                    raise ValueError("validation failed")
+
+            return _validate
+
+    def _make_tainted():
+        p1, p2, fresh = (start_defaults.StartDefaultsState() for _ in range(3))
+        args = _SlottedHookedReentry()
+        args.fail_cap_restore = True
+        args.fail_validate = True
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=p1),
+            pytest.raises(RuntimeError, match="cap restore failed"),
+        ):
+            start_defaults.apply_start_defaults(args, state=p2)
+        args.fail_cap_restore = False
+        args.fail_validate = False
+        args.max_consecutive_prefill_rounds = 0
+        args.writes.clear()
+        args.min_reads = 0
+        args.validate_calls = 0
+        return p2, fresh, args
+
+    # 1. Pre-write eligibility reads (pdi_get, disaggregation_mode) reject with zero writes.
+    for hook in ("pdi_get", "disaggregation_mode"):
+        p2, fresh, args = _make_tainted()
+        args.fail_min_restore = True
+        args.reenter_state = p2
+        args.reenter_hook = hook
+        caplog.clear()
+        with (
+            caplog.at_level(logging.INFO),
+            start_defaults.launch_context(args, ["--model", "org/m"], state=fresh),
+            pytest.raises(RuntimeError, match="dirty"),
+        ):
+            start_defaults.apply_start_defaults(args, state=fresh)
+        assert args.writes == []
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (0, 0, 0)
+        assert not any("Start default:" in r.message for r in caplog.records)
+        args.reenter_hook = None
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(args, state=fresh)
+
+    # 2. Forward pdi_set, min_get, and cap_set reject before touching downstream writes.
+    for hook, want_writes, want_min_reads in (
+        ("pdi_set", [("pdi", 2), ("pdi", 0)], 0),
+        ("min_get", [("pdi", 2), ("pdi", 0)], 1),
+        ("cap_set", [("pdi", 2), ("cap", 4), ("cap", 0), ("pdi", 0)], 1),
+    ):
+        p2, fresh, args = _make_tainted()
+        args.fail_min_restore = True
+        args.reenter_state = p2
+        args.reenter_hook = hook
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=fresh),
+            pytest.raises(RuntimeError, match="dirty"),
+        ):
+            start_defaults.apply_start_defaults(args, state=fresh)
+        assert args.writes == want_writes
+        assert args.min_reads == want_min_reads
+        assert (
+            args.prefill_decode_interval,
+            args.max_consecutive_prefill_rounds,
+            args.prefill_interval_min_decoding,
+        ) == (0, 0, 0)
+        args.reenter_hook = None
+        with pytest.raises(RuntimeError, match="dirty"):
+            start_defaults.apply_start_defaults(args, state=fresh)
+
+    # 3. validate_prefill_delay getter swallowing dirty re-entry rejects before calling validate().
+    p2, fresh, args = _make_tainted()
+    args.reenter_state = p2
+    args.reenter_hook = "validate_get"
+    with (
+        start_defaults.launch_context(args, ["--model", "org/m"], state=fresh),
+        pytest.raises(RuntimeError, match="dirty"),
+    ):
+        start_defaults.apply_start_defaults(args, state=fresh)
+    assert args.validate_calls == 0
+    assert (
+        args.prefill_decode_interval,
+        args.max_consecutive_prefill_rounds,
+        args.prefill_interval_min_decoding,
+    ) == (0, 0, 0)
+    args.reenter_hook = None
+    with pytest.raises(RuntimeError, match="dirty"):
+        start_defaults.apply_start_defaults(args, state=fresh)
+
+
+def test_dirty_reentry_during_success_logging_rolls_back_writes():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _SlottedLogReentry:
+        __slots__ = (
+            "disaggregation_mode",
+            "prefill_decode_interval",
+            "max_consecutive_prefill_rounds",
+            "_min",
+            "fail_min_write",
+            "fail_min_restore",
+        )
+
+        def __init__(self) -> None:
+            self.disaggregation_mode = "null"
+            self.prefill_decode_interval = 0
+            self.max_consecutive_prefill_rounds = 0
+            self._min = 0
+            self.fail_min_write = False
+            self.fail_min_restore = False
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0 and self.fail_min_restore:
+                raise RuntimeError("min restore failed")
+            self._min = value
+            if value != 0 and self.fail_min_write:
+                raise RuntimeError("min write failed")
+
+        def validate_prefill_delay(self) -> None:
+            pass
+
+    class _ReenterFilter(logging.Filter):
+        def __init__(self, cb) -> None:
+            super().__init__()
+            self._cb = cb
+
+        def filter(self, record: logging.LogRecord) -> bool:
+            if "Start default:" in record.getMessage():
+                self._cb()
+            return True
+
+    # 1. Threshold leftover (0/0/48) + clean (0/0/0): INFO filter re-entering dirty p2 rolls back.
+    for reset_min in (False, True):
+        for swallow in (False, True):
+            p1, p2, fresh = (start_defaults.StartDefaultsState() for _ in range(3))
+            args = _SlottedLogReentry()
+            args.fail_min_write = True
+            args.fail_min_restore = True
+            with (
+                start_defaults.launch_context(args, ["--model", "org/m"], state=p1),
+                pytest.raises(RuntimeError, match="min restore failed"),
+            ):
+                start_defaults.apply_start_defaults(args, state=p2)
+            assert (
+                args.prefill_decode_interval,
+                args.max_consecutive_prefill_rounds,
+                args.prefill_interval_min_decoding,
+            ) == (0, 0, 48)
+            args.fail_min_write = False
+            args.fail_min_restore = False
+            if reset_min:
+                args.prefill_interval_min_decoding = 0
+            want = (0, 0, 0) if reset_min else (0, 0, 48)
+
+            def _cb(target=args, owner=p2, catch=swallow) -> None:
+                try:
+                    start_defaults.apply_start_defaults(target, state=owner)
+                except RuntimeError:
+                    if not catch:
+                        raise
+
+            log = logging.getLogger(f"{__name__}.log_reentry.{reset_min}.{swallow}")
+            log.setLevel(logging.INFO)
+            flt = _ReenterFilter(_cb)
+            log.addFilter(flt)
+            try:
+                with (
+                    start_defaults.launch_context(args, ["--model", "org/m"], state=fresh),
+                    pytest.raises(RuntimeError, match="dirty"),
+                ):
+                    start_defaults.apply_start_defaults(args, log=log, state=fresh)
+            finally:
+                log.removeFilter(flt)
+            assert (
+                args.prefill_decode_interval,
+                args.max_consecutive_prefill_rounds,
+                args.prefill_interval_min_decoding,
+            ) == want
+            with pytest.raises(RuntimeError, match="dirty"):
+                start_defaults.apply_start_defaults(args, state=fresh)
+
+    # 2. Non-dirty ValueError from success logging rolls back and propagates without caching.
+    args = _SlottedLogReentry()
+    fresh = start_defaults.StartDefaultsState()
+    log = logging.getLogger(f"{__name__}.log_value_error")
+    log.setLevel(logging.INFO)
+
+    def _raise_val_err() -> None:
+        raise ValueError("log sink failed")
+
+    flt = _ReenterFilter(_raise_val_err)
+    log.addFilter(flt)
+    try:
+        with (
+            start_defaults.launch_context(args, ["--model", "org/m"], state=fresh),
+            pytest.raises(ValueError, match="log sink failed"),
+        ):
+            start_defaults.apply_start_defaults(args, log=log, state=fresh)
+    finally:
+        log.removeFilter(flt)
+    assert (
+        args.prefill_decode_interval,
+        args.max_consecutive_prefill_rounds,
+        args.prefill_interval_min_decoding,
+    ) == (0, 0, 0)
+    with start_defaults.launch_context(args, ["--model", "org/m"], state=fresh):
+        assert start_defaults.apply_start_defaults(args, log=log, state=fresh) == _DEFAULT_APPLIED
+    assert (
+        args.prefill_decode_interval,
+        args.max_consecutive_prefill_rounds,
+        args.prefill_interval_min_decoding,
+    ) == (2, 4, 48)

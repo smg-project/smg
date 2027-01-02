@@ -46,6 +46,7 @@ class _ActiveArgs(threading.local):
     def __init__(self) -> None:
         self.pending: dict[int, dict[int, _Entry | StartDefaultsState]] = {}
         self.locks: dict[int, int] = {}
+        self.restoring: dict[int, int] = {}
 
 
 _STATE_LOCK = threading.RLock()
@@ -289,13 +290,22 @@ def _restore_written(
     args: Any, entries: Sequence[_Write], cause: BaseException, failed: set[str]
 ) -> None:
     first_err: BaseException | None = None
-    for item in reversed(entries):
-        try:
-            _restore_attr(args, item.attr, item.old, force=item.done)
-        except BaseException as err:
-            failed.add(item.attr)
-            if first_err is None:
-                first_err = err
+    key = id(args)
+    depth = _ACTIVE.restoring.get(key, 0)
+    _ACTIVE.restoring[key] = depth + 1
+    try:
+        for item in reversed(entries):
+            try:
+                _restore_attr(args, item.attr, item.old, force=item.done)
+            except BaseException as err:
+                failed.add(item.attr)
+                if first_err is None:
+                    first_err = err
+    finally:
+        if depth == 0:
+            del _ACTIVE.restoring[key]
+        else:
+            _ACTIVE.restoring[key] = depth
     if first_err is not None:
         raise first_err from cause
 
@@ -314,6 +324,16 @@ def _dirty_args_error(attrs: set[str]) -> RuntimeError:
     return RuntimeError(
         f"Start-default rollback left arguments dirty ({names}); pass fresh ServerArgs"
     )
+
+
+def _raise_if_pending_dirty(args: Any, *, cause: BaseException | None = None) -> None:
+    if pending := _ACTIVE.pending.get(id(args)):
+        with _STATE_LOCK:
+            dirty = _collect_dirty(args, pending.values())
+        if dirty:
+            if cause is None:
+                raise _dirty_args_error(dirty)
+            raise _dirty_args_error(dirty) from cause
 
 
 def _apply_min_decoding(
@@ -337,6 +357,7 @@ def _apply_min_decoding(
             break
     plan.append((_MIN_ATTR, cur_min, default_prefill_interval_min_decoding(args)))
     for attr, old_v, new_v in plan:
+        _raise_if_pending_dirty(args)
         item = _Write(attr, old_v, new_v)
         written.append(item)
         try:
@@ -345,6 +366,7 @@ def _apply_min_decoding(
         except (AttributeError, TypeError) as error:
             rollback, written[1:] = written[1:], []
             _restore_written(args, rollback, error, failed)
+            _raise_if_pending_dirty(args, cause=error)
             msg = "Start default --%s %s cannot be set on %s; keeping %r"
             log.warning(msg, attr.replace("_", "-"), new_v, type(args).__name__, old_v)
             return
@@ -420,9 +442,8 @@ def apply_start_defaults(
                             pending[id(owner)] = owner
                 if state is not None:
                     pending[id(state)] = state
-                with _STATE_LOCK:
-                    if dirty := _collect_dirty(args, pending.values()):
-                        raise _dirty_args_error(dirty)
+                if arg_id not in _ACTIVE.restoring:
+                    _raise_if_pending_dirty(args)
             return {}
         entries = _tracked_entries(args, state)
         with _STATE_LOCK:
@@ -441,6 +462,7 @@ def apply_start_defaults(
         try:
             cur, applied = getattr(args, "prefill_decode_interval", False), {}
             if enabled and _should_default_interval(args, cur, stated):
+                _raise_if_pending_dirty(args)
                 val, kept = DEFAULT_PREFILL_DECODE_INTERVAL, 0 if cur is None else cur
                 pdi = _Write("prefill_decode_interval", cur, val)
                 written = [pdi]
@@ -449,6 +471,7 @@ def apply_start_defaults(
                     pdi.done = True
                 except (AttributeError, TypeError) as error:
                     _restore_written(args, written, error, failed)
+                    _raise_if_pending_dirty(args, cause=error)
                     cls = type(args).__name__
                     log.warning(
                         "Start default %s %s cannot be set on %s; keeping %r",
@@ -463,35 +486,31 @@ def apply_start_defaults(
                 else:
                     validating = False
                     try:
+                        _raise_if_pending_dirty(args)
                         _apply_min_decoding(args, stated, written, log, failed)
-                        if callable(validate := getattr(args, "validate_prefill_delay", None)):
+                        validate = getattr(args, "validate_prefill_delay", None)
+                        _raise_if_pending_dirty(args)
+                        if callable(validate):
                             validating = True
                             validate()
-                    except BaseException as error:
-                        _restore_written(args, written, error, failed)
-                        if not (validating and isinstance(error, ValueError)):
-                            raise
-                        with _STATE_LOCK:
-                            if pending_dirty := _collect_dirty(args, pending.values()):
-                                raise _dirty_args_error(pending_dirty) from error
-                        log.info("Skipping start default %s %s: %s", _FLAG, val, error)
-                    else:
-                        with _STATE_LOCK:
-                            pending_dirty = _collect_dirty(args, pending.values())
-                        if pending_dirty:
-                            err = _dirty_args_error(pending_dirty)
-                            _restore_written(args, written, err, failed)
-                            raise err
-                        applied.update((item.attr, item.new) for item in written)
-                        flags = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in applied.items())
-                        md = applied.get(_MIN_ATTR)
+                            validating = False
+                            _raise_if_pending_dirty(args)
+                        done = {item.attr: item.new for item in written}
+                        flags = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in done.items())
+                        md = done.get(_MIN_ATTR)
                         why = _WHY if md is None else f"two decode steps once {md}+ requests decode"
                         ov = f"{_FLAG} {kept}" + ("" if md is None else f" or {_MIN_FLAG} 0")
                         opt = f"pass {ov} to override or {START_DEFAULTS_ENV}=off to opt out"
                         log.info("Start default: %s (%s; %s)", flags, why, opt)
-            with _STATE_LOCK:
-                if pending_dirty := _collect_dirty(args, pending.values()):
-                    raise _dirty_args_error(pending_dirty)
+                        _raise_if_pending_dirty(args)
+                        applied = done
+                    except BaseException as error:
+                        _restore_written(args, written, error, failed)
+                        if not (validating and isinstance(error, ValueError)):
+                            raise
+                        _raise_if_pending_dirty(args, cause=error)
+                        log.info("Skipping start default %s %s: %s", _FLAG, val, error)
+            _raise_if_pending_dirty(args)
         finally:
             _ACTIVE.pending.pop(arg_id, None)
             with _STATE_LOCK:
