@@ -412,7 +412,7 @@ fn events_that_went_unheard_are_this_gateways_line_with_their_count() {
 
 #[test]
 fn string_tree_totals_sums_tenant_chars() {
-    let tree = Tree::new();
+    let tree = StringTree::new();
     assert_eq!(string_tree_totals(&tree), (0, 0));
 
     tree.insert_text("", "http://w1:8000");
