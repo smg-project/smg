@@ -87,6 +87,10 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 | `enabled` | boolean | | `true` | Whether a request names a peer. |
 | `min_tokens` | integer | 1 or above | `2048` | The fewest tokens a peer must hold past the worker's own share of the prompt. |
 | `domain_label` | string | Not empty | Unset: `pairing_protocol` when stated | A worker label overriding `pairing_protocol`: a request names only a peer with its worker's own value. Workers of an `InferencePool` still read from each other alone. |
+| `locality_label` | string | Not empty | Unset: the worker's host address | A worker label used to prefer local peers at equal match depth before reading across nodes. |
+| `max_source_kv_permille` | integer | 1 to 1000 | `900` | Active KV-cache occupancy ceiling in permille: candidate peers at or above this ceiling are skipped. Peers with no load report are not skipped. |
+| `when_prefill_queued` | boolean | | `false` | When `true`, skip peer reads while the reader's load report shows no running or queued requests. Cannot be combined with `idle_min_tokens`. |
+| `idle_min_tokens` | integer | At least `min_tokens` | Unset: uses `min_tokens` | Minimum tokens a peer must hold past an idle reader's own share (`running == 0` and `queued == 0` in its load report). |
 
 ## `signals.<name>`
 

@@ -29,6 +29,7 @@ use crate::{
     tests::label_reads,
 };
 
+mod locality_and_kv;
 mod stack_bitsets;
 
 const MODEL: &str = "model-a";
@@ -646,13 +647,16 @@ fn a_worker_reads_in_a_group_for_each_way_its_models_tell_peers_apart() {
     ]
     .map(|domain| {
         let (identity, inference_pool) = ("aa".into(), None);
-        PeerGroup(Group {
-            identity,
-            inference_pool,
-            domain,
-            side: None,
-            shadow_set: None,
-        })
+        PeerGroup(
+            Group {
+                identity,
+                inference_pool,
+                domain,
+                side: None,
+                shadow_set: None,
+            },
+            None,
+        )
     });
     assert_eq!(spec.peer_groups(&*in_rack), [plain.clone(), racked.clone()]);
     let groups = spec.peer_groups(&*bare);
@@ -777,11 +781,21 @@ fn a_request_passes_over_three_holders_that_went_down_since_they_joined() {
 #[test]
 fn holders_of_one_depth_share_the_reads() {
     let names = ["a", "b", "c"];
-    let mut holds = vec![Holds("reader", 0, &[])];
+    let readers: Vec<String> = (0..32).map(|i| format!("reader-{i}")).collect();
+    let mut holds: Vec<Holds<'_>> = readers.iter().map(|r| Holds(r, 0, &[])).collect();
     holds.extend(names.map(|name| Holds(name, 40, &[])));
     let bed = Bed::new(None, &holds);
-    let mut read: Vec<String> = (0..200).filter_map(|_| Some(bed.peer()?.0)).collect();
-    assert_eq!(read.len(), 200);
+    // One reader sticks deterministically to one peer (warm RDMA QP reuse).
+    let first = bed.peer_for(&readers[0], &prompt()).expect("a holder");
+    for _ in 0..32 {
+        assert_eq!(bed.peer_for(&readers[0], &prompt()), Some(first.clone()));
+    }
+    // Distinct readers spread across every equal-depth holder.
+    let mut read: Vec<String> = readers
+        .iter()
+        .filter_map(|r| Some(bed.peer_for(r, &prompt())?.0))
+        .collect();
+    assert_eq!(read.len(), readers.len());
     read.sort_unstable();
     read.dedup();
     assert_eq!(read, ["a:7100", "b:7100", "c:7100"]);

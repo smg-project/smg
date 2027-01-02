@@ -84,6 +84,10 @@ index:
       enabled: true                # false = no request names one
       min_tokens: 2048             # the fewest tokens a peer must hold past the worker's own share of the prompt
       domain_label:                # example: rack; overrides pairing_protocol; name only a peer with the worker's own value of it
+      locality_label:              # example: kubernetes.io/hostname; prefer peers with the reader's value at equal depth
+      max_source_kv_permille: 900  # skip peers whose active KV occupancy is at or above this permille ceiling (1..1000)
+      when_prefill_queued: false   # true = skip peer reads while the reader reports no running or queued requests
+      idle_min_tokens:             # higher token floor when the reader is idle; unset = min_tokens
 
 # ====================================================================================================
 # 4. signals: named values from worker reports

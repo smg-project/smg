@@ -821,6 +821,19 @@ pub struct PeerReadSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub domain_label: Option<String>,
+    /// A worker label to prefer same-node peers at equal depth; absent, compares host address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub locality_label: Option<String>,
+    /// Skip candidate peers at or above this active KV-cache permille ceiling (1 to 1000).
+    #[schemars(range(min = 1, max = 1000))]
+    pub max_source_kv_permille: u16,
+    /// When `true`, skip peer reads while the reader's load report shows no running or queued work.
+    pub when_prefill_queued: bool,
+    /// Higher token floor while the reader reports idle (`>= min_tokens`; unset with `when_prefill_queued`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub idle_min_tokens: Option<u32>,
 }
 
 impl PeerReadSpec {
@@ -828,6 +841,10 @@ impl PeerReadSpec {
         enabled: true,
         min_tokens: 2048,
         domain_label: None,
+        locality_label: None,
+        max_source_kv_permille: 900,
+        when_prefill_queued: false,
+        idle_min_tokens: None,
     };
 }
 

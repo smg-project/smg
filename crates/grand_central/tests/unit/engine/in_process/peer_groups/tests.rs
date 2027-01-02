@@ -14,13 +14,16 @@ fn a_number_is_asked_for_and_taken_back_under_the_one_lock_of_the_writes() {
     };
     let worker = <BasicWorkerBuilder>::new("grpc://worker:9000").build();
     worker.set_status(WorkerStatus::Ready);
-    let group = PeerGroup(Group {
-        identity: "0a".into(),
-        inference_pool: None,
-        domain: PeerDomain::Default,
-        side: None,
-        shadow_set: None,
-    });
+    let group = PeerGroup(
+        Group {
+            identity: "0a".into(),
+            inference_pool: None,
+            domain: PeerDomain::Default,
+            side: None,
+            shadow_set: None,
+        },
+        None,
+    );
     let joined_as = |number: Option<u32>| {
         let number = || {
             alone();

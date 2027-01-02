@@ -439,6 +439,30 @@ fn the_index_map_is_per_model_glob_and_a_hash_index_needs_boundaries() {
     for (reads, path) in [
         (r#"{"min_tokens":0}"#, "index.*.peer_reads.min_tokens"),
         (r#"{"domain_label":""}"#, "index.*.peer_reads.domain_label"),
+        (
+            r#"{"locality_label":""}"#,
+            "index.*.peer_reads.locality_label",
+        ),
+        (
+            r#"{"max_source_kv_permille":0}"#,
+            "index.*.peer_reads.max_source_kv_permille",
+        ),
+        (
+            r#"{"max_source_kv_permille":1001}"#,
+            "index.*.peer_reads.max_source_kv_permille",
+        ),
+        (
+            r#"{"idle_min_tokens":0}"#,
+            "index.*.peer_reads.idle_min_tokens",
+        ),
+        (
+            r#"{"min_tokens":2048,"idle_min_tokens":1024}"#,
+            "index.*.peer_reads.idle_min_tokens",
+        ),
+        (
+            r#"{"when_prefill_queued":true,"idle_min_tokens":4096}"#,
+            "index.*.peer_reads.idle_min_tokens",
+        ),
     ] {
         let index = format!(r#"{{"*":{{"peer_reads":{reads}}}}}"#);
         assert_eq!(bad_field(&with_index(&index, "{}")), path);

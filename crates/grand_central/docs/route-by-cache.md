@@ -335,14 +335,22 @@ Only gRPC workers stream them.
 | `enabled` | `false` names no peer. | `true` |
 | `min_tokens` | The fewest tokens a peer must hold past the request's own worker. | `2048` |
 | `domain_label` | A worker label: only workers with the same value of it read from each other. | Unset: grouped by `pairing_protocol` when set |
+| `locality_label` | A worker label used to prefer same-node peers when several holders match equally deeply. | Unset: compares the worker's host address |
+| `max_source_kv_permille` | Active KV-cache occupancy ceiling (1 to 1000 permille): holders at or above it are skipped. | `900` |
+| `when_prefill_queued` | `true` skips peer reads while the reader's load report shows no running or queued requests. | `false` |
+| `idle_min_tokens` | Higher token floor applied while the reader reports no running or queued requests. | Unset: uses `min_tokens` |
 
 When `domain_label` is unset, workers that state a `pairing_protocol` read only within that protocol, and workers without one share a default group.
 Set `domain_label` to override `pairing_protocol` or isolate workers by another label where some cannot reach others over RDMA.
 A worker without the named label then takes no part.
 
+Among equally deep holders below `max_source_kv_permille`, Grand Central prefers same-node peers first (by `locality_label`, or the host address), then lower active KV occupancy, then lower active load.
+Remaining ties break deterministically per reader so each worker reuses warm peer connections while distinct readers spread across holders.
+
 The default `min_tokens` suits a dense model, where a shorter read saves nothing.
 On an idle pool, a model with a small KV cache computes a short prompt faster than it fetches one.
-A higher value can suit it there, such as `8192`.
+Set `idle_min_tokens` (such as `4096` or `8192`) to skip short reads only while idle.
+Set `when_prefill_queued: true` to read from peers only while the worker has running or queued work.
 
 The name is advice.
 If the holder has lost the prefix since, the engine computes it, and the answer is the same.
