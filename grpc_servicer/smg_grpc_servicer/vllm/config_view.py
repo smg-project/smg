@@ -378,6 +378,13 @@ class EngineConfigView:
         return positive_int(getattr(scheduler, "max_num_batched_tokens", None)) or 0
 
     @cached_property
+    def stream_interval(self) -> int:
+        """Tokens per streamed piece (``--stream-interval``); 1 when the
+        config does not carry a count."""
+        scheduler = getattr(self._config, "scheduler_config", None)
+        return positive_int(getattr(scheduler, "stream_interval", None)) or 1
+
+    @cached_property
     def cudagraph_capture_sizes(self) -> tuple[int, ...]:
         """The token counts the engine captures graphs for, as its
         compilation config resolved them; empty when it carries none."""

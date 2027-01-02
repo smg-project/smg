@@ -1205,6 +1205,61 @@ async fn streams_chunks_then_a_cumulative_complete() {
 }
 
 #[tokio::test]
+async fn a_stream_interval_gathers_tokens_and_every_end_delivers_the_held_ones() {
+    let model = VllmModelInfo {
+        stream_interval: 3,
+        ..model_info()
+    };
+    let mut h = metrics_harness(model, Some(Arc::new(MockTokenizer::new()))).await;
+    let stop = vec!["Hello world".to_string()];
+    for (finish_reason, stop, outputs, pieces) in [
+        (
+            "length",
+            Vec::new(),
+            vec![vec![10], vec![11], vec![12, 13], vec![14], vec![15]],
+            vec![vec![10], vec![11, 12, 13], vec![14, 15]],
+        ),
+        ("stop", stop, vec![vec![1], vec![2]], vec![vec![1], vec![2]]),
+        (
+            "abort",
+            Vec::new(),
+            vec![vec![10], vec![11]],
+            vec![vec![10], vec![11]],
+        ),
+    ] {
+        let id = finish_reason;
+        let request = generate_request(id, true, stop);
+        let mut stream = h.client.generate(request).await.unwrap().into_inner();
+        recv_add(&mut h.engine_in).await;
+        let last = outputs.len() - 1;
+        for (at, tokens) in outputs.into_iter().enumerate() {
+            let finish = (id == "length" && at == last).then_some(EngineCoreFinishReason::Length);
+            let output = batch(id, tokens, finish, None);
+            h.engine_out.send_outputs(&output).await.unwrap();
+        }
+        if id == "abort" {
+            // One sample per engine output after a request's first, the held one included.
+            let samples = "smg_servicer_inter_token_latency_seconds_count";
+            wait_until(|| sample(&scrape(&h.server), samples, "") == 6.0).await;
+            let request_ids = vec![id.to_string()];
+            let abort = vllm::AbortRequest { request_ids };
+            h.client.abort(abort).await.expect("abort");
+        }
+        for piece in &pieces {
+            let sent = stream.message().bounded().await.unwrap().unwrap();
+            assert_eq!(chunk_tokens(sent), *piece, "{id}");
+        }
+        let done = complete(stream.message().bounded().await.unwrap().unwrap());
+        assert_eq!(done.finish_reason, finish_reason);
+        assert_eq!(done.output_ids, pieces.concat());
+        assert!(stream.message().bounded().await.unwrap().is_none());
+        if id != "length" {
+            assert_eq!(recv_abort(&mut h.engine_in).await, vec![id.to_string()]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn non_streaming_yields_only_the_complete() {
     let mut h = harness(model_info(), None).await;
     let mut stream = h

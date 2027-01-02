@@ -1355,6 +1355,9 @@ def _stub_engine_core_launch(
             config.observability_config = SimpleNamespace(
                 otlp_traces_endpoint=getattr(self.args, "otlp_traces_endpoint", None)
             )
+            config.scheduler_config = SimpleNamespace(
+                stream_interval=getattr(self.args, "stream_interval", 1)
+            )
             return config
 
     class AsyncEngineArgs:
@@ -1513,6 +1516,26 @@ def test_older_binding_skips_request_tracing_with_a_warning(monkeypatch, caplog)
 
 
 @pytest.mark.parametrize(
+    "binding, interval, passed, warnings",
+    [
+        (lambda *, stream_interval=1: None, 16, {"stream_interval": 16}, 0),
+        (lambda *, stream_interval=1: None, 1, {}, 0),
+        (lambda *, model_path: None, 1, {}, 0),
+        (lambda *, model_path: None, 16, {}, 1),
+    ],
+)
+def test_a_stream_interval_above_one_is_passed_or_warned_about(
+    monkeypatch, caplog, binding, interval, passed, warnings
+):
+    _install_fake_servicer(monkeypatch, binding)
+    config = _config()
+    config.scheduler_config = SimpleNamespace(stream_interval=interval)
+    facts = rust.model_info_from_config(config)
+    assert {key: facts[key] for key in facts if key == "stream_interval"} == passed
+    assert caplog.text.count("--stream-interval has no effect") == warnings
+
+
+@pytest.mark.parametrize(
     "overrides", [{"node_rank_within_dp": 1}, {"data_parallel_backend": "ray"}]
 )
 def test_launch_engine_cores_leaves_worker_ranks_and_ray_to_the_spawned_launcher(
@@ -1639,9 +1662,11 @@ def test_serve_rust_constructs_the_server_with_keywords_the_binding_takes(monkey
     )
     args.disable_log_stats = True
     args.otlp_traces_endpoint = "collector:4317"
+    args.stream_interval = 16
     assert asyncio.run(rust.serve_rust(args)) == 0
 
     kwargs = constructed["kwargs"]
+    assert kwargs["stream_interval"] == 16
     unexpected = sorted(set(kwargs) - set(signature.parameters))
     assert not unexpected, f"keywords the binding's constructor does not take: {unexpected}"
     # The required parameters are all given too; pyo3 refuses the call otherwise.

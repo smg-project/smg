@@ -11,6 +11,7 @@ mod in_process;
 mod info;
 mod media;
 mod service;
+mod stream_interval;
 #[cfg(test)]
 #[path = "../../tests/unit/vllm/tests.rs"]
 mod tests;
@@ -116,6 +117,8 @@ pub struct VllmModelInfo {
     pub structural_tag_vocabulary: String,
     pub log_stats: Option<bool>,
     pub otlp_traces_endpoint: Option<String>,
+    /// vLLM's `--stream-interval`; 0 and 1 send each engine output as it comes.
+    pub stream_interval: usize,
 }
 
 pub(super) fn structured_outputs_support(model: &VllmModelInfo) -> StructuredOutputsSupport {

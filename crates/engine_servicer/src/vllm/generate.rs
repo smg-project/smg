@@ -11,6 +11,7 @@ use tonic::Status;
 use super::{
     encoder_cache,
     media::{ec_transfer_params_sent, process_media_refs},
+    stream_interval::gather,
     trace::RequestTrace,
     State,
 };
@@ -362,9 +363,9 @@ async fn submit(
             min_tokens,
         ));
     }
-    Ok(Box::pin(
-        RequestStream::new(choices, cancel, registration, metrics).holding(loads),
-    ))
+    let responses = RequestStream::new(choices, cancel, registration, metrics).holding(loads);
+    // Outside the choices, so metrics, loads and stop strings see each engine output as it comes.
+    Ok(gather(Box::pin(responses), state.model.stream_interval))
 }
 
 struct VllmShape {
