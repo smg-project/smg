@@ -156,7 +156,10 @@ fn build_requeue_router(
     }
     let engine = engine_under(&router.worker_registry, spec);
     router.policy_registry.set_engine(engine);
-    router.policy_registry.single_pool_holds().set_enabled(true, false);
+    router
+        .policy_registry
+        .single_pool_holds()
+        .set_enabled(true, false);
     let registered = router
         .worker_registry
         .get_by_url(url)
@@ -1307,7 +1310,10 @@ async fn streaming_failed_head_with_stalled_body_fails_over_and_settles_500_with
         router.max_buffered_request_bytes = 1024;
         let engine = engine_under(&router.worker_registry, &spec);
         router.policy_registry.set_engine(engine);
-        router.policy_registry.single_pool_holds().set_enabled(true, false);
+        router
+            .policy_registry
+            .single_pool_holds()
+            .set_enabled(true, false);
         tokio::task::yield_now().await;
 
         let tenant = caller_meta("low");
@@ -1370,7 +1376,10 @@ async fn streaming_failed_head_with_stalled_body_fails_over_and_settles_500_with
     router.max_buffered_request_bytes = 1024;
     let engine = engine_under(&router.worker_registry, &spec);
     router.policy_registry.set_engine(engine);
-    router.policy_registry.single_pool_holds().set_enabled(true, false);
+    router
+        .policy_registry
+        .single_pool_holds()
+        .set_enabled(true, false);
     tokio::task::yield_now().await;
 
     let tenant = caller_meta("low");
@@ -1479,7 +1488,10 @@ async fn forwarded_rid_in_transcription_systemone_and_decisions_returns_503_with
         router.max_buffered_request_bytes = 1024;
         let engine = engine_under(&router.worker_registry, &spec);
         router.policy_registry.set_engine(engine);
-        router.policy_registry.single_pool_holds().set_enabled(true, false);
+        router
+            .policy_registry
+            .single_pool_holds()
+            .set_enabled(true, false);
         let router = Arc::new(router);
         tokio::task::yield_now().await;
 
@@ -1722,10 +1734,13 @@ async fn requeued_http_victim_sends_shadow_copy_only_once() {
     )]
     tokio::spawn(task);
     router.policy_registry.set_engine(engine);
-    router.policy_registry.single_pool_holds().set_enabled(true, false);
+    router
+        .policy_registry
+        .single_pool_holds()
+        .set_enabled(true, false);
     let copied = spec.for_copies().expect("shadow spec has copies");
     let copies_workers = Arc::clone(&router.worker_registry);
-    let copy_specs = Box::new(move |own: &PolicySpec| Some(spec_of(own, &copy_stages)));
+    let copy_specs = Box::new(move |own: &PolicySpec| Ok(spec_of(own, &copy_stages)));
     let copies = Copies::of(copied, copy_specs, copies_workers, None, None);
     let copies: &'static Copies = router
         .policy_registry
@@ -2080,7 +2095,10 @@ async fn stalled_streaming_400_stays_preemptible_on_chat_and_transcription() {
         router.max_buffered_request_bytes = 1024;
         let engine = engine_under(&router.worker_registry, &spec);
         router.policy_registry.set_engine(engine);
-        router.policy_registry.single_pool_holds().set_enabled(true, false);
+        router
+            .policy_registry
+            .single_pool_holds()
+            .set_enabled(true, false);
         let router = Arc::new(router);
         tokio::task::yield_now().await;
 
@@ -2304,12 +2322,13 @@ fn evicted_transcription_reset_records_worker_error_alongside_breaker_charge() {
     use tokio_stream::wrappers::ReceiverStream;
 
     let spec = preempt_spec(30_000, "before_first_byte");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("current_thread runtime");
 
     for evict_victim in [true, false] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("current_thread runtime");
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         ::metrics::with_local_recorder(&recorder, || {
@@ -2433,9 +2452,14 @@ fn evicted_transcription_reset_records_worker_error_alongside_breaker_charge() {
                         };
                         drop((turning, placed));
                     } else {
-                        let Poll::Ready(Ok(Ok(Some(committed)))) = polled else {
+                        let Poll::Ready(Ok(Ok(Some(mut committed)))) = polled else {
                             panic!("watcher must commit reset error frame when not evicted");
                         };
+                        let first_frame = committed.body_mut().frame().await;
+                        assert!(
+                            matches!(first_frame, Some(Err(_))),
+                            "committed reset response must propagate an error frame, got {first_frame:?}"
+                        );
                         drop((committed, placed));
                     }
                     Response::new(Body::empty())
