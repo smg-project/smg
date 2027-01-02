@@ -618,7 +618,10 @@ builds it, which the `worker-host` feature brings.
 A limit is a recorded row the replay does not decide as recorded, with the reason. The replay names each one and
 fails once the reason no longer holds.
 
-- `power_of_two.json`: none. All 44 rows replay.
+- `power_of_two.json`: one row is decided apart, and the replay names it with the outcome the crate gives. Under
+  `resident_tokens:<n>`, classic divides resident tokens by `running + queued` and adds no queued token work. The
+  crate derives mean context from running requests alone and adds queued token demand above resident running tokens
+  (`resident-tokens-the-mean-context-counts-the-queued-requests-with-the-running`). The other 43 rows replay.
 - `least_load.json`: none. All 10 rows replay, two of them past the 8,192 sends a tally keeps one by one. No
   row records the far bound: a rank with 49,152 folded sends folds no more and lets go the oldest sends
   outside its folds, where the gateway counts on.

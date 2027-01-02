@@ -249,11 +249,24 @@ impl InForce {
         );
     }
 
+    fn warn_of_unreferenced_priority_header(spec: &AppliedSpec) {
+        let Some((index, header)) = spec.unreferenced_priority_header() else {
+            return;
+        };
+        warn!(
+            generation = spec.generation(),
+            path = %format!("view.headers[{index}]"),
+            header = %header,
+            "the priority header is listed in `view.headers` with no binding match, canary, routing key, header-reading custom stage, or plugin exposing it: `view.priority` reads it directly from the request, so this entry has no effect on priority and can be removed"
+        );
+    }
+
     fn warn_of_unreached_queues(spec: &AppliedSpec) {
-        if !spec
-            .engine()
-            .admitted()
-            .is_some_and(|on| on.queues_requests())
+        if spec.host_warns_unreached_queues()
+            || !spec
+                .engine()
+                .admitted()
+                .is_some_and(|on| on.queues_requests())
         {
             return;
         }
@@ -268,7 +281,7 @@ impl InForce {
             generation = spec.generation(),
             highest,
             admissions = %admissions.join(", "),
-            "a scheduler queue sits above the highest priority reachable under `view.priority` and `tenants`: check `view.priority` and `tenants.*.max_priority`, or lower the queue's priority"
+            "a scheduler queue sits above the highest priority reachable under `view.priority` and `tenants`: check `view.priority` and `tenants.*.max_priority`, or lower the priority of the queue that takes band {highest}"
         );
     }
 
@@ -796,6 +809,7 @@ impl InProcess {
         InForce::warn_of_pairs_behind_singles(spec);
         InForce::warn_of_hidden_bindings(spec);
         InForce::warn_of_unclaimed_priorities(spec);
+        InForce::warn_of_unreferenced_priority_header(spec);
         InForce::warn_of_unreached_queues(spec);
         InForce::warn_of_unreached_preemptible(spec);
         InForce::say_of_one_host_alone(spec);

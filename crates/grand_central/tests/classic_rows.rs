@@ -296,7 +296,12 @@ const MODULES: [Module; 25] = [
         replay: classic::pair_sticky::replay_rows,
         copied: whole_row_defects,
     },
-    module::<classic::power_of_two::Row>(classic::power_of_two::INLINE),
+    Module {
+        policy: classic::power_of_two::POLICY,
+        inline: classic::power_of_two::INLINE,
+        replay: classic::power_of_two::replay_rows,
+        copied: copied_row_defects,
+    },
     Module {
         policy: classic::prefix_hash::POLICY,
         inline: classic::prefix_hash::INLINE,

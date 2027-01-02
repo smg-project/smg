@@ -1132,7 +1132,8 @@ For `auth:team-a`, `rush` is cut to 0, an unmarked gateway request gets -10 and 
 - The priority header follows the name rules of `view.headers` and can stand outside that list.
   Its table holds at most 64 values, each nonempty and unique after trimming and ignoring ASCII case.
 
-- Listing `x-smg-priority` in `view.headers` without setting `view.priority` or referencing it in a binding match, canary, routing key, or plugin is refused.
+- Listing the priority header in `view.headers` with no reader has no effect on priority.
+  Startup and `--check-policy-spec` warn when no match, canary, routing key, header-reading custom stage, or exposing plugin reads it.
 
 - With `--policy-spec`, the scheduler's flags set no cap on placement.
   The same rule holds for [edits to the file](run-in-the-gateway.md#edit-the-file-while-the-gateway-runs) and for specs pushed by a controller.

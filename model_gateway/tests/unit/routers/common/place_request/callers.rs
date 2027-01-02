@@ -788,3 +788,74 @@ fn a_queue_is_warned_of_only_over_the_highest_band_a_request_reaches() {
         check_warnings(lines, rows.map(|(name, .., reason)| (name, reason)))
     });
 }
+
+#[test]
+#[traced_test]
+fn gateway_start_and_reload_warn_once_per_generation_for_an_unreachable_queue() {
+    let config = RouterConfig {
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    let stages = config.stage_table(None);
+    let policies = PolicyRegistry::of_config(&config);
+    let workers = WorkerRegistry::new();
+    let hosted = |tenants: &str, name: &str, queues: &str, generation: u64| {
+        let written = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "tenants":{{{tenants}}},
+                "profiles":{{"p":{{"pick":"random"}}}},
+                "admissions":{{"{name}":{{
+                    "load_limits":{{"single":[{{"limit":10,"metrics":[{{"name":"sent.requests"}}]}}]}},
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":5}},"queues":[{queues}]}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"{name}"}}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&written).expect("well-formed document");
+        let spec = config
+            .hosted_policy(&document, &stages)
+            .expect("gateway accepts the document");
+        (document, spec)
+    };
+    let two_bands = r#"{"priority":100,"size":10,"timeout_ms":1000},
+        {"priority":0,"size":10,"timeout_ms":1000}"#;
+    let three_bands = r#"{"priority":300,"size":10,"timeout_ms":1000},
+        {"priority":100,"size":10,"timeout_ms":1000},
+        {"priority":0,"size":10,"timeout_ms":1000}"#;
+
+    let (_, start_spec) = hosted(r#""*":{"max_priority":0}"#, "start_adm", two_bands, 1);
+    engine_on(&policies, start_spec);
+
+    let (reload_doc, reload_spec) = hosted(
+        r#""*":{"max_priority":0},"auth:vip":{"max_priority":100}"#,
+        "reload_adm",
+        three_bands,
+        2,
+    );
+    let engine = policies.engine().expect("started engine");
+    policies
+        .put_pushed(engine, &workers, reload_doc, reload_spec)
+        .expect("later generation applies");
+
+    traced_lines_assert(|lines: &[&str]| {
+        for (name, expected_band) in [("start_adm", "above 0"), ("reload_adm", "above 0")] {
+            let hits: Vec<_> = lines
+                .iter()
+                .copied()
+                .filter(|line| {
+                    line.contains(name)
+                        && (line.contains("no new request reaches under this spec")
+                            || line.contains("sits above the highest priority reachable"))
+                })
+                .collect();
+            if !matches!(
+                hits.as_slice(),
+                [only] if only.contains("serving identities in force")
+                    && only.contains(expected_band)
+            ) {
+                return Err(format!(
+                    "{name}: expected 1 serving-identity warning ({expected_band}), got {hits:#?}"
+                ));
+            }
+        }
+        Ok(())
+    });
+}

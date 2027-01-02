@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::config::Failure;
+use super::config::{Failure, HeaderSet};
 #[cfg(feature = "controller")]
 use crate::document::spec::Digest;
 use crate::{
@@ -110,6 +110,10 @@ pub trait Loaded: Send + Sync + 'static {
     fn serves(&self, kind: StageKind) -> bool {
         let _ = kind;
         true
+    }
+    /// The request header positions exposed to the plugin.
+    fn exposed_headers(&self) -> HeaderSet {
+        HeaderSet::NONE
     }
 }
 

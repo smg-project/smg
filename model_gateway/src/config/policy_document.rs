@@ -50,6 +50,10 @@ impl Callers for GatewayCallers {
         }
         (is_header_tenant_key(id) && !self.trusted).then_some(HEADER_KEY_UNTRUSTED)
     }
+
+    fn warns_of_unreached_queues(&self) -> bool {
+        true
+    }
 }
 
 impl RouterConfig {

@@ -238,3 +238,76 @@ fn check_policy_spec_warns_once_for_non_prefill_bucket_and_stays_quiet_for_prefi
         "pd-pair prefill emits zero warnings: {said}"
     );
 }
+
+#[test]
+fn check_policy_spec_warns_once_with_serving_identities_and_warns_for_priority_header() {
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
+
+    use super::warning_rows;
+    use crate::{
+        observability::logging::test_support::{Capture, TestSubscriber},
+        server::policy_spec_checked,
+    };
+
+    let check = |json: &str| {
+        let document: PolicySpec = serde_json::from_str(json).expect("well-formed document");
+        let config = ServerConfig::minimal(RouterConfig {
+            grand_central: true,
+            policy_spec: Some(document),
+            ..RouterConfig::default()
+        });
+        let capture = Capture::default();
+        let subscriber = TestSubscriber::install(warning_rows(BoxMakeWriter::new(capture.clone())));
+        let result = policy_spec_checked(&config, Extensions::default());
+        drop(subscriber);
+        result.expect("the supplied document passes");
+        capture.text()
+    };
+
+    let unserved = check(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "tenants":{"*":{"max_priority":0},"auth:vip":{"max_priority":100}},
+            "profiles":{"p":{"pick":"random"}},
+            "admissions":{"sla":{
+                "load_limits":{"single":[{"limit":10,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"priority":300,"size":10,"timeout_ms":1000},
+                              {"priority":100,"size":10,"timeout_ms":1000},
+                              {"priority":0,"size":10,"timeout_ms":1000}]}}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"sla"}]}"#,
+    );
+    let queue_rows: Vec<_> = unserved
+        .lines()
+        .filter(|line| {
+            line.contains("no new request reaches under this spec")
+                || line.contains("sits above the highest priority reachable")
+        })
+        .collect();
+    assert_eq!(queue_rows.len(), 1, "expected 1 warning: {unserved}");
+    assert!(
+        queue_rows[0].contains("serving identities in force") && queue_rows[0].contains("above 0"),
+        "{queue_rows:?}"
+    );
+
+    let redundant_header = check(
+        r#"{"apiVersion":"smg.policy/v1","generation":2,
+            "view":{"headers":["x-smg-priority"],
+                    "priority":{"header":"x-smg-priority",
+                                "values":{"system":200,"interactive":100,"default":0,"bulk":-100},
+                                "default":0}},
+            "profiles":{"p":{"pick":"random"}}}"#,
+    );
+    let header_rows: Vec<_> = redundant_header
+        .lines()
+        .filter(|line| line.contains("has no effect on priority"))
+        .collect();
+    assert_eq!(
+        header_rows.len(),
+        1,
+        "expected 1 priority header warning: {redundant_header}"
+    );
+    assert!(
+        header_rows[0].contains("view.headers[0]"),
+        "{header_rows:?}"
+    );
+}

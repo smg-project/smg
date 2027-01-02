@@ -13,7 +13,7 @@ use smg_grand_central::{
     tracking::{Lease, Side},
 };
 
-use crate::{Outcome, Recorded, Replayed};
+use crate::{same_outcome, Outcome};
 
 pub const POLICY: &str = "power_of_two";
 
@@ -244,20 +244,64 @@ fn replay(row: &Row) -> Outcome {
     }
 }
 
-impl Recorded for Row {
-    const POLICY: &'static str = POLICY;
+struct Apart {
+    row: &'static str,
+    here: &'static [usize],
+    rule: &'static str,
+}
 
-    fn name(&self) -> &str {
-        &self.name
-    }
+const APART: &[Apart] = &[Apart {
+    row: "resident-tokens-the-mean-context-counts-the-queued-requests-with-the-running",
+    here: &[1],
+    rule:
+        "resident-work derives mean context from running requests alone and adds queued token work",
+}];
 
-    fn outcome(&self) -> &Outcome {
-        &self.outcome
+fn held(name: &str, recorded: &Outcome, here: &Outcome) -> Option<String> {
+    let same = same_outcome(recorded, here);
+    match APART.iter().find(|apart| apart.row == name) {
+        None => (!same).then(|| format!("recorded {recorded:?}, replayed {here:?}")),
+        Some(apart) if same => Some(format!(
+            "it replays as recorded now ({}): take the row out of APART",
+            apart.rule
+        )),
+        Some(apart) => {
+            let as_its_entry =
+                matches!(here, Outcome::Sequence(picks) if picks.as_slice() == apart.here);
+            (!as_its_entry).then(|| {
+                format!(
+                    "recorded {recorded:?}, apart by its entry {:?}, replayed {here:?}",
+                    apart.here
+                )
+            })
+        }
     }
+}
 
-    fn replay(&self) -> Replayed {
-        Replayed::Ran(replay(self))
-    }
+#[derive(Deserialize)]
+struct Sheet {
+    rows: Vec<Row>,
+}
+
+pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
+    let sheet: Sheet = match serde_json::from_str(text) {
+        Ok(sheet) => sheet,
+        Err(err) => {
+            return (
+                0,
+                vec![format!("{source} is not a sheet of {POLICY} rows: {err}")],
+            )
+        }
+    };
+    let defects = sheet
+        .rows
+        .iter()
+        .filter_map(|row| {
+            held(&row.name, &row.outcome, &replay(row))
+                .map(|why| format!("{source}: {}: {why}", row.name))
+        })
+        .collect();
+    (sheet.rows.len(), defects)
 }
 
 /// Rows copied from the recorded sheet, one or more of each form.
@@ -312,6 +356,17 @@ pub const INLINE: &str = r#"{
       "prompt_tokens": 1000,
       "steps": ["pick", "pick", "pick", "pick", "pick", "pick"],
       "outcome": {"sequence": [1, 0, 1, 0, 2, 1]}
+    },
+    {
+      "name": "resident-tokens-the-mean-context-counts-the-queued-requests-with-the-running",
+      "metric": "resident_tokens:1000",
+      "workers": [
+        {"in_flight": 5, "report": {"running": 2, "queued": 2, "resident_tokens": 8000, "waiting_tokens": 0, "throughput": 0, "kv_usage_permille": 0}},
+        {"in_flight": 1, "report": {"running": 1, "queued": 0, "resident_tokens": 15000, "waiting_tokens": 0, "throughput": 0, "kv_usage_permille": 0}}
+      ],
+      "prompt_tokens": 1000,
+      "steps": ["pick"],
+      "outcome": {"sequence": [0]}
     },
     {
       "name": "resident-tokens-a-worker-that-does-not-count-them-scores-from-its-best-peer",
@@ -502,3 +557,64 @@ pub const INLINE: &str = r#"{
     }
   ]
 }"#;
+
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::{replay_rows, APART, INLINE, POLICY};
+
+    fn alone(row: &Value) -> Vec<String> {
+        let sheet = json!({ "recorded_from": "a commit", "policy": POLICY, "rows": [row] });
+        replay_rows(&sheet.to_string(), "a sheet").1
+    }
+
+    #[test]
+    fn a_row_decided_apart_is_held_to_its_entry_until_it_replays() {
+        let sheet: Value = serde_json::from_str(INLINE).expect("the inline sheet");
+        let rows = sheet["rows"].as_array().expect("its rows");
+        for apart in APART {
+            let row = rows
+                .iter()
+                .find(|row| row["name"] == apart.row)
+                .unwrap_or_else(|| panic!("{} is no inline row", apart.row));
+            assert_eq!(alone(row), Vec::<String>::new(), "{}", apart.row);
+            let mut as_here = row.clone();
+            as_here["outcome"] = json!({ "sequence": apart.here });
+            let defects = alone(&as_here);
+            assert!(
+                matches!(defects.as_slice(), [one]
+                    if one.contains("take the row out of APART") && one.contains(apart.rule)),
+                "{}: {defects:#?}",
+                apart.row
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_is_held_to_what_was_recorded_or_to_its_entry() {
+        let sheet: Value = serde_json::from_str(INLINE).expect("the inline sheet");
+        let rows = sheet["rows"].as_array().expect("its rows");
+        let mut row = rows[0].clone();
+        assert_eq!(alone(&row), Vec::<String>::new());
+        row["outcome"]["sequence"][0] = json!(0);
+        let defects = alone(&row);
+        assert!(
+            matches!(defects.as_slice(), [one] if one.contains("recorded Sequence([0,")),
+            "{defects:#?}"
+        );
+        for apart in APART {
+            let mut third = rows
+                .iter()
+                .find(|row| row["name"] == apart.row)
+                .unwrap_or_else(|| panic!("{} is no inline row", apart.row))
+                .clone();
+            third["steps"] = json!(["pick", "pick"]);
+            let defects = alone(&third);
+            assert!(
+                matches!(defects.as_slice(), [one] if one.contains("apart by its entry")),
+                "{}: {defects:#?}",
+                apart.row
+            );
+        }
+    }
+}
