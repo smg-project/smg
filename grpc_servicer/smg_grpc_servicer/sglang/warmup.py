@@ -354,8 +354,8 @@ def media_warmup(
 
 class GrpcWire:
     """The warm-up's requests over the servicer's own port, as a client sends
-    them: tokenized input, greedy sampling with the stop ignored, so a request
-    produces exactly the output it asked for; the media request with
+    them: tokenized input and the request's sampling, the stop ignored, so a
+    request produces exactly the output it asked for; the media request with
     its image reference and the prompt rendered around it (``media``)."""
 
     def __init__(self, target: str, channel: Any = None, media: MediaWarmup | None = None) -> None:
@@ -387,15 +387,17 @@ class GrpcWire:
             tokenized = sglang_scheduler_pb2.TokenizedInput(
                 input_ids=list(request.token_ids), original_text="warm-up"
             )
+        sampling = request.sampling
+        greedy = sampling.temperature == 0.0
         message = sglang_scheduler_pb2.GenerateRequest(
             request_id=request.request_id,
             tokenized=tokenized,
             # The proto's scalar defaults are not valid sampling values for
-            # the engine; the greedy settings are spelled out.
+            # the engine; every setting is spelled out.
             sampling_params=sglang_scheduler_pb2.SamplingParams(
-                temperature=0.0,
-                top_p=1.0,
-                top_k=1,
+                temperature=sampling.temperature,
+                top_p=sampling.top_p,
+                top_k=1 if greedy else sampling.top_k or -1,
                 repetition_penalty=_wire_repetition_penalty(request.repetition_penalty),
                 n=1,
                 max_new_tokens=request.max_tokens,

@@ -29,6 +29,10 @@ flips, so the first-time costs are paid while nothing is routed here:
   :attr:`WarmupInputs.prefill_only` plan carried on its single stand-in request,
   so the engine compiles its scaling-penalty path before the ladder can hit the
   budget;
+- the **sampled decodes**: one short request at a temperature alone, then one
+  with a top-p and a top-k cut (:data:`SAMPLED_SETTINGS`). Every other request
+  is greedy, and an engine may compile its sampler on the first request that
+  needs it, holding every stream in flight meanwhile;
 - the **prefill ladder**: one request per prefill length class the admission
   step admits (every :data:`PREFILL_CLASS_TOKENS`-token class up to the
   step's token budget at the ``full`` level; the engine tuners' coarser
@@ -275,6 +279,36 @@ class WarmupInputs:
 
 
 @dataclasses.dataclass(frozen=True)
+class Sampling:
+    """How a warm-up request samples. The defaults are greedy with no cut."""
+
+    temperature: float = 0.0
+    top_p: float = 1.0
+    top_k: int = 0
+
+
+def sampling_cuts(sampling: Sampling) -> dict[str, Any]:
+    """The top-p and top-k a request sets. An unset one is left out: each
+    engine has its own neutral value."""
+    cuts: dict[str, Any] = {}
+    if sampling.top_p < 1.0:
+        cuts["top_p"] = sampling.top_p
+    if sampling.top_k > 0:
+        cuts["top_k"] = sampling.top_k
+    return cuts
+
+
+GREEDY = Sampling()
+#: The sampled decodes: the whole distribution, then a cut one. An engine may
+#: compile a path of its own for each.
+SAMPLED_SETTINGS = {
+    "temperature": Sampling(temperature=0.7),
+    "temperature, top-p, top-k": Sampling(temperature=0.7, top_p=0.9, top_k=50),
+}
+SAMPLED_OUTPUT_TOKENS = 8
+
+
+@dataclasses.dataclass(frozen=True)
 class WarmupRequest:
     request_id: str
     #: How many prompt tokens the request carries. The ids themselves are
@@ -302,6 +336,8 @@ class WarmupRequest:
     return_logprob: bool = False
     #: Repetition penalty carried on this request (``1.0`` = neutral).
     repetition_penalty: float = 1.0
+    #: How the request samples; greedy unless a step says otherwise.
+    sampling: Sampling = GREEDY
 
     @property
     def token_ids(self) -> tuple[int, ...]:
@@ -314,10 +350,10 @@ class WarmupStep:
     """One scheduler shape: the requests sent together to reach it."""
 
     name: str
-    # "decode", "prefill", "again" (the measuring second pass), "media" (one
-    # media item through the engine's media path, for an engine that asks for
-    # it) or "remainder" (a prompt length the ladder left out, for an engine
-    # that asks for all)
+    # "decode", "sampled" (a request that is not greedy), "prefill", "again"
+    # (the measuring second pass), "media" (one media item through the
+    # engine's media path, for an engine that asks for it) or "remainder" (a
+    # prompt length the ladder left out, for an engine that asks for all)
     kind: str
     requests: tuple[WarmupRequest, ...]
 
@@ -347,13 +383,14 @@ class WarmupPlan:
     def describe(self) -> str:
         kinds = {
             kind: sum(1 for step in self.steps if step.kind == kind)
-            for kind in ("decode", "prefill", "again", "media", "remainder")
+            for kind in ("decode", "sampled", "prefill", "again", "media", "remainder")
         }
         ranks = self.inputs.data_parallel_size
         return (
             f"level {self.level}: {len(self.steps)} steps ({kinds['decode']} decode "
-            f"staircase{'s' if kinds['decode'] != 1 else ''}, "
-            f"{kinds['prefill']} prefill shapes, {kinds['again']} measured again"
+            f"staircase{'s' if kinds['decode'] != 1 else ''}"
+            + (f", {kinds['sampled']} sampled decodes" if kinds["sampled"] else "")
+            + f", {kinds['prefill']} prefill shapes, {kinds['again']} measured again"
             + (", one media item" if kinds["media"] else "")
             + (f", {kinds['remainder']} chunk remainders" if kinds["remainder"] else "")
             + f"), {self.prompt_tokens} prompt tokens and {self.output_tokens} output tokens over "
@@ -478,6 +515,7 @@ class _Requests:
         media: bool = False,
         return_logprob: bool = False,
         repetition_penalty: float = 1.0,
+        sampling: Sampling = GREEDY,
     ) -> WarmupRequest:
         ordinal = self._next
         self._next += 1
@@ -498,6 +536,7 @@ class _Requests:
             media=media,
             return_logprob=return_logprob,
             repetition_penalty=repetition_penalty,
+            sampling=sampling,
         )
 
 
@@ -576,9 +615,9 @@ def plan_warmup(
     """The steps for ``inputs`` at ``level``, in the order they run: the
     decode staircase first (cheap, and every ramp's first shapes), optional
     repetition-penalty steps (so compiled scaling-penalty kernels warm before
-    the ladder can exhaust the budget), then the prefill shapes by length, the
-    odd variants, optional batches and logprobs, the second pass, the media
-    request when the inputs ask for one, and, when
+    the ladder can exhaust the budget), the sampled decodes, then the prefill
+    shapes by length, the odd variants, optional batches and logprobs, the
+    second pass, the media request when the inputs ask for one, and, when
     the inputs ask for every prefill length, the chunk remainders in
     :func:`spread_order` at the ``full`` level (the ``fast`` level keeps the
     merged ladder: a test run or a quick start takes the classes alone, and
@@ -676,6 +715,19 @@ def plan_warmup(
                     repetition_penalty=penalty,
                 )
             )
+
+    if not inputs.prefill_only:
+        output = min(SAMPLED_OUTPUT_TOKENS, context - reserve - small)
+        steps += [
+            WarmupStep(
+                name=f"sampled decode ({name})",
+                kind="sampled",
+                requests=tuple(
+                    requests.one(small, output, rank, sampling=sampling) for rank in ranks
+                ),
+            )
+            for name, sampling in SAMPLED_SETTINGS.items()
+        ]
 
     grid = hybrid_buckets(limit)
     if level == LEVEL_FULL:
