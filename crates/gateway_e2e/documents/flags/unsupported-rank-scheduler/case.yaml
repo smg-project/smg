@@ -3,8 +3,11 @@ command: smg --print-policy-spec
 flags:
   - --policy
   - round_robin
+  - --prefill-dp-aware
+  - "false"
   - --dp-minimum-tokens-scheduler
 exit: 1
 contains:
   - "dp_minimum_tokens_scheduler"
   - "the document has no rank policy"
+  - "--grand-central off"

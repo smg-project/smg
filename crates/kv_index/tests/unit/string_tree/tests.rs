@@ -22,6 +22,8 @@ use crate::common::{
 mod fused_hit_state_tests;
 #[path = "hit_state_tests.rs"]
 mod hit_state_tests;
+#[path = "inline_path_tests.rs"]
+mod inline_path_tests;
 #[path = "quiesce_hit_tests.rs"]
 mod quiesce_hit_tests;
 pub(super) use hit_state_tests::{
@@ -3616,8 +3618,7 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
         }
         scope.spawn(|| {
             entered.store(true, Ordering::Relaxed);
-            let taken = tree.remove_tenant_from_node(&node, &purged);
-            tree.sub_tenant_chars(&purged, taken);
+            tree.remove_and_debit_node(&node, &purged);
         });
         // The split is let go once the ownership left, as it does where the
         // helper takes it ahead of the guard, or 50 ms into the helper's wait.
@@ -5508,18 +5509,15 @@ fn merge_tree_drops_mid_clone_insert_when_purge_strips_ancestors_first() {
             panic!("remove_tenant_all never stripped ancestors before pausing on leaf");
         }
         assert!(hold_leaf.get("T").is_some());
-        let hold_count = remote
-            .tenant_char_count
-            .get_mut("T")
-            .expect("T must have a char count row");
+        let hold_mutation = remote.enter_mutation();
         drop(hold_z);
         drop(hold_leaf);
 
         if !wait_until(|| remote.quiesce.quiesce_waiters.load(Ordering::Acquire) > 0) {
-            drop(hold_count);
+            drop(hold_mutation);
             panic!("clone never waited on active purge");
         }
-        drop(hold_count);
+        drop(hold_mutation);
 
         purge_rx
             .recv_timeout(Duration::from_secs(10))
@@ -8954,6 +8952,8 @@ fn a_restore_keeps_the_count_of_a_node_beside_a_replaced_child() {
 
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
+#[path = "root_orphan_tests.rs"]
+mod root_orphan_tests;
 
 #[test]
 fn an_idle_eviction_takes_a_tenants_unused_branch_and_leaves_the_shared_prefix() {

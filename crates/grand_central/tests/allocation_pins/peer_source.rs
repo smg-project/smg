@@ -87,21 +87,26 @@ fn prompt(blocks: u32) -> Vec<u32> {
     (1_000..1_000 + blocks * BLOCK).collect()
 }
 
-fn built(name: &str) -> Arc<dyn Worker> {
-    let worker = <BasicWorkerBuilder>::new(format!("grpc://{name}:9000"))
+fn built_labelled(name: &str, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
+    let mut builder = <BasicWorkerBuilder>::new(format!("grpc://{name}:9000"))
         .models(vec![ModelCard::new(MODEL)])
         .health_config(no_health_check())
         .label("peer_prefix_endpoints", format!(r#"["{name}:7100"]"#))
-        .label("peer_prefix_identity", "aa")
-        .build();
+        .label("peer_prefix_identity", "aa");
+    for &(key, value) in labels {
+        builder = builder.label(key, value);
+    }
+    let worker = builder.build();
     worker.set_status(WorkerStatus::Ready);
     Arc::new(worker)
 }
 
-fn bed(
+struct Held<'a>(&'a str, u32, &'a [(&'a str, &'a str)]);
+
+fn bed_labelled(
     first_number: u32,
     prompt_blocks: u32,
-    holds: &[(&str, u32)],
+    holds: &[Held<'_>],
 ) -> (InProcess, HashMap<String, Arc<dyn Worker>>, Vec<u32>) {
     let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
     document.generation = 1;
@@ -118,8 +123,8 @@ fn bed(
     });
     let tokens = prompt(prompt_blocks);
     let mut workers = HashMap::new();
-    for &(name, blocks) in holds {
-        let worker = built(name);
+    for &Held(name, blocks, labels) in holds {
+        let worker = built_labelled(name, labels);
         let held = &tokens[..(blocks * BLOCK) as usize];
         let contents = compute_request_content_hashes(held, BLOCK as usize);
         let sequences = request_prefix_hashes(&contents);
@@ -146,6 +151,18 @@ fn bed(
     let engine = InProcess::new(spec);
     engine.affinity().set_indexes(Arc::new(Lends(index)));
     (engine, workers, tokens)
+}
+
+fn bed(
+    first_number: u32,
+    prompt_blocks: u32,
+    holds: &[(&str, u32)],
+) -> (InProcess, HashMap<String, Arc<dyn Worker>>, Vec<u32>) {
+    let labelled: Vec<Held<'_>> = holds
+        .iter()
+        .map(|&(name, blocks)| Held(name, blocks, &[]))
+        .collect();
+    bed_labelled(first_number, prompt_blocks, &labelled)
 }
 
 fn measure<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
@@ -249,5 +266,33 @@ fn peer_source_falls_back_to_two_bitset_allocs_past_stack_words() {
         (allocs, bytes),
         (2, 17 * 8 * 2),
         "word-16 fallback should allocate only peers + alone (2 allocs, 272 B), got {allocs} ({bytes} B)"
+    );
+}
+
+#[test]
+fn peer_source_allocates_nothing_when_grouped_by_pairing_protocol() {
+    let (engine, workers, tokens) = bed_labelled(
+        64,
+        64,
+        &[
+            Held("reader", 8, &[("pairing_protocol", "machine-a")]),
+            Held("same-node", 40, &[("pairing_protocol", "machine-a")]),
+            Held("other-node", 60, &[("pairing_protocol", "machine-b")]),
+        ],
+    );
+    let reader = workers["grpc://reader:9000"].as_ref();
+    let at = |address: &str| workers.get(address).cloned();
+    let want = Some(PeerSource::new("same-node:7100".into(), 32 * BLOCK));
+    assert_eq!(
+        engine.peer_source(reader, MODEL, &tokens, HashSeeds::PLAIN, at),
+        want
+    );
+    let (got, allocs, bytes) =
+        measure(|| engine.peer_source(reader, MODEL, &tokens, HashSeeds::PLAIN, at));
+    assert_eq!(got, want);
+    assert_eq!(
+        (allocs, bytes),
+        (0, 0),
+        "pairing_protocol steady-state peer_source allocated {allocs} calls ({bytes} B)"
     );
 }

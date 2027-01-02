@@ -2,4 +2,6 @@
 //! in one process on a paused clock.
 
 mod engine_faults;
-mod harness;
+pub(super) mod harness;
+mod scenarios;
+mod transport_faults;

@@ -3,6 +3,10 @@ use std::{collections::HashMap, fmt, time::Duration};
 pub use rmcp::model::{Prompt, Resource, Tool};
 use serde::{Deserialize, Serialize};
 
+pub use crate::approval::policy::{
+    PolicyConfig, PolicyDecisionConfig, ServerPolicyConfig, TrustLevelConfig,
+};
+
 /// Default upper bound for a single tool call (seconds).
 pub const DEFAULT_CALL_TIMEOUT_SECS: u64 = 120;
 
@@ -24,109 +28,6 @@ pub struct McpConfig {
 
     #[serde(default)]
     pub policy: PolicyConfig,
-}
-
-/// Explicit `server:tool` decisions come first. A server-step `deny` is final, as is `allow`
-/// from a `Trusted` server. Annotations, then the global default, decide everything else.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct PolicyConfig {
-    #[serde(default)]
-    pub default: PolicyDecisionConfig,
-
-    #[serde(default)]
-    pub servers: HashMap<String, ServerPolicyConfig>,
-
-    #[serde(default)]
-    pub tools: HashMap<String, PolicyDecisionConfig>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct ServerPolicyConfig {
-    #[serde(default)]
-    pub trust_level: TrustLevelConfig,
-
-    #[serde(default)]
-    pub default: PolicyDecisionConfig,
-}
-
-/// At the server policy step, `Trusted` allows all tools and `Standard` (the default) uses the
-/// server default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum TrustLevelConfig {
-    Trusted,
-    #[default]
-    Standard,
-    Untrusted,
-    Sandboxed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum PolicyDecisionConfig {
-    #[default]
-    Allow,
-    Deny,
-    DenyWithReason(String),
-}
-
-impl Serialize for PolicyDecisionConfig {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            PolicyDecisionConfig::Allow => serializer.serialize_str("allow"),
-            PolicyDecisionConfig::Deny => serializer.serialize_str("deny"),
-            PolicyDecisionConfig::DenyWithReason(reason) => {
-                use serde::ser::SerializeMap;
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("deny_with_reason", reason)?;
-                map.end()
-            }
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for PolicyDecisionConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::{self, MapAccess, Visitor};
-
-        struct PolicyDecisionVisitor;
-
-        impl<'de> Visitor<'de> for PolicyDecisionVisitor {
-            type Value = PolicyDecisionConfig;
-
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("\"allow\", \"deny\", or {\"deny_with_reason\": \"...\"}")
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                match v {
-                    "allow" => Ok(PolicyDecisionConfig::Allow),
-                    "deny" => Ok(PolicyDecisionConfig::Deny),
-                    _ => Err(E::unknown_variant(v, &["allow", "deny"])),
-                }
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                #[derive(Deserialize)]
-                #[serde(field_identifier, rename_all = "snake_case")]
-                enum Field {
-                    DenyWithReason,
-                }
-
-                let Some(Field::DenyWithReason) = map.next_key()? else {
-                    return Err(de::Error::missing_field("deny_with_reason"));
-                };
-                let reason: String = map.next_value()?;
-                if map.next_key::<de::IgnoredAny>()?.is_some() {
-                    return Err(de::Error::custom(
-                        "unexpected trailing key; expected only deny_with_reason",
-                    ));
-                }
-                Ok(PolicyDecisionConfig::DenyWithReason(reason))
-            }
-        }
-
-        deserializer.deserialize_any(PolicyDecisionVisitor)
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

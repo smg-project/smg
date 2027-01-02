@@ -38,6 +38,7 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+_QUIET_LOG = logging.Logger(__name__, logging.CRITICAL + 1)
 
 # Defaults mirror tokenspeed.runtime.pd.kv_events.KVEventsConfig.
 _DEFAULT_ENDPOINT = "tcp://*:5557"
@@ -55,13 +56,16 @@ class ResolvedKvEventsConfig:
     replay_endpoint: str = ""
 
 
-def resolve_kv_events_config(server_args: object) -> ResolvedKvEventsConfig | None:
+def resolve_kv_events_config(
+    server_args: object, *, log: bool = True
+) -> ResolvedKvEventsConfig | None:
     """Return the resolved ZMQ endpoint iff TokenSpeed KV events are enabled, else None.
 
     Reads ``server_args.kv_events_config`` (a JSON string). Returns ``None`` —
     leaving ``SubscribeKvEvents`` to report UNIMPLEMENTED — when events are
     disabled, the publisher is not ``zmq``, or the config is absent/malformed.
     """
+    log_sink = logger if log else _QUIET_LOG
     raw = EngineConfigView(server_args).server_args.kv_events_config
     if not raw:
         return None
@@ -69,14 +73,14 @@ def resolve_kv_events_config(server_args: object) -> ResolvedKvEventsConfig | No
     try:
         cfg = json.loads(raw)
     except (TypeError, ValueError) as e:
-        logger.warning("Could not parse --kv-events-config %r: %s", raw, e)
+        log_sink.warning("Could not parse --kv-events-config %r: %s", raw, e)
         return None
     if not isinstance(cfg, dict):
-        logger.warning("--kv-events-config did not decode to an object: %r", raw)
+        log_sink.warning("--kv-events-config did not decode to an object: %r", raw)
         return None
 
     if not cfg.get("enable_kv_cache_events", False):
-        logger.info("TokenSpeed KV cache events not enabled; SubscribeKvEvents disabled")
+        log_sink.info("TokenSpeed KV cache events not enabled; SubscribeKvEvents disabled")
         return None
 
     # publisher unset → "zmq" when enabled (matches EventPublisherFactory.create).
@@ -84,7 +88,7 @@ def resolve_kv_events_config(server_args: object) -> ResolvedKvEventsConfig | No
     if publisher is None:
         publisher = "zmq"
     if publisher != "zmq":
-        logger.info(
+        log_sink.info(
             "TokenSpeed KV events publisher is %r, not 'zmq'; SubscribeKvEvents disabled",
             publisher,
         )
@@ -97,7 +101,7 @@ def resolve_kv_events_config(server_args: object) -> ResolvedKvEventsConfig | No
     # Guard against non-string values from arbitrary JSON; otherwise they fail
     # later (e.g. topic.encode()) as opaque INTERNAL errors at subscribe time.
     if not isinstance(endpoint, str) or not isinstance(topic, str):
-        logger.warning(
+        log_sink.warning(
             "TokenSpeed kv-events endpoint/topic must be strings (got endpoint=%r topic=%r); "
             "SubscribeKvEvents disabled",
             endpoint,
@@ -106,12 +110,12 @@ def resolve_kv_events_config(server_args: object) -> ResolvedKvEventsConfig | No
         return None
     replay_endpoint = cfg.get("replay_endpoint") or ""
     if not isinstance(replay_endpoint, str):
-        logger.warning(
+        log_sink.warning(
             "TokenSpeed kv-events replay_endpoint must be a string (got %r); replay disabled",
             replay_endpoint,
         )
         replay_endpoint = ""
-    logger.info(
+    log_sink.info(
         "TokenSpeed KV events enabled: endpoint=%s replay_endpoint=%s",
         endpoint,
         replay_endpoint or "(none)",
