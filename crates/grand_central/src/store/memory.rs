@@ -40,6 +40,7 @@ use crate::{
         workers::{same_worker, MembershipChange, WorkerFacts, WorkerRow, WorkerStatus},
         GatewayId, StaleGeneration,
     },
+    sync_barrier::SyncBox,
     tracking::{
         lease::{Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL},
         HostCount,
@@ -79,15 +80,15 @@ pub struct StoreStats {
 }
 
 pub struct MemoryStore {
-    workers: Mutex<Workers>,
-    health: Mutex<HealthTables>,
+    workers: SyncBox<Mutex<Workers>>,
+    health: SyncBox<Mutex<HealthTables>>,
     /// The world's write side: every world is built and published under it, so deciders see
     /// worlds in build order. Taken last: the workers lock, then health, then this.
-    loads: Mutex<Loads>,
-    files: turn::Files,
+    loads: SyncBox<Mutex<Loads>>,
+    files: SyncBox<turn::Files>,
     notifier: OnceLock<turn::Notifier<Self, StoreSnapshot>>,
-    blocks: Blocks,
-    world: ArcSwap<StoreSnapshot>,
+    blocks: SyncBox<Blocks>,
+    world: SyncBox<ArcSwap<StoreSnapshot>>,
     counted: OnceLock<CountOf>,
     origin: Instant,
     journal: Option<Arc<dyn Journal>>,
@@ -151,13 +152,13 @@ impl MemoryStore {
         let world = ArcSwap::new(writer.world());
         let leases = Leases::empty(0, origin);
         Self {
-            workers: Mutex::default(),
-            health: Mutex::default(),
-            loads: Mutex::new(Loads { writer }),
-            files: turn::Files::one(leases),
+            workers: SyncBox::new(Mutex::default()),
+            health: SyncBox::new(Mutex::default()),
+            loads: SyncBox::new(Mutex::new(Loads { writer })),
+            files: SyncBox::new(turn::Files::one(leases)),
             notifier: OnceLock::new(),
-            blocks: Blocks::default(),
-            world,
+            blocks: SyncBox::new(Blocks::default()),
+            world: SyncBox::new(world),
             counted: OnceLock::new(),
             origin,
             journal: None,
@@ -1850,10 +1851,17 @@ struct Held {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DueEnded {
+    /// Ordinary on-file pair: no ended partner tracked in `remembered`.
     No,
+    /// Ended side is in `remembered` (`order`/`repeats`); last live `end_side` drops the
+    /// record and updates `remembered` via `left_due`.
     Remembered,
+    /// `Kind::Held` for a `Hello` dispatch (skips aging sweeps; `get` still checks age);
+    /// `released(None)` forgets it and last live `end_side` demotes it via `keep_held`.
     #[cfg(feature = "controller")]
     Held,
+    /// `Kind::Held` for a waiting `Hello` (`waits` stays true until `settle_relisted`);
+    /// non-abandon `end_side` keeps a zero-live record until deadline, `released`, or drop.
     #[cfg(feature = "controller")]
     Relisted,
 }
@@ -1886,7 +1894,7 @@ pub(crate) struct DecodeIssue(u8);
 pub(crate) enum Listed {
     Laid,
     OnFile,
-    Sent([Option<u8>; 2], u32),
+    Sent([Option<u8>; 2], [u32; 2]),
     Refused,
 }
 
@@ -2060,13 +2068,12 @@ fn takes_dispatch(found: &Sides, side: Side) -> bool {
 }
 
 #[cfg(feature = "controller")]
-fn elapsed(page: &Sides, found: &Sides) -> u32 {
-    let delta = page
-        .record
-        .lease
-        .issued_micros
-        .saturating_sub(found.record.lease.issued_micros);
-    u32::try_from(delta).unwrap_or(u32::MAX)
+fn elapsed(page: &Sides, found: &Sides) -> [u32; 2] {
+    let a = page.record.lease.issued_micros;
+    let b = found.record.lease.issued_micros;
+    let since = u32::try_from(a.saturating_sub(b)).unwrap_or(u32::MAX);
+    let chosen = found.decode.is_some_and(|d| d.state.is_chosen());
+    [since, if chosen { 0 } else { since }]
 }
 
 #[cfg(feature = "controller")]
@@ -3383,7 +3390,7 @@ impl MemoryStore {
         assert!(empty, "a store's files are laid before a lease is filed");
         let term = self.files[0].take().term;
         let files = turn::Files::of(deciders, &self.files, || Leases::empty(term, self.origin));
-        self.files = files;
+        self.files = SyncBox::new(files);
         self
     }
 
@@ -3723,7 +3730,7 @@ impl MemoryStore {
         }
         if let Some(found) = leases.relisted(&key, &page, sent, (acts, now)) {
             if !waits(&found, Side::Decode) {
-                return Listed::OnFile;
+                return Listed::Refused;
             }
             self.tell_abandoned(at, turn::OneLoad::default().world(self), &found);
         }
@@ -3758,7 +3765,7 @@ impl MemoryStore {
                     on.due_ended = DueEnded::Held;
                 }
             }
-            return Listed::Sent([own, decode], 0);
+            return Listed::Sent([own, decode], elapsed(&page, &found));
         }
         let known = leases.remembered.get(&key, now);
         let again = known.is_some_and(|k| k.again());
@@ -3795,8 +3802,7 @@ impl MemoryStore {
                 return Listed::Refused;
             }
             leases.remembered.hold(key, found, keyed, said, now);
-            let since = if again { elapsed(&page, &found) } else { 0 };
-            return Listed::Sent([own, decode], since);
+            return Listed::Sent([own, decode], elapsed(&page, &found));
         }
         // A page's listing gives a repeat's lease the place and age it has with no repeat.
         if known.is_none() || again {

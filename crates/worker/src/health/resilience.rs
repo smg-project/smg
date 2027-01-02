@@ -110,6 +110,44 @@ fn bit(table: &[u64; 16], code: u16) -> Option<bool> {
         .map(|word| (word >> (code % 64)) & 1 == 1)
 }
 
+fn sanitize_float(
+    #[cfg_attr(not(feature = "runtime"), allow(unused_variables))] field: &'static str,
+    override_val: Option<f32>,
+    base_val: f32,
+    default_val: f32,
+    valid: fn(f32) -> bool,
+) -> f32 {
+    if let Some(value) = override_val {
+        if valid(value) {
+            return value;
+        }
+        let fallback = if valid(base_val) {
+            base_val
+        } else {
+            default_val
+        };
+        #[cfg(feature = "runtime")]
+        tracing::warn!(
+            field,
+            rejected = %value,
+            fallback = %fallback,
+            "ignoring invalid per-worker retry float override"
+        );
+        return fallback;
+    }
+    if valid(base_val) {
+        return base_val;
+    }
+    #[cfg(feature = "runtime")]
+    tracing::warn!(
+        field,
+        rejected = %base_val,
+        fallback = %default_val,
+        "ignoring invalid base retry float"
+    );
+    default_val
+}
+
 /// Merge the router's retry and circuit-breaker defaults with a worker's overrides into its
 /// resilience and circuit-breaker configs.
 pub fn resolve_resilience(
@@ -119,6 +157,7 @@ pub fn resolve_resilience(
     base_cb_enabled: bool,
     overrides: &ResilienceUpdate,
 ) -> (ResolvedResilience, CircuitBreakerConfig) {
+    let defaults = RetryConfig::default();
     let retry = RetryConfig {
         max_retries: overrides.max_retries.unwrap_or(base_retry.max_retries),
         initial_backoff_ms: overrides
@@ -127,10 +166,20 @@ pub fn resolve_resilience(
         max_backoff_ms: overrides
             .max_backoff_ms
             .unwrap_or(base_retry.max_backoff_ms),
-        backoff_multiplier: overrides
-            .backoff_multiplier
-            .unwrap_or(base_retry.backoff_multiplier),
-        jitter_factor: overrides.jitter_factor.unwrap_or(base_retry.jitter_factor),
+        backoff_multiplier: sanitize_float(
+            "backoff_multiplier",
+            overrides.backoff_multiplier,
+            base_retry.backoff_multiplier,
+            defaults.backoff_multiplier,
+            |v| v.is_finite() && v >= 1.0,
+        ),
+        jitter_factor: sanitize_float(
+            "jitter_factor",
+            overrides.jitter_factor,
+            base_retry.jitter_factor,
+            defaults.jitter_factor,
+            |v| (0.0..=1.0).contains(&v),
+        ),
     };
 
     let cb_config = CircuitBreakerConfig {
@@ -195,6 +244,8 @@ pub fn resolve_resilience(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod retry_float_sanitization;
 
     #[test]
     fn status_tables_of_the_default_sets_are_shared() {

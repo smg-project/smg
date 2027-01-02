@@ -496,7 +496,7 @@ fn a_late_prefill_dispatch_restores_an_expired_pairs_preemption_offer_in_the_sam
             send(proto::Side::Decode, at);
             let due = at + Duration::from_secs(6);
             assert_eq!(store.expire(due).len(), 1);
-            let want = Listed::Sent([Some(0), None], 0);
+            let want = Listed::Sent([Some(0), None], [0; 2]);
             assert_eq!(store.remember(sides, [true; 2], due), want);
             send(proto::Side::Prefill, due);
         } else {

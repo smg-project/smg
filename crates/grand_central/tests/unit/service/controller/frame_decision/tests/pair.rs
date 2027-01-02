@@ -692,7 +692,7 @@ fn a_decode_call_is_held_to_the_row_its_pairs_first_decision_read_of_the_prefill
     };
     assert_eq!(MemoryStore::restore(&store, GATEWAY, &[]), 0);
     let laid = store.remember(page, [true, false], now);
-    assert_eq!(laid, Listed::Sent([Some(0), None], 0));
+    assert_eq!(laid, Listed::Sent([Some(0), None], [0; 2]));
     let dispatch = Dispatch {
         side: Side::Prefill,
         target_index: 0,

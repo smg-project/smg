@@ -1,10 +1,6 @@
 //! Leases a file remembers past a dispatch deadline or a repeat, so a late dispatch is counted.
 
-use std::{
-    cmp::{Ordering, Reverse},
-    collections::VecDeque,
-    time::Instant,
-};
+use std::{cmp::Ordering, collections::VecDeque, time::Instant};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -60,8 +56,10 @@ struct Tables {
     order: VecDeque<(Instant, Key)>,
     /// Live deadline-ended leases in `leases`.
     ordered: usize,
-    /// Per-gateway repeat queues sorted by `ended`; evicted ahead of `order` at the bound.
+    /// Per-gateway repeat queues sorted by `ended` paired with each gateway's live repeat count
+    /// in `leases`; evicted ahead of `order` at the bound.
     repeats: FxHashMap<GatewayId, (VecDeque<(Instant, Key)>, usize)>,
+    /// Sum of queue lengths across `repeats`.
     repeat_places: usize,
     #[cfg(feature = "controller")]
     offers: FxHashMap<Key, KeptOffer>,
@@ -104,8 +102,22 @@ fn reclaim_dead(
     queue.len() < before
 }
 
+fn keep_trimmed(q: &mut VecDeque<(Instant, Key)>) -> bool {
+    if q.is_empty() {
+        return false;
+    }
+    if q.capacity() > q.len() * 4 {
+        q.shrink_to(q.len() * 2);
+    }
+    true
+}
+
 impl Tables {
     fn places(&self) -> usize {
+        debug_assert_eq!(
+            self.repeat_places,
+            self.repeats.values().map(|(q, _)| q.len()).sum::<usize>()
+        );
         self.order.len() + self.repeat_places
     }
 
@@ -114,8 +126,8 @@ impl Tables {
         self.order
             .front()
             .into_iter()
+            .chain(repeats)
             .map(|&(at, _)| at)
-            .chain(repeats.map(|&(at, _)| at))
             .min()
     }
 
@@ -273,11 +285,10 @@ impl Remembered {
 
     #[cfg(feature = "controller")]
     pub(super) fn keep_held(&mut self, key: Key, again: bool, at: Option<Instant>) -> bool {
-        let Some(k) = self.take(&key) else {
-            return false;
-        };
-        let at = at.unwrap_or(k.ended);
-        self.keep_as(key, k.sides, (k.keyed, again), k.said(), at)
+        self.take(&key).is_some_and(|k| {
+            let at = at.unwrap_or(k.ended);
+            self.keep_as(key, k.sides, (k.keyed, again), k.said(), at)
+        })
     }
 
     #[cfg(feature = "controller")]
@@ -348,23 +359,26 @@ impl Remembered {
             let Some(t) = &mut self.0 else {
                 break;
             };
-            let (mut r, f) = (None, pop(&mut t.order));
-            t.repeats.retain(|_, (q, _)| {
-                if r.is_none() {
-                    r = pop(q);
-                }
-                !q.is_empty()
-            });
-            if let Some(p) = r {
-                t.repeat_places -= 1;
-                t.let_go(p, Kind::Repeat);
-            }
-            if let Some(p) = f {
-                t.let_go(p, Kind::Order);
-            }
-            if r.is_none() && f.is_none() {
+            let Some(p) = pop(&mut t.order) else {
                 break;
-            }
+            };
+            t.let_go(p, Kind::Order);
+        }
+        if let Some(t) = self.0.as_deref_mut() {
+            let mut left = places;
+            t.repeats.retain(|_, (q, live)| {
+                for p in (0..left).map_while(|_| pop(q)) {
+                    t.repeat_places -= 1;
+                    left -= 1;
+                    if live_in(&t.leases, p, Kind::Repeat) {
+                        t.leases.remove(&p.1);
+                        *live -= 1;
+                        #[cfg(feature = "controller")]
+                        t.offers.remove(&p.1);
+                    }
+                }
+                keep_trimmed(q)
+            });
         }
         self.clear_spent();
     }
@@ -396,30 +410,26 @@ impl Remembered {
                 reclaim_dead(q, &t.leases, Kind::Repeat);
                 freed += before - q.len();
             }
-            !q.is_empty()
+            keep_trimmed(q)
         });
         if freed != 0 {
             t.repeat_places -= freed;
             return true;
         }
-        let Some(&victim) = t
+        if let Some((&victim, _)) = t
             .repeats
             .iter()
-            .max_by_key(|&(&g, (_, live))| (*live, Some(g) == incoming, Reverse(g.0)))
-            .map(|(g, _)| g)
-        else {
-            return false;
-        };
-        let popped = t
-            .repeats
-            .get_mut(&victim)
-            .and_then(|(q, _)| q.pop_front().map(|p| (p, q.is_empty())));
-        if let Some((place, empty)) = popped {
-            if empty {
-                t.repeats.remove(&victim);
+            .max_by_key(|&(&g, (_, live))| (*live, Some(g) == incoming, std::cmp::Reverse(g.0)))
+        {
+            if let Some((q, _)) = t.repeats.get_mut(&victim) {
+                if let Some(place) = q.pop_front() {
+                    if !keep_trimmed(q) {
+                        t.repeats.remove(&victim);
+                    }
+                    t.repeat_places -= 1;
+                    t.let_go(place, Kind::Repeat);
+                }
             }
-            t.repeat_places -= 1;
-            t.let_go(place, Kind::Repeat);
         }
         true
     }

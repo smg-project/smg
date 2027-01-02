@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dashmap::{DashMap, DashSet};
+use dashmap::{mapref::entry::Entry, DashMap, DashSet};
 use parking_lot::RwLock;
 use rmcp::{
     model::{CallToolRequestParams, CallToolResult},
@@ -923,14 +923,23 @@ impl StaticConnector {
             install_resources(&self.tool_inventory, key, resources);
         }
         self.apply_tool_configs(config);
-        slot.insert(ServerEntry {
+        let entry = ServerEntry {
             client,
             handler,
             config: config.clone(),
             list_error,
-        });
+        };
+        match slot {
+            Entry::Vacant(vacant) => {
+                let inserted = vacant.insert(entry);
+                self.metrics.record_connection_opened();
+                drop(inserted);
+            }
+            Entry::Occupied(mut occupied) => {
+                occupied.insert(entry);
+            }
+        }
 
-        self.metrics.record_connection_opened();
         self.index_builtin_server(config);
         info!("Connected to static server '{}'", config.name);
         Ok(())
@@ -2227,10 +2236,10 @@ impl McpOrchestrator {
 
         self.approval_manager.cancel_all_pending();
 
-        for _ in self.static_servers.iter() {
+        self.static_servers.retain(|_, _| {
             self.metrics.record_connection_closed();
-        }
-        self.static_servers.clear();
+            false
+        });
         self.builtin_servers.write().clear();
         self.connection_pool.clear();
 

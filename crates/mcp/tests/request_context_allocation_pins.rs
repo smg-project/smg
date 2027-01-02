@@ -3,9 +3,11 @@
     reason = "allocation pin test prints measured counts"
 )]
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
-use smg_mcp::{ApprovalMode, McpConfig, McpOrchestrator, TenantContext};
+use smg_mcp::{
+    ApprovalMode, McpConfig, McpOrchestrator, QualifiedToolName, TenantContext, Tool, ToolEntry,
+};
 
 #[expect(
     unsafe_code,
@@ -97,5 +99,57 @@ async fn creating_a_request_context_allocates_nothing_for_empty_dynamic_maps() {
         (calls, bytes),
         (0, 0),
         "creating a request context with prebuilt inputs allocated {calls} times ({bytes} bytes)"
+    );
+}
+
+#[test]
+fn qualified_tool_name_serde_and_from_server_tool_avoid_temp_strings() {
+    let qname = QualifiedToolName::new("brave", "web_search");
+    let mut buf = Vec::with_capacity(64);
+    let ((), writer_calls, writer_bytes) = counting_alloc::allocations_during(|| {
+        serde_json::to_writer(&mut buf, &qname).expect("serialize to writer");
+    });
+    assert_eq!(buf, br#""brave:web_search""#);
+
+    let (json, to_str_calls, to_str_bytes) = counting_alloc::allocations_during(|| {
+        serde_json::to_string(&qname).expect("serialize to string")
+    });
+    assert_eq!(json, r#""brave:web_search""#);
+
+    let (parsed, de_calls, de_bytes) = counting_alloc::allocations_during(|| {
+        serde_json::from_str::<QualifiedToolName>(r#""brave:web_search""#)
+            .expect("deserialize QualifiedToolName")
+    });
+    assert_eq!(parsed, qname);
+
+    let schema = Arc::new(serde_json::Map::new());
+    let tool = Tool::new(Cow::Borrowed("web_search"), Cow::Borrowed("search"), schema);
+    let (entry, entry_calls, entry_bytes) =
+        counting_alloc::allocations_during(|| ToolEntry::from_server_tool("brave", tool));
+    assert_eq!(entry.qualified_name, qname);
+
+    eprintln!(
+        "QualifiedToolName to_writer=({writer_calls} calls, {writer_bytes} B) \
+         to_string=({to_str_calls} calls, {to_str_bytes} B) \
+         from_str=({de_calls} calls, {de_bytes} B) \
+         from_server_tool=({entry_calls} calls, {entry_bytes} B)"
+    );
+
+    assert_eq!(
+        (writer_calls, writer_bytes),
+        (0, 0),
+        "serializing QualifiedToolName into a pre-sized buffer must not allocate"
+    );
+    assert_eq!(
+        to_str_calls, 1,
+        "serde_json::to_string should allocate only the output JSON string"
+    );
+    assert_eq!(
+        de_calls, 2,
+        "deserializing QualifiedToolName from borrowed JSON should allocate only its two Arc<str> fields"
+    );
+    assert_eq!(
+        entry_calls, 2,
+        "ToolEntry::from_server_tool should allocate only the two Arc<str> fields"
     );
 }

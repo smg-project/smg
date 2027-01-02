@@ -4,8 +4,9 @@ use super::{super::super::super::decider_of, *};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
-        decision::{Target, Targets},
+        decision::{Pair, Target, Targets},
         view::{Candidate, RequestFacts},
+        Session, SessionVerdict,
     },
     service::controller::{
         gateways,
@@ -13,7 +14,7 @@ use crate::{
         lifecycle,
     },
     stages::StageRegistry,
-    store::{memory::seam, LeaseRecord, Listed, PickRecord, Sides},
+    store::{memory::seam, DecodeSide, LeaseRecord, Listed, PickRecord, Sides},
     tracking::lease::{REMEMBERED, REMEMBERED_FOR},
 };
 
@@ -250,6 +251,382 @@ fn a_page_replay_of_a_repeat_dates_send_credit_at_restoration() {
     assert_eq!(read_at(t4_us), 1, "fresh credit at restoration");
     assert_eq!(read_at(t4_us + 2_999_000), 1, "inside sent_ttl_ms");
     assert_eq!(read_at(t4_us + 3_001_000), 0, "expired past sent_ttl_ms");
+
+    let fallback2 = ready(&store, &objects, "c", "m", Role::Single, WireModes::HTTP);
+    let mut rec2 = gateways::tests::lease(GATEWAY, 2, t0);
+    rec2.term = 1;
+    rec2.target = primary;
+    let mut targets2 = Targets::new();
+    targets2.push(Target {
+        id: primary,
+        ..Target::default()
+    });
+    targets2.push(Target {
+        id: fallback2,
+        ..Target::default()
+    });
+    rec2.picked = PickRecord::of(&targets2);
+    rec2.lease.generation = 1;
+    rec2.lease.issued_micros = t0_us;
+    rec2.dispatch_deadline = t0 + DISPATCH_TTL;
+    let id2 = store.issue_decided(rec2, |_| {}).expect("lease").id;
+    assert!(store.asked_again(GATEWAY, 2, t0));
+    let row2 = |dispatched| proto::LeaseAssertion {
+        lease: Some(proto::Lease {
+            id: id2.0,
+            kind: proto::LeaseKind::Credit.into(),
+            side: proto::Side::Single.into(),
+            term: 1,
+            origin: proto::LeaseOrigin::Controller.into(),
+            ..proto::Lease::default()
+        }),
+        request_id: 2_u64.to_le_bytes().to_vec(),
+        worker_id: fallback2.0,
+        dispatched,
+        ..proto::LeaseAssertion::default()
+    };
+    let hand = lifecycle::tests::open(&store, GATEWAY);
+    let mut waiting = pages::counted(1, 0);
+    waiting
+        .page(&pages::page(vec![row2(false)], true))
+        .expect("reads");
+    let promoted: u32 = waiting
+        .steps()
+        .map(|step| hello_pages::restore(&store, &hand, |_, _| true, step, t0))
+        .sum();
+    assert_eq!(promoted, 1, "waiting Hello promotes repeat to order");
+    let mut sent_hello = pages::counted(1, 0);
+    sent_hello
+        .page(&pages::page(vec![row2(true)], true))
+        .expect("reads");
+    let replayed: u32 = sent_hello
+        .steps()
+        .map(|step| hello_pages::restore(&store, &hand, |_, _| true, step, t4))
+        .sum();
+    assert_eq!(replayed, 1);
+    let restored2 = store.get(GATEWAY, id2).expect("restored");
+    assert_eq!(restored2.state, LeaseState::Dispatched { at: t4 });
+    assert_eq!(restored2.lease.target_index, 1);
+    assert_eq!(restored2.lease.issued_micros, t0_us);
+    let read_on = |worker, us| {
+        let facts = RequestFacts {
+            now_micros: us,
+            ..RequestFacts::default()
+        };
+        credit
+            .read(
+                &facts,
+                &Candidate {
+                    id: worker,
+                    ..Candidate::default()
+                },
+            )
+            .requests
+    };
+    assert_eq!(read_on(fallback2, t4_us), 1, "order-promoted replay credit");
+    assert_eq!(read_on(fallback2, t4_us + 2_999_000), 1);
+    assert_eq!(read_on(fallback2, t4_us + 3_001_000), 0);
+
+    let prefill = ready(&store, &objects, "p", "m", Role::Prefill, WireModes::HTTP);
+    let decode = ready(&store, &objects, "d", "m", Role::Decode, WireModes::HTTP);
+    let mut pair_targets = Targets::new();
+    pair_targets.push(Target {
+        id: prefill,
+        pair: Some(Pair {
+            decode_id: decode,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    });
+    let mut prefill_rec = gateways::tests::lease(GATEWAY, 3, t0);
+    prefill_rec.term = 1;
+    prefill_rec.target = prefill;
+    prefill_rec.picked = PickRecord::of(&pair_targets);
+    prefill_rec.lease.generation = 1;
+    prefill_rec.lease.issued_micros = t0_us;
+    prefill_rec.dispatch_deadline = t0 + DISPATCH_TTL;
+    let decode_side = DecodeSide {
+        target: decode,
+        picked: PickRecord::of_decodes(&pair_targets),
+        session: Session::NONE,
+        session_verdict: SessionVerdict::None,
+        state: LeaseState::ISSUED,
+        tokens: 0,
+        target_index: 0,
+        untold: false,
+    };
+    let pair_id = store
+        .issue_decided_pair(prefill_rec, decode_side, (false, 0, 0, false), |_| {})
+        .expect("pair")
+        .id;
+    assert!(store.asked_again(GATEWAY, 3, t0));
+    assert!(store.dispatched(GATEWAY, pair_id, sent(Side::Decode), t0));
+    let pair_rows = vec![
+        proto::LeaseAssertion {
+            lease: Some(proto::Lease {
+                id: pair_id.0,
+                kind: proto::LeaseKind::Credit.into(),
+                side: proto::Side::Prefill.into(),
+                term: 1,
+                origin: proto::LeaseOrigin::Controller.into(),
+                ..proto::Lease::default()
+            }),
+            request_id: 3_u64.to_le_bytes().to_vec(),
+            worker_id: prefill.0,
+            dispatched: true,
+            ..proto::LeaseAssertion::default()
+        },
+        proto::LeaseAssertion {
+            lease: Some(proto::Lease {
+                id: pair_id.0,
+                kind: proto::LeaseKind::Credit.into(),
+                side: proto::Side::Decode.into(),
+                term: 1,
+                origin: proto::LeaseOrigin::Controller.into(),
+                ..proto::Lease::default()
+            }),
+            request_id: 3_u64.to_le_bytes().to_vec(),
+            worker_id: decode.0,
+            dispatched: true,
+            ..proto::LeaseAssertion::default()
+        },
+    ];
+    let mut pair_hello = pages::counted(2, 0);
+    pair_hello
+        .page(&pages::page(pair_rows, true))
+        .expect("reads");
+    let pair_restored: u32 = pair_hello
+        .steps()
+        .map(|step| hello_pages::restore(&store, &hand, |_, _| true, step, t4))
+        .sum();
+    store.hand_back(hand);
+    assert_eq!(pair_restored, 2);
+    assert_eq!(read_on(prefill, t4_us), 1, "on-file pair replay credit");
+    assert_eq!(read_on(prefill, t4_us + 2_999_000), 1);
+    assert_eq!(read_on(prefill, t4_us + 3_001_000), 0);
+
+    let make_pair = |req: u64, decode_state: LeaseState| {
+        let mut r = gateways::tests::lease(GATEWAY, req, t0);
+        r.term = 1;
+        r.target = prefill;
+        r.picked = PickRecord::of(&pair_targets);
+        r.lease.generation = 1;
+        r.lease.issued_micros = t0_us;
+        r.dispatch_deadline = t0 + DISPATCH_TTL;
+        let d = DecodeSide {
+            target: decode,
+            picked: PickRecord::of_decodes(&pair_targets),
+            session: Session::NONE,
+            session_verdict: SessionVerdict::None,
+            state: decode_state,
+            tokens: 0,
+            target_index: 0,
+            untold: false,
+        };
+        store
+            .issue_decided_pair(r, d, (false, 0, 0, false), |_| {})
+            .expect("pair")
+            .id
+    };
+    let page_at = |id: LeaseId, prefill_state: LeaseState, decode_state: LeaseState, us: u64| {
+        let mut sides = store.sides(GATEWAY, id).expect("on file");
+        sides.record.state = prefill_state;
+        sides.record.lease.issued_micros = us;
+        sides.decode.as_mut().expect("pair").state = decode_state;
+        sides
+    };
+    let t6 = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    let t6_us = store.with_snapshot(|world| world.micros(t6));
+    let elapsed_us = u32::try_from(t6_us - t0_us).expect("u32");
+
+    let dl_chosen_dec = make_pair(4, LeaseState::Chosen);
+    let p4 = page_at(
+        dl_chosen_dec,
+        LeaseState::Completed,
+        LeaseState::ISSUED,
+        t6_us,
+    );
+    let dl_chosen_pre = make_pair(5, LeaseState::Chosen);
+    let p5 = page_at(dl_chosen_pre, LeaseState::ISSUED, LeaseState::Chosen, t6_us);
+    let dl_issued_dec = make_pair(6, LeaseState::ISSUED);
+    let p6 = page_at(
+        dl_issued_dec,
+        LeaseState::Completed,
+        LeaseState::ISSUED,
+        t6_us,
+    );
+    assert_eq!(store.expire(t6).len(), 3);
+    assert_eq!(
+        store.remember(p4, [false, true], t6),
+        Listed::Sent([None, Some(0)], [elapsed_us, 0]),
+        "deadline-ended Chosen decode keeps original issue time"
+    );
+    assert_eq!(
+        store.remember(p5, [true, false], t6),
+        Listed::Sent([Some(0), None], [elapsed_us, 0]),
+        "deadline-ended prefill beside Chosen decode dates at restoration"
+    );
+    assert_eq!(
+        store.remember(p6, [false, true], t6),
+        Listed::Sent([None, Some(0)], [elapsed_us; 2]),
+        "deadline-ended Issued decode dates at restoration"
+    );
+
+    let dl_chosen_both = make_pair(10, LeaseState::Chosen);
+    let p10 = page_at(
+        dl_chosen_both,
+        LeaseState::ISSUED,
+        LeaseState::ISSUED,
+        t6_us,
+    );
+    assert_eq!(store.expire(t6).len(), 1);
+    assert_eq!(
+        store.remember(p10, [true, true], t6),
+        Listed::Sent([Some(0), Some(0)], [elapsed_us, 0]),
+        "off-file [true, true] on Chosen pair dates prefill at restoration and Chosen decode at issue"
+    );
+
+    let rep_chosen = make_pair(7, LeaseState::Chosen);
+    let p7 = page_at(rep_chosen, LeaseState::Completed, LeaseState::ISSUED, t6_us);
+    assert!(store.asked_again(GATEWAY, 7, t0));
+    assert_eq!(
+        store.remember(p7, [false, true], t6),
+        Listed::Sent([None, Some(0)], [elapsed_us, 0]),
+        "repeat-ended Chosen decode matches deadline-ended Chosen decode"
+    );
+
+    let promoted_chosen = make_pair(8, LeaseState::Chosen);
+    let p8_wait = page_at(
+        promoted_chosen,
+        LeaseState::ISSUED,
+        LeaseState::Chosen,
+        t0_us,
+    );
+    let p8_sent = page_at(
+        promoted_chosen,
+        LeaseState::ISSUED,
+        LeaseState::ISSUED,
+        t6_us,
+    );
+    assert!(store.asked_again(GATEWAY, 8, t0));
+    assert_eq!(store.remember(p8_wait, [false; 2], t0), Listed::Laid);
+    assert_eq!(
+        store.remember(p8_sent, [true, true], t6),
+        Listed::Sent([Some(0), Some(0)], [elapsed_us, 0]),
+        "waiting-Hello-promoted decode_later pair keeps per-side [elapsed, 0] independent of again"
+    );
+
+    let on_file_chosen = make_pair(9, LeaseState::Chosen);
+    let p9 = page_at(
+        on_file_chosen,
+        LeaseState::ISSUED,
+        LeaseState::ISSUED,
+        t6_us,
+    );
+    assert!(store.dispatched(GATEWAY, on_file_chosen, sent(Side::Prefill), t0));
+    assert_eq!(
+        store.remember(p9, [true, true], t6),
+        Listed::Sent([None, Some(0)], [elapsed_us, 0]),
+        "on-file Chosen decode matches off-file Chosen decode"
+    );
+
+    let p2 = ready(&store, &objects, "p2", "m", Role::Prefill, WireModes::HTTP);
+    let d2 = ready(&store, &objects, "d2", "m", Role::Decode, WireModes::HTTP);
+    let mut pair2_targets = Targets::new();
+    pair2_targets.push(Target {
+        id: p2,
+        pair: Some(Pair {
+            decode_id: d2,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    });
+    let mut rec11 = gateways::tests::lease(GATEWAY, 11, t0);
+    rec11.term = 1;
+    rec11.target = p2;
+    rec11.picked = PickRecord::of(&pair2_targets);
+    rec11.lease.generation = 1;
+    rec11.lease.issued_micros = t0_us;
+    rec11.dispatch_deadline = t0 + DISPATCH_TTL;
+    let dec11 = DecodeSide {
+        target: d2,
+        picked: PickRecord::of_decodes(&pair2_targets),
+        session: Session::NONE,
+        session_verdict: SessionVerdict::None,
+        state: LeaseState::Chosen,
+        tokens: 0,
+        target_index: 0,
+        untold: false,
+    };
+    let id11 = store
+        .issue_decided_pair(rec11, dec11, (false, 0, 0, false), |_| {})
+        .expect("pair")
+        .id;
+    assert!(store.asked_again(GATEWAY, 11, t0));
+    let both_rows = vec![
+        proto::LeaseAssertion {
+            lease: Some(proto::Lease {
+                id: id11.0,
+                kind: proto::LeaseKind::Credit.into(),
+                side: proto::Side::Prefill.into(),
+                term: 1,
+                origin: proto::LeaseOrigin::Controller.into(),
+                ..proto::Lease::default()
+            }),
+            request_id: 11_u64.to_le_bytes().to_vec(),
+            worker_id: p2.0,
+            dispatched: true,
+            ..proto::LeaseAssertion::default()
+        },
+        proto::LeaseAssertion {
+            lease: Some(proto::Lease {
+                id: id11.0,
+                kind: proto::LeaseKind::Credit.into(),
+                side: proto::Side::Decode.into(),
+                term: 1,
+                origin: proto::LeaseOrigin::Controller.into(),
+                ..proto::Lease::default()
+            }),
+            request_id: 11_u64.to_le_bytes().to_vec(),
+            worker_id: d2.0,
+            dispatched: true,
+            ..proto::LeaseAssertion::default()
+        },
+    ];
+    let mut wait11 = pages::counted(2, 0);
+    let mut wait_rows = both_rows.clone();
+    wait_rows[0].dispatched = false;
+    wait_rows[1].dispatched = false;
+    wait_rows[1].chosen = true;
+    wait11.page(&pages::page(wait_rows, true)).expect("reads");
+    let hand = lifecycle::tests::open(&store, GATEWAY);
+    let promoted11: u32 = wait11
+        .steps()
+        .map(|step| hello_pages::restore(&store, &hand, |_, _| true, step, t0))
+        .sum();
+    assert_eq!(promoted11, 2);
+    let mut both_hello = pages::counted(2, 0);
+    both_hello
+        .page(&pages::page(both_rows, true))
+        .expect("reads");
+    let restored11: u32 = both_hello
+        .steps()
+        .map(|step| hello_pages::restore(&store, &hand, |_, _| true, step, t4))
+        .sum();
+    store.hand_back(hand);
+    assert_eq!(restored11, 2);
+    assert_eq!(
+        read_on(p2, t4_us),
+        1,
+        "prefill gets fresh restoration credit on [true, true] Chosen pair"
+    );
+    assert_eq!(read_on(p2, t4_us + 2_999_000), 1);
+    assert_eq!(read_on(p2, t4_us + 3_001_000), 0);
+    assert_eq!(
+        read_on(d2, t4_us),
+        0,
+        "Chosen decode stays dated at t0 past sent_ttl_ms"
+    );
 }
 
 #[tokio::test]
@@ -318,6 +695,29 @@ fn a_page_that_lists_a_lease_a_repeat_ended_gives_it_a_place_among_the_deadlines
     let later = at + DISPATCH_TTL;
     assert_eq!(store.expire(later).len(), REMEMBERED - 1);
     assert!(store.dispatched(GATEWAY, lease, Dispatch::default(), later));
+
+    let (bed, _told, _) = later_bed();
+    let (store, t0) = (&bed.store, bed.script.taken);
+    let listed_at = t0 + Duration::from_secs(10);
+    let [kept, expired] = [10, 11].map(|request| {
+        let id = issued(store, GATEWAY, request, t0);
+        let sides = store.sides(GATEWAY, id).expect("on file");
+        assert!(store.asked_again(GATEWAY, request, t0));
+        assert_eq!(store.remember(sides, [false; 2], listed_at), Listed::Laid);
+        id
+    });
+    let past_original = t0 + REMEMBERED_FOR + Duration::from_secs(5);
+    assert_eq!(store.expire(past_original).len(), 0);
+    assert!(
+        store.dispatched(GATEWAY, kept, Dispatch::default(), past_original),
+        "re-aged repeat survives past original expiry"
+    );
+    assert!(!store.dispatched(
+        GATEWAY,
+        expired,
+        Dispatch::default(),
+        listed_at + REMEMBERED_FOR
+    ));
 }
 
 /// A pair that its repeat ended and whose `side` was sent late, as its gateway's page lists it.
@@ -371,7 +771,7 @@ async fn a_page_that_lists_a_pair_sent_in_part_behind_a_repeat_has_its_other_sid
     assert_eq!(store.expire(at + DISPATCH_TTL).len(), 2);
     assert_eq!(
         store.remember(listed, [true; 2], past),
-        Listed::Sent([Some(0), None], 0)
+        Listed::Sent([Some(0), None], [0; 2])
     );
     say(store, pair, Side::Prefill, past);
     assert!(states(store, pair)
@@ -418,7 +818,7 @@ async fn a_page_that_lists_a_pair_sent_in_part_behind_a_repeat_has_its_other_sid
     assert_eq!(store.expire(past).len(), 0);
     assert_eq!(
         store.remember(listed, [true; 2], past),
-        Listed::Sent([Some(0), None], 0)
+        Listed::Sent([Some(0), None], [0; 2])
     );
     assert!(store.released(GATEWAY, pair, None, ReleaseReason::ClientGone));
     assert_eq!(store.remember(listed, [false; 2], past), Listed::Laid);
@@ -433,7 +833,7 @@ async fn a_page_that_lists_a_pair_sent_in_part_behind_a_repeat_has_its_other_sid
     assert_eq!(store.expire(past).len(), 0);
     assert_eq!(
         store.remember(listed, [true; 2], past),
-        Listed::Sent([Some(0), None], 0)
+        Listed::Sent([Some(0), None], [0; 2])
     );
     assert!(store.released(GATEWAY, pair, Some(Side::Decode), ReleaseReason::ClientGone));
     for request in 0..REMEMBERED as u64 {
@@ -532,7 +932,7 @@ async fn a_page_keeps_a_decode_calls_slot_for_take_back_and_its_own_deadline() {
     assert_eq!(bed.store.expire(later).len(), 2);
     assert_eq!(
         bed.store.remember(listed, [true, true], later),
-        Listed::Sent([None, Some(0)], 0)
+        Listed::Sent([None, Some(0)], [0; 2])
     );
     say(&bed.store, pair, Side::Decode, later);
     assert!(states(&bed.store, pair)
@@ -739,9 +1139,9 @@ async fn a_page_that_lists_the_decode_alone_behind_a_repeat_remembers_it_from_th
         }
         assert_eq!(store.expire(at).len(), REMEMBERED);
         let want = if first == Side::Prefill {
-            Listed::Sent([None, Some(0)], 0)
+            Listed::Sent([None, Some(0)], [0; 2])
         } else {
-            Listed::Sent([Some(0), None], 0)
+            Listed::Sent([Some(0), None], [0; 2])
         };
         assert_eq!(store.remember(listed, [true; 2], later), want);
         assert!(
@@ -892,11 +1292,49 @@ async fn a_decode_only_page_clears_an_omitted_prefill_a_repeat_ended_on_file() {
         "zero-live Relisted stays until deadline"
     );
     listed.record.state = LeaseState::Released(ReleaseReason::Expired);
-    assert_eq!(store.remember(listed, [false, true], later), Listed::OnFile);
+    assert_eq!(
+        store.remember(listed, [false, true], later),
+        Listed::Refused
+    );
     assert!(
         store.sides(GATEWAY, pair).is_none(),
         "zero-live record freed"
     );
+    assert_eq!(store.live(GATEWAY), 0);
+    assert!(!store.dispatched(GATEWAY, pair, sent(Side::Prefill), later));
+
+    let (mut bed, _, _) = later_bed();
+    let (pair, listed, at) = sent_in_part(&mut bed, 3, false, Side::Decode).await;
+    let store = &bed.store;
+    let later = at + DISPATCH_TTL;
+    assert_eq!(store.expire(later).len(), 2);
+    assert_eq!(store.remember(listed, [false, true], later), Listed::OnFile);
+    assert!(store.released(GATEWAY, pair, Some(Side::Decode), ReleaseReason::ClientGone));
+    let decode_worker = listed.decode.expect("a pair").target.0;
+    let row = proto::LeaseAssertion {
+        lease: Some(proto::Lease {
+            id: pair.0,
+            kind: proto::LeaseKind::Credit.into(),
+            side: proto::Side::Decode.into(),
+            term: 1,
+            origin: proto::LeaseOrigin::Controller.into(),
+            ..proto::Lease::default()
+        }),
+        request_id: listed.record.request.to_le_bytes().to_vec(),
+        worker_id: decode_worker,
+        dispatched: true,
+        ..proto::LeaseAssertion::default()
+    };
+    let mut hello = pages::counted(1, 0);
+    hello.page(&pages::page(vec![row], true)).expect("reads");
+    let hand = Hand::new(GATEWAY);
+    let count: u32 = hello
+        .steps()
+        .map(|step| hello_pages::restore(store, &hand, |_, _| true, step, later))
+        .sum();
+    store.hand_back(hand);
+    assert_eq!(count, 0, "dropped zero-live relisted pair restores nothing");
+    assert!(store.sides(GATEWAY, pair).is_none());
     assert_eq!(store.live(GATEWAY), 0);
     assert!(!store.dispatched(GATEWAY, pair, sent(Side::Prefill), later));
 }
@@ -924,7 +1362,7 @@ async fn a_second_page_protects_a_relisted_side_from_an_intervening_retry() {
     assert_eq!(store.remember(listed, [false, true], later), Listed::OnFile);
     assert_eq!(
         store.remember(listed, [true; 2], later),
-        Listed::Sent([Some(0), None], 0)
+        Listed::Sent([Some(0), None], [0; 2])
     );
     assert!(
         !store.asked_again(GATEWAY, listed.record.request, later),
@@ -1205,13 +1643,16 @@ impl Controller<'_> {
         } else {
             vec![side(0, proto::Side::Prefill), side(1, proto::Side::Decode)]
         };
-        let mut hello = pages::counted(u32::try_from(sides.len()).expect("two at most"), 0);
+        let expected = u32::try_from(sides.len()).expect("two at most");
+        let mut hello = pages::counted(expected, 0);
         hello
             .page(&pages::page(sides, true))
             .expect("the page reads");
-        for step in hello.steps() {
-            hello_pages::restore(self.store, hand, |_, _| true, step, self.at);
-        }
+        let restored: u32 = hello
+            .steps()
+            .map(|step| hello_pages::restore(self.store, hand, |_, _| true, step, self.at))
+            .sum();
+        assert_eq!(restored, expected, "live Hello page must be accepted");
     }
 
     fn all_applied(self) {

@@ -82,3 +82,77 @@ fn test_arg_mapping() {
     assert_eq!(mapping.renames.len(), 1);
     assert_eq!(mapping.defaults.len(), 1);
 }
+
+#[test]
+fn qualified_tool_name_serde_roundtrip_borrowed_escaped_owned_bytes_and_invalid() {
+    use serde::de::value::{BytesDeserializer, Error as ValueError};
+
+    let cases = [
+        (r#""srv:tool""#, "srv", "tool"),
+        (r#""srv:ns:tool""#, "srv", "ns:tool"),
+        (r#"":tool""#, "", "tool"),
+        (r#""srv:""#, "srv", ""),
+        (r#""srv\u003atool""#, "srv", "tool"),
+        (r#""srv:line1\n\"quoted\"""#, "srv", "line1\n\"quoted\""),
+        (r#""サーバ:ツール""#, "サーバ", "ツール"),
+    ];
+
+    for (json, server, tool) in cases {
+        let expected = QualifiedToolName::new(server, tool);
+        let parsed: QualifiedToolName = serde_json::from_str(json).expect("from_str");
+        assert_eq!(parsed, expected, "{json}");
+        assert_eq!(parsed.server_key(), server);
+        assert_eq!(parsed.tool_name(), tool);
+
+        let canonical = format!("{server}:{tool}");
+        let encoded = serde_json::to_string(&parsed).expect("to_string");
+        assert_eq!(encoded, serde_json::to_string(&canonical).unwrap());
+        let mut writer = Vec::new();
+        serde_json::to_writer(&mut writer, &parsed).expect("to_writer");
+        assert_eq!(writer, encoded.as_bytes());
+
+        let from_val: QualifiedToolName =
+            serde_json::from_value(serde_json::json!(canonical)).expect("from_value");
+        assert_eq!(from_val, expected);
+
+        let from_rdr: QualifiedToolName =
+            serde_json::from_reader(json.as_bytes()).expect("from_reader");
+        assert_eq!(from_rdr, expected);
+
+        let from_bytes = QualifiedToolName::deserialize(BytesDeserializer::<ValueError>::new(
+            canonical.as_bytes(),
+        ))
+        .expect("from_bytes");
+        assert_eq!(from_bytes, expected);
+    }
+
+    for missing_colon in [r#""no_colon""#, r#""""#] {
+        let err = serde_json::from_str::<QualifiedToolName>(missing_colon)
+            .expect_err("missing colon must fail");
+        assert!(
+            err.to_string().contains("expected format: server:tool"),
+            "{missing_colon}: {err}"
+        );
+    }
+
+    let bad_bytes_colon =
+        QualifiedToolName::deserialize(BytesDeserializer::<ValueError>::new(b"no_colon"))
+            .expect_err("bytes without colon must fail");
+    assert!(
+        bad_bytes_colon
+            .to_string()
+            .contains("expected format: server:tool"),
+        "{bad_bytes_colon}"
+    );
+
+    let bad_utf8 =
+        QualifiedToolName::deserialize(BytesDeserializer::<ValueError>::new(&[0xff, b':', b't']))
+            .expect_err("invalid UTF-8 bytes must fail");
+    assert!(bad_utf8.to_string().contains("a string"), "{bad_utf8}");
+
+    for non_string in ["123", "null", "true", "[]", "{}"] {
+        let err = serde_json::from_str::<QualifiedToolName>(non_string)
+            .expect_err("non-string must fail");
+        assert!(err.to_string().contains("a string"), "{non_string}: {err}");
+    }
+}

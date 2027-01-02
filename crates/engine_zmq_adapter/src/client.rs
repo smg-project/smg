@@ -35,7 +35,7 @@ use engine_zmq_client::{
         },
         trtllm::TrtllmProtocol,
         vllm::{request::EngineCoreRequest, sampling::EngineCoreSamplingParams, VllmProtocol},
-        EngineLoad, EngineProtocol,
+        EngineLoad, EngineProtocol, StepMetrics, StepTelemetry,
     },
     ConnectedEngine, EngineCount, HandshakeConfig, LoadSignal, StartupBudget,
 };
@@ -1904,6 +1904,11 @@ impl ZmqEngineClient {
                 .all(|engine| wire_carries_control_calls(&engine.ready_response.positional_layouts))
     }
 
+    /// Whether the shared TokenSpeed layout includes `request_timing` on a non-prefill connection.
+    pub fn tokenspeed_carries_request_timing(&self) -> bool {
+        self.meta.tokenspeed.carries_request_timing
+    }
+
     async fn control_calls(
         &self,
         rpc: &str,
@@ -2052,6 +2057,14 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.flush_aborts().await,
             ZmqBackend::Sglang(client) => client.flush_aborts().await,
             ZmqBackend::Trtllm(client) => client.flush_aborts().await,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn hold_tokenspeed_input_credit(&self) -> Option<Arc<dyn Send + Sync>> {
+        match &self.backend {
+            ZmqBackend::TokenSpeed(c) => Some(c.hold_input_credit().await),
+            _ => None,
         }
     }
 
@@ -2602,6 +2615,22 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.take_cache_hits(),
             ZmqBackend::Sglang(client) => client.take_cache_hits(),
             ZmqBackend::Trtllm(client) => client.take_cache_hits(),
+        }
+    }
+
+    /// [`Client::take_step_metrics`]; empty unless [`Self::keep_cache_hits`] was called.
+    pub fn take_step_metrics(&self) -> Vec<(u32, StepMetrics)> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.take_step_metrics(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// [`Client::step_telemetry`].
+    pub fn step_telemetry(&self, engine_index: u32) -> Option<StepTelemetry> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.step_telemetry(engine_index),
+            _ => None,
         }
     }
 
