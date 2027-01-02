@@ -479,7 +479,8 @@ class Router:
             before timing out. Default: 60
         rate_limit_tokens_per_second: Sustained admission rate (requests per
             second), bursting up to max_concurrent_requests, which keeps bounding
-            standing concurrency (except -1 beside a scheduler). Unset or 0 = no rate limit. Default: None
+            standing concurrency except under a negative value (default -1)
+            beside a scheduler. Unset or 0 = no rate limit. Default: None
         cors_allowed_origins: Exact origins a browser may call the gateway from, or
             ['*'] alone for any origin. An empty list sends no CORS headers (no
             cross-origin allowance). Default: []

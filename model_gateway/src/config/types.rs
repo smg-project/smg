@@ -544,8 +544,8 @@ pub struct RouterConfig {
     #[serde(default)]
     pub prefill_queue_timeout_secs: Option<u64>,
     /// Sustained admission rate (requests per second), bursting up to
-    /// `max_concurrent_requests`, which keeps bounding standing concurrency except under -1 beside a scheduler.
-    /// Unset or 0 = no rate limit.
+    /// `max_concurrent_requests`, which keeps bounding standing concurrency except under a negative
+    /// value (default -1) beside a scheduler. Unset or 0 = no rate limit.
     pub rate_limit_tokens_per_second: Option<i32>,
     /// Most Responses API requests with `background: true` in flight at
     /// once; one beyond answers 429. 0 switches background mode off: such

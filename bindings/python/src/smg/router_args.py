@@ -587,7 +587,7 @@ class RouterArgs:
     # Also bounds transcription audio held for one pre-response resend and for
     # the retries on another worker; 0 disables both kinds of buffering
     max_buffered_request_bytes: int = 1048576
-    # Standing-concurrency cap (-1 to disable); permits span the full response
+    # Standing-concurrency cap (negative = automatic, 0 = off); permits span the full response
     max_concurrent_requests: int = -1
     # Most client connections the data listener holds open at once (0 = no bound)
     max_connections: int = 0
@@ -2714,8 +2714,8 @@ class RouterArgs:
             help=(
                 "Sustained admission rate in requests per second, bursting up"
                 " to --max-concurrent-requests, which keeps bounding standing"
-                " concurrency (except -1 beside a policy spec scheduler)."
-                " Unset or 0 = no rate limit."
+                " concurrency except under a negative value (default -1)"
+                " beside a policy spec scheduler. Unset or 0 = no rate limit."
             ),
         )
         rate_limit_group.add_argument(

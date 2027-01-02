@@ -1563,8 +1563,8 @@ struct ServingArgs {
 
     /// Sustained admission rate in requests per second, bursting up to
     /// --max-concurrent-requests, which keeps bounding standing concurrency
-    /// (a completed request frees its slot, not rate budget) except under -1
-    /// beside a policy spec scheduler. Unset or 0 = no rate limit.
+    /// (a completed request frees its slot, not rate budget) except under a
+    /// negative value (default -1) beside a policy spec scheduler. Unset or 0 = no rate limit.
     #[arg(long, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     rate_limit_tokens_per_second: Option<i32>,
 
