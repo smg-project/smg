@@ -5224,7 +5224,7 @@ mod shm_retry_ownership {
             self as vllm,
             vllm_engine_server::{VllmEngine, VllmEngineServer},
         },
-        TokenSpeedSchedulerClient,
+        TokenSpeedSchedulerClient, VllmEngineClient,
     };
     use smg_worker::{
         health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
@@ -5264,17 +5264,17 @@ mod shm_retry_ownership {
                     ContextRequirements,
                 },
                 context::{
-                    ClientSelection, DispatchContext, DispatchMetadata, ExecutionPlan,
-                    RoutingSnapshot, SharedComponents, WorkerSelection,
+                    ClientSelection, DispatchContext, DispatchMetadata, EncodeOutputs,
+                    ExecutionPlan, RoutingSnapshot, SharedComponents, WorkerSelection,
                 },
-                multimodal::MultimodalModelConfig,
+                multimodal::{ec_push::PushEncodePlan, MultimodalModelConfig},
                 pipeline::{Endpoint, GroupedDpSticky, Mode, PipelineDeps, RequestPipeline},
                 proto_wrapper::{
                     cleanup_mm_shm_handles, collect_tokenspeed_generate_request_shm_handles,
                     collect_vllm_generate_request_shm_handles, mm_shm_dev_writable,
-                    restage_plan_shm, ProtoGenerateRequest, ShmGuard, TensorBytes,
-                    TokenSpeedModality, TokenSpeedMultimodalData, TokenSpeedMultimodalItem,
-                    TokenSpeedTensor,
+                    restage_plan_shm, write_tokenspeed_shm_with, ProtoGenerateRequest, ShmGuard,
+                    TensorBytes, TokenSpeedModality, TokenSpeedMultimodalData,
+                    TokenSpeedMultimodalItem, TokenSpeedTensor,
                 },
                 test_engine::serve_on_loopback,
             },
@@ -6231,7 +6231,7 @@ mod shm_retry_ownership {
                 ..Default::default()
             })),
         };
-        let mut retained_shm = ShmGuard::for_plan(&mut attempt1_plan);
+        let mut retained_shm = ShmGuard::of(attempt1_plan.generate_requests_mut());
         let mut attempt0_plan = attempt1_plan.clone();
         restage_plan_shm(&mut attempt0_plan).expect("restage for retry");
         retained_shm.disarm();
@@ -7129,15 +7129,19 @@ mod shm_retry_ownership {
             },
         )));
 
-        let err = execute_plan(
-            &mut ctx,
-            plan,
-            true,
-            None,
-            GroupedDpSticky::default(),
-            &stage,
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_plan(
+                &mut ctx,
+                plan,
+                true,
+                None,
+                GroupedDpSticky::default(),
+                &stage,
+            ),
         )
         .await
+        .expect("execute_plan must return without waiting for decode headers")
         .expect_err("prefill failure after headers must fail attempt");
         assert_eq!(err.status(), http::StatusCode::SERVICE_UNAVAILABLE);
 
@@ -7169,7 +7173,10 @@ mod shm_retry_ownership {
                 .expect("decode finished reading metadata")
                 .expect("decode report");
         if read_res.is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), d_aborted_rx).await;
+            tokio::time::timeout(Duration::from_secs(5), d_aborted_rx)
+                .await
+                .expect("decode retirement must abort abandoned stream before breaker check")
+                .expect("decode abort channel must fire");
         } else {
             let wait = tokio::time::Instant::now() + Duration::from_millis(500);
             while decode.circuit_breaker_state() == CircuitState::Closed
@@ -7196,6 +7203,435 @@ mod shm_retry_ownership {
         for h in [p_srv, d_srv] {
             h.abort();
         }
+    }
+
+    fn stage_test_shm(bytes: &[u8]) -> (common::ShmHandle, PathBuf) {
+        let handle = write_tokenspeed_shm_with(bytes.len(), |out| {
+            out.copy_from_slice(bytes);
+            Ok(())
+        })
+        .expect("stage test SHM");
+        let path = PathBuf::from("/dev/shm").join(&handle.name);
+        (handle, path)
+    }
+
+    fn dummy_vllm_server() -> VllmEngineServer<FailAfterHeadersVllmPrefill> {
+        VllmEngineServer::new(FailAfterHeadersVllmPrefill {
+            seen_tx: Mutex::new(None),
+            polled_tx: Mutex::new(None),
+            fail_rx: Mutex::new(None),
+            aborted_tx: Mutex::new(None),
+            abort_release_rx: Mutex::new(None),
+        })
+    }
+
+    #[test]
+    fn restage_plan_shm_duplicates_tokenspeed_model_specific_tensors() {
+        if !mm_shm_dev_writable() {
+            return;
+        }
+        let enc_bytes = [0x11u8; 16];
+        let grid_bytes = [1u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+        let (enc_handle, enc_path) = stage_test_shm(&enc_bytes);
+        let (grid_handle, grid_path) = stage_test_shm(&grid_bytes);
+        let mut cleanup = ShmPathCleanup(vec![enc_path.clone(), grid_path.clone()]);
+
+        let mut retained = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::TokenSpeed(
+            Box::new(ts::GenerateRequest {
+                request_id: "ts-restage-mst".to_owned(),
+                mm_inputs: Some(ts::MultimodalInputs {
+                    items: vec![ts::MultimodalItem {
+                        modality: common::Modality::Image as i32,
+                        encoder_input: Some(ts::TensorData {
+                            shape: vec![1, 4],
+                            dtype: "float32".to_owned(),
+                            payload: Some(ts::tensor_data::Payload::Shm(enc_handle.clone())),
+                        }),
+                        model_specific_tensors: HashMap::from([(
+                            "image_grid_thw".to_owned(),
+                            ts::TensorData {
+                                shape: vec![1, 3],
+                                dtype: "uint32".to_owned(),
+                                payload: Some(ts::tensor_data::Payload::Shm(grid_handle.clone())),
+                            },
+                        )]),
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            }),
+        ));
+        let retained_shm = ShmGuard::of(retained.generate_requests_mut());
+
+        let mut attempt = retained.clone();
+        restage_plan_shm(&mut attempt).expect("restage plan SHM");
+        let attempt_handles = match &attempt {
+            ExecutionPlan::PrefillDecode(ProtoGenerateRequest::TokenSpeed(r)) => {
+                collect_tokenspeed_generate_request_shm_handles(r)
+            }
+            _ => panic!("expected TokenSpeed PD plan"),
+        };
+        let attempt_paths: Vec<_> = attempt_handles
+            .iter()
+            .map(|h| PathBuf::from("/dev/shm").join(&h.name))
+            .collect();
+        cleanup.0.extend(attempt_paths.iter().cloned());
+
+        assert_eq!(attempt_handles.len(), 2);
+        for h in &attempt_handles {
+            assert_ne!(
+                h.name, enc_handle.name,
+                "restaged encoder_input must not share retained SHM name"
+            );
+            assert_ne!(
+                h.name, grid_handle.name,
+                "restaged model_specific_tensors must not share retained SHM name"
+            );
+        }
+
+        let attempt_shm = ShmGuard::of(attempt.generate_requests_mut());
+        drop(attempt_shm);
+        for p in &attempt_paths {
+            assert!(!p.exists(), "attempt guard must unlink {}", p.display());
+        }
+        assert_eq!(
+            std::fs::read(&enc_path).expect("retained encoder_input survives attempt drop"),
+            enc_bytes
+        );
+        assert_eq!(
+            std::fs::read(&grid_path)
+                .expect("retained model_specific_tensor survives attempt drop"),
+            grid_bytes
+        );
+
+        drop(retained_shm);
+        assert!(!enc_path.exists());
+        assert!(!grid_path.exists());
+    }
+
+    #[tokio::test]
+    async fn sequential_pd_mrope_refusal_after_disarm_unlinks_vllm_shm() {
+        if !mm_shm_dev_writable() {
+            return;
+        }
+        let _scan_guard = SHM_SCAN_LOCK.lock().await;
+        let _on = pd_admission::disable_for_thread(false);
+        let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+
+        let (px_handle, px_path) = stage_test_shm(&[0xab; 16]);
+        let _cleanup = ShmPathCleanup(vec![px_path.clone()]);
+
+        let (addr, srv) =
+            serve_on_loopback(Server::builder().add_service(dummy_vllm_server())).await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = register_vllm_shm_worker(&registry, addr.port(), WorkerType::Prefill);
+        let mut d_spec = WorkerSpec::new(format!("grpc://127.0.0.1:{}", addr.port() + 1));
+        d_spec.worker_type = WorkerType::Decode;
+        d_spec.connection_mode = ConnectionMode::Grpc;
+        d_spec.runtime_type = RuntimeType::Vllm;
+        d_spec.models = vec![ModelCard::new(MODEL)].into();
+        d_spec
+            .labels
+            .insert("supports_vision".to_owned(), "false".to_owned());
+        let decode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(d_spec)
+                .kv_connector("NixlConnector")
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry
+            .register(Arc::clone(&decode))
+            .expect("register lm-only decode");
+
+        let client = VllmEngineClient::connect(&format!("http://127.0.0.1:{}", addr.port()))
+            .await
+            .expect("connect dummy vllm");
+        let p_client = BackendClient::Grpc(GrpcClient::Vllm(client.clone()));
+        let d_client = BackendClient::Grpc(GrpcClient::Vllm(client));
+        let ((prefill_worker, decode_placed), ahead) = hold_unbounded(
+            (
+                Placed::from(Arc::clone(&prefill)),
+                Placed::from(Arc::clone(&decode)),
+            ),
+            None,
+            |(p, _)| p,
+            |(p, d)| {
+                let (worker, unsent, count) = p.unsent();
+                ((worker, d), unsent, count)
+            },
+        );
+        let mut ctx = DispatchContext {
+            root_request_id: None,
+            request_id: None,
+            cache_trace: None,
+            attempt: 0,
+            ledger: AttemptLedger::default(),
+            tried: Vec::new(),
+            model_id: MODEL.to_owned(),
+            dispatch_model: MODEL.to_owned(),
+            streaming: true,
+            created: 0,
+            headers: None,
+            caller: None,
+            rate_limit_cell: None,
+            routing: RoutingSnapshot {
+                context_requirements: ContextRequirements::default(),
+                routing_text: None,
+                prefill_image_prefix: None,
+                rid: None,
+                cache_namespace: None,
+                needs_vision: true,
+                decode_needs_vision: false,
+                language_model_reads_grids: true,
+                cache_partition: CachePartitionDemand::default(),
+                runtime_pin: None,
+                compiled_reading: false,
+            },
+            wire: WireConstraint {
+                runtime: RuntimeType::Vllm,
+                connection: ConnectionMode::Grpc,
+                requires_media_refs: false,
+                pipeline: PipelinePin::Any,
+                hints: false,
+                detail: false,
+            },
+            constraint_decided_on: None,
+            tokenizer: None,
+            workers: Some(WorkerSelection::Disaggregated {
+                encode_assignments: None,
+                prefill: prefill_worker,
+                decode: decode_placed,
+                runtime_type: RuntimeType::Vllm,
+            }),
+            pd_stated: Stated::nothing(),
+            sticky_key: None,
+            clients: Some(ClientSelection::Disaggregated {
+                prefill: p_client,
+                decode: d_client,
+            }),
+            encode_outputs: None,
+            encode_watch: None,
+            dispatch: Some(DispatchMetadata {
+                request_id: "vllm-mrope-refusal".to_owned(),
+                model: MODEL.to_owned(),
+                created: 0,
+                weight_version: None,
+                selection: None,
+            }),
+            load_guards: None,
+            multimodal_inflight: None,
+            pd_prefill_guard: Some(ahead),
+            requeue_hold: None,
+            response: Default::default(),
+        };
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            placing_by("round_robin"),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Vllm(Box::new(
+            vllm::GenerateRequest {
+                request_id: "vllm-mrope-refusal".to_owned(),
+                mm_inputs: Some(vllm::MultimodalInputs {
+                    pixel_values: Some(vllm::TensorData {
+                        shape: vec![1, 4],
+                        dtype: "float32".to_owned(),
+                        payload: Some(vllm::tensor_data::Payload::Shm(px_handle)),
+                    }),
+                    model_specific_tensors: HashMap::from([(
+                        "image_grid_thw".to_owned(),
+                        vllm::TensorData {
+                            shape: vec![1, 3],
+                            dtype: "uint32".to_owned(),
+                            payload: Some(vllm::tensor_data::Payload::Inline(vec![1; 12].into())),
+                        },
+                    )]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )));
+
+        let err = execute_plan(
+            &mut ctx,
+            plan,
+            true,
+            None,
+            GroupedDpSticky::default(),
+            &stage,
+        )
+        .await
+        .expect_err("lm-only decode with M-RoPE grids must refuse");
+        assert_eq!(err.status(), http::StatusCode::BAD_REQUEST);
+        assert!(
+            !px_path.exists(),
+            "SequentialPlan::decide refusal must unlink vLLM SHM: {}",
+            px_path.display()
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn push_epd_encoder_connect_failure_after_disarm_unlinks_vllm_shm() {
+        if !mm_shm_dev_writable() {
+            return;
+        }
+        let _scan_guard = SHM_SCAN_LOCK.lock().await;
+        let _on = pd_admission::disable_for_thread(false);
+        let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+
+        let (px_handle, px_path) = stage_test_shm(&[0xcd; 16]);
+        let _cleanup = ShmPathCleanup(vec![px_path.clone()]);
+
+        let (addr, srv) =
+            serve_on_loopback(Server::builder().add_service(dummy_vllm_server())).await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = register_vllm_shm_worker(&registry, addr.port(), WorkerType::Prefill);
+        let decode = register_vllm_shm_worker(&registry, addr.port() + 1, WorkerType::Decode);
+        let encoder: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://push-unconnected:30000")
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new(MODEL))
+                .label("ec_connector", "ECCPUConnector")
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry
+            .register(Arc::clone(&encoder))
+            .expect("register unconnected encoder");
+
+        let client = VllmEngineClient::connect(&format!("http://127.0.0.1:{}", addr.port()))
+            .await
+            .expect("connect dummy vllm");
+        let p_client = BackendClient::Grpc(GrpcClient::Vllm(client.clone()));
+        let d_client = BackendClient::Grpc(GrpcClient::Vllm(client));
+        let ((prefill_worker, decode_placed), ahead) = hold_unbounded(
+            (
+                Placed::from(Arc::clone(&prefill)),
+                Placed::from(Arc::clone(&decode)),
+            ),
+            None,
+            |(p, _)| p,
+            |(p, d)| {
+                let (worker, unsent, count) = p.unsent();
+                ((worker, d), unsent, count)
+            },
+        );
+        let mut ctx = DispatchContext {
+            root_request_id: None,
+            request_id: None,
+            cache_trace: None,
+            attempt: 0,
+            ledger: AttemptLedger::default(),
+            tried: Vec::new(),
+            model_id: MODEL.to_owned(),
+            dispatch_model: MODEL.to_owned(),
+            streaming: true,
+            created: 0,
+            headers: None,
+            caller: None,
+            rate_limit_cell: None,
+            routing: RoutingSnapshot {
+                context_requirements: ContextRequirements::default(),
+                routing_text: None,
+                prefill_image_prefix: None,
+                rid: None,
+                cache_namespace: None,
+                needs_vision: true,
+                decode_needs_vision: false,
+                language_model_reads_grids: true,
+                cache_partition: CachePartitionDemand::default(),
+                runtime_pin: None,
+                compiled_reading: false,
+            },
+            wire: WireConstraint {
+                runtime: RuntimeType::Vllm,
+                connection: ConnectionMode::Grpc,
+                requires_media_refs: false,
+                pipeline: PipelinePin::Any,
+                hints: false,
+                detail: false,
+            },
+            constraint_decided_on: None,
+            tokenizer: None,
+            workers: Some(WorkerSelection::Disaggregated {
+                encode_assignments: None,
+                prefill: prefill_worker,
+                decode: decode_placed,
+                runtime_type: RuntimeType::Vllm,
+            }),
+            pd_stated: Stated::nothing(),
+            sticky_key: None,
+            clients: Some(ClientSelection::Disaggregated {
+                prefill: p_client,
+                decode: d_client,
+            }),
+            encode_outputs: Some(EncodeOutputs::Push(PushEncodePlan {
+                encoder,
+                destination: None,
+                fanout: None,
+            })),
+            encode_watch: None,
+            dispatch: Some(DispatchMetadata {
+                request_id: "vllm-push-unconnected".to_owned(),
+                model: MODEL.to_owned(),
+                created: 0,
+                weight_version: None,
+                selection: None,
+            }),
+            load_guards: None,
+            multimodal_inflight: None,
+            pd_prefill_guard: Some(ahead),
+            requeue_hold: None,
+            response: Default::default(),
+        };
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            placing_by("round_robin"),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let plan = ExecutionPlan::EncodePrefillDecode {
+            request: ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+                request_id: "vllm-push-unconnected".to_owned(),
+                mm_inputs: Some(vllm::MultimodalInputs {
+                    pixel_values: Some(vllm::TensorData {
+                        shape: vec![1, 4],
+                        dtype: "float32".to_owned(),
+                        payload: Some(vllm::tensor_data::Payload::Shm(px_handle)),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        };
+
+        let err = execute_plan(
+            &mut ctx,
+            plan,
+            true,
+            None,
+            GroupedDpSticky::default(),
+            &stage,
+        )
+        .await
+        .expect_err("unconnected push encoder must fail");
+        assert_eq!(err.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !px_path.exists(),
+            "PushEncodePlan::encode_on connect failure must unlink vLLM SHM: {}",
+            px_path.display()
+        );
+        srv.abort();
     }
 }
 

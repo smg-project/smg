@@ -17,7 +17,7 @@ use crate::routers::{
     grpc::{
         backend_client::get_backend_client,
         context::EncodeWorkerAssignment,
-        proto_wrapper::{ProtoGenerateRequest, ProtoGenerateResponse},
+        proto_wrapper::{ProtoGenerateRequest, ProtoGenerateResponse, ShmGuard},
         utils::{
             stream_failure::cool_down_stream,
             tonic_ext::{LogStatus, TonicStatusExt},
@@ -82,6 +82,7 @@ impl PushEncodePlan {
         request: &mut ProtoGenerateRequest,
         count: CountAtSend,
     ) -> Result<PushCleanup, Response> {
+        let mut shm = ShmGuard::of([&*request]);
         let ProtoGenerateRequest::Vllm(original) = request else {
             return Err(error::internal_error(
                 "ec_request_type",
@@ -100,6 +101,7 @@ impl PushEncodePlan {
         let mut client = backend.as_ref().clone();
         let encoder = ProtoGenerateRequest::Vllm(Box::new(encoder));
         WorkerMetrics::record_worker_request(worker.as_ref());
+        shm.disarm();
         let sent = client
             .generate_with_cache_session(encoder, None, count)
             .await;

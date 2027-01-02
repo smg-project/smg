@@ -1473,17 +1473,16 @@ impl WorkerSelectionStage {
                 let m = kept.map_or(ctx.pd_stated, Placed::stated).max_output_tokens;
                 let cr = context_requirements.output_tokens();
                 let out = cr.or_else(|| (m > 0).then_some(m));
-                let (len, dv) = match plan {
+                let (req, dv) = match plan {
                     ExecutionPlan::PrefillDecode(r)
                     | ExecutionPlan::EncodePrefillDecode { request: r } => (
-                        r.prompt_len(),
+                        ContextRequirements::of_demand(r.prompt_len(), false, out),
                         ctx.routing.decode_needs_vision
                             || (r.has_mm_inputs() && r.sampling_n() > 1)
                             || (ctx.routing.language_model_reads_grids && r.has_vllm_mrope_grids()),
                     ),
-                    _ => (0, false),
+                    _ => (ContextRequirements::of_demand(0, false, out), false),
                 };
-                let req = ContextRequirements::of_demand(len, false, out);
                 let wait_filter =
                     |p: &dyn Worker, d: &dyn Worker| wait_admits(model_id, req, None, dv, (p, d));
                 let inputs = PlacementInputs {

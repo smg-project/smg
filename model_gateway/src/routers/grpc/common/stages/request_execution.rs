@@ -245,7 +245,7 @@ pub(crate) fn execute_plan<'a>(
 ) -> impl Future<Output = Result<(), Response>> + Send + 'a {
     #[inline(always)]
     async move {
-        let mut shm = ShmGuard::for_plan(&mut execution_plan);
+        let mut shm = ShmGuard::of(execution_plan.generate_requests_mut());
         if let Some(scope) = scope_of_meta(ctx.caller.as_ref()) {
             if scope.has_tls() {
                 return Err(backend_tls_unsupported(format!(
@@ -395,17 +395,10 @@ pub(crate) fn execute_plan<'a>(
         }
         let language_model_reads_grids = ctx.routing.language_model_reads_grids;
         let dispatch = async {
-            if matches!(
-                execution_plan,
-                ExecutionPlan::PrefillDecode(_) | ExecutionPlan::EncodePrefillDecode { .. }
-            ) && prefill_guard.is_none()
-            {
-                require_prefill_guard(None)?;
-            }
-            shm.disarm();
             match execution_plan {
                 ExecutionPlan::Single(request) => match request {
                     ProtoRequest::Generate(req) => {
+                        shm.disarm();
                         execute_single(
                             req,
                             clients,
@@ -428,6 +421,7 @@ pub(crate) fn execute_plan<'a>(
                 // arm's and would size every attempt's dispatch future.
                 ExecutionPlan::PrefillDecode(req) => {
                     let prefill = require_prefill_guard(prefill_guard)?;
+                    shm.disarm();
                     Box::pin(execute_pd_dispatch(
                         req,
                         clients,
@@ -446,6 +440,7 @@ pub(crate) fn execute_plan<'a>(
                 }
                 ExecutionPlan::EncodePrefillDecode { request } => {
                     let prefill = require_prefill_guard(prefill_guard)?;
+                    shm.disarm();
                     Box::pin(execute_epd_dispatch(
                         request,
                         clients,
@@ -462,6 +457,7 @@ pub(crate) fn execute_plan<'a>(
                     .await
                 }
                 ExecutionPlan::Batch { kind, requests, .. } => {
+                    shm.disarm();
                     execute_batch_dispatch(
                         kind,
                         requests,
@@ -856,6 +852,7 @@ pub(super) async fn execute_pd_dispatch(
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
+    let mut shm = ShmGuard::of([&proto_request]);
     let Some(runtime_type) = workers.disaggregated_runtime_type() else {
         return Err(pd_selection_missing());
     };
@@ -867,6 +864,7 @@ pub(super) async fn execute_pd_dispatch(
     let result = match protocol.dispatch {
         PdDispatch::Sequential => {
             let plan = SequentialPlan::decide(&proto_request, workers, language_model_reads_grids)?;
+            shm.disarm();
             execute_sequential_pd(
                 plan,
                 proto_request,
@@ -882,6 +880,7 @@ pub(super) async fn execute_pd_dispatch(
             .await
         }
         PdDispatch::Parallel => {
+            shm.disarm();
             let (prefill_guard, count) = prefill.sent();
             match pd_fanout_width(&proto_request, protocol) {
                 Some(n) => {

@@ -753,16 +753,15 @@ fn vllm_batch_dtype<'a>(
 pub(crate) fn worker_accepts_intermediate(w: &dyn Worker, mm: &MultimodalIntermediate) -> bool {
     let rt = w.metadata().spec.runtime_type;
     backend_supports_modalities(rt, mm)
-        && (rt != RuntimeType::Vllm || {
-            let norm = device_normalizes(w);
-            with_vllm_encoder_dtype(w, |enc| {
+        && (rt != RuntimeType::Vllm
+            || with_vllm_encoder_dtype(w, |enc| {
+                let norm = device_normalizes(w);
                 mm.batches().iter().all(|b| {
                     let view = b.preprocessed.encoder_input.view();
                     vllm_batch_dtype(b, norm, enc)
                         .is_ok_and(|d| view.writable_as(wire_dtype(d, true)).is_ok())
                 })
-            })
-        })
+            }))
 }
 
 /// Refuses normalized floats for a worker with `mm_device_do_normalize`, which takes raw pixel

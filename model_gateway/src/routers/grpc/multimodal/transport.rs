@@ -320,9 +320,8 @@ pub(super) fn mm_vllm_encoder_input_dtype(workers: Option<&WorkerSelection>) -> 
 }
 
 pub(super) fn with_vllm_encoder_dtype<T>(w: &dyn Worker, read: impl FnOnce(&str) -> T) -> T {
-    let label = encoder_dtype_label_with_backend(w, None);
-    let env = mm_vllm_encoder_input_dtype_from_env();
-    read(resolve_mm_vllm_encoder_input_dtype(env, label).as_str())
+    let l = encoder_dtype_label_with_backend(w, None);
+    read(resolve_mm_vllm_encoder_input_dtype(mm_vllm_encoder_input_dtype_from_env(), l).as_str())
 }
 
 fn resolve_mm_vllm_encoder_input_dtype<'a>(

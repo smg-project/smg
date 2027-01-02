@@ -714,7 +714,7 @@ impl RequestPipeline {
                 spec,
                 stamp,
             } = build;
-            let mut plan_shm = ShmGuard::for_plan(&mut plan);
+            let mut plan_shm = ShmGuard::of(plan.generate_requests_mut());
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {

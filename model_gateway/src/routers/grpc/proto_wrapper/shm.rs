@@ -5,6 +5,7 @@
 //! planted symlink is never followed, no file is clobbered and no data shows under a loose umask.
 
 use std::{
+    borrow::Borrow,
     fs::{read_dir, remove_file, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -277,13 +278,14 @@ pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
 pub(crate) struct ShmGuard(pub(crate) Vec<common::ShmHandle>);
 
 impl ShmGuard {
-    pub(crate) fn for_plan(plan: &mut ExecutionPlan) -> Self {
+    pub(crate) fn of<R: Borrow<ProtoGenerateRequest>>(reqs: impl IntoIterator<Item = R>) -> Self {
+        use ProtoGenerateRequest as P;
         let mut out = Vec::new();
-        for req in plan.generate_requests_mut() {
-            if let ProtoGenerateRequest::Vllm(r) = req {
-                out.extend(collect_vllm_generate_request_shm_handles(r));
-            } else if let ProtoGenerateRequest::TokenSpeed(r) = req {
-                out.extend(collect_tokenspeed_generate_request_shm_handles(r));
+        for req in reqs {
+            match req.borrow() {
+                P::Vllm(r) => out.extend(collect_vllm_generate_request_shm_handles(r)),
+                P::TokenSpeed(r) => out.extend(collect_tokenspeed_generate_request_shm_handles(r)),
+                _ => {}
             }
         }
         Self(out)
@@ -332,10 +334,11 @@ pub(crate) fn restage_plan_shm(plan: &mut ExecutionPlan) -> std::io::Result<()> 
             }
         } else if let ProtoGenerateRequest::TokenSpeed(r) = req {
             for i in r.mm_inputs.iter_mut().flat_map(|m| &mut m.items) {
-                if let Some(tokenspeed::tensor_data::Payload::Shm(h)) =
-                    i.encoder_input.as_mut().and_then(|t| t.payload.as_mut())
-                {
-                    dup(h)?;
+                let e = i.encoder_input.iter_mut();
+                for t in e.chain(i.model_specific_tensors.values_mut()) {
+                    if let Some(tokenspeed::tensor_data::Payload::Shm(h)) = &mut t.payload {
+                        dup(h)?;
+                    }
                 }
             }
         }

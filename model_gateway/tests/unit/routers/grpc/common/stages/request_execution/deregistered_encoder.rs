@@ -761,7 +761,7 @@ async fn a_vllm_push_request_unlinks_staged_shm_on_pre_dispatch_returns() {
         };
         let last_attempt = case != Case::PrefillRemovedRetryable;
         let mut plan = vllm_shm_plan("vllm-shm", handle, is_push);
-        let retained = (!last_attempt).then(|| ShmGuard::for_plan(&mut plan));
+        let retained = (!last_attempt).then(|| ShmGuard::of(plan.generate_requests_mut()));
         let attempt_plan = if retained.is_some() {
             let mut cloned = plan.clone();
             restage_plan_shm(&mut cloned).expect("restage attempt shm");
