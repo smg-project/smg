@@ -1,7 +1,16 @@
-use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+use std::collections::BTreeMap;
+
+use smg_worker::{
+    health::circuit_breaker::CircuitBreakerConfig, labels::SHADOW_LABEL, UNKNOWN_MODEL_ID,
+};
 
 use super::*;
-use crate::engine::LiftedVeto;
+use crate::{
+    engine::{LiftedVeto, Role},
+    service::proto::gateway_veto::Kind as VetoKind,
+    store::WorkerPatch,
+    worker_host::PEER_PROBES,
+};
 
 fn overload_fallback(mut answer: Answer) -> Answer {
     let Answer::Decision(decision) = &mut answer else {
@@ -740,4 +749,1271 @@ async fn a_controller_later_decode_dedups_overload_against_encoder_overload_lift
         };
         assert_eq!(lifted.get(), want, "encode_overload={encode_overload}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_breaker_veto_peer_lookup_is_o1_in_a_large_pool() {
+    let both = WireModes::HTTP.union(WireModes::GRPC);
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let total = 256;
+    let reach = |at: usize| {
+        if at + 2 >= total {
+            (both, Reachability::Any)
+        } else {
+            (WireModes::HTTP, Reachability::Any)
+        }
+    };
+    let host = Host::reached(
+        preset("round_robin"),
+        total,
+        &peer,
+        |_| vec![MODEL.to_owned()],
+        reach,
+    );
+    host.link.say_breaker_vetoes();
+    let refused = total - 1;
+    let standing = total - 2;
+    trip(&host.workers[refused]);
+    let told = pick_of(&[host.rows[refused], host.rows[standing]]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&host.request()).expect("a placement");
+    let probes = PEER_PROBES.take();
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[standing]));
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[refused]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    assert!(
+        probes <= 32,
+        "standing-peer lookup scanned {probes} workers in a {total}-worker pool"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_breaker_veto_peer_lookup_is_o1_in_a_multi_model_pool() {
+    let both = WireModes::HTTP.union(WireModes::GRPC);
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let total = 128;
+    let models = ["m0", "m1", "m2", "m3"];
+    let reach = |at: usize| {
+        if at + 2 >= total {
+            (both, Reachability::Any)
+        } else {
+            (WireModes::HTTP, Reachability::Any)
+        }
+    };
+    let all_models = |_| models.iter().map(|m| (*m).to_owned()).collect();
+    let host = Host::reached(preset("round_robin"), total, &peer, all_models, reach);
+    host.link.say_breaker_vetoes();
+    let refused = total - 1;
+    let standing = total - 2;
+    trip(&host.workers[refused]);
+    let req = PlaceRequest {
+        request_id: Some(ID),
+        ..PlaceRequest::of(models[2], WorkerLists::Single(host.list.lent()))
+    };
+    let told = pick_of(&[host.rows[refused], host.rows[standing]]);
+    let (_, asked) = host.asked(&mut peer, &req, told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&req).expect("a placement");
+    let probes = PEER_PROBES.take();
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[standing]));
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[refused]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    assert!(
+        probes <= 64,
+        "multi-model standing-peer lookup scanned {probes} workers across {}x{total}",
+        models.len()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sole_worker_says_no_veto() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(1, &peer);
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+    let (_, asked) = host
+        .asked(&mut peer, &host.request(), pick_of(&host.rows))
+        .await;
+    PEER_PROBES.set(0);
+    assert!(asked.place(&host.request()).is_err());
+    assert_eq!(PEER_PROBES.take(), 0);
+    given_up_with_no_veto(&mut peer).await;
+    assert!(silent(&mut peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_two_worker_pool_with_an_unhealthy_or_vetoed_peer_says_no_veto() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+
+    host.workers[1].set_status(WorkerStatus::NotReady);
+    let req = |id| PlaceRequest {
+        request_id: Some(id),
+        ..host.request()
+    };
+    let (_, asked) = host
+        .asked(&mut peer, &req("\u{1}"), pick_of(&host.rows))
+        .await;
+    assert!(asked.place(&req("\u{1}")).is_err());
+    given_up_with_no_veto(&mut peer).await;
+
+    host.workers[1].set_status(WorkerStatus::Ready);
+    let liveness = VetoKind::Liveness;
+    host.link
+        .veto(host.rows[1], liveness, Duration::from_secs(60))
+        .expect("liveness veto");
+    let Frame::Veto(_) = report(&mut peer).await else {
+        panic!("liveness veto frame");
+    };
+    let (_, asked) = host
+        .asked(&mut peer, &req("\u{2}"), pick_of(&host.rows))
+        .await;
+    let mut placement = asked.place(&req("\u{2}")).expect("fallback to peer");
+    placement.sent(Side::Single);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("dispatch with no breaker veto while peer is vetoed");
+    };
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    let Frame::Completed(_) = report(&mut peer).await else {
+        panic!("completed");
+    };
+
+    host.link
+        .veto(host.rows[1], liveness, Duration::ZERO)
+        .expect("lift liveness veto");
+    let Frame::Veto(_) = report(&mut peer).await else {
+        panic!("liveness lift frame");
+    };
+    let (_, asked) = host
+        .asked(&mut peer, &req("\u{3}"), pick_of(&host.rows))
+        .await;
+    let mut placement = asked.place(&req("\u{3}")).expect("placement");
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_pool_repairs_past_unhealthy_and_vetoed_cached_peers_in_o1() {
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let host = Host::new(64, &peer);
+    host.link.say_breaker_vetoes();
+    host.workers[0].set_status(WorkerStatus::NotReady);
+    host.workers[1].set_status(WorkerStatus::NotReady);
+    let liveness = VetoKind::Liveness;
+    for at in [2, 3] {
+        host.link
+            .veto(host.rows[at], liveness, Duration::from_secs(60))
+            .expect("veto");
+        let Frame::Veto(_) = report(&mut peer).await else {
+            panic!("veto frame");
+        };
+    }
+
+    trip(&host.workers[4]);
+    let req = |id| PlaceRequest {
+        request_id: Some(id),
+        ..host.request()
+    };
+    let told = pick_of(&[host.rows[4], host.rows[5]]);
+    let (_, asked) = host.asked(&mut peer, &req("\u{1}"), told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&req("\u{1}")).expect("placement");
+    let first_probes = PEER_PROBES.take();
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[4]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("dispatch");
+    };
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    let Frame::Completed(_) = report(&mut peer).await else {
+        panic!("completed");
+    };
+    assert!(first_probes <= 32, "repair scanned {first_probes} workers");
+
+    trip(&host.workers[5]);
+    let told = pick_of(&[host.rows[5], host.rows[6]]);
+    let (_, asked) = host.asked(&mut peer, &req("\u{2}"), told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&req("\u{2}")).expect("placement");
+    let second_probes = PEER_PROBES.take();
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[5]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    assert!(
+        second_probes <= 4,
+        "repaired cursor scanned {second_probes}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_pool_with_all_other_workers_unhealthy_stays_o1_with_no_veto() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(256, &peer);
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+    for other in &host.workers[1..] {
+        other.set_status(WorkerStatus::NotReady);
+    }
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    PEER_PROBES.set(0);
+    assert!(asked.place(&host.request()).is_err());
+    let probes = PEER_PROBES.take();
+    assert!(probes <= 32, "unhealthy pool scanned {probes} workers");
+    given_up_with_no_veto(&mut peer).await;
+    assert!(silent(&mut peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_generation_replacement_updates_peer_lookup_and_keeps_in_place_breaker_veto() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    host.link.say_breaker_vetoes();
+    let mut labels = BTreeMap::new();
+    labels.insert("gen".to_owned(), "2".to_owned());
+    let patch = WorkerPatch {
+        labels: Some(labels),
+        ..WorkerPatch::default()
+    };
+    let rev1 = host.objects.read_row(host.rows[1]).expect("row 1").revision;
+    assert!(host
+        .objects
+        .patch(&host.store, host.rows[1], patch.clone(), rev1)
+        .is_some());
+    let new_w1 = host
+        .objects
+        .registry()
+        .get(&host.objects.object(host.rows[1]).expect("id 1"))
+        .expect("new w1");
+    new_w1.set_status(WorkerStatus::Ready);
+
+    trip(&host.workers[0]);
+    let req_old = PlaceRequest {
+        request_id: Some("\u{1}"),
+        ..host.request()
+    };
+    let (_, asked) = host.asked(&mut peer, &req_old, pick_of(&host.rows)).await;
+    let mut placement = asked.place(&req_old).expect("previous peer holds");
+    placement.sent(Side::Single);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("stale list holding replaced peer must emit no veto");
+    };
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+
+    let next_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[0]),
+        Arc::clone(&new_w1),
+    ]));
+    let req_new = PlaceRequest {
+        request_id: Some("\u{2}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(next_list.lent()))
+    };
+    let (_, asked) = host.asked(&mut peer, &req_new, pick_of(&host.rows)).await;
+    let mut placement = asked.place(&req_new).expect("new generation peer");
+    assert!(Arc::ptr_eq(&placement.worker, &new_w1));
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("dispatch");
+    };
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+
+    host.link
+        .veto(host.rows[0], VetoKind::Breaker, Duration::ZERO)
+        .expect("lift breaker veto");
+    let Frame::Veto(_) = report(&mut peer).await else {
+        panic!("lift frame");
+    };
+    let rev0 = host.objects.read_row(host.rows[0]).expect("row 0").revision;
+    assert!(host
+        .objects
+        .patch(&host.store, host.rows[0], patch, rev0)
+        .is_some());
+    let req_stale = PlaceRequest {
+        request_id: Some("\u{3}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(next_list.lent()))
+    };
+    let (_, asked) = host.asked(&mut peer, &req_stale, pick_of(&host.rows)).await;
+    let mut placement = asked.place(&req_stale).expect("alternate holds");
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("dispatch after in-place replacement breaker veto");
+    };
+    assert!(silent(&mut peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_multi_model_worker_checks_peers_across_each_served_model() {
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let models = |at: usize| match at {
+        0 => vec![MODEL.to_owned(), SECOND_MODEL.to_owned()],
+        1 => vec![MODEL.to_owned()],
+        _ => vec![SECOND_MODEL.to_owned()],
+    };
+    let host = Host::serving(preset("round_robin"), 3, &peer, models);
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+
+    let req = |id| PlaceRequest {
+        request_id: Some(id),
+        ..host.request()
+    };
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    host.workers[2].set_status(WorkerStatus::NotReady);
+    let (_, asked) = host.asked(&mut peer, &req("\u{1}"), told).await;
+    let mut placement = asked.place(&req("\u{1}")).expect("placement");
+    placement.sent(Side::Single);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("second model has no healthy peer so no veto");
+    };
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    let Frame::Completed(_) = report(&mut peer).await else {
+        panic!("completed");
+    };
+
+    host.workers[2].set_status(WorkerStatus::Ready);
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &req("\u{2}"), told).await;
+    let mut placement = asked.place(&req("\u{2}")).expect("placement");
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_multi_bucket_vetoed_peer_does_not_corrupt_a_later_buckets_cursor() {
+    let both = WireModes::HTTP.union(WireModes::GRPC);
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let reach = |at: usize| {
+        if at < 2 {
+            (WireModes::HTTP, Reachability::Any)
+        } else {
+            (both, Reachability::Any)
+        }
+    };
+    let host = Host::reached(
+        preset("round_robin"),
+        40,
+        &peer,
+        |_| vec![MODEL.to_owned()],
+        reach,
+    );
+    host.link.say_breaker_vetoes();
+    host.link
+        .veto(host.rows[0], VetoKind::Liveness, Duration::from_secs(60))
+        .expect("liveness veto");
+    let Frame::Veto(_) = report(&mut peer).await else {
+        panic!("liveness veto frame");
+    };
+    for worker in &host.workers[2..22] {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    trip(&host.workers[1]);
+
+    let mut vetoed = false;
+    for turn in ["\u{1}", "\u{2}", "\u{3}"] {
+        let req = PlaceRequest {
+            request_id: Some(turn),
+            ..host.request()
+        };
+        let told = pick_of(&[host.rows[1], host.rows[22]]);
+        let (_, asked) = host.asked(&mut peer, &req, told).await;
+        let mut placement = asked.place(&req).expect("alternate holds");
+        placement.sent(Side::Single);
+        match report(&mut peer).await {
+            Frame::Veto(said) => {
+                assert_eq!(
+                    (said.worker_id, said.kind()),
+                    (host.rows[1].0, VetoKind::Breaker)
+                );
+                vetoed = true;
+                let Frame::Dispatched(_) = report(&mut peer).await else {
+                    panic!("dispatch after veto");
+                };
+            }
+            Frame::Dispatched(_) => {}
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        let Frame::Completed(_) = report(&mut peer).await else {
+            panic!("completed");
+        };
+        if vetoed {
+            break;
+        }
+    }
+    assert!(
+        vetoed,
+        "later bucket cursor must advance past unhealthy peers without corruption"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_bucket_advances_past_a_vetoed_peer_followed_by_unhealthy_peers() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::new(64, &peer);
+    host.link.say_breaker_vetoes();
+    host.link
+        .veto(host.rows[0], VetoKind::Liveness, Duration::from_secs(60))
+        .expect("liveness veto");
+    let Frame::Veto(_) = report(&mut peer).await else {
+        panic!("liveness veto frame");
+    };
+    for worker in &host.workers[1..=17] {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    trip(&host.workers[63]);
+
+    let mut vetoed = false;
+    for turn in ["\u{1}", "\u{2}", "\u{3}"] {
+        let req = PlaceRequest {
+            request_id: Some(turn),
+            ..host.request()
+        };
+        let told = pick_of(&[host.rows[63], host.rows[18]]);
+        let (_, asked) = host.asked(&mut peer, &req, told).await;
+        let mut placement = asked.place(&req).expect("alternate holds");
+        placement.sent(Side::Single);
+        match report(&mut peer).await {
+            Frame::Veto(said) => {
+                assert_eq!(
+                    (said.worker_id, said.kind()),
+                    (host.rows[63].0, VetoKind::Breaker)
+                );
+                vetoed = true;
+                let Frame::Dispatched(_) = report(&mut peer).await else {
+                    panic!("dispatch after veto");
+                };
+            }
+            Frame::Dispatched(_) => {}
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        let Frame::Completed(_) = report(&mut peer).await else {
+            panic!("completed");
+        };
+        if vetoed {
+            break;
+        }
+    }
+    assert!(
+        vetoed,
+        "cursor must advance past a vetoed peer followed by 17 unhealthy peers"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_multi_model_worker_does_not_short_circuit_list_peers_on_a_vetoed_first_model_peer() {
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let models = |at: usize| match at {
+        0 | 1 => vec![MODEL.to_owned(), SECOND_MODEL.to_owned()],
+        2 => vec![MODEL.to_owned()],
+        _ => vec![SECOND_MODEL.to_owned()],
+    };
+    let host = Host::serving(preset("round_robin"), 4, &peer, models);
+    host.link.say_breaker_vetoes();
+    host.link
+        .veto(host.rows[1], VetoKind::Liveness, Duration::from_secs(60))
+        .expect("liveness veto");
+    let Frame::Veto(_) = report(&mut peer).await else {
+        panic!("liveness veto frame");
+    };
+    trip(&host.workers[0]);
+
+    let m1_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[0]),
+        Arc::clone(&host.workers[1]),
+        Arc::clone(&host.workers[3]),
+    ]));
+    let req = PlaceRequest {
+        request_id: Some(ID),
+        ..PlaceRequest::of(SECOND_MODEL, WorkerLists::Single(m1_list.lent()))
+    };
+    let told = pick_of(&[host.rows[0], host.rows[3]]);
+    let (_, asked) = host.asked(&mut peer, &req, told).await;
+    let mut placement = asked.place(&req).expect("m1 peer holds");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[3]));
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("dispatch after breaker veto");
+    };
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_and_rebucketing_workers_cleans_up_peer_index_buckets_in_o1() {
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let host = Host::new(64, &peer);
+    host.link.say_breaker_vetoes();
+    for &row in &host.rows[..62] {
+        let rev = host.objects.read_row(row).expect("standing row").revision;
+        assert!(host.objects.remove(&host.store, row, rev).is_some());
+    }
+    let next_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[62]),
+        Arc::clone(&host.workers[63]),
+    ]));
+    trip(&host.workers[63]);
+    let req = PlaceRequest {
+        request_id: Some("\u{1}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(next_list.lent()))
+    };
+    let told = pick_of(&[host.rows[63], host.rows[62]]);
+    let (_, asked) = host.asked(&mut peer, &req, told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&req).expect("peer holds");
+    let probes = PEER_PROBES.take();
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[63]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("dispatch");
+    };
+    assert!(
+        probes <= 2,
+        "removed workers left tombstones in peer bucket: {probes} probes"
+    );
+
+    let both = WireModes::HTTP.union(WireModes::GRPC);
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let host = Host::reached(
+        preset("round_robin"),
+        32,
+        &peer,
+        |_| vec![MODEL.to_owned()],
+        |_| (both, Reachability::Any),
+    );
+    host.link.say_breaker_vetoes();
+    for at in 0..30 {
+        let key = format!("http://worker-{at}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 2,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            wire_modes: WireModes::HTTP,
+            reachable_from: Reachability::Any,
+            ..WorkerFacts::default()
+        };
+        assert!(host
+            .objects
+            .upsert(&host.store, facts, Registrant::Control)
+            .is_some());
+    }
+    let next_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[30]),
+        Arc::clone(&host.workers[31]),
+    ]));
+    trip(&host.workers[31]);
+    let req = PlaceRequest {
+        request_id: Some("\u{2}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(next_list.lent()))
+    };
+    let told = pick_of(&[host.rows[31], host.rows[30]]);
+    let (_, asked) = host.asked(&mut peer, &req, told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&req).expect("peer holds");
+    let probes = PEER_PROBES.take();
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[31]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("dispatch");
+    };
+    assert!(
+        probes <= 2,
+        "rebucketed workers left tombstones in old wire bucket: {probes} probes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shadow_worker_cannot_authorize_a_breaker_veto_including_after_label_patches() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::stating(preset("round_robin"), 3, &peer, |at, stated| match at {
+        0 => stated.models = vec![MODEL.to_owned(), SECOND_MODEL.to_owned()],
+        1 => stated.models = vec![MODEL.to_owned()],
+        _ => {
+            stated.models = vec![SECOND_MODEL.to_owned()];
+            stated
+                .labels
+                .insert(SHADOW_LABEL.to_owned(), "canary".to_owned());
+        }
+    });
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+
+    let a_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[0]),
+        Arc::clone(&host.workers[1]),
+    ]));
+    let req = |id| PlaceRequest {
+        request_id: Some(id),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(a_list.lent()))
+    };
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &req("\u{1}"), told).await;
+    let mut placement = asked.place(&req("\u{1}")).expect("live A peer holds");
+    placement.sent(Side::Single);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("shadow B worker must not authorize breaker veto on sole live B worker");
+    };
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+
+    let rev2 = host.objects.read_row(host.rows[2]).expect("row 2").revision;
+    let unshadow = WorkerPatch {
+        labels: Some(BTreeMap::new()),
+        ..WorkerPatch::default()
+    };
+    assert!(host
+        .objects
+        .patch(&host.store, host.rows[2], unshadow, rev2)
+        .is_some());
+    let live_w2 = host
+        .objects
+        .registry()
+        .get(&host.objects.object(host.rows[2]).expect("id 2"))
+        .expect("live w2");
+    live_w2.set_status(WorkerStatus::Ready);
+
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &req("\u{2}"), told).await;
+    let mut placement = asked.place(&req("\u{2}")).expect("live A peer holds");
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+
+    host.link
+        .veto(host.rows[0], VetoKind::Breaker, Duration::ZERO)
+        .expect("lift breaker veto");
+    assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
+
+    let rev2 = host.objects.read_row(host.rows[2]).expect("row 2").revision;
+    let mut shadow_labels = BTreeMap::new();
+    shadow_labels.insert(SHADOW_LABEL.to_owned(), "canary".to_owned());
+    let reshadow = WorkerPatch {
+        labels: Some(shadow_labels),
+        ..WorkerPatch::default()
+    };
+    assert!(host
+        .objects
+        .patch(&host.store, host.rows[2], reshadow, rev2)
+        .is_some());
+    let shadow_w2 = host
+        .objects
+        .registry()
+        .get(&host.objects.object(host.rows[2]).expect("id 2"))
+        .expect("shadow w2");
+    shadow_w2.set_status(WorkerStatus::Ready);
+
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &req("\u{3}"), told).await;
+    let mut placement = asked.place(&req("\u{3}")).expect("live A peer holds");
+    placement.sent(Side::Single);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("re-shadowed B worker must not authorize breaker veto");
+    };
+    assert!(silent(&mut peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_model_and_list_scans_never_livelock_a_secondary_model_peer() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::serving(preset("round_robin"), 21, &peer, |at| match at {
+        0 => vec![MODEL.to_owned(), SECOND_MODEL.to_owned()],
+        1..=19 => vec![SECOND_MODEL.to_owned()],
+        _ => vec![MODEL.to_owned()],
+    });
+    host.link.say_breaker_vetoes();
+    for worker in &host.workers[2..=19] {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    trip(&host.workers[0]);
+
+    let a_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[0]),
+        Arc::clone(&host.workers[20]),
+    ]));
+    let mut vetoed = false;
+    for turn in ["\u{1}", "\u{2}", "\u{3}"] {
+        let req = PlaceRequest {
+            request_id: Some(turn),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(a_list.lent()))
+        };
+        let told = pick_of(&[host.rows[0], host.rows[20]]);
+        let (_, asked) = host.asked(&mut peer, &req, told).await;
+        let mut placement = asked.place(&req).expect("A peer holds");
+        placement.sent(Side::Single);
+        match report(&mut peer).await {
+            Frame::Veto(said) => {
+                assert_eq!(
+                    (said.worker_id, said.kind()),
+                    (host.rows[0].0, VetoKind::Breaker)
+                );
+                vetoed = true;
+                assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+            }
+            Frame::Dispatched(_) => {}
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+        if vetoed {
+            break;
+        }
+    }
+    assert!(
+        vetoed,
+        "B-only healthy peer at index 1 must authorize veto without cursor livelock"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wildcard_request_finds_an_eligible_other_model_peer_past_sixteen_and_past_vetoed_peer() {
+    let setup = |peer: &Peer, veto_first: bool| {
+        let host = Host::serving(preset("round_robin"), 18, peer, |at| {
+            if at == 16 {
+                vec![SECOND_MODEL.to_owned()]
+            } else {
+                vec![MODEL.to_owned()]
+            }
+        });
+        host.link.say_breaker_vetoes();
+        for worker in &host.workers[1..16] {
+            worker.set_status(WorkerStatus::NotReady);
+        }
+        host.workers[17].set_status(WorkerStatus::NotReady);
+        if veto_first {
+            host.workers[1].set_status(WorkerStatus::Ready);
+        }
+        trip(&host.workers[0]);
+        host
+    };
+
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = setup(&peer, true);
+    host.link
+        .veto(host.rows[1], VetoKind::Liveness, Duration::from_secs(60))
+        .expect("veto same-model peer");
+    assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
+    let req = PlaceRequest {
+        request_id: Some("\u{1}"),
+        ..PlaceRequest::of(UNKNOWN_MODEL_ID, WorkerLists::Single(host.list.lent()))
+    };
+    let told = pick_of(&[host.rows[0], host.rows[16]]);
+    let (_, asked) = host.asked(&mut peer, &req, told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&req).expect("other-model peer holds");
+    let probes = PEER_PROBES.take();
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[16]));
+    assert!(
+        probes >= 16,
+        "fresh cursor must hit vetoed W1 in pass 1 before repairing to W16: {probes} probes"
+    );
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let host = setup(&peer, false);
+    let req = PlaceRequest {
+        request_id: Some("\u{2}"),
+        ..PlaceRequest::of(UNKNOWN_MODEL_ID, WorkerLists::Single(host.list.lent()))
+    };
+    let told = pick_of(&[host.rows[0], host.rows[16]]);
+    let (_, asked) = host.asked(&mut peer, &req, told).await;
+    let mut placement = asked.place(&req).expect("other-model peer holds");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[16]));
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_model_reorder_between_passes_never_authorizes_a_veto_without_a_peer() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::serving(preset("round_robin"), 5, &peer, |at| match at {
+        0 | 1 => vec![MODEL.to_owned()],
+        2 | 3 => vec![SECOND_MODEL.to_owned()],
+        _ => vec![MODEL.to_owned(), SECOND_MODEL.to_owned()],
+    });
+    host.workers[2].set_status(WorkerStatus::NotReady);
+    host.workers[3].set_status(WorkerStatus::NotReady);
+    trip(&host.workers[4]);
+
+    let a_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[4]),
+        Arc::clone(&host.workers[0]),
+        Arc::clone(&host.workers[1]),
+    ]));
+    let reordered = Cell::new(false);
+    let beside = host.objects.standing_peers(
+        (host.rows[4], host.workers[4].as_ref(), a_list.lent(), MODEL),
+        GatewayId::LOCAL,
+        |_| {
+            if !reordered.replace(true) {
+                let key = "http://worker-4:8000".to_owned();
+                let facts = WorkerFacts {
+                    key: key.clone(),
+                    engine: key,
+                    incarnation: 1,
+                    models: vec![SECOND_MODEL.to_owned(), MODEL.to_owned()],
+                    dp_size: 1,
+                    wire_modes: WireModes::HTTP,
+                    reachable_from: Reachability::Any,
+                    ..WorkerFacts::default()
+                };
+                assert!(host
+                    .objects
+                    .upsert(&host.store, facts, Registrant::Control)
+                    .is_some());
+            }
+            false
+        },
+    );
+    assert!(reordered.get(), "pass 1 must invoke veto check");
+    assert_eq!(
+        beside, None,
+        "reordering [A, B] to [B, A] between passes must not authorize a veto without a B peer"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn repair_never_pins_bucket_cursors_to_vetoed_peers() {
+    let third = "model-c";
+    let mut peer = Peer::new(6);
+    peer.read_hello().await;
+    let host = Host::serving(preset("round_robin"), 22, &peer, |at| match at {
+        0 | 2..=7 | 10..=18 => vec![SECOND_MODEL.to_owned(), third.to_owned()],
+        1 => vec![MODEL.to_owned(), SECOND_MODEL.to_owned(), third.to_owned()],
+        8 | 19 => vec![SECOND_MODEL.to_owned()],
+        9 | 20 => vec![third.to_owned()],
+        _ => vec![MODEL.to_owned()],
+    });
+    host.link.say_breaker_vetoes();
+    for at in (2..=7).chain([9]).chain(11..=19) {
+        host.workers[at].set_status(WorkerStatus::NotReady);
+    }
+    for at in [0, 10] {
+        host.link
+            .veto(host.rows[at], VetoKind::Liveness, Duration::from_secs(60))
+            .expect("veto");
+        assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
+    }
+    trip(&host.workers[1]);
+
+    let a_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[1]),
+        Arc::clone(&host.workers[21]),
+    ]));
+    let mut vetoed = false;
+    for turn in ["\u{1}", "\u{2}", "\u{3}", "\u{4}"] {
+        let req = PlaceRequest {
+            request_id: Some(turn),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(a_list.lent()))
+        };
+        let told = pick_of(&[host.rows[1], host.rows[21]]);
+        let (_, asked) = host.asked(&mut peer, &req, told).await;
+        let mut placement = asked.place(&req).expect("A peer holds");
+        placement.sent(Side::Single);
+        match report(&mut peer).await {
+            Frame::Veto(said) => {
+                assert_eq!(
+                    (said.worker_id, said.kind()),
+                    (host.rows[1].0, VetoKind::Breaker)
+                );
+                vetoed = true;
+                assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+            }
+            Frame::Dispatched(_) => {}
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+        if vetoed {
+            break;
+        }
+    }
+    assert!(
+        vetoed,
+        "vetoed peers at 0 and 9 must not trap B and C cursors in a 0->9->0 cycle"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wildcard_role_lists_never_interfere_with_each_others_peer_cursors() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::stating(preset("round_robin"), 72, &peer, |at, stated| {
+        stated.role = if at < 28 { Role::Prefill } else { Role::Decode };
+    });
+    for at in 1..72 {
+        if at != 19 && at != 28 {
+            host.workers[at].set_status(WorkerStatus::NotReady);
+        }
+    }
+    trip(&host.workers[0]);
+    trip(&host.workers[28]);
+
+    let prefill_list = PublishedList::new(Arc::from(&host.workers[..28]));
+    let decode_list = PublishedList::new(Arc::from(&host.workers[28..]));
+    let mut found = None;
+    for _ in 0..6 {
+        found = host.objects.standing_peers(
+            (
+                host.rows[0],
+                host.workers[0].as_ref(),
+                prefill_list.lent(),
+                UNKNOWN_MODEL_ID,
+            ),
+            GatewayId::LOCAL,
+            |_| false,
+        );
+        if found.is_some() {
+            break;
+        }
+        assert_eq!(
+            host.objects.standing_peers(
+                (
+                    host.rows[28],
+                    host.workers[28].as_ref(),
+                    decode_list.lent(),
+                    UNKNOWN_MODEL_ID,
+                ),
+                GatewayId::LOCAL,
+                |_| false,
+            ),
+            None
+        );
+    }
+    assert_eq!(
+        found,
+        Some(vec![host.rows[19]]),
+        "decode wildcard checks must not prevent prefill wildcard lookup from finding P19"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_multi_model_worker_with_distinct_vetoed_peers_repairs_linearly() {
+    let mut peer = Peer::new(10);
+    peer.read_hello().await;
+    let secondary = 7usize;
+    let total = 2 + 2 * secondary;
+    let host = Host::serving(preset("round_robin"), total, &peer, |at| match at {
+        0 => std::iter::once(MODEL.to_owned())
+            .chain((0..secondary).map(|k| format!("sec-{k}")))
+            .collect(),
+        1 => vec![MODEL.to_owned()],
+        n => vec![format!("sec-{}", (n - 2) / 2)],
+    });
+    host.link.say_breaker_vetoes();
+    for k in 0..secondary {
+        host.link
+            .veto(
+                host.rows[2 + 2 * k],
+                VetoKind::Liveness,
+                Duration::from_secs(60),
+            )
+            .expect("veto");
+        assert!(matches!(report(&mut peer).await, Frame::Veto(_)));
+    }
+    trip(&host.workers[0]);
+
+    let a_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[0]),
+        Arc::clone(&host.workers[1]),
+    ]));
+    let req = PlaceRequest {
+        request_id: Some("\u{1}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(a_list.lent()))
+    };
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &req, told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&req).expect("A peer holds");
+    let probes = PEER_PROBES.take();
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    assert!(
+        probes <= 32,
+        "repair across {secondary} models with distinct vetoed peers scanned {probes} candidates"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_multi_model_worker_peer_lookup_stays_linear_without_per_model_list_rescanning() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let secondary = 7usize;
+    let host = Host::serving(preset("round_robin"), secondary + 1, &peer, |at| {
+        if at == 0 {
+            std::iter::once(MODEL.to_owned())
+                .chain((0..secondary).map(|k| format!("sec-{k}")))
+                .collect()
+        } else {
+            vec![MODEL.to_owned(), format!("sec-{}", at - 1)]
+        }
+    });
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&host.request()).expect("A peer holds");
+    let probes = PEER_PROBES.take();
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    assert!(
+        probes <= 16,
+        "multi-model lookup scanned {probes} candidates for {} models",
+        secondary + 1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_registered_with_unknown_and_a_named_model_requires_a_named_peer_on_wildcard() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::serving(preset("round_robin"), 2, &peer, |at| {
+        if at == 0 {
+            vec![UNKNOWN_MODEL_ID.to_owned(), MODEL.to_owned()]
+        } else {
+            vec![SECOND_MODEL.to_owned()]
+        }
+    });
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+
+    let req = |id, list| PlaceRequest {
+        request_id: Some(id),
+        ..PlaceRequest::of(UNKNOWN_MODEL_ID, WorkerLists::Single(list))
+    };
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host
+        .asked(&mut peer, &req("\u{1}", host.list.lent()), told)
+        .await;
+    let mut placement = asked
+        .place(&req("\u{1}", host.list.lent()))
+        .expect("B peer holds");
+    placement.sent(Side::Single);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("wildcard refusal on [unknown, A] with only a B peer must not veto A's sole worker");
+    };
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+
+    let key = "http://worker-2:8000".to_owned();
+    let facts = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        models: vec![UNKNOWN_MODEL_ID.to_owned(), MODEL.to_owned()],
+        dp_size: 1,
+        wire_modes: WireModes::HTTP,
+        reachable_from: Reachability::Any,
+        ..WorkerFacts::default()
+    };
+    let Some(crate::store::MembershipChange::Registered { id: row2 }) =
+        host.objects.upsert(&host.store, facts, Registrant::Control)
+    else {
+        panic!("upsert w2");
+    };
+    let w2 = host
+        .objects
+        .registry()
+        .get(&host.objects.object(row2).expect("id 2"))
+        .expect("w2");
+    w2.set_status(WorkerStatus::Ready);
+
+    let full_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[0]),
+        Arc::clone(&host.workers[1]),
+        Arc::clone(&w2),
+    ]));
+    let told = pick_of(&[host.rows[0], row2]);
+    let (_, asked) = host
+        .asked(&mut peer, &req("\u{2}", full_list.lent()), told)
+        .await;
+    let mut placement = asked
+        .place(&req("\u{2}", full_list.lent()))
+        .expect("twin holds");
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn winning_one_wire_bucket_leaves_other_wire_bucket_cursors_unchanged() {
+    let both = WireModes::HTTP.union(WireModes::GRPC);
+    let third = "third-model";
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let models = |at: usize| match at {
+        0 => vec![MODEL.to_owned(), SECOND_MODEL.to_owned()],
+        1..=19 => vec![SECOND_MODEL.to_owned()],
+        20 => vec![MODEL.to_owned()],
+        21 => vec![SECOND_MODEL.to_owned(), third.to_owned()],
+        _ => vec![SECOND_MODEL.to_owned()],
+    };
+    let reach = |at: usize| {
+        if at <= 20 {
+            (both, Reachability::Any)
+        } else {
+            (WireModes::HTTP, Reachability::Any)
+        }
+    };
+    let host = Host::reached(preset("round_robin"), 23, &peer, models, reach);
+    for at in (1..18).chain([19]) {
+        host.workers[at].set_status(WorkerStatus::NotReady);
+    }
+    trip(&host.workers[0]);
+    trip(&host.workers[21]);
+
+    let a_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[0]),
+        Arc::clone(&host.workers[20]),
+    ]));
+    let b_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[21]),
+        Arc::clone(&host.workers[22]),
+    ]));
+
+    let mut found = None;
+    for _ in 0..4 {
+        found = host.objects.standing_peers(
+            (host.rows[0], host.workers[0].as_ref(), a_list.lent(), MODEL),
+            GatewayId::LOCAL,
+            |_| false,
+        );
+        if found.is_some() {
+            break;
+        }
+        PEER_PROBES.set(0);
+        assert_eq!(
+            host.objects.standing_peers(
+                (
+                    host.rows[21],
+                    host.workers[21].as_ref(),
+                    b_list.lent(),
+                    SECOND_MODEL
+                ),
+                GatewayId::LOCAL,
+                |_| false,
+            ),
+            None
+        );
+        let probes = PEER_PROBES.take();
+        assert!(
+            probes >= 2,
+            "intervening HTTP-only lookup must reach second-model bucket, not exit on third model first: {probes} probes"
+        );
+    }
+    assert!(
+        found
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&host.rows[18])),
+        "HTTP-only B+C checks must not reset dual-wire B cursor past eligible peer 18: {found:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_high_model_count_worker_stays_o1_via_full_set_twin_and_declines_unbounded_distinct_coverage(
+) {
+    let secondary = 64usize;
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::serving(preset("round_robin"), secondary + 1, &peer, |at| {
+        if at == 0 {
+            std::iter::once(MODEL.to_owned())
+                .chain((0..secondary).map(|k| format!("sec-{k}")))
+                .collect()
+        } else {
+            vec![MODEL.to_owned(), format!("sec-{}", at - 1)]
+        }
+    });
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&host.request()).expect("A peer holds");
+    let probes = PEER_PROBES.take();
+    placement.sent(Side::Single);
+    assert!(
+        probes <= 32,
+        "unbounded distinct coverage across {secondary} models must stay O(1): {probes} probes"
+    );
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("distinct coverage past model cap must decline veto rather than scanning O(N)");
+    };
+
+    let mut peer2 = Peer::new(1);
+    peer2.read_hello().await;
+    let full: Vec<String> = std::iter::once(MODEL.to_owned())
+        .chain((0..secondary).map(|k| format!("sec-{k}")))
+        .collect();
+    let host2 = Host::serving(preset("round_robin"), secondary + 2, &peer2, |at| {
+        if at <= 1 {
+            full.clone()
+        } else {
+            vec![MODEL.to_owned(), format!("sec-{}", at - 2)]
+        }
+    });
+    host2.link.say_breaker_vetoes();
+    trip(&host2.workers[0]);
+
+    let told = pick_of(&[host2.rows[0], host2.rows[1]]);
+    let (_, asked) = host2.asked(&mut peer2, &host2.request(), told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&host2.request()).expect("twin holds");
+    let twin_probes = PEER_PROBES.take();
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer2, host2.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    assert!(
+        twin_probes <= 4,
+        "full-set twin across {} models must validate in O(1): {twin_probes} probes",
+        secondary + 1
+    );
 }

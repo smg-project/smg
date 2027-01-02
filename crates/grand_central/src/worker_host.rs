@@ -82,6 +82,8 @@ pub use objects::Objects;
 pub(crate) use objects::RowLent;
 #[cfg(all(test, feature = "follower"))]
 pub(crate) use objects::OBJECT_LOOKUPS;
+#[cfg(all(test, feature = "follower"))]
+pub(crate) use objects::PEER_PROBES;
 #[cfg(all(test, feature = "controller"))]
 pub(crate) use objects::{take_remainders_calls, take_row_lent_reads};
 #[cfg(feature = "controller")]

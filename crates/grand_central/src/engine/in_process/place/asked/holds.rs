@@ -3,7 +3,6 @@
 //! even if the breaker allows an earlier trial.
 
 use std::{
-    iter, ptr,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
@@ -48,7 +47,8 @@ pub(super) fn sends<G: Generation>(
 pub(super) struct Found<'a, G> {
     pub(super) objects: &'a Objects<G>,
     pub(super) link: &'a Link,
-    pub(super) list: &'a Arc<[Arc<dyn Worker>]>,
+    pub(super) list: LentList<'a>,
+    pub(super) model: &'a str,
 }
 
 impl<G> Clone for Found<'_, G> {
@@ -94,44 +94,11 @@ fn stands_beside<G: Generation>(
         objects,
         link,
         list,
+        model,
     } = found;
-    let refused = objects.reach_of(row)?;
     // Without a welcome subject, gateway zero admits only workers reachable by all gateways.
     let gateway = gateway.unwrap_or(GatewayId::LOCAL);
-    let this = |held: &Arc<dyn Worker>| ptr::addr_eq(Arc::as_ptr(held), ptr::from_ref(worker));
-    let stands = |other: &Arc<dyn Worker>| {
-        let ready = !this(other) && other.is_healthy();
-        let (record, reach) = ready.then(|| objects.reach_standing(other)).flatten()?;
-        let stands = reach.stands_in_for(refused, gateway) && !link.vetoed(record);
-        stands.then_some(record)
-    };
-    let mut beside = vec![list.iter().find_map(stands)?];
-    let primary = worker.model_id();
-    let mut others: Vec<String> = Vec::new();
-    let mut named = |id: &str| {
-        if id != primary && !others.iter().any(|known| known == id) {
-            others.push(id.to_owned());
-        }
-    };
-    worker.any_model(&mut |card| {
-        named(&card.id);
-        false
-    });
-    for card in worker.metadata().spec.models.all() {
-        named(&card.id);
-    }
-    if others.is_empty() {
-        return Some(beside);
-    }
-    let (registry, role) = (objects.registry(), worker.worker_type());
-    for model in iter::once(primary).chain(others.iter().map(String::as_str)) {
-        let listed = registry.get_by_model(model);
-        if listed.iter().any(this) {
-            let of_role = |other: &&Arc<dyn Worker>| other.worker_type() == role;
-            beside.push(listed.iter().filter(of_role).find_map(stands)?);
-        }
-    }
-    Some(beside)
+    objects.standing_peers((row, worker, list, model), gateway, |id| link.vetoed(id))
 }
 
 /// Only `BasicWorker` supplies a window here. Peek without advancing the breaker.
@@ -217,7 +184,8 @@ pub(super) fn holds<G: Generation>(
     let found = Found {
         objects,
         link,
-        list: list.workers,
+        list,
+        model: request.model,
     };
     pick.targets.iter().enumerate().find_map(|(index, target)| {
         if target.pair.is_some() {
@@ -271,8 +239,9 @@ pub(super) fn pair_holds<G: Generation>(
         objects,
         link,
         list,
+        model: request.model,
     };
-    let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
+    let (prefills, decodes) = (found(lists.prefill), found(lists.decode));
     let mut full = [None; MAX_TARGETS];
     let open = pick.targets.iter().enumerate().find_map(|(index, target)| {
         let (prefill, at) = object_in(objects, lists.prefill, target.id, None)?;
@@ -442,7 +411,8 @@ pub(super) fn encoders_hold<G: Generation>(
         let found = Found {
             objects,
             link,
-            list: list.workers,
+            list,
+            model: request.model,
         };
         let open = taken(lists.encoders_places, place)
             && !among(lists.encoders_stalled, place)

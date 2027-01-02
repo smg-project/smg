@@ -8789,3 +8789,683 @@ fn apply_if_revision_none_preserves_and_same_status_cancels_deferred_ready_promo
         "returning Some of the current status from apply_if_revision must cancel deferred Ready promotion"
     );
 }
+
+#[test]
+fn peer_snapshot_tracks_live_membership_only_after_registry_write() {
+    let make = |url: &str, models: &[&str], shadow: bool| -> Arc<dyn Worker> {
+        let mut b = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .models(
+                models
+                    .iter()
+                    .map(|m| ModelCard::new(*m))
+                    .collect::<Vec<_>>(),
+            )
+            .health_config(no_health_check());
+        if shadow {
+            b = b.label(crate::labels::SHADOW_LABEL, "canary");
+        }
+        Arc::new(b.build())
+    };
+    let reg = WorkerRegistry::new();
+    let w0 = make("http://peer-reg-0:8080", &["m-a", "m-b"], false);
+    let id0 = reg.register(Arc::clone(&w0)).expect("register w0");
+    let w1 = make("http://peer-reg-1:8080", &["m-a", "m-b"], false);
+    let shadow = make("http://peer-reg-shadow:8080", &["m-b"], true);
+    let id_s = reg.register(Arc::clone(&shadow)).expect("register shadow");
+    assert_eq!(reg.registered_models(&shadow).as_deref(), Some(&[][..]));
+
+    let (reached_rx, resume_tx) = reg.arm_before_worker_insert_pause();
+    let cursors: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let skip = [Arc::as_ptr(&w0).cast::<()>().addr()];
+    let find = || {
+        reg.standing_peers(
+            (&w0, &list, "m-a", 0),
+            (&skip, &cursors),
+            |w, _| w.is_healthy(),
+            |ws| {
+                ws.iter()
+                    .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                    .collect()
+            },
+            |_| false,
+        )
+    };
+    let id1 = std::thread::scope(|s| {
+        let h = s.spawn(|| reg.register(Arc::clone(&w1)));
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("pause before workers.insert");
+        assert_eq!(
+            find(),
+            None,
+            "worker must not appear in peer snapshot before workers.insert"
+        );
+        resume_tx.send(()).expect("resume");
+        h.join().expect("join").expect("register w1")
+    });
+    let p1 = Arc::as_ptr(&w1).cast::<()>().addr();
+    assert_eq!(find(), Some(vec![p1, p1, p1]));
+
+    let g_before = reg.peers.read().0;
+    assert!(reg.remove(&id1).is_some());
+    assert!(reg.peers.read().0 > g_before);
+    assert_eq!(find(), None);
+    assert!(reg.remove(&id_s).is_some());
+    assert!(reg.remove(&id0).is_some());
+}
+
+#[test]
+fn standing_peers_declines_veto_when_refused_handle_is_unregistered() {
+    let make = |url: &str, models: &[&str]| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(
+                    models
+                        .iter()
+                        .map(|m| ModelCard::new(*m))
+                        .collect::<Vec<_>>(),
+                )
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let reg = WorkerRegistry::new();
+    let w0 = make("http://peer-unreg-0:8080", &["m-a", "m-b"]);
+    let p1 = make("http://peer-unreg-1:8080", &["m-a"]);
+    let id0 = reg.register(Arc::clone(&w0)).expect("register w0");
+    let id1 = reg.register(Arc::clone(&p1)).expect("register p1");
+    let w0_unreg = make("http://peer-unreg-0:8080", &["m-a", "m-b"]);
+
+    let cursors: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&p1)]);
+    let skip = [
+        Arc::as_ptr(&w0).cast::<()>().addr(),
+        Arc::as_ptr(&w0_unreg).cast::<()>().addr(),
+    ];
+    let beside = reg.standing_peers(
+        (&w0_unreg, &list, "m-a", 0),
+        (&skip, &cursors),
+        |w, _| w.is_healthy(),
+        |ws| {
+            ws.iter()
+                .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                .collect()
+        },
+        |_| false,
+    );
+    assert_eq!(
+        beside, None,
+        "unregistered replacement handle must decline veto rather than skipping secondary models"
+    );
+    assert!(reg.remove(&id1).is_some());
+    assert!(reg.remove(&id0).is_some());
+}
+
+#[test]
+fn single_model_fallback_requires_live_peer_snapshot_membership() {
+    let make = |url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("m-a")])
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let reg = WorkerRegistry::new();
+    let w0 = make("http://peer-single-0:8080");
+    let id0 = reg.register(Arc::clone(&w0)).expect("register w0");
+    let w1 = make("http://peer-single-1:8080");
+
+    let (reached_rx, resume_tx) = reg.arm_before_worker_insert_pause();
+    let cursors: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let skip = [Arc::as_ptr(&w0).cast::<()>().addr()];
+    let find = || {
+        reg.standing_peers(
+            (&w0, &list, "m-a", 0),
+            (&skip, &cursors),
+            |w, _| w.is_healthy(),
+            |ws| {
+                ws.iter()
+                    .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                    .collect()
+            },
+            |_| false,
+        )
+    };
+    let id1 = std::thread::scope(|s| {
+        let h = s.spawn(|| reg.register(Arc::clone(&w1)));
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("pause before workers.insert");
+        assert_eq!(
+            find(),
+            None,
+            "single-model fallback must not return a worker before PeerSnapshot records it"
+        );
+        resume_tx.send(()).expect("resume");
+        h.join().expect("join").expect("register w1")
+    });
+    let p1 = Arc::as_ptr(&w1).cast::<()>().addr();
+    assert_eq!(find(), Some(vec![p1]));
+    assert!(reg.remove(&id1).is_some());
+    assert!(reg.remove(&id0).is_some());
+}
+
+#[test]
+fn concurrent_repairs_never_skip_an_eligible_peer_across_the_window() {
+    let make = |url: &str, models: &[&str], ready: bool| -> Arc<dyn Worker> {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(
+                    models
+                        .iter()
+                        .map(|m| ModelCard::new(*m))
+                        .collect::<Vec<_>>(),
+                )
+                .health_config(no_health_check())
+                .build(),
+        );
+        if !ready {
+            w.set_status(WorkerStatus::NotReady);
+        }
+        w
+    };
+    let reg = WorkerRegistry::new();
+    let p_a = make("http://peer-conc-a:8080", &["m-a"], true);
+    let _ = reg.register(Arc::clone(&p_a)).expect("register p_a");
+    let w_b0 = make("http://peer-conc-b0:8080", &["m-b"], true);
+    let _ = reg.register(Arc::clone(&w_b0)).expect("register w_b0");
+    let w_ref = make("http://peer-conc-ref:8080", &["m-a", "m-b"], true);
+    let _ = reg.register(Arc::clone(&w_ref)).expect("register w_ref");
+    for i in 2..18 {
+        let u = make(&format!("http://peer-conc-u{i}:8080"), &["m-b"], false);
+        let _ = reg.register(u).expect("register u");
+    }
+    let w_e18 = make("http://peer-conc-e18:8080", &["m-b"], true);
+    let _ = reg.register(Arc::clone(&w_e18)).expect("register e18");
+    for i in 19..36 {
+        let u = make(&format!("http://peer-conc-u{i}:8080"), &["m-b"], false);
+        let _ = reg.register(u).expect("register u");
+    }
+
+    let p_b0 = Arc::as_ptr(&w_b0).cast::<()>().addr();
+    let p_e18 = Arc::as_ptr(&w_e18).cast::<()>().addr();
+    let skip = [Arc::as_ptr(&w_ref).cast::<()>().addr()];
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_ref), Arc::clone(&p_a)]);
+    let cursors1: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let cursors2: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    use std::sync::mpsc;
+    let (p1_tx, p1_rx) = mpsc::channel();
+    let (p2_tx, p2_rx) = mpsc::channel();
+
+    std::thread::scope(|s| {
+        let (reg_r, w_ref_r, list_r, skip_r, c1_r) = (&reg, &w_ref, &list, &skip, &cursors1);
+        let h1 = s.spawn(move || {
+            let paused = std::cell::Cell::new(false);
+            reg_r.standing_peers(
+                (w_ref_r, list_r, "m-a", 0),
+                (skip_r, c1_r),
+                |w, _| w.is_healthy(),
+                |ws| {
+                    ws.iter()
+                        .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                        .collect()
+                },
+                |id| {
+                    if id == p_b0 {
+                        if !paused.replace(true) {
+                            p1_tx.send(()).expect("signal pass 1 done");
+                            p2_rx
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .expect("wait for thread 2 repair");
+                        }
+                        return true;
+                    }
+                    false
+                },
+            )
+        });
+        p1_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("thread 1 reached vetoed");
+        let r2 = reg.standing_peers(
+            (&w_ref, &list, "m-a", 0),
+            (&skip, &cursors2),
+            |w, _| w.is_healthy(),
+            |ws| {
+                ws.iter()
+                    .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                    .collect()
+            },
+            |id| id == p_b0,
+        );
+        assert_eq!(r2, None);
+        p2_tx.send(()).expect("resume thread 1");
+        assert_eq!(h1.join().expect("join thread 1"), None);
+    });
+
+    let found = reg.standing_peers(
+        (&w_ref, &list, "m-a", 0),
+        (&skip, &cursors2),
+        |w, _| w.is_healthy(),
+        |ws| {
+            ws.iter()
+                .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                .collect()
+        },
+        |id| id == p_b0,
+    );
+    assert!(
+        found.as_ref().is_some_and(|ids| ids.contains(&p_e18)),
+        "concurrent repairs must not skip eligible peer at index 18: {found:?}"
+    );
+}
+
+#[test]
+fn same_arc_replace_keeps_captured_models_in_peer_snapshot_across_card_mutation() {
+    use crate::{
+        connection::engine::EngineConnection,
+        health::resilience::ResolvedResilience,
+        identity::{error::WorkerResult, metadata::WorkerMetadata},
+    };
+
+    #[derive(Debug)]
+    struct ShrinkCardsOnReplace {
+        inner: Arc<dyn Worker>,
+        armed: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for ShrinkCardsOnReplace {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self.inner.as_any()
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn peer_scope(&self) -> (Option<u64>, u8) {
+            self.inner.peer_scope()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn revision(&self) -> u64 {
+            self.inner.revision()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+            self.inner.runtime_state()
+        }
+        fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.inner.set_models(vec![ModelCard::new("m-a")]);
+            }
+            self.inner.inherit_shared_state_from(other)
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+        fn models(&self) -> Vec<ModelCard> {
+            self.inner.models()
+        }
+        fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+            self.inner.any_model(pred)
+        }
+        fn set_models(&self, models: Vec<ModelCard>) {
+            self.inner.set_models(models);
+        }
+    }
+
+    let reg = WorkerRegistry::new();
+    let armed = Arc::new(AtomicBool::new(false));
+    let inner: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://peer-same-arc-0:8080")
+            .worker_type(WorkerType::Regular)
+            .models(vec![ModelCard::new("m-a"), ModelCard::new("m-b")])
+            .health_config(no_health_check())
+            .build(),
+    );
+    let w0: Arc<dyn Worker> = Arc::new(ShrinkCardsOnReplace {
+        inner,
+        armed: Arc::clone(&armed),
+    });
+    let p_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://peer-same-arc-1:8080")
+            .worker_type(WorkerType::Regular)
+            .models(vec![ModelCard::new("m-a")])
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id0 = reg.register(Arc::clone(&w0)).expect("register w0");
+    let _id1 = reg.register(Arc::clone(&p_a)).expect("register p_a");
+
+    armed.store(true, Ordering::SeqCst);
+    assert!(reg.replace(&id0, Arc::clone(&w0)));
+    assert!(
+        reg.get_by_model("m-b").iter().any(|w| Arc::ptr_eq(w, &w0)),
+        "routing must still index m-b from captured registration models"
+    );
+    assert_eq!(
+        w0.models().len(),
+        1,
+        "test setup must mutate cards between capture and PeerSnapshot::update"
+    );
+
+    let cursors: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&p_a)]);
+    let skip = [Arc::as_ptr(&w0).cast::<()>().addr()];
+    let beside = reg.standing_peers(
+        (&w0, &list, "m-a", 0),
+        (&skip, &cursors),
+        |w, _| w.is_healthy(),
+        |ws| {
+            ws.iter()
+                .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                .collect()
+        },
+        |_| false,
+    );
+    assert_eq!(
+        beside, None,
+        "same-Arc replace with concurrent card shrink must keep m-b in PeerSnapshot and decline veto"
+    );
+}
+
+#[test]
+fn cardless_empty_model_id_worker_remains_eligible_for_wildcard_peer_lookup() {
+    let reg = WorkerRegistry::new();
+    let w0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://peer-empty-0:8080")
+            .worker_type(WorkerType::Regular)
+            .models(vec![ModelCard::new("m-a")])
+            .health_config(no_health_check())
+            .build(),
+    );
+    let w_empty: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://peer-empty-1:8080")
+            .worker_type(WorkerType::Regular)
+            .label("model_id", "")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let w_empty_other_role: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://peer-empty-2:8080")
+            .worker_type(WorkerType::Decode)
+            .label("model_id", "")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let w_shadow: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://peer-empty-shadow:8080")
+            .worker_type(WorkerType::Regular)
+            .label("model_id", "")
+            .label(crate::labels::SHADOW_LABEL, "canary")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let _id0 = reg.register(Arc::clone(&w0)).expect("register w0");
+    let id1 = reg
+        .register(Arc::clone(&w_empty))
+        .expect("register w_empty");
+    let _id_s = reg
+        .register(Arc::clone(&w_shadow))
+        .expect("register shadow");
+
+    let skip = [Arc::as_ptr(&w0).cast::<()>().addr()];
+    let p_empty = Arc::as_ptr(&w_empty).cast::<()>().addr();
+    let cursors: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w_empty)]);
+    let found = reg.standing_peers(
+        (&w0, &list, UNKNOWN_MODEL_ID, 0),
+        (&skip, &cursors),
+        |w, _| w.is_healthy(),
+        |ws| {
+            ws.iter()
+                .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                .collect()
+        },
+        |_| false,
+    );
+    assert_eq!(
+        found,
+        Some(vec![p_empty]),
+        "cardless worker with model_id=\"\" must stay eligible in wildcard fleet bucket"
+    );
+
+    assert!(reg.remove(&id1).is_some());
+    let _id2 = reg
+        .register(Arc::clone(&w_empty_other_role))
+        .expect("register other role");
+    let p_other = Arc::as_ptr(&w_empty_other_role).cast::<()>().addr();
+    let cursors_fb: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let list_fb: Arc<[Arc<dyn Worker>]> =
+        Arc::from([Arc::clone(&w0), Arc::clone(&w_empty_other_role)]);
+    let found_fb = reg.standing_peers(
+        (&w0, &list_fb, UNKNOWN_MODEL_ID, 0),
+        (&skip, &cursors_fb),
+        |w, _| w.is_healthy(),
+        |ws| {
+            ws.iter()
+                .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                .collect()
+        },
+        |_| false,
+    );
+    assert_eq!(
+        found_fb,
+        Some(vec![p_other]),
+        "cardless worker with model_id=\"\" must stay eligible in list fallback"
+    );
+
+    let cursors_s: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let list_s: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w_shadow)]);
+    let found_s = reg.standing_peers(
+        (&w0, &list_s, UNKNOWN_MODEL_ID, 0),
+        (&skip, &cursors_s),
+        |w, _| w.is_healthy(),
+        |ws| {
+            ws.iter()
+                .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                .collect()
+        },
+        |_| false,
+    );
+    assert_eq!(
+        found_s, None,
+        "shadow worker with model_id=\"\" must remain excluded"
+    );
+}
+
+#[test]
+fn standing_peers_never_starves_later_model_slots_across_multiple_scope_wire_buckets() {
+    let gw = 7u64;
+    let make = |url: &str, models: &[String], scope: (Option<u64>, u8)| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(
+                    models
+                        .iter()
+                        .map(|m| ModelCard::new(m.as_str()))
+                        .collect::<Vec<_>>(),
+                )
+                .peer_scope(scope)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let reg_a = WorkerRegistry::new();
+    let models6: Vec<String> = (0..6).map(|i| format!("m{i}")).collect();
+    let buckets4 = [(None, 1), (None, 3), (Some(gw), 1), (Some(gw), 3)];
+    let mut list_a = Vec::new();
+    for (bi, &sc) in buckets4.iter().enumerate() {
+        for pi in 0..3 {
+            let p = make(&format!("http://bud-a-{bi}-{pi}:8080"), &models6, sc);
+            let _ = reg_a.register(Arc::clone(&p)).expect("register peer");
+            list_a.push(p);
+        }
+    }
+    let w_a = make("http://bud-a-ref:8080", &models6, (None, 1));
+    let _ = reg_a.register(Arc::clone(&w_a)).expect("register refused");
+    list_a.push(Arc::clone(&w_a));
+    let cursors_a: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let skip_a = [Arc::as_ptr(&w_a).cast::<()>().addr()];
+    let res_a = reg_a.standing_peers(
+        (&w_a, &list_a, "m0", gw),
+        (&skip_a, &cursors_a),
+        |w, _| w.is_healthy(),
+        |ws| {
+            ws.iter()
+                .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                .collect()
+        },
+        |_| false,
+    );
+    assert_eq!(
+        res_a.as_ref().map(Vec::len),
+        Some(7),
+        "6-model worker across 4 matching buckets must not starve slot 6: {res_a:?}"
+    );
+
+    let reg_b = WorkerRegistry::new();
+    let models8: Vec<String> = (0..8).map(|i| format!("m{i}")).collect();
+    let buckets3 = [(None, 3), (Some(gw), 1), (Some(gw), 3)];
+    let w_b = make("http://bud-b-ref:8080", &models8, (None, 1));
+    let _ = reg_b.register(Arc::clone(&w_b)).expect("register refused");
+    let mut list_b = vec![Arc::clone(&w_b)];
+    for (bi, &sc) in buckets3.iter().enumerate() {
+        for pi in 0..2 {
+            let p = make(&format!("http://bud-b-{bi}-{pi}:8080"), &models8, sc);
+            let _ = reg_b.register(Arc::clone(&p)).expect("register twin");
+            list_b.push(p);
+        }
+    }
+    let cursors_b: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let skip_b = [Arc::as_ptr(&w_b).cast::<()>().addr()];
+    let res_b = reg_b.standing_peers(
+        (&w_b, &list_b, "m0", gw),
+        (&skip_b, &cursors_b),
+        |w, _| w.is_healthy(),
+        |ws| {
+            ws.iter()
+                .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                .collect()
+        },
+        |_| false,
+    );
+    assert_eq!(
+        res_b.as_ref().map(Vec::len),
+        Some(9),
+        "8-model worker with 6 twins across 3 narrow buckets must not starve slot 8: {res_b:?}"
+    );
+
+    let reg_c = WorkerRegistry::new();
+    let w_c = make("http://bud-c-ref:8080", &models8, (None, 1));
+    let _ = reg_c.register(Arc::clone(&w_c)).expect("register refused");
+    let mut list_c = vec![Arc::clone(&w_c)];
+    let mut vetoed_ids = FxHashSet::default();
+    for (bi, &sc) in buckets4.iter().enumerate() {
+        for pi in 0..2 {
+            let p = make(&format!("http://bud-c-{bi}-{pi}:8080"), &models8, sc);
+            let _ = reg_c.register(Arc::clone(&p)).expect("register peer");
+            if !(bi == 3 && pi == 1) {
+                vetoed_ids.insert(Arc::as_ptr(&p).cast::<()>().addr());
+            }
+            list_c.push(p);
+        }
+    }
+    let eligible = Arc::as_ptr(list_c.last().unwrap()).cast::<()>().addr();
+    let cursors_c: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let skip_c = [Arc::as_ptr(&w_c).cast::<()>().addr()];
+    let mut res_c = None;
+    for _ in 0..3 {
+        res_c = reg_c.standing_peers(
+            (&w_c, &list_c, "m0", gw),
+            (&skip_c, &cursors_c),
+            |w, _| w.is_healthy(),
+            |ws| {
+                ws.iter()
+                    .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                    .collect()
+            },
+            |id| vetoed_ids.contains(&id),
+        );
+        if res_c.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        res_c,
+        Some(vec![eligible; 9]),
+        "sole eligible peer at index 1 of 4th narrow bucket must be found across repair"
+    );
+}

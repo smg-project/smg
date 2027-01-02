@@ -222,7 +222,7 @@ impl ListCell {
     }
 
     #[inline]
-    pub(super) fn place_of(
+    pub(crate) fn place_of(
         &self,
         workers: &Arc<[Arc<dyn Worker>]>,
         worker: &Arc<dyn Worker>,
@@ -257,7 +257,7 @@ impl ListCell {
             .worker_by_url_fingerprint(workers, id.0)
     }
 
-    fn places(&self, workers: &Arc<[Arc<dyn Worker>]>) -> &PoolMemberIndex {
+    pub(crate) fn places(&self, workers: &Arc<[Arc<dyn Worker>]>) -> &PoolMemberIndex {
         let places = self.2.get_or_init(|| PoolMemberIndex::lazy(workers));
         debug_assert!(
             places.covers(workers),

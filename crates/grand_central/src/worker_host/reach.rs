@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use super::remainder::RowRemainder;
 #[cfg(feature = "controller")]
 use crate::engine::decision::{SUBSET_HINT, WIRES};
-#[cfg(any(test, feature = "follower", feature = "controller"))]
+#[cfg(any(test, feature = "controller"))]
 use crate::store::GatewayId;
 use crate::{engine::view::WireModes, store::Reachability};
 
@@ -21,7 +21,7 @@ pub(crate) struct Reach {
     pub(crate) from: Reachability,
 }
 
-#[cfg(any(test, feature = "follower", feature = "controller"))]
+#[cfg(any(test, feature = "controller"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Take {
     Unreached,
@@ -37,7 +37,7 @@ impl Reach {
         }
     }
 
-    #[cfg(any(test, feature = "follower", feature = "controller"))]
+    #[cfg(any(test, feature = "controller"))]
     fn taken_by(self, gateway: GatewayId, wires: Option<WireModes>) -> Take {
         let dials = match self.from {
             Reachability::Any => true,
@@ -56,7 +56,7 @@ impl Reach {
     }
 
     /// A veto outlives the frame it was said behind, so the frame at hand is not what is asked.
-    #[cfg(any(test, feature = "follower"))]
+    #[cfg(test)]
     pub(crate) fn stands_in_for(self, other: Self, gateway: GatewayId) -> bool {
         let place = |wires: Option<WireModes>| self.taken_by(gateway, wires) == Take::Place;
         let stated = |wire: &WireModes| other.wires.intersects(*wire);

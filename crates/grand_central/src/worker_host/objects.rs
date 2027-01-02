@@ -1092,23 +1092,33 @@ impl<G: Generation> Objects<G> {
         self.list_revision.load(Acquire)
     }
 
-    #[cfg(feature = "in-process")]
-    #[cfg_attr(
-        not(any(test, feature = "follower")),
-        expect(dead_code, reason = "a host under a controller reads it")
-    )]
-    pub(crate) fn reach_of(&self, row: WorkerId) -> Option<Reach> {
-        let held = self.held.read();
-        held.objects
-            .get(&row)
-            .map(|(_, laid)| Reach::of(&laid.remainder))
+    #[cfg(feature = "follower")]
+    /// Returns standing unvetoed peers covering `list` and a multi-model worker's registered models.
+    pub(crate) fn standing_peers(
+        &self,
+        (row, worker, list, model): (WorkerId, &dyn Worker, LentList<'_>, &str),
+        gw: GatewayId,
+        vetoed: impl Fn(WorkerId) -> bool,
+    ) -> Option<Vec<WorkerId>> {
+        let cur = Arc::clone(&self.held.read().objects.get(&row)?.1.object);
+        let skip = [std::ptr::from_ref(worker).addr(), place_of(&cur)];
+        let ok = |w: &Arc<dyn Worker>, on_list: bool| {
+            #[cfg(test)]
+            PEER_PROBES.set(PEER_PROBES.get() + 1);
+            w.is_healthy() && (!on_list || list.cell.place_of(list.workers, w).is_some())
+        };
+        let res = |ws: &[Arc<dyn Worker>]| {
+            let h = self.held.read();
+            let id = |w: &_| h.by_object.get(&place_of(w)).copied().filter(|&i| i != row);
+            ws.iter().map(id).collect()
+        };
+        let cs = list.cell.places(list.workers).peer_cursors();
+        let q = (&cur, &**list.workers, model, gw.0);
+        self.registry
+            .standing_peers(q, (&skip, cs), ok, res, vetoed)
     }
 
-    #[cfg(feature = "in-process")]
-    #[cfg_attr(
-        not(any(test, feature = "follower")),
-        expect(dead_code, reason = "a host under a controller reads it")
-    )]
+    #[cfg(all(test, feature = "in-process"))]
     pub(crate) fn reach_standing(&self, object: &Arc<dyn Worker>) -> Option<(WorkerId, Reach)> {
         let held = self.held.read();
         let row = *held.by_object.get(&place_of(object))?;
@@ -2332,6 +2342,8 @@ pub(crate) fn take_row_lent_reads() -> usize {
 
 #[cfg(all(test, feature = "follower"))]
 thread_local!(pub(crate) static OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+#[cfg(all(test, feature = "follower"))]
+thread_local!(pub(crate) static PEER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 #[cfg(all(test, feature = "controller"))]
 pub(crate) fn take_remainders_calls() -> usize {

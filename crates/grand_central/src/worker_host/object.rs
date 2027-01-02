@@ -12,7 +12,7 @@ use smg_worker::{
 
 use crate::{
     engine::view::{Role, WireModes},
-    store::{HealthPolicy, HttpVersion, Overload, WorkerFacts, WorkerRow, WorkerStatus},
+    store::{self, HealthPolicy, HttpVersion, Overload, WorkerFacts, WorkerRow, WorkerStatus},
 };
 
 pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
@@ -49,7 +49,7 @@ pub(super) fn builder(
         kv_block_size,
         bootstrap_port,
         priority: _,
-        reachable_from: _,
+        reachable_from,
         signals: _,
         health,
         overload: _,
@@ -115,7 +115,12 @@ pub(super) fn builder(
         spec.dp_rank = (!whole).then(|| usize::from(*dp_rank));
         spec.dp_size = Some(usize::from(*dp_size));
     }
+    let scope = match reachable_from {
+        store::Reachability::Any => None,
+        store::Reachability::Gateway(gw) => Some(gw.0),
+    };
     <BasicWorkerBuilder>::from_spec(spec)
+        .peer_scope((scope, wire_modes.bits()))
         .health_config(checks(health, *drain_settle_secs))
         .status(status(row.status))
 }

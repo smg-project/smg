@@ -387,7 +387,7 @@ fn a_standing_object_finds_its_row_by_itself() {
 
 #[cfg(feature = "in-process")]
 #[test]
-fn a_holder_reads_a_rows_reach_by_its_record_and_by_its_object() {
+fn a_holder_reads_a_rows_reach_by_its_object() {
     let replica = Replica::new();
     let theirs = Reachability::Gateway(GatewayId(7));
     let stated = WorkerFacts {
@@ -397,16 +397,19 @@ fn a_holder_reads_a_rows_reach_by_its_record_and_by_its_object() {
     let wires = stated.wire_modes;
     let row = replica.write(stated);
     replica.write(facts(B, 1));
-    let reach = replica.objects.reach_of(row).expect("A's row stands");
-    assert_eq!((reach.wires, reach.from), (wires, theirs));
     let object = replica.at(A);
-    let standing = replica.objects.reach_standing(&object);
-    assert_eq!(standing, Some((row, reach)), "by the object itself");
+    let (standing_row, reach) = replica
+        .objects
+        .reach_standing(&object)
+        .expect("A's row stands");
+    assert_eq!(
+        (standing_row, reach.wires, reach.from),
+        (row, wires, theirs)
+    );
     let other = replica.objects.reach_standing(&replica.at(B));
     let (_, other) = other.expect("B's row stands");
     assert_eq!(other.from, Reachability::Any, "a worker that states none");
     replica.remove(A);
-    assert_eq!(replica.objects.reach_of(row), None);
     assert_eq!(replica.objects.reach_standing(&object), None);
 }
 
