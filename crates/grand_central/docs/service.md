@@ -1028,6 +1028,14 @@ The call takes no principal.
 - A gateway that holds no count and had no session for one grace period is one host alone too, by its last `Welcome.grace_period_ms`.
   So a controller that left ahead of its first count keeps no request out for good.
 
+- Each leader frame also states `ControllerFrame.serving_window`, the healthy single-model serving servers' running-window sum, or `0` when auto-bounding does not apply.
+  A moved window wakes `reads_counts` sessions at the same sweep cadence as `gateways`.
+
+- `NotLeader` omits `serving_window` so the prior bound stands while reconnecting, and a new leader refreshes its window ahead of its first `Welcome`.
+  Servers reporting `max_running_requests` only in load scrapes state `0` on a new leader until the first scrape lands.
+
+- A `Welcome` without `serving_window` is of an older build, and its gateway keeps its fallback bound.
+
 - A `Hello` on protocol 3 that counts a lease or a pin is followed by its `HelloPage` frames, ahead of the `Welcome`.
   The controller restores the single leases and the pairs' sides they list, and `Welcome.leases_restored` counts them.
 

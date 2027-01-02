@@ -3218,7 +3218,7 @@ fn read_session_gateways_and_spec_sends_release_state_lock() {
         peer.read_hello().await;
         let link = peer.link.clone();
 
-        let mut counts = link.gateways();
+        let mut counts = link.serving_bounds();
         let mut pushes = link.spec_pushes();
 
         let count_stands = Arc::new(AtomicBool::new(false));
@@ -3230,7 +3230,7 @@ fn read_session_gateways_and_spec_sends_release_state_lock() {
         );
         let (w_count, waker_count) = fn_waker(move || {
             cs_w.store(link_w.stands(), Ordering::SeqCst);
-            cv_w.store(*link_w.gateways().borrow(), Ordering::SeqCst);
+            cv_w.store(link_w.serving_bounds().borrow().0, Ordering::SeqCst);
             link_w.lets_go_with(101, gone(101));
         });
 
@@ -3243,7 +3243,7 @@ fn read_session_gateways_and_spec_sends_release_state_lock() {
         );
         let (w_spec, waker_spec) = fn_waker(move || {
             ss_w.store(link_w.stands(), Ordering::SeqCst);
-            sc_w.store(*link_w.gateways().borrow(), Ordering::SeqCst);
+            sc_w.store(link_w.serving_bounds().borrow().0, Ordering::SeqCst);
             link_w.spec_ack(7, Ok(()));
         });
 
@@ -3267,7 +3267,7 @@ fn read_session_gateways_and_spec_sends_release_state_lock() {
             let push = within(next_push).await.expect("spec push delivered");
             assert_eq!(push.generation, 7);
         }
-        assert_eq!(*counts.borrow_and_update(), 3);
+        assert_eq!(counts.borrow_and_update().0, 3);
 
         assert!(w_count.ran.load(Ordering::SeqCst));
         assert!(count_stands.load(Ordering::SeqCst));
@@ -3299,7 +3299,7 @@ fn read_session_gateways_and_spec_sends_release_state_lock() {
 fn welcomed_and_alone_release_state_lock_before_publishing_gateways() {
     block_in_thread("Shared::welcomed gateways send", || async {
         let link = Link::idle();
-        let mut counts = link.gateways();
+        let mut counts = link.serving_bounds();
         let seen_floor = Arc::new(AtomicU32::new(0));
         let seen_count = Arc::new(AtomicU32::new(0));
         let (fl_w, ct_w, link_w) = (
@@ -3310,7 +3310,7 @@ fn welcomed_and_alone_release_state_lock_before_publishing_gateways() {
         let (w_state, waker) = fn_waker(move || {
             let floor = u32::try_from(link_w.term_floor()).expect("small term");
             fl_w.store(floor, Ordering::SeqCst);
-            ct_w.store(*link_w.gateways().borrow(), Ordering::SeqCst);
+            ct_w.store(link_w.serving_bounds().borrow().0, Ordering::SeqCst);
         });
         {
             let mut changed = pin!(counts.changed());
@@ -3320,8 +3320,12 @@ fn welcomed_and_alone_release_state_lock_before_publishing_gateways() {
                 .is_pending());
 
             let seat = seated(&link);
-            link.shared
-                .welcomed(seat.session(), WELCOME_TERM, Some(4), &[]);
+            link.shared.welcomed(
+                seat.session(),
+                WELCOME_TERM,
+                (Some(4), None),
+                &Arc::new(welcome(1, GRACE)),
+            );
             drop(seat);
 
             assert!(w_state.ran.load(Ordering::SeqCst));
@@ -3329,14 +3333,14 @@ fn welcomed_and_alone_release_state_lock_before_publishing_gateways() {
             assert_eq!(seen_count.load(Ordering::SeqCst), 4);
             within(changed).await.expect("welcomed count observed");
         }
-        assert_eq!(*counts.borrow_and_update(), 4);
+        assert_eq!(counts.borrow_and_update().0, 4);
 
         // Older controller welcome (None) resets count to 1 outside Shared::state.
         let seen_alone = Arc::new(AtomicU32::new(0));
         let (al_w, link_w) = (Arc::clone(&seen_alone), link.clone());
         let (w_old, waker_old) = fn_waker(move || {
             let _ = link_w.stands();
-            al_w.store(*link_w.gateways().borrow(), Ordering::SeqCst);
+            al_w.store(link_w.serving_bounds().borrow().0, Ordering::SeqCst);
         });
         {
             let mut changed_old = pin!(counts.changed());
@@ -3345,28 +3349,32 @@ fn welcomed_and_alone_release_state_lock_before_publishing_gateways() {
                 .poll(&mut Context::from_waker(&waker_old))
                 .is_pending());
             let seat2 = seated(&link);
-            link.shared
-                .welcomed(seat2.session(), WELCOME_TERM + 1, None, &[]);
+            link.shared.welcomed(
+                seat2.session(),
+                WELCOME_TERM + 1,
+                (None, None),
+                &Arc::new(welcome(1, GRACE)),
+            );
             drop(seat2);
             assert!(w_old.ran.load(Ordering::SeqCst));
             assert_eq!(seen_alone.load(Ordering::SeqCst), 1);
             within(changed_old).await.expect("older welcome observed");
         }
-        assert_eq!(*counts.borrow_and_update(), 1);
+        assert_eq!(counts.borrow_and_update().0, 1);
     });
 
     block_paused_in_thread("Shared::alone gateways send", || async {
         let mut peer = Peer::patient(1);
         peer.read_hello().await;
         let link = peer.link.clone();
-        let mut counts = link.gateways();
+        let mut counts = link.serving_bounds();
 
         let stands = Arc::new(AtomicBool::new(true));
         let seen = Arc::new(AtomicU32::new(0));
         let (st_w, ct_w, link_w) = (Arc::clone(&stands), Arc::clone(&seen), link.clone());
         let (w_alone, waker_alone) = fn_waker(move || {
             st_w.store(link_w.stands(), Ordering::SeqCst);
-            ct_w.store(*link_w.gateways().borrow(), Ordering::SeqCst);
+            ct_w.store(link_w.serving_bounds().borrow().0, Ordering::SeqCst);
         });
         {
             let mut changed = pin!(counts.changed());
@@ -3380,7 +3388,7 @@ fn welcomed_and_alone_release_state_lock_before_publishing_gateways() {
             within(w_alone.done.notified()).await;
             within(changed).await.expect("grace fallback woke reader");
         }
-        assert_eq!(*counts.borrow_and_update(), 1);
+        assert_eq!(counts.borrow_and_update().0, 1);
         assert!(w_alone.ran.load(Ordering::SeqCst));
         assert!(!stands.load(Ordering::SeqCst));
         assert_eq!(seen.load(Ordering::SeqCst), 1);
@@ -3393,7 +3401,7 @@ fn read_session_combined_gateways_and_shutdown_or_panics_preserve_invariants() {
         let mut peer = Peer::patient(1);
         peer.read_hello().await;
         let link = peer.link.clone();
-        let mut counts = link.gateways();
+        let mut counts = link.serving_bounds();
 
         let stands = Arc::new(AtomicBool::new(true));
         let (st_w, link_w) = (Arc::clone(&stands), link.clone());
@@ -3419,7 +3427,7 @@ fn read_session_combined_gateways_and_shutdown_or_panics_preserve_invariants() {
             within(changed).await.expect("count updated");
         }
         within(link.closed()).await;
-        assert_eq!(*counts.borrow_and_update(), 5);
+        assert_eq!(counts.borrow_and_update().0, 5);
         assert!(w_state.ran.load(Ordering::SeqCst));
         assert!(!stands.load(Ordering::SeqCst));
         assert!(matches!(
@@ -3434,7 +3442,7 @@ fn read_session_combined_gateways_and_shutdown_or_panics_preserve_invariants() {
             let mut peer = Peer::patient(1);
             peer.read_hello().await;
             let link = peer.link.clone();
-            let mut counts = link.gateways();
+            let mut counts = link.serving_bounds();
             let mut pushes = link.spec_pushes();
 
             let (p_count, w_count) = panic_waker("gateways waker panic");
@@ -3455,7 +3463,7 @@ fn read_session_combined_gateways_and_shutdown_or_panics_preserve_invariants() {
 
             assert!(p_count.ran.load(Ordering::SeqCst));
             assert!(p_spec.ran.load(Ordering::SeqCst));
-            assert_eq!(*link.gateways().borrow(), 6);
+            assert_eq!(link.serving_bounds().borrow().0, 6);
             let push = within(next_push)
                 .await
                 .expect("spec push must still publish after gateways panic");
@@ -3471,7 +3479,7 @@ fn read_session_combined_gateways_and_shutdown_or_panics_preserve_invariants() {
             let mut peer = Peer::patient(1);
             peer.read_hello().await;
             let link = peer.link.clone();
-            let mut counts = link.gateways();
+            let mut counts = link.serving_bounds();
 
             let (p_count, w_count) = panic_waker("not-leader gateways panic");
             let mut next_count = pin!(counts.changed());
@@ -3500,7 +3508,7 @@ fn read_session_combined_gateways_and_shutdown_or_panics_preserve_invariants() {
 
             assert!(p_count.ran.load(Ordering::SeqCst));
             assert!(p_ask.ran.load(Ordering::SeqCst));
-            assert_eq!(*link.gateways().borrow(), 7);
+            assert_eq!(link.serving_bounds().borrow().0, 7);
             assert!(matches!(
                 within(asked).await,
                 Err(DecisionUnavailable::Ended)
@@ -3522,7 +3530,7 @@ fn reentrant_newer_gateways_and_spec_updates_preserve_latest_order() {
         peer.read_hello().await;
         let link = peer.link.clone();
         let session = link.session().expect("session stands");
-        let mut counts = link.gateways();
+        let mut counts = link.serving_bounds();
         let mut pushes = link.spec_pushes();
 
         // Re-entrant newer gateway count inside count waker completes without deadlock and stays latest.
@@ -3553,7 +3561,7 @@ fn reentrant_newer_gateways_and_spec_updates_preserve_latest_order() {
             );
             assert!(w_count.ran.load(Ordering::SeqCst));
         }
-        assert_eq!(*link.gateways().borrow(), 5);
+        assert_eq!(link.serving_bounds().borrow().0, 5);
 
         // Re-entrant newer spec push inside spec waker completes without deadlock and stays latest.
         let link_w = link.clone();
@@ -3610,7 +3618,7 @@ fn direct_read_session_unwind_contains_secondary_panics() {
         peer.read_hello().await;
         let link = peer.link.clone();
         let session = link.session().expect("session stands");
-        let mut counts = link.gateways();
+        let mut counts = link.serving_bounds();
         let mut pushes = link.spec_pushes();
 
         let (p_count, w_count) = panic_waker("direct gateways panic");
@@ -3641,7 +3649,7 @@ fn direct_read_session_unwind_contains_secondary_panics() {
         assert_eq!(panic_str(err.as_ref()), Some("direct gateways panic"));
         assert!(p_count.ran.load(Ordering::SeqCst));
         assert!(p_spec.ran.load(Ordering::SeqCst));
-        assert_eq!(*link.gateways().borrow(), 9);
+        assert_eq!(link.serving_bounds().borrow().0, 9);
         assert_eq!(
             within(next_push).await.expect("spec published").generation,
             12
@@ -3658,7 +3666,7 @@ fn concurrent_publishers_preserve_latest_gateways_and_spec() {
             peer.read_hello().await;
             let link = peer.link.clone();
             let session = link.session().expect("session stands");
-            let counts = link.gateways();
+            let counts = link.serving_bounds();
             let spec_rx = link.shared.spec_pushes();
 
             // Hold counts read lock so a spawned publisher blocks until state.gateways advances to 5.
@@ -3681,7 +3689,7 @@ fn concurrent_publishers_preserve_latest_gateways_and_spec() {
             link.shared.state().gateways = 5;
             drop(held);
             reader.join().expect("gateways publisher");
-            assert_eq!(*link.gateways().borrow(), 5);
+            assert_eq!(link.serving_bounds().borrow().0, 5);
 
             // Superseded spec publisher must neither overwrite with stale gen 7 nor prematurely expose gen 8.
             link.shared.read_session(
@@ -3795,11 +3803,11 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
                     ..ControllerFrame::default()
                 },
             );
-            assert_eq!(*link.gateways().borrow(), 2);
+            assert_eq!(link.serving_bounds().borrow().0, 2);
 
-            let mut counts = link.gateways();
+            let mut counts = link.serving_bounds();
             let mut pushes = link.spec_pushes();
-            let counts_rx = link.gateways();
+            let counts_rx = link.serving_bounds();
             let spec_rx = link.shared.spec_pushes();
 
             let (w_old_count, waker_old_count) = fn_waker(|| {});
@@ -3816,7 +3824,7 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
                 if held_w.load(Ordering::SeqCst) {
                     early_w.store(true, Ordering::SeqCst);
                 } else {
-                    sc_w.store(*link_w.gateways().borrow(), Ordering::SeqCst);
+                    sc_w.store(link_w.serving_bounds().borrow().0, Ordering::SeqCst);
                 }
             });
 
@@ -3851,7 +3859,7 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
             // Old reader finished publish_gateways (count=3) and is now parked on held_spec.
             counts_held.store(true, Ordering::SeqCst);
             let held_counts = counts_rx.borrow();
-            assert_eq!(*held_counts, 3);
+            assert_eq!(held_counts.0, 3);
             let _next = Peer::session(
                 link.clone(),
                 Endpoint::from_static(NOWHERE),
@@ -3889,12 +3897,12 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
             );
             assert!(!spec_woke_early.load(Ordering::SeqCst));
             assert!(!w_spec.ran.load(Ordering::SeqCst));
-            assert_eq!(*held_counts, 3);
+            assert_eq!(held_counts.0, 3);
 
             counts_held.store(false, Ordering::SeqCst);
             drop(held_counts);
             new_reader.join().expect("new reader");
-            assert_eq!(*link.gateways().borrow(), 5);
+            assert_eq!(link.serving_bounds().borrow().0, 5);
             assert!(w_spec.ran.load(Ordering::SeqCst));
             assert_eq!(
                 spec_seen_count.load(Ordering::SeqCst),
@@ -3917,13 +3925,13 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
                     ..ControllerFrame::default()
                 },
             );
-            assert_eq!(*link2.gateways().borrow(), 2);
+            assert_eq!(link2.serving_bounds().borrow().0, 2);
 
             let mut pushes2 = link2.spec_pushes();
             let seen2 = Arc::new(AtomicU32::new(0));
             let (s2_w, l2_w) = (Arc::clone(&seen2), link2.clone());
             let (w_spec2, waker_spec2) = fn_waker(move || {
-                s2_w.store(*l2_w.gateways().borrow(), Ordering::SeqCst);
+                s2_w.store(l2_w.serving_bounds().borrow().0, Ordering::SeqCst);
             });
             let mut next_push2 = pin!(pushes2.next());
             assert!(next_push2
@@ -3933,7 +3941,7 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
 
             // Stage count 5 with watch still at 2 and no competing publisher, then deliver same-count spec.
             link2.shared.state().gateways = 5;
-            assert_eq!(*link2.gateways().borrow(), 2);
+            assert_eq!(link2.serving_bounds().borrow().0, 2);
             link2.shared.read_session(
                 s1,
                 ControllerFrame {
@@ -3949,7 +3957,7 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
                 5,
                 "same-count spec must publish staged gateway count before waking spec watcher"
             );
-            assert_eq!(*link2.gateways().borrow(), 5);
+            assert_eq!(link2.serving_bounds().borrow().0, 5);
             assert_eq!(
                 within(next_push2)
                     .await

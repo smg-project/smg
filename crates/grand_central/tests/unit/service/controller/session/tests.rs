@@ -118,6 +118,21 @@ async fn bed_with(
     table: Option<(Duration, usize)>,
     hello_deadline: Option<Duration>,
 ) -> Bed {
+    bed_with_catalog(
+        settings,
+        table,
+        hello_deadline,
+        crate::stages::StageRegistry::builtin(),
+    )
+    .await
+}
+
+async fn bed_with_catalog(
+    settings: ElectionSettings,
+    table: Option<(Duration, usize)>,
+    hello_deadline: Option<Duration>,
+    catalog: crate::stages::StageRegistry,
+) -> Bed {
     let elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let journal = followed(journaled_at(&LeasePlace::Process, 0, 2));
@@ -128,16 +143,17 @@ async fn bed_with(
         &elector,
         unserved(stood),
         journal,
-        (
-            Arc::new(crate::stages::StageRegistry::builtin()),
-            &LeasePlace::Process,
-        ),
+        (Arc::new(catalog), &LeasePlace::Process),
         2,
     )
     .expect("the deciders start");
     if let Some((grace, ceiling)) = table {
         let gateways = Gateways::new(grace, ceiling, elector.fence(), Arc::clone(&store));
-        shared.gateways = Arc::new(gateways.reading(shared.objects.kv_tables()));
+        shared.gateways = Arc::new(
+            gateways
+                .reading(shared.objects.kv_tables())
+                .watching(Arc::clone(shared.objects.registry())),
+        );
     }
     if let Some(hello_deadline) = hello_deadline {
         shared.hello_deadline = hello_deadline;
@@ -331,8 +347,9 @@ fn not_leader(seq: u64, term: u64, leader_address: &str) -> proto::ControllerFra
             leader_address: leader_address.to_owned(),
             successor_id: String::new(),
         })),
-        // A replica that does not lead states a count of 0.
+        // A replica that does not lead states a count of 0 and omits serving_window.
         gateways: Some(0),
+        serving_window: None,
     }
 }
 
@@ -373,6 +390,7 @@ async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() 
                 supports_tried_engines: false,
             })),
             gateways: Some(0),
+            serving_window: Some(0),
         }
     );
     assert_eq!(GRACE_PERIOD, Duration::from_secs(10));

@@ -892,7 +892,30 @@ fn stated_max_concurrent_requests_stays_fixed_and_zero_disables() {
             let ctx = AppContext::from_config(remote, 30, None, None)
                 .await
                 .expect("remote controller context");
+            assert!(ctx.auto_bound.is_some());
+
+            let remote_neg = RouterConfig {
+                grand_central: true,
+                grand_central_address: Some("127.0.0.1:9".to_owned()),
+                max_concurrent_requests: -2,
+                ..RouterConfig::default()
+            };
+            let ctx = AppContext::from_config(remote_neg, 30, None, None)
+                .await
+                .expect("remote negative controller context");
+            assert!(ctx.auto_bound.is_some());
+
+            let remote_fixed = RouterConfig {
+                grand_central: true,
+                grand_central_address: Some("127.0.0.1:9".to_owned()),
+                max_concurrent_requests: 42,
+                ..RouterConfig::default()
+            };
+            let ctx = AppContext::from_config(remote_fixed, 30, None, None)
+                .await
+                .expect("remote fixed context");
             assert!(ctx.auto_bound.is_none());
+            assert_eq!(ctx.rate_limiter.as_ref().unwrap().available_tokens(), 42.0);
         });
     });
 
@@ -1339,6 +1362,115 @@ bindings:
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
+    reason = "test awaits spawned waiter task before returning"
+)]
+async fn controller_auto_bound_divides_by_gateways_and_resizes_hold_room() {
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some("127.0.0.1:9".to_owned()),
+        max_concurrent_requests: 50,
+        ..RouterConfig::default()
+    };
+    let bucket = Arc::new(TokenBucket::new(50, 0));
+    let policies = crate::policies::PolicyRegistry::of_config(&config)
+        .with_outer_limiter(Some(Arc::clone(&bucket)));
+    let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 50);
+    let (tx, rx) = watch::channel((0_u32, None::<u64>));
+    bound.watch_controller(rx, policies.hold_room());
+
+    let assert_room = |expected: usize| {
+        let mut places = Vec::with_capacity(expected);
+        for i in 0..expected {
+            let p = policies
+                .wait_place()
+                .unwrap_or_else(|_| panic!("expected hold place {i}/{expected}"))
+                .expect("bounded under controller");
+            places.push(p);
+        }
+        assert!(policies.wait_place().is_err(), "expected cap at {expected}");
+        drop(places);
+    };
+
+    assert_eq!(bucket.available_tokens(), 50.0);
+    assert_room(49);
+
+    // Initial grace period (gateways == 0) keeps 1 gateway -> 90% of 20 = 18, hold_room = 17.
+    tx.send((0, Some(20))).expect("send");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while bucket.available_tokens() != 18.0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("auto-bound applies 18");
+    assert_room(17);
+
+    // Two gateways divide bound to 9, hold_room = 8.
+    tx.send((2, Some(20))).expect("send");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while bucket.available_tokens() != 9.0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("auto-bound divides to 9");
+    assert_room(8);
+
+    // Floor 1 leaves hold_room = 0 so no hold can occupy the sole admission permit.
+    tx.send((10, Some(1))).expect("send");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while bucket.available_tokens() != 1.0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("auto-bound hits floor 1");
+    assert_room(0);
+
+    // Widening back to fallback (window_sum = None) wakes a queued waiter and widens hold_room.
+    let held = TokenPermit::try_acquire(Arc::clone(&bucket), 1.0).expect("take sole permit");
+    let bucket_wait = Arc::clone(&bucket);
+    let waiter = tokio::spawn(async move {
+        TokenPermit::acquire_timeout(bucket_wait, 1.0, Duration::from_secs(30)).await
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while bucket.waiter_count() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("waiter queued");
+    tx.send((2, None)).expect("send fallback");
+    let woken = waiter
+        .await
+        .expect("waiter task")
+        .expect("widening wakes queued waiter");
+    drop((woken, held));
+    assert_eq!(bucket.available_tokens(), 50.0);
+    assert_room(49);
+
+    // spec_holds overrides a positive window until cleared.
+    tx.send((2, Some(20))).expect("send 20");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while bucket.available_tokens() != 9.0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bound returns to 9");
+    bound.set_spec(true, false);
+    assert!(bucket.is_fully_bypassed());
+    assert_eq!(bucket.available_tokens(), 50.0);
+    assert!(policies.wait_place().expect("wait_place").is_none());
+    bound.set_spec(false, false);
+    assert!(!bucket.is_bypassed());
+    assert_eq!(bucket.available_tokens(), 9.0);
+    assert_room(8);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
     reason = "test parks a request in a background task and aborts it"
 )]
 async fn cancelled_parked_request_frees_queue_slot() {
@@ -1734,6 +1866,23 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
     };
     let q_fixed = AdmissionQueue::for_config(&fixed_bound, true).expect("fixed-bound queue");
     assert_eq!(q_fixed.slots.available_permits(), 100);
+
+    let under_controller = RouterConfig {
+        grand_central_address: Some("127.0.0.1:9000".to_owned()),
+        ..RouterConfig::default()
+    };
+    let q_controller =
+        AdmissionQueue::for_config(&under_controller, true).expect("controller auto-bound queue");
+    assert_eq!(q_controller.slots.available_permits(), 10);
+
+    let under_controller_neg = RouterConfig {
+        grand_central_address: Some("127.0.0.1:9000".to_owned()),
+        max_concurrent_requests: -2,
+        ..RouterConfig::default()
+    };
+    let q_controller_neg = AdmissionQueue::for_config(&under_controller_neg, true)
+        .expect("controller negative auto-bound queue");
+    assert_eq!(q_controller_neg.slots.available_permits(), 10);
 
     let disabled = RouterConfig {
         max_concurrent_requests: 0,

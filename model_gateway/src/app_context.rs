@@ -1002,8 +1002,7 @@ impl AppContextBuilder {
 
     fn maybe_rate_limiter(mut self, config: &RouterConfig, spec_holds: bool) -> Self {
         let auto = config.uses_auto_admission_bound();
-        let bypassed =
-            config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled && spec_holds;
+        let bypassed = auto && spec_holds;
         let capacity = match effective_max_concurrent_requests(config.max_concurrent_requests) {
             None => {
                 info!(
@@ -1067,6 +1066,9 @@ impl AppContextBuilder {
     }
 
     fn with_auto_bound(self) -> Self {
+        if self.worker_follower.is_some() {
+            return self;
+        }
         if let (Some(bound), Some(reg)) = (&self.auto_bound, &self.worker_registry) {
             bound.watch_workers(Arc::clone(reg));
         }
@@ -1402,21 +1404,17 @@ impl AppContextBuilder {
             let denied = config.denied_view_headers().map(str::to_owned);
             keeper.link().say_breaker_vetoes();
             policies.set_controller(keeper.under_controller(objects));
+            let bound = self.auto_bound.as_ref().map(|b| {
+                b.watch_controller(keeper.link().serving_bounds(), policies.hold_room());
+                Arc::downgrade(b)
+            });
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
-            let unstated = config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled;
-            let limiter = self.rate_limiter.as_ref().filter(|_| unstated);
-            let (bypass, fallback) = (
-                limiter.map(Arc::downgrade),
-                default_max_concurrent_requests(),
-            );
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
                 let holds = spec_holds_requests(&document);
+                let labeled_pools = spec_uses_labeled_pools(&document);
                 policies.put_pushed(engine, &workers, document, spec)?;
-                let bucket = bypass.as_ref().and_then(std::sync::Weak::upgrade);
-                if bucket.is_some_and(|b| b.set_bound(fallback, Some(holds))) {
-                    let new = if holds { 0 } else { fallback };
-                    Metrics::set_admission_inflight_limit(new);
-                    info!(new, spec_holds = holds, "Admission bound updated");
+                if let Some(b) = bound.as_ref().and_then(std::sync::Weak::upgrade) {
+                    b.set_spec(holds, labeled_pools);
                 }
                 Ok(())
             });

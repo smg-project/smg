@@ -75,6 +75,7 @@ use crate::{
     tenant::{RouteRequestMeta, TenantKey},
 };
 
+mod auto_bound;
 mod block_size;
 mod breaker_defaults;
 mod followed_overload;

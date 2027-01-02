@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use smg_worker::load::capacity::WorkerCapacity;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
     time::error::Elapsed,
 };
 use tower::{Layer, Service};
@@ -56,6 +56,7 @@ pub(crate) struct AutoAdmissionBound {
     fallback: usize,
     state: Mutex<BoundInputs>,
     capacity: OnceLock<Arc<WorkerCapacity>>,
+    hold_room: OnceLock<TokenBucket>,
 }
 
 impl AutoAdmissionBound {
@@ -72,6 +73,7 @@ impl AutoAdmissionBound {
                 applied: if spec_holds { 0 } else { fallback },
             }),
             capacity: OnceLock::new(),
+            hold_room: OnceLock::new(),
         })
     }
 
@@ -83,6 +85,26 @@ impl AutoAdmissionBound {
             }
         });
         let _ = self.capacity.set(cap);
+    }
+
+    pub(crate) fn watch_controller(
+        self: &Arc<Self>,
+        mut bounds: watch::Receiver<(u32, Option<u64>)>,
+        hold_room: Option<TokenBucket>,
+    ) {
+        let _ = hold_room.map(|room| self.hold_room.set(room));
+        let weak = Arc::downgrade(self);
+        let apply = move |(gw, sum)| {
+            weak.upgrade()?.update(|s| {
+                (s.window_sum, s.gateways) = (sum, NonZeroU32::new(gw).unwrap_or(s.gateways));
+            });
+            Some(())
+        };
+        let _ = apply(*bounds.borrow_and_update());
+        #[expect(clippy::disallowed_methods, reason = "exits on drop or Link close")]
+        tokio::spawn(async move {
+            while bounds.changed().await.is_ok() && apply(*bounds.borrow_and_update()).is_some() {}
+        });
     }
 
     pub(crate) fn set_gateways(&self, gateways: NonZeroU32) {
@@ -113,7 +135,14 @@ impl AutoAdmissionBound {
             }
             let old = std::mem::replace(&mut s.applied, next);
             let cap = if next == 0 { self.fallback } else { next };
+            let old_cap = if old == 0 { self.fallback } else { old };
+            if let Some(h) = self.hold_room.get().filter(|_| cap < old_cap) {
+                h.set_capacity(cap.saturating_sub(1));
+            }
             let _ = self.bucket.set_bound(cap, Some(next == 0));
+            if let Some(h) = self.hold_room.get().filter(|_| cap > old_cap) {
+                h.set_capacity(cap.saturating_sub(1));
+            }
             Metrics::set_admission_inflight_limit(next);
             (
                 old,

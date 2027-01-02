@@ -80,6 +80,7 @@ fn the_wires_row_tells_every_fact_of_the_stores_row() {
         // declares the HTTP version too, and no writer states it yet.
         wire_number: 16_777_218,
         http_version: proto::HttpVersion::Unspecified as i32,
+        discovered_window: 0,
     };
     assert_eq!(told, expected);
 }

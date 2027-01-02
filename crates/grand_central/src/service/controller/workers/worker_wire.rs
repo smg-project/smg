@@ -20,8 +20,10 @@ use crate::{
         replication::{Entry, Event as Written},
     },
     store::{
-        membership::blank, EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, MembershipChange,
-        Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
+        membership::blank,
+        workers::{clear_stale_discovered, discovered_window_code, DISCOVERED_WINDOW_LABEL},
+        EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, MembershipChange, Overload,
+        Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
     worker_host::{is_https_url, runtime, takes_images, unstated_end, wire_number},
@@ -147,6 +149,7 @@ fn told(
         labels: facts
             .labels
             .iter()
+            .filter(|(name, _)| name.as_str() != DISCOVERED_WINDOW_LABEL)
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
         zone: facts.zone.clone().unwrap_or_default(),
@@ -207,6 +210,7 @@ fn numbers(
         drain_settle_secs: facts.drain_settle_secs,
         http_version: http_version(facts.http_version) as i32,
         wire_number: wire_number(&facts.engine_kind, facts.wire_modes),
+        discovered_window: discovered_window_code(&facts.labels),
         ..Default::default()
     }
 }
@@ -365,6 +369,7 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
         u64::MAX,
     );
     row.incarnation = u64::MAX;
+    row.discovered_window = discovered_window_code(labels);
     row.overload = Some(proto::OverloadThresholds {
         queue_limit: Some(u32::MAX),
         kv_usage_permille: Some(1_000),
@@ -390,6 +395,10 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
             + contract.map_or(0, |contract| text(6, contract));
         key_len(30) + length(block) + block
     };
+    let skip = labels.get(DISCOVERED_WINDOW_LABEL).map_or(0, |v| {
+        let e = 2 + DISCOVERED_WINDOW_LABEL.len() + text(2, v);
+        key_len(10) + length(e) + e
+    });
     row.encoded_len()
         + (family + length(signals + family) - length(signals))
         + reachable
@@ -402,6 +411,7 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
         + labels.get("policy").map_or(0, |policy| text(20, policy))
         + string::encoded_len_repeated(8, &facts.models)
         + btree_map::encoded_len(string::encoded_len, string::encoded_len, 10, labels)
+        - skip
 }
 
 fn fits(
@@ -487,6 +497,9 @@ pub(crate) fn room(
 }
 
 fn label(name: &str, value: &str, path: &'static str) -> Result<(), Refused> {
+    if name.starts_with("smg.internal/") {
+        return Err(refused(path, "smg.internal/ labels are reserved"));
+    }
     if name.len() > KEY_BYTES {
         return Err(refused(path, "a label's key is at most 128 bytes"));
     }
@@ -932,6 +945,9 @@ pub(crate) fn patch(
             "a label's key is at most 128 bytes",
         ));
     }
+    for name in &request.remove_labels {
+        label(name, "", "remove_labels")?;
+    }
     if request.labels.len() > LABELS {
         return Err(refused("labels", "a row holds at most 128 labels"));
     }
@@ -945,10 +961,16 @@ pub(crate) fn patch(
     for name in &request.remove_labels {
         labels.remove(name);
     }
+    clear_stale_discovered(
+        &standing.labels,
+        &mut labels,
+        &request.labels,
+        &request.remove_labels,
+    );
     let labels = if labels == standing.labels {
         None
     } else {
-        if labels.len() > LABELS {
+        if labels.len() - usize::from(labels.contains_key(DISCOVERED_WINDOW_LABEL)) > LABELS {
             return Err(refused("labels", "a row holds at most 128 labels"));
         }
         fits(standing, &labels, "labels")?;

@@ -4,7 +4,7 @@ use std::{
 };
 
 use smg_worker::{
-    identity::basic::Worker,
+    identity::{basic::Worker, metadata::WorkerMetadata, running_window::WINDOW_LABELS},
     labels::{accepts_media_refs, runs_gateway_pipeline, SUPPORTS_VISION_LABEL},
     pd::{
         encode::{ec_role, encode_handoff, prepared_contract, EncodeHandoff as Form},
@@ -18,7 +18,7 @@ use smg_worker::{
 
 use super::{
     membership_writer::Over,
-    object::{is_https_url, role, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
+    object::{is_https_url, role, DISCOVERED_WINDOW_LABEL, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
 };
 #[cfg(feature = "controller")]
 use crate::engine::view::Role;
@@ -152,7 +152,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         models,
         dp_rank: u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX),
         dp_size: u16::try_from(spec.dp_size.unwrap_or(1)).unwrap_or(u16::MAX),
-        labels: labels(spec, worker.kv_engine_id()),
+        labels: with_discovered(labels(spec, worker.kv_engine_id()), metadata),
         zone: standing.zone.clone(),
         pairing: standing.pairing.clone(),
         encode,
@@ -196,6 +196,29 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
     (facts, context_window)
 }
 
+fn with_discovered(
+    mut out: BTreeMap<String, String>,
+    m: &WorkerMetadata,
+) -> BTreeMap<String, String> {
+    let num = |k| m.spec.labels.get(k)?.parse::<usize>().ok();
+    let wide = m.spec.dp_size.is_some_and(|n| n > 1) || num("dp_size").is_some_and(|n| n > 1);
+    if m.spec.dp_rank.is_none() && wide {
+        if let Some(k) = WINDOW_LABELS
+            .into_iter()
+            .find(|&k| num(k).is_some_and(|n| n > 0))
+        {
+            if let Some(v) = m
+                .discovered_labels
+                .get(k)
+                .filter(|v| m.spec.labels.get(k) == Some(*v))
+            {
+                out.insert(DISCOVERED_WINDOW_LABEL.to_owned(), format!("{k}={v}"));
+            }
+        }
+    }
+    out
+}
+
 /// A blank protocol removes the label.
 fn labels(spec: &WorkerSpec, engine_id: Option<String>) -> BTreeMap<String, String> {
     let mut labels: BTreeMap<String, String> = spec
@@ -203,6 +226,7 @@ fn labels(spec: &WorkerSpec, engine_id: Option<String>) -> BTreeMap<String, Stri
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    labels.remove(DISCOVERED_WINDOW_LABEL);
     match spec.pairing_protocol.as_deref().map(str::trim) {
         Some("") => {
             labels.remove(PAIRING_PROTOCOL_LABEL);
@@ -234,7 +258,7 @@ pub(super) fn untold_engine_id(worker: &dyn Worker) -> Option<String> {
 pub(super) fn as_built(row: &WorkerRow, worker: &dyn Worker) -> WorkerRow {
     let spec = &worker.metadata().spec;
     let mut row = row.clone();
-    row.facts.labels = labels(spec, spec.kv_engine_id.clone());
+    row.facts.labels = with_discovered(labels(spec, spec.kv_engine_id.clone()), worker.metadata());
     row
 }
 

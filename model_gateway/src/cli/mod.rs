@@ -1539,18 +1539,17 @@ struct ServingArgs {
     cors_allowed_origins: Vec<String>,
 
     /// Standing concurrent requests; permits last through streaming responses.
-    /// -1 (default) bounds single-model standalone fleets to 90% of healthy
+    /// Negative values (default -1) bound single-model fleets to 90% of healthy
     /// servers' max_running_requests per gateway (unstated peers take the
     /// reporting mean; fallback 1024/core, min 4096, when none reports,
-    /// multi-model, labeled pools, or controller; disabled process-wide while any bound scheduler holds); 0 = off.
+    /// multi-model, or labeled pools; disabled process-wide while any bound scheduler holds); 0 = off.
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     max_concurrent_requests: i32,
 
     /// Queue size for pending requests when the concurrency bound is reached
     /// (0 = no queue, return 429 immediately). Defaults to 10 when
-    /// --max-concurrent-requests is -1 on a standalone gateway without
-    /// --grand-central-address or --priority-scheduler-enabled (multi-model,
-    /// labeled-pool, and holding-policy fleets included), and 100 otherwise.
+    /// --max-concurrent-requests is negative (default -1) without --priority-scheduler-enabled
+    /// (multi-model, labeled-pool, and holding-policy fleets included), and 100 otherwise.
     #[arg(long, help_heading = "Rate Limiting")]
     queue_size: Option<usize>,
 
@@ -1564,8 +1563,8 @@ struct ServingArgs {
 
     /// Sustained admission rate in requests per second, bursting up to
     /// --max-concurrent-requests, which keeps bounding standing concurrency
-    /// (a completed request frees its slot, not rate budget) except under -1
-    /// beside a policy spec scheduler. Unset or 0 = no rate limit.
+    /// (a completed request frees its slot, not rate budget) except under a
+    /// negative value (default -1) beside a policy spec scheduler. Unset or 0 = no rate limit.
     #[arg(long, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     rate_limit_tokens_per_second: Option<i32>,
 
@@ -4868,7 +4867,19 @@ mod tests {
                 "--grand-central-address",
                 "127.0.0.1:9000",
             ]),
-            (None, 100)
+            (None, 10)
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(
+            resolve(&[
+                "--grand-central",
+                "on",
+                "--grand-central-address",
+                "127.0.0.1:9000",
+                "--max-concurrent-requests",
+                "-2",
+            ]),
+            (None, 10)
         );
         assert_eq!(resolve(&["--priority-scheduler-enabled"]), (None, 100));
 

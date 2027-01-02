@@ -734,6 +734,34 @@ fn the_frames_count_of_gateways_is_pinned() {
     assert!(!member, "the count stands on the envelope");
 }
 
+/// `serving_window` is optional: absent on older controllers and `NotLeader`, `0` when
+/// auto-bounding does not apply, positive for the single-model healthy serving window sum.
+#[test]
+fn the_frames_serving_window_is_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let frame = message(controller, "ControllerFrame").expect("the frame is a message");
+    let found: Vec<(String, i32, Type, bool, bool)> = fields(frame)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "serving_window")
+        .collect();
+    let pinned = ("serving_window".to_owned(), 10, Type::Uint64, false, true);
+    assert_eq!(found, [pinned], "the serving_window field moved");
+    let members = frame
+        .oneof_decl
+        .iter()
+        .position(|decl| decl.name() == "frame")
+        .expect("the frame's members stand in a oneof");
+    let member = frame.field.iter().any(|field| {
+        let within = field
+            .oneof_index
+            .and_then(|index| usize::try_from(index).ok());
+        field.name() == "serving_window" && within == Some(members)
+    });
+    assert!(!member, "serving_window stands on the envelope");
+}
+
 /// The member that tells the block sizes of record again, by name and number, and its
 /// message's one field: a list of the entries that a `Welcome` states in `hashing`.
 #[test]

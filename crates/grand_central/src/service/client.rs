@@ -184,6 +184,8 @@ struct Session {
     ended: Option<Status>,
 }
 
+type Envelope = (Option<u32>, Option<u64>);
+
 impl Session {
     async fn open(
         stub: &mut Stub,
@@ -215,7 +217,7 @@ impl Session {
         frames: impl Stream<Item = GatewayFrame> + Send + 'static,
         floor: u64,
         wait: Duration,
-    ) -> Result<(Streaming<ControllerFrame>, Welcome, u64, Option<u32>), Error> {
+    ) -> Result<(Streaming<ControllerFrame>, Welcome, u64, Envelope), Error> {
         let opened = async {
             let mut answers = stub.session(frames).await?.into_inner();
             let first = answers.message().await?;
@@ -226,9 +228,10 @@ impl Session {
             Some(ControllerFrame {
                 term,
                 gateways,
+                serving_window,
                 frame: Some(controller_frame::Frame::Welcome(welcome)),
                 ..
-            }) => Ok((answers, welcome, term, gateways)),
+            }) => Ok((answers, welcome, term, (gateways, serving_window))),
             Some(ControllerFrame {
                 frame: Some(controller_frame::Frame::NotLeader(not_leader)),
                 ..

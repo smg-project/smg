@@ -355,6 +355,9 @@ A pod watch never writes a ready pod over a gateway's own live entry, and its en
 The count never falls under 1.
 Under a router selector, `auto` does not count gateways outside it that share the workers: write the share as a number there.
 
+When `--max-concurrent-requests` is negative (default `-1`), single-model gateways bound standing concurrency to 90 percent of healthy serving servers' `max_running_requests`, divided by this gateway count.
+Under a controller, the leader publishes the fleet's reported serving window and gateway count together on the session stream.
+
 Where an admission follows `share: auto`, `/readiness` answers 503 until the first count, with the reason `no count of gateways yet`.
 Under Kubernetes discovery, a fleet that starts together counts 1 at each gateway until its peers turn Ready, so for those seconds the parts sum to more than the whole.
 

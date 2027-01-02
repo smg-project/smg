@@ -205,7 +205,8 @@ impl Link {
             super::require_mtls(&welcome, gateway_id)?;
         }
         // Kept now: a decide stream that fails to open starts no session.
-        shared.welcomed(session, term, gateways, &welcome.hashing);
+        let welcome = Arc::new(welcome);
+        shared.welcomed(session, term, gateways, &welcome);
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
@@ -266,7 +267,8 @@ impl Link {
         SpecPushes { last }
     }
 
-    pub(crate) fn gateways(&self) -> watch::Receiver<u32> {
+    /// Receiver for the controller's gateway count and fleet serving window.
+    pub fn serving_bounds(&self) -> watch::Receiver<(u32, Option<u64>)> {
         self.shared.gateways()
     }
 
@@ -591,8 +593,10 @@ struct State {
     session: u64,
     current_session: Arc<AtomicU64>,
     welcome: Arc<Welcome>,
+    alone: (u64, Arc<Welcome>),
     // 0 until a frame of the controller states a count, and 1 where no controller is to state one.
     gateways: u32,
+    serving_window: Option<u64>,
     spec: Option<(u64, Arc<SpecPush>)>,
     stopped: watch::Receiver<()>,
     line: VecDeque<(Instant, gateway_frame::Frame, bool)>,
@@ -777,6 +781,11 @@ impl State {
         gateways
             .filter(|&gateways| gateways != 0)
             .is_some_and(|gateways| mem::replace(&mut self.gateways, gateways) != gateways)
+    }
+
+    fn set_window(&mut self, window: Option<u64>) -> bool {
+        let next = window.filter(|&w| w > 0);
+        mem::replace(&mut self.serving_window, next) != next
     }
 
     fn sync_current(&self) {

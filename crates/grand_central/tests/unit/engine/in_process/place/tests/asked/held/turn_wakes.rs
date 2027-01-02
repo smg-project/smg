@@ -549,15 +549,15 @@ fn panicking_redial_waker_schedules_grace_fallback_without_spawning_readers() {
         let mut peer = Peer::patient(8);
         drop(peer.redial_speaking(8, 3));
         peer.read_hello().await;
-        let mut counts = peer.link.gateways();
-        assert_eq!(*counts.borrow_and_update(), 0, "welcome stated 0");
+        let mut counts = peer.link.serving_bounds();
+        assert_eq!(counts.borrow_and_update().0, 0, "welcome stated 0");
 
         let host = Host::of(holding(true), 2, &peer);
         let request = host.request();
         let t1 = held(&host, &mut peer, &request, queued(TICKET)).await;
         peer.end_session().await;
         sleep(grace / 2).await;
-        assert_eq!(*counts.borrow(), 0, "inside prior grace period");
+        assert_eq!(counts.borrow().0, 0, "inside prior grace period");
 
         let p1 = Arc::new(PanicWaker {
             msg: "grace fallback redial panic",
@@ -579,13 +579,13 @@ fn panicking_redial_waker_schedules_grace_fallback_without_spawning_readers() {
         assert!(controller.is_closed(), "controller reader must not spawn");
         assert!(decide.is_closed(), "decide reader must not spawn");
         assert!(!host.link.stands(), "session closed on panic");
-        assert_eq!(*counts.borrow(), 0, "still awaiting grace period");
+        assert_eq!(counts.borrow().0, 0, "still awaiting grace period");
         assert!(p1.ran.load(Ordering::SeqCst));
         assert_eq!(f1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
 
         sleep(grace - Duration::from_millis(1)).await;
         assert_eq!(
-            *counts.borrow(),
+            counts.borrow().0,
             0,
             "previous timer invalidated and new grace period not yet elapsed"
         );
@@ -595,7 +595,7 @@ fn panicking_redial_waker_schedules_grace_fallback_without_spawning_readers() {
             .await
             .expect("grace fallback fires after panicked redial")
             .expect("watch stays open");
-        assert_eq!(*counts.borrow_and_update(), 1, "falls back to one host");
+        assert_eq!(counts.borrow_and_update().0, 1, "falls back to one host");
     });
 
     block_paused_in_thread("superseded panicked redial grace timer", || async {
@@ -603,8 +603,8 @@ fn panicking_redial_waker_schedules_grace_fallback_without_spawning_readers() {
         let mut peer2 = Peer::patient(8);
         drop(peer2.redial_speaking(8, 3));
         peer2.read_hello().await;
-        let mut counts2 = peer2.link.gateways();
-        assert_eq!(*counts2.borrow_and_update(), 0);
+        let mut counts2 = peer2.link.serving_bounds();
+        assert_eq!(counts2.borrow_and_update().0, 0);
         let host2 = Host::of(holding(true), 2, &peer2);
         let req2 = host2.request();
         let t2 = held(&host2, &mut peer2, &req2, queued(TICKET)).await;
@@ -630,7 +630,7 @@ fn panicking_redial_waker_schedules_grace_fallback_without_spawning_readers() {
         drop(peer2.redial_speaking(8, 3));
         sleep(grace * 2).await;
         assert_eq!(
-            *counts2.borrow(),
+            counts2.borrow().0,
             0,
             "new standing session supersedes panicked redial's grace timer"
         );
@@ -645,8 +645,8 @@ fn panicking_reader_waker_closes_session_and_schedules_grace_fallback() {
         let mut peer = Peer::patient(8);
         drop(peer.redial_speaking(8, 3));
         peer.read_hello().await;
-        let mut counts = peer.link.gateways();
-        assert_eq!(*counts.borrow_and_update(), 0);
+        let mut counts = peer.link.serving_bounds();
+        assert_eq!(counts.borrow_and_update().0, 0);
         let host = Host::of(holding(true), 2, &peer);
         let request = host.request();
         let t1 = held(&host, &mut peer, &request, queued(TICKET)).await;
@@ -691,12 +691,12 @@ fn panicking_reader_waker_closes_session_and_schedules_grace_fallback() {
         assert_eq!(f2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
 
         sleep(grace - Duration::from_millis(1)).await;
-        assert_eq!(*counts.borrow(), 0);
+        assert_eq!(counts.borrow().0, 0);
         timeout(Duration::from_secs(1), counts.changed())
             .await
             .expect("controller reader panic schedules grace fallback")
             .expect("watch stays open");
-        assert_eq!(*counts.borrow_and_update(), 1);
+        assert_eq!(counts.borrow_and_update().0, 1);
         peer.join_panicked_controller("turns reader panic").await;
     });
 
@@ -709,8 +709,8 @@ fn panicking_reader_waker_closes_session_and_schedules_grace_fallback() {
         let mut peer = Peer::patient(1);
         drop(peer.redial_speaking(1, 3));
         peer.read_hello().await;
-        let mut counts = peer.link.gateways();
-        assert_eq!(*counts.borrow_and_update(), 0);
+        let mut counts = peer.link.serving_bounds();
+        assert_eq!(counts.borrow_and_update().0, 0);
         let host = Host::of(holds(document), 2, &peer);
         let spent = PlaceRequest {
             request_id: Some("\u{9}"),
@@ -744,12 +744,12 @@ fn panicking_reader_waker_closes_session_and_schedules_grace_fallback() {
         assert_eq!(f_c.as_mut().poll(&mut cx_c), Poll::Ready(Turn::Now));
 
         sleep(grace - Duration::from_millis(1)).await;
-        assert_eq!(*counts.borrow(), 0);
+        assert_eq!(counts.borrow().0, 0);
         timeout(Duration::from_secs(1), counts.changed())
             .await
             .expect("decide reader panic triggers controller reader grace fallback")
             .expect("watch stays open");
-        assert_eq!(*counts.borrow_and_update(), 1);
+        assert_eq!(counts.borrow_and_update().0, 1);
         peer.join_panicked_decide("credit reader panic").await;
     });
 }
@@ -761,8 +761,8 @@ fn panicking_reader_cleanup_contains_panicking_pending_and_closed_wakers() {
         let mut peer = Peer::patient(8);
         drop(peer.redial_speaking(8, 3));
         peer.read_hello().await;
-        let mut counts = peer.link.gateways();
-        assert_eq!(*counts.borrow_and_update(), 0);
+        let mut counts = peer.link.serving_bounds();
+        assert_eq!(counts.borrow_and_update().0, 0);
         let host = Host::of(holding(true), 2, &peer);
         let request = host.request();
         let t1 = held(&host, &mut peer, &request, queued(TICKET)).await;
@@ -858,12 +858,12 @@ fn panicking_reader_cleanup_contains_panicking_pending_and_closed_wakers() {
         assert_eq!(closed.as_mut().poll(&mut noop), Poll::Ready(()));
 
         sleep(grace - Duration::from_millis(1)).await;
-        assert_eq!(*counts.borrow(), 0);
+        assert_eq!(counts.borrow().0, 0);
         timeout(Duration::from_secs(1), counts.changed())
             .await
             .expect("grace fallback fires after contained cleanup")
             .expect("watch stays open");
-        assert_eq!(*counts.borrow_and_update(), 1);
+        assert_eq!(counts.borrow_and_update().0, 1);
         // A panicking closed() waker can skip the sibling reader's watch slot.
         peer.close_streams();
         peer.join_panicked_controller("turns reader panic").await;
@@ -1016,8 +1016,8 @@ fn normal_stream_end_resumes_first_pending_ask_panic_after_draining_handles() {
         let mut peer = Peer::patient(8);
         drop(peer.redial_speaking(8, 3));
         peer.read_hello().await;
-        let mut counts = peer.link.gateways();
-        assert_eq!(*counts.borrow_and_update(), 0);
+        let mut counts = peer.link.serving_bounds();
+        assert_eq!(counts.borrow_and_update().0, 0);
         let host = Host::of(holding(true), 2, &peer);
 
         let req1 = PlaceRequest {
@@ -1113,12 +1113,12 @@ fn normal_stream_end_resumes_first_pending_ask_panic_after_draining_handles() {
         );
 
         sleep(grace - Duration::from_millis(1)).await;
-        assert_eq!(*counts.borrow(), 0);
+        assert_eq!(counts.borrow().0, 0);
         timeout(Duration::from_secs(1), counts.changed())
             .await
             .expect("grace fallback fires after normal stream end panic")
             .expect("watch stays open");
-        assert_eq!(*counts.borrow_and_update(), 1);
+        assert_eq!(counts.borrow_and_update().0, 1);
         // A panicking closed() waker can skip the sibling reader's watch slot.
         peer.close_streams();
         peer.join_panicked_controller("normal end pending ask panic")

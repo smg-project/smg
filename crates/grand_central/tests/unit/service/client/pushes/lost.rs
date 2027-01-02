@@ -39,6 +39,6 @@ async fn a_gateway_that_never_reached_its_controller_is_one_host_alone() {
     polled(&mut reading).await;
     engine.upkeep(Instant::now());
     assert_eq!(runs(&engine).0, 1, "the spec it started under");
-    assert_eq!(*link.gateways().borrow(), 0, "no count read");
+    assert_eq!(link.serving_bounds().borrow().0, 0, "no count read");
     assert!(!engine.awaits_hosts(), "one host alone");
 }

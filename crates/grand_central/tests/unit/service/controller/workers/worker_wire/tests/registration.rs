@@ -1065,3 +1065,23 @@ fn a_standing_rows_http_version_stays_on_clear_http_and_clears_otherwise() {
         HttpVersion::Unknown
     );
 }
+
+#[test]
+fn registration_rejects_reserved_internal_discovery_label() {
+    let forged = proto::WorkerSpec {
+        labels: [
+            ("dp_size".to_owned(), "2".to_owned()),
+            ("max_num_seqs".to_owned(), "64".to_owned()),
+            (
+                "smg.internal/discovered_window".to_owned(),
+                "max_num_seqs=64".to_owned(),
+            ),
+        ]
+        .into(),
+        ..spec()
+    };
+    assert!(
+        facts(&forged, None).is_err(),
+        "external registration must reject reserved smg.internal/ labels"
+    );
+}

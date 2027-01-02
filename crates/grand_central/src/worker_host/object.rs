@@ -19,6 +19,8 @@ pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
 pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
+pub(super) use crate::store::workers::{DISCOVERED_WINDOW_LABEL, WINDOW_LABEL_KEYS};
+
 /// Start at the row's status without host aliases, credentials or an engine connector.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
     Arc::new(builder(row, &HashMap::new(), true).build())
@@ -76,6 +78,7 @@ pub(super) fn builder(
             *field = spec.labels.remove(label);
         }
     }
+    let discovered_window = spec.labels.remove(DISCOVERED_WINDOW_LABEL);
     // The base comes before the cards: a card's warning names the row by the spec's own mask.
     let address = dial_address(&row.facts);
     let ranked = address != key;
@@ -115,7 +118,15 @@ pub(super) fn builder(
         spec.dp_rank = (!whole).then(|| usize::from(*dp_rank));
         spec.dp_size = Some(usize::from(*dp_size));
     }
+    let discovered = discovered_window
+        .as_deref()
+        .and_then(|s| s.split_once('='))
+        .filter(|(k, v)| !v.is_empty() && WINDOW_LABEL_KEYS.contains(k))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into_iter()
+        .collect();
     <BasicWorkerBuilder>::from_spec(spec)
+        .discovered_labels(discovered)
         .health_config(checks(health, *drain_settle_secs))
         .status(status(row.status))
 }

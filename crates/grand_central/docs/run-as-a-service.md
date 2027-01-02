@@ -376,7 +376,8 @@ It refuses a spec with a written `scheduler`, at its start and when the controll
   With no answer the request keeps its ticket, and the gateway asks again.
 - When its first question gets no answer, the gateway does not decide by itself a request whose priority its own spec holds.
   It holds the request on its own ticket, waits for that answer, and asks again where no question is out, until the ticket's wait ends.
-- With an explicit positive `--max-concurrent-requests`, a gateway holds at most one request fewer than that limit (default `-1` disables the outer bound while a pushed `scheduler` holds requests).
+- A gateway holds at most one request fewer than its active in-flight limit (`--max-concurrent-requests`, tracking the automatic bound under negative values, default `-1`).
+  Negative values (default `-1`) disable both while a pushed `scheduler` holds requests.
   A request over that count gets a 429 `policy_hold_full` at once, with the header `Retry-After: 1`.
 - A gateway's admission metrics count a request held on the gateway's own ticket as `held`.
   The controller counts that request once for each question it is sent.

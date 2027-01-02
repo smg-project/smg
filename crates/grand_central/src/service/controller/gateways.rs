@@ -5,7 +5,7 @@ use std::{
     collections::BTreeSet,
     num::NonZeroU32,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Weak,
     },
     time::{Duration, Instant},
@@ -13,6 +13,7 @@ use std::{
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use smg_worker::{load::capacity::serving_window_sum, registry::WorkerRegistry};
 use tokio::{
     sync::{watch, Mutex as AsyncMutex, Notify},
     time::MissedTickBehavior,
@@ -24,7 +25,7 @@ use crate::{
     engine::{view::WorkerId, InProcess},
     service::{elector::Fence, proto::gateway_veto::Kind, protocol::frame_ranges::VETOES_MAX},
     store::{GatewayId, MemoryStore, VetoWrite},
-    worker_host::{KvTables, SentTrees},
+    worker_host::{KvTables, Members, SentTrees},
 };
 
 type Ends = Vec<(i32, Instant)>;
@@ -116,10 +117,15 @@ pub(crate) struct Gateways {
     table: Mutex<Table>,
     trees: Option<Arc<SentTrees>>,
     sizes: Option<Arc<KvTables>>,
+    workers: Option<Arc<WorkerRegistry<Members>>>,
     said: Mutex<FxHashMap<String, (u32, u32)>>,
     /// Written under the table lock; read without it.
     stated: AtomicU32,
-    /// Counts sweep passes that found the count changed. Sessions whose gateway reads counts
+    window: AtomicU64,
+    window_term: AtomicU64,
+    /// Serializes serving-window refreshes: `(term, raw, effective, policy_generation)`.
+    window_refresh: Mutex<(u64, u64, u64, u64)>,
+    /// Counts passes that found the count or window changed. Sessions whose gateway reads counts
     /// wait on it ([`Self::counts`]); no other session is woken.
     passes: watch::Sender<u64>,
     /// The shared `HashingPush` snapshot from the sweep's last pass ([`Self::resized`]).
@@ -345,8 +351,12 @@ impl Gateways {
             table: Mutex::new(Table::default()),
             trees: None,
             sizes: None,
+            workers: None,
             said: Mutex::default(),
             stated: AtomicU32::new(0),
+            window: AtomicU64::new(0),
+            window_term: AtomicU64::new(0),
+            window_refresh: Mutex::default(),
             passes: watch::Sender::new(0),
             resized: watch::Sender::new(HashingSnapshot::default()),
         }
@@ -362,6 +372,54 @@ impl Gateways {
     pub(crate) fn reading(mut self, sizes: Option<Arc<KvTables>>) -> Self {
         self.sizes = sizes;
         self
+    }
+
+    pub(crate) fn watching(mut self, registry: Arc<WorkerRegistry<Members>>) -> Self {
+        self.workers = Some(registry);
+        self
+    }
+
+    fn window_state(&self) -> (u64, u64) {
+        self.store.with_snapshot(|w| {
+            let e = w.spec().engine();
+            let off = e.holds_labels() || e.admitted().is_some_and(|a| a.enforces());
+            let win = if off {
+                0
+            } else {
+                self.window.load(Ordering::Acquire)
+            };
+            (win, w.spec().generation())
+        })
+    }
+
+    pub(crate) fn current_window(&self) -> u64 {
+        self.window_state().0
+    }
+
+    pub(crate) fn refresh_window_for_term(&self, term: u64) {
+        if term > self.window_term.load(Ordering::Acquire) && self.refresh_window(term, false) {
+            self.passes.send_modify(|passes| *passes += 1);
+        }
+    }
+
+    pub(crate) fn refresh_window(&self, term: u64, always: bool) -> bool {
+        let mut s = self.window_refresh.lock();
+        let leads = || self.fence.leader_term(Instant::now()) == Some(term);
+        if term == 0 || term < s.0 || (!always && term == s.0) || !leads() {
+            return false;
+        }
+        let raw = self
+            .workers
+            .as_deref()
+            .map_or(0, |r| serving_window_sum(r, term).unwrap_or(0));
+        if !leads() {
+            return false;
+        }
+        self.window.store(raw, Ordering::Release);
+        self.window_term.store(term, Ordering::Release);
+        let (eff, rev) = self.window_state();
+        let prev = std::mem::replace(&mut *s, (term, raw, eff, rev));
+        (prev.1, prev.2, prev.3) != (raw, eff, rev)
     }
 
     pub(crate) fn grace(&self) -> Duration {
@@ -596,6 +654,7 @@ impl Gateways {
         // no `Hello` waits for the read or for a line.
         let term = table.led.unwrap_or(0);
         drop(table);
+        let moved = moved | self.refresh_window(term, true);
         if let Some(sizes) = self.sizes.as_ref() {
             if sizes.block_sizes_epoch() != self.resized.borrow().epoch {
                 let snap = session::hashing_snapshot(sizes, term);

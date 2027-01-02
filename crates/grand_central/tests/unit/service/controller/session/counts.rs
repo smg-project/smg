@@ -63,6 +63,7 @@ fn count_alone(seq: u64, gateways: u32) -> proto::ControllerFrame {
         seq,
         term: 1,
         gateways: Some(gateways),
+        serving_window: Some(0),
         frame: None,
     }
 }
@@ -723,9 +724,9 @@ async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_documen
         .await
         .expect("the link's session opens");
     assert_eq!(link.welcome().generation, 0, "no document stands");
-    let mut counts = link.gateways();
+    let mut counts = link.serving_bounds();
     assert_eq!(
-        *counts.borrow_and_update(),
+        counts.borrow_and_update().0,
         0,
         "the Welcome states no count"
     );
@@ -737,7 +738,924 @@ async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_documen
 
     assert_eq!(bed.shared.gateways.sweep(Instant::now() + LONG_GRACE), 0);
     assert_eq!(second.frame().await, count_alone(2, 2));
-    let told = timeout(Duration::from_secs(20), counts.wait_for(|held| *held == 2));
-    let held = told.await.expect("a count within 20 s").map(|held| *held);
+    let told = timeout(Duration::from_secs(30), counts.wait_for(|held| held.0 == 2));
+    let held = told.await.expect("a count within 30 s").map(|held| held.0);
     assert_eq!(held.ok(), Some(2));
+}
+
+#[tokio::test]
+async fn serving_window_publishes_single_model_and_clears_on_multi_model_or_holding_spec() {
+    use std::collections::BTreeMap;
+
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use crate::{
+        engine::view::{Role, WireModes},
+        store::{HealthPolicy, Registrant, WorkerFacts},
+    };
+
+    let mut bed = bed_with_catalog(
+        PATIENT,
+        Some((BRIEF, PRESENT_MAX)),
+        None,
+        crate::stages::StageRegistry::builtin().holding_requests(),
+    )
+    .await;
+    bed.leads(1);
+    pass(&bed);
+    tokio::time::sleep(5 * BRIEF).await;
+
+    let add_worker = |url: &str, role: Role, model: &str, window: Option<u16>| {
+        let mut labels = BTreeMap::new();
+        if let Some(w) = window {
+            labels.insert("max_running_requests".to_owned(), w.to_string());
+        }
+        let facts = WorkerFacts {
+            key: url.to_owned(),
+            engine: url.to_owned(),
+            incarnation: 1,
+            role,
+            wire_modes: WireModes::GRPC,
+            models: vec![model.to_owned()],
+            dp_size: 1,
+            labels,
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..WorkerFacts::default()
+        };
+        let id = bed
+            .shared
+            .objects
+            .upsert(&bed.store, facts, Registrant::Control)
+            .expect("register worker")
+            .id();
+        let rev = bed.shared.objects.read_row(id).expect("row").revision;
+        bed.shared.objects.connect_row(&bed.store, id, rev);
+        id
+    };
+
+    let _reg = add_worker("grpc://127.0.0.1:29001", Role::Single, "model-a", Some(100));
+    let _dec = add_worker("grpc://127.0.0.1:29002", Role::Decode, "model-a", None);
+    let _pref = add_worker(
+        "grpc://127.0.0.1:29003",
+        Role::Prefill,
+        "model-a",
+        Some(500),
+    );
+    let dec_obj = bed
+        .shared
+        .objects
+        .registry()
+        .get_by_url("grpc://127.0.0.1:29002")
+        .expect("decode worker object");
+    dec_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 60,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(bed.shared.gateways.current_window(), 160);
+
+    let mut first = open_as(bed.addr, GATEWAY).await;
+    first.send(reading(GATEWAY)).await;
+    let welcome = first.frame().await;
+    assert_eq!(
+        (welcome.seq, welcome.gateways, welcome.serving_window),
+        (1, Some(1), Some(160))
+    );
+
+    // Live load-record move updates serving_window on next sweep.
+    dec_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 100,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
+    let _second = seated(&bed, 2);
+    assert_eq!(pass(&bed), 0);
+    let moved = first.frame().await;
+    assert_eq!(
+        (moved.seq, moved.gateways, moved.serving_window, moved.frame),
+        (2, Some(2), Some(200), None)
+    );
+
+    // Second model clears serving_window to Some(0); removing it restores Some(200).
+    let second_model = add_worker("grpc://127.0.0.1:29004", Role::Single, "model-b", Some(100));
+    assert_eq!(pass(&bed), 0);
+    let multi = first.frame().await;
+    assert_eq!((multi.gateways, multi.serving_window), (Some(2), Some(0)));
+
+    let rev = bed
+        .shared
+        .objects
+        .read_row(second_model)
+        .expect("row")
+        .revision;
+    bed.shared
+        .objects
+        .remove(&bed.store, second_model, rev)
+        .expect("remove second model");
+    assert_eq!(pass(&bed), 0);
+    let restored = first.frame().await;
+    assert_eq!(
+        (restored.gateways, restored.serving_window),
+        (Some(2), Some(200))
+    );
+
+    // Holding spec carries serving_window = Some(0) on the SpecPush envelope itself.
+    let holding = r#"
+apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  p:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  batch:
+    load_limits:
+      single:
+        - limit: 4
+          metrics:
+            - name: sent.requests
+    scheduler:
+      retry_after_s: { min: 1, max: 2 }
+      queues:
+        - priority: -1
+          size: 8
+          timeout_ms: 30000
+bindings:
+  - match: { model: "*" }
+    profile: p
+    admission: batch
+"#;
+    applied(&bed, holding);
+    let push = first.frame().await;
+    assert!(matches!(push.frame, Some(controller_frame::Frame::Spec(_))));
+    assert_eq!(push.serving_window, Some(0));
+
+    // Reloading to non-holding spec restores serving_window = Some(200) on SpecPush.
+    applied(&bed, &spec(false));
+    let push = first.frame().await;
+    assert!(matches!(push.frame, Some(controller_frame::Frame::Spec(_))));
+    assert_eq!(push.serving_window, Some(200));
+
+    // NotLeader omits serving_window so failover preserves the last bound.
+    assert!(bed.elector.release().expect("release"));
+    bed.step("", 1);
+    let nl = first.frame().await;
+    assert!(matches!(
+        nl.frame,
+        Some(controller_frame::Frame::NotLeader(_))
+    ));
+    assert_eq!(nl.serving_window, None);
+}
+
+fn register_ready_worker(bed: &Bed, url: &str, model: &str, window: u16) {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        engine::view::{Role, WireModes},
+        store::{HealthPolicy, Registrant, WorkerFacts},
+    };
+
+    let mut labels = BTreeMap::new();
+    labels.insert("max_running_requests".to_owned(), window.to_string());
+    let facts = WorkerFacts {
+        key: url.to_owned(),
+        engine: url.to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::GRPC,
+        models: vec![model.to_owned()],
+        dp_size: 1,
+        labels,
+        health: HealthPolicy {
+            probes: false,
+            ..HealthPolicy::default()
+        },
+        ..WorkerFacts::default()
+    };
+    let id = bed
+        .shared
+        .objects
+        .upsert(&bed.store, facts, Registrant::Control)
+        .expect("register worker")
+        .id();
+    let rev = bed.shared.objects.read_row(id).expect("row").revision;
+    bed.shared.objects.connect_row(&bed.store, id, rev);
+}
+
+#[tokio::test]
+async fn welcome_on_new_leader_publishes_serving_window_before_first_sweep() {
+    let mut bed = bed_with(PATIENT, Some((BRIEF, PRESENT_MAX)), None).await;
+    register_ready_worker(&bed, "grpc://127.0.0.1:29101", "model-a", 200);
+    bed.leads(1);
+
+    let mut session = open_as(bed.addr, GATEWAY).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    assert_eq!(
+        (welcome.seq, welcome.term, welcome.serving_window),
+        (1, 1, Some(200))
+    );
+}
+
+#[tokio::test]
+async fn welcome_on_reelected_leader_clears_stale_window_after_multi_model_standby_change() {
+    let mut bed = bed_with(PATIENT, Some((BRIEF, PRESENT_MAX)), None).await;
+    register_ready_worker(&bed, "grpc://127.0.0.1:29102", "model-a", 200);
+    bed.leads(1);
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(bed.shared.gateways.current_window(), 200);
+
+    assert!(bed.elector.release().expect("release"));
+    bed.step("", 1);
+    register_ready_worker(&bed, "grpc://127.0.0.1:29103", "model-b", 100);
+    bed.leads(2);
+
+    let mut session = open_as(bed.addr, GATEWAY).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    assert_eq!(
+        (welcome.seq, welcome.term, welcome.serving_window),
+        (1, 2, Some(0))
+    );
+}
+
+#[tokio::test]
+async fn direct_store_apply_holding_policy_flip_wakes_count_readers_without_spec_push() {
+    let mut bed = bed_with_catalog(
+        PATIENT,
+        Some((BRIEF, PRESENT_MAX)),
+        None,
+        crate::stages::StageRegistry::builtin().holding_requests(),
+    )
+    .await;
+    let catalog = crate::stages::StageRegistry::builtin().holding_requests();
+    register_ready_worker(&bed, "grpc://127.0.0.1:29111", "model-a", 200);
+    bed.leads(1);
+    assert_eq!(pass(&bed), 0);
+    tokio::time::sleep(5 * BRIEF).await;
+
+    let mut session = open_as(bed.addr, GATEWAY).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    assert_eq!(
+        (welcome.gateways, welcome.serving_window),
+        (Some(1), Some(200))
+    );
+    assert_eq!(pass(&bed), 0);
+
+    let holding_yaml = r#"
+apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  p:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  batch:
+    load_limits:
+      single:
+        - limit: 4
+          metrics:
+            - name: sent.requests
+    scheduler:
+      retry_after_s: { min: 1, max: 2 }
+      queues:
+        - priority: -1
+          size: 8
+          timeout_ms: 30000
+bindings:
+  - match: { model: "*" }
+    profile: p
+    admission: batch
+"#;
+    let holding_doc: PolicySpec = serde_yaml::from_str(holding_yaml).expect("holding doc");
+    let holding_applied = AppliedSpec::validate_in(&holding_doc, &catalog, &[]).expect("valid");
+    let mut counts_rx = bed.shared.gateways.counts();
+    let _ = counts_rx.borrow_and_update();
+
+    // Direct store apply (no spec source / Generations push): sweep must still wake count readers.
+    bed.store.apply(holding_applied).expect("apply holding");
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(
+        counts_rx.has_changed().ok(),
+        Some(true),
+        "holding flip must wake count readers even with raw window unchanged"
+    );
+    let _ = counts_rx.borrow_and_update();
+    let masked = session.frame().await;
+    assert_eq!((masked.serving_window, masked.frame), (Some(0), None));
+
+    // Flipping back to a non-holding policy directly on store wakes count readers back to 200.
+    let mut plain_doc: PolicySpec = serde_yaml::from_str(&spec(false)).expect("plain doc");
+    plain_doc.generation = 2;
+    let plain_applied = AppliedSpec::validate_in(&plain_doc, &catalog, &[]).expect("valid");
+    bed.store.apply(plain_applied).expect("apply non-holding");
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(
+        counts_rx.has_changed().ok(),
+        Some(true),
+        "unmasking flip must wake count readers even with raw window unchanged"
+    );
+    let unmasked = session.frame().await;
+    assert_eq!((unmasked.serving_window, unmasked.frame), (Some(200), None));
+}
+
+#[tokio::test]
+async fn reelected_leader_fences_load_derived_window_while_preserving_fixed_labels() {
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use crate::{
+        engine::view::{Role, WireModes},
+        store::{HealthPolicy, Registrant, WorkerFacts},
+    };
+
+    let mut bed = bed_with(PATIENT, Some((BRIEF, PRESENT_MAX)), None).await;
+    let unlabelled_url = "grpc://127.0.0.1:29121";
+    let unlabelled_facts = WorkerFacts {
+        key: unlabelled_url.to_owned(),
+        engine: unlabelled_url.to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::GRPC,
+        models: vec!["model-a".to_owned()],
+        dp_size: 1,
+        health: HealthPolicy {
+            probes: false,
+            ..HealthPolicy::default()
+        },
+        ..WorkerFacts::default()
+    };
+    let id = bed
+        .shared
+        .objects
+        .upsert(&bed.store, unlabelled_facts, Registrant::Control)
+        .expect("register unlabelled")
+        .id();
+    let rev = bed.shared.objects.read_row(id).expect("row").revision;
+    bed.shared.objects.connect_row(&bed.store, id, rev);
+    register_ready_worker(&bed, "grpc://127.0.0.1:29122", "model-a", 80);
+
+    let unlabelled_obj = bed
+        .shared
+        .objects
+        .registry()
+        .get_by_url(unlabelled_url)
+        .expect("unlabelled object");
+    let fixed_obj = bed
+        .shared
+        .objects
+        .registry()
+        .get_by_url("grpc://127.0.0.1:29122")
+        .expect("fixed object");
+    bed.leads(1);
+    unlabelled_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 120,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(bed.shared.gateways.current_window(), 200);
+
+    // Leadership loss + re-election ignores term-1 reports while keeping fixed labels intact.
+    assert!(bed.elector.release().expect("release"));
+    bed.step("", 1);
+    bed.shared.objects.reset_overload(&bed.store, None);
+    assert_eq!(fixed_obj.max_running_requests(), Some(80));
+
+    // Re-election with no fresh term-2 scrape uses fixed label (80) + peer mean (80) = 160, not stale 200.
+    bed.leads(2);
+    let mut session = open_as(bed.addr, GATEWAY).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    assert_eq!(
+        (welcome.seq, welcome.term, welcome.serving_window),
+        (1, 2, Some(160))
+    );
+
+    // A direct term jump without reset_overload also ignores term-2 load reports in term 3.
+    unlabelled_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 140,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            2,
+        );
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(bed.shared.gateways.current_window(), 220);
+    assert!(bed.elector.release().expect("release 2"));
+    bed.step("", 2);
+    bed.leads(3);
+    let mut s3 = open_as(bed.addr, "gateway-c").await;
+    s3.send(reading("gateway-c")).await;
+    assert_eq!(s3.frame().await.serving_window, Some(160));
+    assert_eq!(fixed_obj.max_running_requests(), Some(80));
+}
+
+#[tokio::test]
+async fn stale_older_term_refresh_cannot_overwrite_newer_leaders_serving_window() {
+    let mut bed = bed_with(PATIENT, Some((BRIEF, PRESENT_MAX)), None).await;
+    register_ready_worker(&bed, "grpc://127.0.0.1:29131", "model-a", 200);
+    bed.leads(1);
+    assert!(bed.elector.release().expect("release"));
+    bed.step("", 1);
+    // Advance elector directly to term 2 before any term-1 refresh runs.
+    bed.leads(2);
+
+    // A delayed term-1 refresh must be rejected because the fence already leads term 2.
+    bed.shared.gateways.refresh_window_for_term(1);
+    assert_eq!(bed.shared.gateways.current_window(), 0);
+
+    // Term 2 Welcome now refreshes cleanly to 200.
+    let mut s1 = open_as(bed.addr, GATEWAY).await;
+    s1.send(reading(GATEWAY)).await;
+    assert_eq!(s1.frame().await.serving_window, Some(200));
+
+    // Step to term 3 with a multi-model fleet (window 0), then remove the second model and verify
+    // a delayed term-2 refresh cannot overwrite term 3's committed window.
+    assert!(bed.elector.release().expect("release 2"));
+    bed.step("", 2);
+    register_ready_worker(&bed, "grpc://127.0.0.1:29132", "model-b", 100);
+    bed.leads(3);
+    let mut s2 = open_as(bed.addr, "gateway-b").await;
+    s2.send(reading("gateway-b")).await;
+    assert_eq!(s2.frame().await.serving_window, Some(0));
+
+    let b_row = bed
+        .shared
+        .objects
+        .read_row_under("grpc://127.0.0.1:29132")
+        .expect("model-b row");
+    bed.shared
+        .objects
+        .remove(&bed.store, b_row.id, b_row.revision)
+        .expect("remove model-b");
+    assert!(!bed.shared.gateways.refresh_window(2, true));
+    assert_eq!(bed.shared.gateways.current_window(), 0);
+    assert!(bed.shared.gateways.refresh_window(3, true));
+    assert_eq!(bed.shared.gateways.current_window(), 200);
+}
+
+#[tokio::test]
+async fn direct_term_jump_before_first_refresh_fences_stale_load_derived_window() {
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use crate::{
+        engine::view::{Role, WireModes},
+        store::{HealthPolicy, Registrant, WorkerFacts},
+    };
+
+    let mut bed = bed_with(PATIENT, Some((BRIEF, PRESENT_MAX)), None).await;
+    let unlabelled_url = "grpc://127.0.0.1:29141";
+    let id = bed
+        .shared
+        .objects
+        .upsert(
+            &bed.store,
+            WorkerFacts {
+                key: unlabelled_url.to_owned(),
+                engine: unlabelled_url.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::GRPC,
+                models: vec!["model-a".to_owned()],
+                dp_size: 1,
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        )
+        .expect("register unlabelled")
+        .id();
+    let rev = bed.shared.objects.read_row(id).expect("row").revision;
+    bed.shared.objects.connect_row(&bed.store, id, rev);
+    register_ready_worker(&bed, "grpc://127.0.0.1:29142", "model-a", 80);
+
+    let unlabelled_obj = bed
+        .shared
+        .objects
+        .registry()
+        .get_by_url(unlabelled_url)
+        .expect("unlabelled object");
+    let fixed_obj = bed
+        .shared
+        .objects
+        .registry()
+        .get_by_url("grpc://127.0.0.1:29142")
+        .expect("fixed object");
+
+    bed.leads(1);
+    unlabelled_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 120,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
+    assert!(bed.elector.release().expect("release term 1"));
+    bed.step("", 1);
+    bed.leads(2);
+
+    let mut session = open_as(bed.addr, GATEWAY).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    assert_eq!(
+        (welcome.seq, welcome.term, welcome.serving_window),
+        (1, 2, Some(160))
+    );
+    assert_eq!(fixed_obj.max_running_requests(), Some(80));
+}
+
+#[tokio::test]
+async fn fresh_new_term_report_before_first_refresh_survives_reelection() {
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use crate::{
+        engine::view::{Role, WireModes},
+        store::{HealthPolicy, Registrant, WorkerFacts},
+    };
+
+    let mut bed = bed_with(PATIENT, Some((BRIEF, PRESENT_MAX)), None).await;
+    let unlabelled_url = "grpc://127.0.0.1:29151";
+    let id = bed
+        .shared
+        .objects
+        .upsert(
+            &bed.store,
+            WorkerFacts {
+                key: unlabelled_url.to_owned(),
+                engine: unlabelled_url.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::GRPC,
+                models: vec!["model-a".to_owned()],
+                dp_size: 1,
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        )
+        .expect("register unlabelled")
+        .id();
+    let rev = bed.shared.objects.read_row(id).expect("row").revision;
+    bed.shared.objects.connect_row(&bed.store, id, rev);
+    register_ready_worker(&bed, "grpc://127.0.0.1:29152", "model-a", 80);
+
+    let unlabelled_obj = bed
+        .shared
+        .objects
+        .registry()
+        .get_by_url(unlabelled_url)
+        .expect("unlabelled object");
+
+    bed.leads(1);
+    unlabelled_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 120,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(bed.shared.gateways.current_window(), 200);
+
+    assert!(bed.elector.release().expect("release"));
+    bed.step("", 1);
+    bed.shared.objects.reset_overload(&bed.store, None);
+    bed.leads(2);
+
+    unlabelled_obj
+        .reported_window()
+        .expect("reported window")
+        .record_for_term(
+            &WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: 140,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            2,
+        );
+
+    let mut session = open_as(bed.addr, GATEWAY).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    assert_eq!(
+        (welcome.seq, welcome.term, welcome.serving_window),
+        (1, 2, Some(220))
+    );
+    assert_eq!(unlabelled_obj.max_running_requests(), Some(140));
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(bed.shared.gateways.current_window(), 220);
+}
+
+#[tokio::test]
+async fn sweep_wakes_count_readers_on_raw_window_and_policy_generation_changes() {
+    let mut bed = bed_with_catalog(
+        PATIENT,
+        Some((BRIEF, PRESENT_MAX)),
+        None,
+        crate::stages::StageRegistry::builtin().holding_requests(),
+    )
+    .await;
+    let catalog = crate::stages::StageRegistry::builtin().holding_requests();
+    register_ready_worker(&bed, "grpc://127.0.0.1:29161", "model-a", 200);
+    bed.leads(1);
+    assert_eq!(pass(&bed), 0);
+    tokio::time::sleep(5 * BRIEF).await;
+
+    let holding_yaml = |generation: u64| {
+        format!(
+            r#"
+apiVersion: smg.policy/v1
+generation: {generation}
+profiles:
+  p:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  batch:
+    load_limits:
+      single:
+        - limit: 4
+          metrics:
+            - name: sent.requests
+    scheduler:
+      retry_after_s: {{ min: 1, max: 2 }}
+      queues:
+        - priority: -1
+          size: 8
+          timeout_ms: 30000
+bindings:
+  - match: {{ model: "*" }}
+    profile: p
+    admission: batch
+"#
+        )
+    };
+    let plain_yaml = |generation: u64| {
+        format!(
+            r#"
+apiVersion: smg.policy/v1
+generation: {generation}
+profiles:
+  p:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: {{ model: "*" }}
+    profile: p
+"#
+        )
+    };
+
+    applied(&bed, &holding_yaml(1));
+    assert_eq!(pass(&bed), 0);
+
+    let mut session = open_as(bed.addr, GATEWAY).await;
+    session.send(reading(GATEWAY)).await;
+    let welcome = session.frame().await;
+    assert_eq!(welcome.serving_window, Some(0));
+    let first_push = session.frame().await;
+    assert_eq!(first_push.serving_window, Some(0));
+    assert_eq!(pass(&bed), 0);
+
+    applied(&bed, &plain_yaml(2));
+    let second_push = session.frame().await;
+    assert!(matches!(
+        second_push.frame,
+        Some(controller_frame::Frame::Spec(_))
+    ));
+    assert_eq!(second_push.serving_window, Some(200));
+
+    let mut counts_rx = bed.shared.gateways.counts();
+    let _ = counts_rx.borrow_and_update();
+    register_ready_worker(&bed, "grpc://127.0.0.1:29162", "model-b", 100);
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(
+        counts_rx.has_changed().ok(),
+        Some(true),
+        "raw-window change 200 -> 0 must wake count readers even with effective 0 -> 0"
+    );
+    let _ = counts_rx.borrow_and_update();
+    let cleared = session.frame().await;
+    assert_eq!((cleared.serving_window, cleared.frame), (Some(0), None));
+
+    let b_row = bed
+        .shared
+        .objects
+        .read_row_under("grpc://127.0.0.1:29162")
+        .expect("model-b row");
+    bed.shared
+        .objects
+        .remove(&bed.store, b_row.id, b_row.revision)
+        .expect("remove model-b");
+    applied(&bed, &holding_yaml(3));
+    let third_push = session.frame().await;
+    assert_eq!(third_push.serving_window, Some(0));
+    assert_eq!(pass(&bed), 0);
+
+    applied(&bed, &plain_yaml(4));
+    let fourth_push = session.frame().await;
+    assert_eq!(fourth_push.serving_window, Some(200));
+
+    let _ = counts_rx.borrow_and_update();
+    let doc5: PolicySpec = serde_yaml::from_str(&holding_yaml(5)).expect("doc5");
+    let app5 = AppliedSpec::validate_in(&doc5, &catalog, &[]).expect("valid");
+    bed.store.apply(app5).expect("apply gen 5");
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(
+        counts_rx.has_changed().ok(),
+        Some(true),
+        "policy-generation change must wake count readers even with raw 200 and effective 0 -> 0"
+    );
+    let masked = session.frame().await;
+    assert_eq!((masked.serving_window, masked.frame), (Some(0), None));
+}
+
+#[tokio::test]
+async fn labeled_binding_masks_serving_window_to_zero() {
+    let mut bed = bed_with_catalog(
+        PATIENT,
+        Some((BRIEF, PRESENT_MAX)),
+        None,
+        crate::stages::StageRegistry::builtin()
+            .holding_labels()
+            .sending_copies(),
+    )
+    .await;
+    let catalog = crate::stages::StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies();
+    register_ready_worker(&bed, "grpc://127.0.0.1:29171", "model-a", 200);
+    bed.leads(1);
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(bed.shared.gateways.current_window(), 200);
+
+    let labeled_yaml = r#"
+apiVersion: smg.policy/v1
+generation: 1
+view:
+  labels: [tier=live, tier=shadow]
+profiles:
+  p:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: p
+    labels: [tier=live]
+    shadow:
+      labels: [tier=shadow]
+      percent: 10
+"#;
+    let doc: PolicySpec = serde_yaml::from_str(labeled_yaml).expect("labeled doc");
+    let applied_spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid");
+    bed.store.apply(applied_spec).expect("apply labeled");
+    assert_eq!(bed.shared.gateways.current_window(), 0);
+}
+
+#[tokio::test]
+async fn elected_term_excludes_unfenced_reported_window() {
+    use smg_worker::{
+        registry::WorkerRegistry,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+
+    use crate::{
+        engine::view::{Role, WireModes},
+        store::{HealthPolicy, Registrant, WorkerFacts},
+        worker_host::Objects,
+    };
+
+    let elector = Elector::alone(IDENTITY, PATIENT).expect("settings");
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let mut journal = followed(journaled_at(&LeasePlace::Process, 0, 2));
+    journal.3 = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+    let store = Arc::clone(&journal.0);
+    let shared = Arc::new(
+        Shared::new(
+            ID.to_owned(),
+            ADDRESS.to_owned(),
+            &elector,
+            unserved(stood),
+            journal,
+            (
+                Arc::new(crate::stages::StageRegistry::builtin()),
+                &LeasePlace::Process,
+            ),
+            2,
+        )
+        .expect("deciders start"),
+    );
+    assert!(shared.objects.sent_trees().is_none());
+    let url = "grpc://127.0.0.1:29181";
+    let id = shared
+        .objects
+        .upsert(
+            &store,
+            WorkerFacts {
+                key: url.to_owned(),
+                engine: url.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::GRPC,
+                models: vec!["model-a".to_owned()],
+                dp_size: 1,
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        )
+        .expect("register")
+        .id();
+    let rev = shared.objects.read_row(id).expect("row").revision;
+    shared.objects.connect_row(&store, id, rev);
+    let obj = shared.objects.registry().get_by_url(url).expect("object");
+    obj.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            max_running_requests: 120,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert_eq!(obj.max_running_requests(), Some(120));
+
+    let running = shared.elect(elector, standing).expect("election runs");
+    let term = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(t) = shared.leading(Instant::now()) {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("elector leads");
+    shared.gateways.refresh_window_for_term(term);
+    assert_eq!(shared.gateways.current_window(), 0);
+    running.stop();
 }

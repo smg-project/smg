@@ -615,6 +615,10 @@ message ControllerFrame {
   // of a build that knows no `auto` refuses a document that writes it
   // (SpecAck).
   optional uint32 gateways = 8;
+  // Healthy single-model Regular/Decode running-window sum, or 0 when auto-bounding
+  // does not apply (empty, multi-model, unreported, labeled bindings, or holding spec).
+  // Written on leader frames (including Welcome and 0); absent on NotLeader and older builds.
+  optional uint64 serving_window = 10;
 }
 
 // The turn of requests a gateway holds. Each ticket is the one an answer
@@ -1415,6 +1419,8 @@ message WorkerRow {
   // contract does not name reads as unset. A reader that knows no such
   // field reads every row as unset.
   HttpVersion http_version = 34;
+  // Discovered running-window label on a grouped DP row (1=max_num_seqs, 2=max_running_requests).
+  uint32 discovered_window = 35;
 }
 
 // The HTTP version a worker speaks on a clear-text URL

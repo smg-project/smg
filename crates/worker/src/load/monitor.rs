@@ -718,6 +718,7 @@ struct MergedPoll {
     replayed_push: bool,
     placeholder_preserved: bool,
     queued_window: Option<StatedWindow>,
+    queued_window_term: u64,
     pushed_ranks: Vec<i32>,
     placeholder_observe: Vec<PlaceholderObserve>,
 }
@@ -731,6 +732,8 @@ struct PollMerge {
     freshness: Option<Arc<[Option<Instant>]>>,
     report_fresh: Option<Instant>,
     transient_window: bool,
+    window_term: u64,
+    queued_window_term: u64,
     poll_window: PollWindow,
     has_pushed: bool,
     placeholder_observe: Vec<PlaceholderObserve>,
@@ -1044,14 +1047,24 @@ impl PushedFile {
                 .all(|filed| load.loads.iter().any(|row| row.dp_rank == filed.dp_rank))
     }
 
-    fn queued_window(&self) -> Option<StatedWindow> {
+    fn queued_window(&self) -> (Option<StatedWindow>, u64) {
         let ok = self.queued && self.samples.iter().all(|s| !s.is_excluded());
-        (ok && !self.is_conflicting_remap_union(&self.report))
+        let window = (ok && !self.is_conflicting_remap_union(&self.report))
             .then(|| stated_running_window(&self.report))
-            .filter(|w| !matches!(w, StatedWindow::Incomplete))
+            .filter(|w| !matches!(w, StatedWindow::Incomplete));
+        let term = if window.is_some() {
+            self.samples
+                .iter()
+                .map(|s| s.version.map_or(0, |(t, _)| t))
+                .min()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        (window, term)
     }
 
-    fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
+    fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<(LoadOutcome, u64)> {
         self.queued = false;
         if self.report.loads.is_empty() {
             return None;
@@ -1087,8 +1100,14 @@ impl PushedFile {
             )
         });
         let mut observe = Vec::new();
+        let mut term: Option<u64> = None;
         for (row, sample) in load.loads.iter().zip(&self.samples) {
-            if !row.verdict_excluded && row.is_placeholder {
+            if row.verdict_excluded {
+                continue;
+            }
+            let rank_term = sample.version.map_or(0, |(t, _)| t);
+            term = Some(term.map_or(rank_term, |cur| cur.min(rank_term)));
+            if row.is_placeholder {
                 observe.extend(
                     sample
                         .observe_at
@@ -1096,17 +1115,38 @@ impl PushedFile {
                 );
             }
         }
+        let term = term.unwrap_or(0);
         let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe).with_push_report(
             self.revision,
             freshness,
             report_fresh,
         );
         let outcome = outcome.with_poll_context(transient && !any_pub, (None, None));
-        Some(if transient {
-            outcome.transient_window()
-        } else {
-            outcome
-        })
+        Some((
+            if transient {
+                outcome.transient_window()
+            } else {
+                outcome
+            },
+            term,
+        ))
+    }
+
+    fn window_term(&self, loads: &[SchedulerLoadSnapshot], fallback: Option<(u64, u64)>) -> u64 {
+        let filed = &self.report.loads;
+        let rank = |r: &SchedulerLoadSnapshot| {
+            let ver = filed
+                .binary_search_by_key(&r.dp_rank, |l| l.dp_rank)
+                .ok()
+                .map_or(fallback, |i| self.samples[i].version);
+            ver.map_or(0, |(t, _)| t)
+        };
+        loads
+            .iter()
+            .filter(|r| !r.verdict_excluded)
+            .map(rank)
+            .min()
+            .unwrap_or(0)
     }
 
     fn freshness_for(&self, load: &WorkerLoadResponse) -> Option<Arc<[Option<Instant>]>> {
@@ -2159,7 +2199,7 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             0
         };
-        let queued_window = file.queued_window();
+        let (queued_window, queued_window_term) = file.queued_window();
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let placeholder_only_poll = is_placeholder_only_poll(load);
@@ -2343,6 +2383,7 @@ impl<G: Generation> WorkerMonitor<G> {
             replayed_push,
             placeholder_preserved,
             queued_window,
+            queued_window_term,
             pushed_ranks,
             placeholder_observe,
         }
@@ -2453,6 +2494,7 @@ impl<G: Generation> WorkerMonitor<G> {
             });
         }
         let mut outcomes = Vec::with_capacity(engines.len());
+        let mut terms = Vec::with_capacity(engines.len());
         let mut group_loads = Vec::new();
         let mut timestamp = None;
         let (mut batch_demoted, mut remaining) = (BatchDemoted::default(), engines.len());
@@ -2493,14 +2535,18 @@ impl<G: Generation> WorkerMonitor<G> {
                         let d = self.published_demoted(&worker, Some(&batch_demoted));
                         batch_demoted.insert(key, (push.is_some() || d.is_some()).then_some(true));
                     }
-                    let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
+                    let (outcome, term) = push.map_or((LoadOutcome::Failed, 0), |(o, t)| {
+                        (LoadOutcome::retired(o), t)
+                    });
                     outcomes.push((worker, outcome));
+                    terms.push((term, 0));
                     continue;
                 };
                 if load.current_ranks().next().is_none() {
                     clear_deferred(&mut reports, &worker);
                     let _ = track_batch.then(|| batch_demoted.insert(key, Some(true)));
                     outcomes.push((worker, LoadOutcome::Empty));
+                    terms.push((0, 0));
                     continue;
                 }
                 let load = Arc::new(load);
@@ -2525,6 +2571,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 report = report.with_poll_context(merge.keep_demoted, merge.poll_window);
                 outcomes.push((Arc::clone(&worker), report));
+                terms.push((merge.window_term, merge.queued_window_term));
                 group_loads.push((worker, load, merge.carries_capacity));
             }
         }
@@ -2533,7 +2580,7 @@ impl<G: Generation> WorkerMonitor<G> {
             group_loads.len(),
             outcomes.len()
         );
-        let skipped = self.load_state.publish(outcomes);
+        let skipped = self.load_state.publish_at(outcomes, &terms);
         // Kept under `pushed_reports`: a retirement either fences this poll above or forgets
         // these ranks after the write, so the classic sink's tick below gets no reports.
         if let Some(classic) = &self.classic {
@@ -2764,6 +2811,10 @@ impl<G: Generation> WorkerMonitor<G> {
                             });
                     (f.revision, freshness, report_fresh)
                 });
+            let window_term = match (file.as_deref(), response.as_ref()) {
+                (Some(f), Some(l)) if l.ranks_are_dp_ranks() => f.window_term(&l.loads, version),
+                _ => version.map_or(0, |(t, _)| t),
+            };
             let excl = (!transient_window && merged.excluded_complete)
                 .then_some(!merged.pushed_ranks.is_empty());
             capacity.push(PollMerge {
@@ -2774,6 +2825,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 freshness,
                 report_fresh,
                 transient_window,
+                window_term,
+                queued_window_term: merged.queued_window_term,
                 poll_window: (excl, merged.queued_window),
                 has_pushed,
                 placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
@@ -2847,7 +2900,7 @@ impl<G: Generation> WorkerMonitor<G> {
         reports: &mut FxHashMap<String, PushedFile>,
         worker: &Arc<dyn Worker>,
         timestamp: &mut Option<String>,
-    ) -> Option<LoadOutcome> {
+    ) -> Option<(LoadOutcome, u64)> {
         let file = reports
             .get_mut(worker.url())
             .filter(|f| f.queued && f.pushed_by(worker))?;
@@ -2863,18 +2916,21 @@ impl<G: Generation> WorkerMonitor<G> {
             all.for_each(|s| s.deferred *= u8::from(s.unpublished));
         }
         let mut timestamp = None;
-        let starts = workers
+        let (mut starts, mut terms) = (Vec::new(), Vec::new());
+        for worker in workers
             .into_iter()
             .filter(|worker| self.load_state.is_current_incarnation(worker))
-            .map(|worker| {
-                let report = self.queued_report(&mut reports, &worker, &mut timestamp);
-                (worker, report.unwrap_or(LoadOutcome::Start))
-            })
-            .collect();
+        {
+            let (report, term) = self
+                .queued_report(&mut reports, &worker, &mut timestamp)
+                .unwrap_or((LoadOutcome::Start, 0));
+            starts.push((worker, report));
+            terms.push((term, 0));
+        }
         if rebuild {
-            self.load_state.recover(starts);
+            self.load_state.recover_at(starts, &terms);
         } else {
-            self.load_state.publish(starts);
+            self.load_state.publish_at(starts, &terms);
         }
     }
 
@@ -2886,6 +2942,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let mut timestamp = None;
         let mut fresh = Vec::with_capacity(pending.len());
+        let mut terms = Vec::with_capacity(pending.len());
         pending.retain(|_, worker| {
             let Some(file) = reports
                 .get_mut(worker.url())
@@ -2900,14 +2957,15 @@ impl<G: Generation> WorkerMonitor<G> {
                 file.queued = false;
                 return false;
             }
-            if let Some(report) = file.take_queued(&mut timestamp) {
+            if let Some((report, term)) = file.take_queued(&mut timestamp) {
                 fresh.push((Arc::clone(worker), report));
+                terms.push((term, 0));
             }
             false
         });
         drop(pending);
         if !fresh.is_empty() {
-            self.load_state.publish(fresh);
+            self.load_state.publish_at(fresh, &terms);
         }
     }
 

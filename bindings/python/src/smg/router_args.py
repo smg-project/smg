@@ -587,7 +587,7 @@ class RouterArgs:
     # Also bounds transcription audio held for one pre-response resend and for
     # the retries on another worker; 0 disables both kinds of buffering
     max_buffered_request_bytes: int = 1048576
-    # Standing-concurrency cap (-1 to disable); permits span the full response
+    # Standing-concurrency cap (negative = automatic, 0 = off); permits span the full response
     max_concurrent_requests: int = -1
     # Most client connections the data listener holds open at once (0 = no bound)
     max_connections: int = 0
@@ -2680,12 +2680,12 @@ class RouterArgs:
             default=RouterArgs.max_concurrent_requests,
             help=(
                 "Standing concurrent requests; permits last through streaming"
-                " responses. -1 (default) bounds single-model standalone fleets"
+                " responses. Negative values (default -1) bound single-model fleets"
                 " to 90%% of healthy servers' max_running_requests per gateway"
                 " (unstated peers take the reporting mean; fallback 1024/core,"
-                " min 4096, when none reports, multi-model, labeled pools, or"
-                " controller; disabled process-wide while any bound scheduler"
-                " holds); 0 disables it."
+                " min 4096, when none reports, multi-model, or labeled pools;"
+                " disabled process-wide while any bound scheduler holds);"
+                " 0 disables it."
             ),
         )
         rate_limit_group.add_argument(
@@ -2695,8 +2695,8 @@ class RouterArgs:
             help=(
                 "Queue size for pending requests when max concurrent limit reached"
                 " (0 = no queue, return 429 immediately; defaults to 10 when"
-                " --max-concurrent-requests is -1 on a standalone gateway without"
-                " --grand-central-address or --priority-scheduler-enabled"
+                " --max-concurrent-requests is negative (default -1) without"
+                " --priority-scheduler-enabled"
                 " (multi-model, labeled-pool, and holding-policy fleets included),"
                 " 100 otherwise)"
             ),
@@ -2714,8 +2714,8 @@ class RouterArgs:
             help=(
                 "Sustained admission rate in requests per second, bursting up"
                 " to --max-concurrent-requests, which keeps bounding standing"
-                " concurrency (except -1 beside a policy spec scheduler)."
-                " Unset or 0 = no rate limit."
+                " concurrency except under a negative value (default -1)"
+                " beside a policy spec scheduler. Unset or 0 = no rate limit."
             ),
         )
         rate_limit_group.add_argument(
