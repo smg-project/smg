@@ -1305,7 +1305,8 @@ fn chain_index_three_thread_combined_schedule_with_reference_parity() {
     let branch_b_blocks = blocks_of(&branch_b);
     let solo_blocks = blocks_of(&solo);
 
-    let valid_all: BTreeSet<u32> = [w0, w1, w2].into_iter().collect();
+    let valid_shared: BTreeSet<u32> = [w0, w1].into_iter().collect();
+    let valid_solo: BTreeSet<u32> = [w2].into_iter().collect();
     let queries = [
         base.clone(),
         branch_a.clone(),
@@ -1379,28 +1380,22 @@ fn chain_index_three_thread_combined_schedule_with_reference_parity() {
             let within = [u64::MAX];
             let mut kept = Vec::new();
             for _ in 0..8 {
-                for q in &queries {
+                for (qi, q) in queries.iter().enumerate() {
+                    let valid = if qi == 3 { &valid_solo } else { &valid_shared };
                     let fm: Vec<(u32, u32)> =
                         index.find_matches(q, false).scores.into_iter().collect();
-                    assert_live_scores_valid(&fm, q.len(), &valid_all, false, "combined/find");
+                    assert_live_scores_valid(&fm, q.len(), valid, false, "combined/find");
 
                     let fe: Vec<(u32, u32)> =
                         index.find_matches(q, true).scores.into_iter().collect();
-                    assert_live_scores_valid(&fe, q.len(), &valid_all, true, "combined/early");
+                    assert_live_scores_valid(&fe, q.len(), valid, true, "combined/early");
 
                     let mut sc = Vec::new();
                     index.score_into(q, |c| c.0, false, |w, s| sc.push((w, s)));
-                    assert_live_scores_valid(&sc, q.len(), &valid_all, false, "combined/score");
+                    assert_live_scores_valid(&sc, q.len(), valid, false, "combined/score");
 
                     index.deepest_into(q, |c| c.0, &within, 2, |_| 0, &mut kept);
-                    assert_deepest_valid(
-                        &kept,
-                        q.len(),
-                        &valid_all,
-                        u64::MAX,
-                        2,
-                        "combined/deepest",
-                    );
+                    assert_deepest_valid(&kept, q.len(), valid, u64::MAX, 2, "combined/deepest");
                     reads_checked.fetch_add(4, Ordering::Relaxed);
                 }
             }

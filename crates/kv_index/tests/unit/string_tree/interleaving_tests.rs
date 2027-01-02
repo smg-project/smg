@@ -628,6 +628,12 @@ fn string_tree_match_and_insert_select_boundary_beside_all_eviction_paths() {
                 1 => tree.evict_tenant_by_size(0),
                 _ => tree.evict_by_tenant(&tenant(t_old.as_ref()), 0),
             }
+            if evict_kind < 2 {
+                assert!(
+                    tree.root.children.is_empty(),
+                    "evict_kind={evict_kind} must detach emptied leaf before inserter replays"
+                );
+            }
             evict_done.wait();
 
             inserter.join().expect("match_and_insert_with thread")

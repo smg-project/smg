@@ -521,17 +521,22 @@ fn token_tree_split_boundary_three_thread_match_insert_purge_and_evict_idle() {
             let cutoff = TokenTree::next_stamp();
             tree.insert_tokens(&long_path, t_keep.as_ref());
 
-            let (_, long_node) = root_child_for(&tree, &p0);
+            let (p0_key, long_node) = root_child_for(&tree, &p0);
             let aborted = AtomicBool::new(false);
             let at_select = SyncGate::new(2);
             let release_select = SyncGate::new(2);
-            let start_race = SyncGate::new(3);
+            let t3_start = SyncGate::new(2);
+            let t2_start = SyncGate::new(2);
             let select_fired = AtomicBool::new(false);
 
             thread::scope(|scope| {
                 let _abort = AbortOnPanic(&aborted);
-                let _gates =
-                    AbortUnfinishedGatesOnDrop(&[&at_select, &release_select, &start_race]);
+                let _gates = AbortUnfinishedGatesOnDrop(&[
+                    &at_select,
+                    &release_select,
+                    &t3_start,
+                    &t2_start,
+                ]);
                 let t1 = scope.spawn(|| {
                     let _guard = AbortOnPanic(&aborted);
                     let _g = AbortUnfinishedGatesOnDrop(&[&at_select, &release_select]);
@@ -546,26 +551,30 @@ fn token_tree_split_boundary_three_thread_match_insert_purge_and_evict_idle() {
 
                 assert!(at_select.wait());
                 let tokens_hold = long_node.tokens.write();
-                let t2 = scope.spawn(|| {
-                    let _guard = AbortOnPanic(&aborted);
-                    let _g = AbortUnfinishedGatesOnDrop(&[&start_race]);
-                    start_race.wait();
-                    let _ = tree.match_and_insert(&fork_path, t_split.as_ref());
-                });
                 let t3 = scope.spawn(|| {
                     let _guard = AbortOnPanic(&aborted);
-                    let _g = AbortUnfinishedGatesOnDrop(&[&start_race]);
-                    start_race.wait();
+                    let _g = AbortUnfinishedGatesOnDrop(&[&t3_start]);
+                    t3_start.wait();
                     tree.remove_tenant_all(&tenant(t_purge.as_ref()));
                     tree.evict_idle(cutoff);
                 });
-
-                start_race.wait();
-                // Wait until both `t3` (root stripped) and `t2` (cloned `long_node` before `tokens.read()`) park.
-                let both_parked = wait_until(&aborted, || {
-                    !tree.root.tenant_last_access_time.contains_key(&t_purge)
-                        && Arc::strong_count(&long_node) >= 4
+                let t2 = scope.spawn(|| {
+                    let _guard = AbortOnPanic(&aborted);
+                    let _g = AbortUnfinishedGatesOnDrop(&[&t2_start]);
+                    t2_start.wait();
+                    let _ = tree.match_and_insert(&fork_path, t_split.as_ref());
                 });
+
+                // Start `t3` first and confirm it holds `root.children`'s shard read lock on `p0_key`
+                // while blocked on `long_node.tokens.read()`, then start `t2` and wait for its clone.
+                t3_start.wait();
+                let t3_parked = wait_until(&aborted, || {
+                    !tree.root.tenant_last_access_time.contains_key(&t_purge)
+                        && matches!(tree.root.children.try_get_mut(&p0_key), TryResult::Locked)
+                });
+                t2_start.wait();
+                let t2_parked = wait_until(&aborted, || Arc::strong_count(&long_node) >= 4);
+                let both_parked = t3_parked && t2_parked;
                 if force_split_first {
                     // Complete `t2`'s split before releasing `t1` so replay deterministically hits `LostEdge`.
                     drop(tokens_hold);

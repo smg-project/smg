@@ -712,7 +712,7 @@ struct Router {
     prometheus_duration_buckets: Option<Vec<f64>>,
     prometheus_host: Option<String>,
     prometheus_port: Option<u16>,
-    queue_size: usize,
+    queue_size: Option<usize>,
     queue_timeout_secs: u64,
     rate_limit_tokens_per_second: Option<i32>,
     rdma_listen_ip: Option<String>,
@@ -1544,7 +1544,7 @@ impl Router {
             .pd_admission_wait_secs(self.pd_admission_wait_secs)
             .disable_pd_admission(self.disable_pd_admission)
             .max_concurrent_requests(self.max_concurrent_requests)
-            .queue_size(self.queue_size)
+            .maybe_queue_size(self.queue_size)
             .queue_timeout_secs(self.queue_timeout_secs)
             .priority_scheduler_enabled(self.priority_scheduler_enabled)
             .priority_scheduler_tenant_metric_top_n(self.priority_scheduler_tenant_metric_top_n)
@@ -1876,7 +1876,7 @@ impl Router {
         prometheus_duration_buckets = None,
         prometheus_host = None,
         prometheus_port = None,
-        queue_size = 100,
+        queue_size = None,
         queue_timeout_secs = 60,
         rate_limit_tokens_per_second = None,
         rdma_listen_ip = None,
@@ -2132,7 +2132,7 @@ impl Router {
         prometheus_duration_buckets: Option<Vec<f64>>,
         prometheus_host: Option<String>,
         prometheus_port: Option<u16>,
-        queue_size: usize,
+        queue_size: Option<usize>,
         queue_timeout_secs: u64,
         rate_limit_tokens_per_second: Option<i32>,
         rdma_listen_ip: Option<String>,
