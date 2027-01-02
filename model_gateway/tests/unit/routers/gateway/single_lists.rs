@@ -1800,109 +1800,116 @@ async fn from_config_in_multi_router_mode_hands_unambiguous_pair_and_epd_lists()
         .await
         .expect("igw gateway");
     let wreg = &app.worker_registry;
+    // Reuse model names already interned by earlier unit tests so the process-wide model-label cap is not exhausted.
+    const HTTP_PD: &str = "http-only";
+    const GRPC_PD: &str = "grpc-only";
+    const GRPC_EPD: &str = "m1";
+    const REG_AND_PD: &str = "m2";
+    const MIXED_WIRE: &str = "other";
+    const BOTH_PHASES: &str = MODEL;
 
     for (url, mode, role, model) in [
         (
             "http://127.0.0.1:9741",
             ConnectionMode::Http,
             WorkerType::Prefill,
-            "http-pd",
+            HTTP_PD,
         ),
         (
             "http://127.0.0.1:9742",
             ConnectionMode::Http,
             WorkerType::Decode,
-            "http-pd",
+            HTTP_PD,
         ),
         (
             "grpc://127.0.0.1:9743",
             ConnectionMode::Grpc,
             WorkerType::Prefill,
-            "grpc-pd",
+            GRPC_PD,
         ),
         (
             "grpc://127.0.0.1:9744",
             ConnectionMode::Grpc,
             WorkerType::Decode,
-            "grpc-pd",
+            GRPC_PD,
         ),
         (
             "grpc://127.0.0.1:9745",
             ConnectionMode::Grpc,
             WorkerType::Prefill,
-            "grpc-epd",
+            GRPC_EPD,
         ),
         (
             "grpc://127.0.0.1:9746",
             ConnectionMode::Grpc,
             WorkerType::Decode,
-            "grpc-epd",
+            GRPC_EPD,
         ),
         (
             "grpc://127.0.0.1:9747",
             ConnectionMode::Grpc,
             WorkerType::Encode,
-            "grpc-epd",
+            GRPC_EPD,
         ),
         (
             "http://127.0.0.1:9748",
             ConnectionMode::Http,
             WorkerType::Regular,
-            "reg-and-pd",
+            REG_AND_PD,
         ),
         (
             "http://127.0.0.1:9749",
             ConnectionMode::Http,
             WorkerType::Prefill,
-            "reg-and-pd",
+            REG_AND_PD,
         ),
         (
             "http://127.0.0.1:9750",
             ConnectionMode::Http,
             WorkerType::Decode,
-            "reg-and-pd",
+            REG_AND_PD,
         ),
         (
             "http://127.0.0.1:9751",
             ConnectionMode::Http,
             WorkerType::Prefill,
-            "mixed-wire",
+            MIXED_WIRE,
         ),
         (
             "http://127.0.0.1:9752",
             ConnectionMode::Http,
             WorkerType::Decode,
-            "mixed-wire",
+            MIXED_WIRE,
         ),
         (
             "grpc://127.0.0.1:9753",
             ConnectionMode::Grpc,
             WorkerType::Prefill,
-            "mixed-wire",
+            MIXED_WIRE,
         ),
         (
             "grpc://127.0.0.1:9754",
             ConnectionMode::Grpc,
             WorkerType::Decode,
-            "mixed-wire",
+            MIXED_WIRE,
         ),
         (
             "http://127.0.0.1:9755",
             ConnectionMode::Http,
             WorkerType::Regular,
-            "both-phases",
+            BOTH_PHASES,
         ),
         (
             "grpc://127.0.0.1:9756",
             ConnectionMode::Grpc,
             WorkerType::Prefill,
-            "both-phases",
+            BOTH_PHASES,
         ),
         (
             "grpc://127.0.0.1:9757",
             ConnectionMode::Grpc,
             WorkerType::Decode,
-            "both-phases",
+            BOTH_PHASES,
         ),
     ] {
         reg(wreg, url, mode, role, ModelCard::new(model));
@@ -1915,40 +1922,40 @@ async fn from_config_in_multi_router_mode_hands_unambiguous_pair_and_epd_lists()
         });
         out
     };
-    assert_eq!(collect("http-pd"), [(Phase::Prefill, 2)]);
-    assert_eq!(collect("grpc-pd"), [(Phase::Prefill, 2)]);
-    assert_eq!(collect("grpc-epd"), [(Phase::Prefill, 3)]);
+    assert_eq!(collect(HTTP_PD), [(Phase::Prefill, 2)]);
+    assert_eq!(collect(GRPC_PD), [(Phase::Prefill, 2)]);
+    assert_eq!(collect(GRPC_EPD), [(Phase::Prefill, 3)]);
     assert_eq!(
-        collect("reg-and-pd"),
+        collect(REG_AND_PD),
         [(Phase::Prefill, 2)],
         "HttpPrefill withholds Phase::Single but still hands unambiguous HTTP pair"
     );
     assert!(
-        collect("mixed-wire").is_empty(),
+        collect(MIXED_WIRE).is_empty(),
         "both HTTP and gRPC pairs standing must withhold Phase::Prefill"
     );
     assert_eq!(
-        collect("both-phases"),
+        collect(BOTH_PHASES),
         [(Phase::Single, 1), (Phase::Prefill, 2)],
         "unambiguous single and pair pools on one model must both be handed"
     );
 
     let holds = app.policy_registry.single_pool_holds();
     let single_conflict = holds
-        .arm("both-phases", RoutingPool::GrpcPipelineRegular)
+        .arm(BOTH_PHASES, RoutingPool::GrpcPipelineRegular)
         .expect("igw tracks single conflicts");
     assert_eq!(
-        collect("both-phases"),
+        collect(BOTH_PHASES),
         [(Phase::Prefill, 2)],
         "conflicting single hold must withhold Phase::Single without suppressing Phase::Prefill"
     );
     holds.release(single_conflict);
 
     let pair_conflict = holds
-        .arm_pair("both-phases", PdWire::Http)
+        .arm_pair(BOTH_PHASES, PdWire::Http)
         .expect("igw tracks pair conflicts");
     assert_eq!(
-        collect("both-phases"),
+        collect(BOTH_PHASES),
         [(Phase::Single, 1)],
         "conflicting pair hold must withhold Phase::Prefill without suppressing Phase::Single"
     );
@@ -1959,6 +1966,13 @@ async fn from_config_in_multi_router_mode_hands_unambiguous_pair_and_epd_lists()
 #[test]
 fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_model_fallback() {
     use smg_worker::pd::pairing::PdPairingMode;
+
+    const HALF_HTTP: &str = "http-only";
+    const HALF_EPD: &str = "grpc-only";
+    const MISMATCH: &str = "m1";
+    const PROV: &str = "m2";
+    const CANON: &str = MODEL;
+    const ALIASED: &str = "other";
 
     let registry = Arc::new(WorkerRegistry::new());
     let policies = Arc::new(
@@ -1974,23 +1988,23 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         "http://127.0.0.1:9761",
         ConnectionMode::Http,
         WorkerType::Prefill,
-        ModelCard::new("half-http"),
+        ModelCard::new(HALF_HTTP),
     );
     reg(
         &registry,
         "grpc://127.0.0.1:9762",
         ConnectionMode::Grpc,
         WorkerType::Prefill,
-        ModelCard::new("half-epd"),
+        ModelCard::new(HALF_EPD),
     );
     reg(
         &registry,
         "grpc://127.0.0.1:9763",
         ConnectionMode::Grpc,
         WorkerType::Encode,
-        ModelCard::new("half-epd"),
+        ModelCard::new(HALF_EPD),
     );
-    for name in ["half-http", "half-epd"] {
+    for name in [HALF_HTTP, HALF_EPD] {
         gateway
             .single_lists()
             .pools_of(name, &mut |phase, _| panic!("{name} handed {phase:?}"));
@@ -2002,7 +2016,7 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         .worker_type(WorkerType::Prefill)
         .runtime_type(RuntimeType::Vllm)
         .kv_connector("NixlConnector")
-        .models(vec![ModelCard::new("mismatch")])
+        .models(vec![ModelCard::new(MISMATCH)])
         .status(WorkerStatus::Ready)
         .health_config(no_health_check())
         .build();
@@ -2011,17 +2025,15 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         .worker_type(WorkerType::Decode)
         .runtime_type(RuntimeType::Vllm)
         .kv_connector("MooncakeConnector")
-        .models(vec![ModelCard::new("mismatch")])
+        .models(vec![ModelCard::new(MISMATCH)])
         .status(WorkerStatus::Ready)
         .health_config(no_health_check())
         .build();
     registry.register(Arc::new(p_incompat)).unwrap();
     registry.register(Arc::new(d_incompat)).unwrap();
-    gateway
-        .single_lists()
-        .pools_of("mismatch", &mut |phase, _| {
-            panic!("strict incompatible pair handed {phase:?}")
-        });
+    gateway.single_lists().pools_of(MISMATCH, &mut |phase, _| {
+        panic!("strict incompatible pair handed {phase:?}")
+    });
     let off_policies = Arc::new(
         PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(PdPairingMode::Off),
     );
@@ -2030,7 +2042,7 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
     let mut off_seen = 0usize;
     off_gw
         .single_lists()
-        .pools_of("mismatch", &mut |phase, lists| {
+        .pools_of(MISMATCH, &mut |phase, lists| {
             assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
             off_seen += 1;
         });
@@ -2042,17 +2054,17 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         "http://127.0.0.1:9766",
         ConnectionMode::Http,
         WorkerType::Prefill,
-        ModelCard::new("prov"),
+        ModelCard::new(PROV),
     );
     reg(
         &registry,
         "http://127.0.0.1:9767",
         ConnectionMode::Http,
         WorkerType::Decode,
-        ModelCard::new("prov"),
+        ModelCard::new(PROV),
     );
     let mut prov_before = 0usize;
-    off_gw.single_lists().pools_of("prov", &mut |phase, lists| {
+    off_gw.single_lists().pools_of(PROV, &mut |phase, lists| {
         assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
         prov_before += 1;
     });
@@ -2061,14 +2073,14 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         .connection_mode(ConnectionMode::Http)
         .worker_type(WorkerType::Regular)
         .runtime_type(RuntimeType::External)
-        .models(vec![ModelCard::new("prov")])
+        .models(vec![ModelCard::new(PROV)])
         .status(WorkerStatus::Ready)
         .health_config(no_health_check())
         .build();
     registry.register(Arc::new(ext)).unwrap();
     off_gw
         .single_lists()
-        .pools_of("prov", &mut |phase, _| panic!("provider handed {phase:?}"));
+        .pools_of(PROV, &mut |phase, _| panic!("provider handed {phase:?}"));
 
     // Canonical model with matching transport pairs under Strict/Off; alias and unmounted hand none.
     for (url, role) in [
@@ -2080,26 +2092,24 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
             .worker_type(role)
             .runtime_type(RuntimeType::Vllm)
             .kv_connector("NixlConnector")
-            .models(vec![ModelCard::new("canon").with_alias("aliased")])
+            .models(vec![ModelCard::new(CANON).with_alias(ALIASED)])
             .status(WorkerStatus::Ready)
             .health_config(no_health_check())
             .build();
         registry.register(Arc::new(worker)).unwrap();
     }
     let mut canon_seen = 0usize;
-    off_gw
-        .single_lists()
-        .pools_of("canon", &mut |phase, lists| {
-            assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
-            canon_seen += 1;
-        });
+    off_gw.single_lists().pools_of(CANON, &mut |phase, lists| {
+        assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
+        canon_seen += 1;
+    });
     assert_eq!(canon_seen, 1, "canonical model must hand its pair");
     off_gw
         .single_lists()
-        .pools_of("aliased", &mut |phase, _| panic!("alias handed {phase:?}"));
+        .pools_of(ALIASED, &mut |phase, _| panic!("alias handed {phase:?}"));
     let unmounted = Gateway::new(Arc::clone(&registry));
     unmounted.try_register(router_ids::HTTP_PD, "HTTP PD", Err("failed".to_owned()));
-    unmounted.single_lists().pools_of("canon", &mut |phase, _| {
+    unmounted.single_lists().pools_of(CANON, &mut |phase, _| {
         panic!("unmounted HTTP_PD handed {phase:?}")
     });
 
@@ -2112,7 +2122,7 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
     dropped_gw.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
     let dropped_lists = dropped_gw.single_lists();
     let mut live = 0usize;
-    dropped_lists.pools_of("canon", &mut |phase, lists| {
+    dropped_lists.pools_of(CANON, &mut |phase, lists| {
         assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
         live += 1;
     });
@@ -2121,7 +2131,7 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         "canon pairs under Strict while PolicyRegistry lives"
     );
     drop((dropped_gw, dropped_policies));
-    dropped_lists.pools_of("canon", &mut |phase, _| {
+    dropped_lists.pools_of(CANON, &mut |phase, _| {
         panic!("dropped PolicyRegistry must hand no pair list, got {phase:?}")
     });
 
