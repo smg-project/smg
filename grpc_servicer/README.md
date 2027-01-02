@@ -1015,7 +1015,8 @@ one INFO line naming the applied cap and how to override it:
 - Multi-node launches (`--nnodes > 1`, `--node-rank > 0`, split or externally
   ranked data-parallel `--data-parallel-size-local < --data-parallel-size`,
   `--data-parallel-start-rank > 0`, `--data-parallel-rank`,
-  `--data-parallel-hybrid-lb`, `--data-parallel-external-lb`, and any
+  `--data-parallel-hybrid-lb`, `--data-parallel-external-lb`,
+  `--distributed-executor-backend external_launcher`, and any
   `vllm serve --headless` pod) stay uncapped under the default `auto` mode so
   HTTP leaders, ranked DP peers, and `--headless` worker pods never diverge.
 

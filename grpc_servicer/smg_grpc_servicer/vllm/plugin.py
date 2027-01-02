@@ -183,7 +183,7 @@ def handoff_start_defaults(
 
 
 def handoff_capture_cap(
-    parser: argparse.ArgumentParser, parsed: Any, *, runner_type: str | None = None
+    parser: argparse.ArgumentParser, parsed: Any, *, runner_type: Any = None
 ) -> Any | None:
     """After a parse that launches an engine for gRPC: the CUDA-graph capture
     cap derived from the admission step joins the namespace where the
@@ -492,7 +492,7 @@ def register() -> None:
         # process (so a flag stays `source=flag`), and the set values go into
         # the environment too; on every gRPC parse, the flags' origin aside.
         handoff_mm_flags(self, parsed)
-        runner: list[str] = []
+        runner: list[Any] = []
         handoff_start_defaults(
             self, parsed, args, explicit=prev is not None or wrote, runner_out=runner
         )

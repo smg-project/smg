@@ -466,8 +466,10 @@ def python_servicer(monkeypatch, request):
         monkeypatch.setattr(
             capture_cap, "detect_compute_capability", lambda: Probe(), raising=False
         )
-    if "runner" not in request.node.name:
-        monkeypatch.setattr(capture_cap, "detect_runner_type", lambda _parsed: None, raising=False)
+    if "mock_vllm_runner_resolver" not in request.fixturenames:
+        monkeypatch.setattr(
+            capture_cap, "detect_runner_type", lambda _parsed: "generate", raising=False
+        )
 
 
 @pytest.fixture
@@ -1841,31 +1843,6 @@ def test_api_only_dp_head_zero_local_is_multinode_on_legacy_and_vllm_035_split(m
         assert apply_capture_cap(single, environ={}).cap == 1024
 
 
-def _install_fake_runner_resolver(monkeypatch, resolver):
-    class _AsyncEngineArgs:
-        def __init__(self, args):
-            self.args = args
-
-        @classmethod
-        def from_cli_args(cls, args):
-            return cls(args)
-
-        def create_model_config(self):
-            out = resolver(self.args)
-            if isinstance(out, BaseException):
-                raise out
-            return types.SimpleNamespace(runner_type=out)
-
-    for name in ("vllm", "vllm.engine"):
-        if name not in sys.modules:
-            pkg = types.ModuleType(name)
-            pkg.__path__ = []
-            monkeypatch.setitem(sys.modules, name, pkg)
-    arg_mod = types.ModuleType("vllm.engine.arg_utils")
-    arg_mod.AsyncEngineArgs = _AsyncEngineArgs
-    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", arg_mod)
-
-
 @pytest.mark.parametrize(
     ("overrides", "expected_label"),
     [
@@ -1923,7 +1900,7 @@ def test_explicit_non_generate_runner_flags_skip_capture_cap_on_sm90_legacy_and_
 
 
 def test_auto_runner_probe_skips_pooling_checkpoints_and_preserves_case(
-    parser_class, monkeypatch, caplog
+    parser_class, monkeypatch, caplog, mock_vllm_runner_resolver
 ):
     monkeypatch.setattr(
         capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
@@ -1934,7 +1911,7 @@ def test_auto_runner_probe_skips_pooling_checkpoints_and_preserves_case(
         seen.append(args.model)
         return "pooling" if "Embedding" in (args.model or "") else "generate"
 
-    _install_fake_runner_resolver(monkeypatch, _resolve)
+    mock_vllm_runner_resolver(_resolve)
 
     # Positional model_tag overrides default --model and preserves exact case.
     default_v035 = CompilationConfigV035()
@@ -1965,6 +1942,19 @@ def test_auto_runner_probe_skips_pooling_checkpoints_and_preserves_case(
     assert embed_flag.max_cudagraph_capture_size is None
     assert seen[-1] == "Qwen/Qwen3-Embedding-0.6B"
 
+    # Auto-probed generate checkpoint still writes the derived cap without an unresolved note.
+    gen_auto = _namespace(
+        model="Qwen/Qwen3-8B",
+        runner="auto",
+        max_num_seqs=None,
+        max_num_batched_tokens=None,
+    )
+    gen_auto_dec = apply_capture_cap(gen_auto, environ={})
+    assert gen_auto_dec.cap == 1024
+    assert gen_auto.max_cudagraph_capture_size == 1024
+    assert "runner type unresolved" not in gen_auto_dec.detail
+    assert seen[-1] == "Qwen/Qwen3-8B"
+
     # Explicit --runner generate or pre-resolved runner_type skips redundant probing.
     gen_explicit = _namespace(
         model="Qwen/Qwen3-Embedding-0.6B",
@@ -1989,8 +1979,8 @@ def test_auto_runner_probe_skips_pooling_checkpoints_and_preserves_case(
     )
     assert len(seen) == before_calls
 
-    # Multi-node launches skip per-process runner probing so ranks never diverge, while explicit
-    # --runner pooling still skips derivation on every rank.
+    # Multi-node launches ignore inferred runner results and skip per-process runner probing so
+    # ranks never diverge, while explicit --runner pooling still skips derivation on every rank.
     mn_auto = _namespace(
         model="Qwen/Qwen3-Embedding-0.6B",
         runner="auto",
@@ -1999,6 +1989,20 @@ def test_auto_runner_probe_skips_pooling_checkpoints_and_preserves_case(
         max_num_batched_tokens=16384,
     )
     assert apply_capture_cap(mn_auto, environ={}).cap == 512
+    assert (
+        apply_capture_cap(
+            _namespace(
+                model="Qwen/Qwen3-Embedding-0.6B",
+                runner="auto",
+                nnodes=2,
+                max_num_seqs=None,
+                max_num_batched_tokens=None,
+            ),
+            environ={CAPTURE_CAP_ENV: "1024"},
+            runner_type="pooling",
+        ).cap
+        == 1024
+    )
     assert len(seen) == before_calls
     mn_explicit = _namespace(
         model="Qwen/Qwen3-Embedding-0.6B",
@@ -2009,14 +2013,35 @@ def test_auto_runner_probe_skips_pooling_checkpoints_and_preserves_case(
     )
     assert apply_capture_cap(mn_explicit, environ={}).cap is None
 
-    # Failed runner probe logs at DEBUG and falls back to deriving normally.
-    _install_fake_runner_resolver(monkeypatch, lambda _args: RuntimeError("hf-offline"))
+    # Failed runner probe (exception or empty runner_type) reports the fallback in decision detail
+    # and never leaks a ValueError out of handoff_capture_cap as a bad env var.
+    mock_vllm_runner_resolver(lambda _args: RuntimeError("hf-offline"))
     with caplog.at_level(logging.DEBUG, logger="smg_grpc_servicer.vllm.capture_cap"):
         failed_probe = _namespace(
             model="Qwen/Qwen3-8B", runner="auto", max_num_seqs=None, max_num_batched_tokens=None
         )
-        assert apply_capture_cap(failed_probe, environ={}).cap == 1024
+        failed_dec = apply_capture_cap(failed_probe, environ={})
+        assert failed_dec.cap == 1024
+        assert (
+            "runner type unresolved (RuntimeError: hf-offline); treated as generate"
+            in failed_dec.detail
+        )
     assert any("hf-offline" in r.getMessage() for r in caplog.records)
+
+    mock_vllm_runner_resolver(lambda _args: "")
+    empty_dec = apply_capture_cap(
+        _namespace(
+            model="Qwen/Qwen3-8B", runner="auto", max_num_seqs=None, max_num_batched_tokens=None
+        ),
+        environ={},
+    )
+    assert empty_dec.cap == 1024
+    assert (
+        "runner type unresolved (ValueError: unusable runner_type); treated as generate"
+        in empty_dec.detail
+    )
+    parsed_empty = _serve_parser(parser_class).parse_args(["--grpc", "Qwen/Qwen3-8B"])
+    assert parsed_empty.max_cudagraph_capture_size == 1024
 
     # Plugin parse with --runner pooling skips capture cap on SM 9.0+.
     parsed_pool = _serve_parser(parser_class).parse_args(["--grpc", "m", "--runner", "pooling"])

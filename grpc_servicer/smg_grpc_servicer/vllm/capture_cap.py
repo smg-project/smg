@@ -45,16 +45,20 @@ a grid value, so the engine takes it as it is.
 
 from __future__ import annotations
 
-import argparse
 import copy
 import dataclasses
-import importlib
 import json
 import logging
 import os
 import sys
 from collections.abc import Mapping
 from typing import Any
+
+from smg_grpc_servicer.vllm.start_defaults import (
+    RunnerProbeFailed,
+    _attr,
+    resolve_runner_type,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -326,7 +330,8 @@ def _is_none_mode(mode: Any) -> bool:
 
 def _positive_int_from_text(value: Any, zero: bool = False) -> int | None:
     """``value`` (text or a number, as argparse hands it over) as a count above
-    zero, else ``None``; unlike :func:`config_view.positive_int`, text is read."""
+    zero (at or above zero with ``zero``), else ``None``; unlike
+    :func:`config_view.positive_int`, text is read."""
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         return None
     try:
@@ -336,36 +341,24 @@ def _positive_int_from_text(value: Any, zero: bool = False) -> int | None:
     return number if number >= (0 if zero else 1) else None
 
 
-def _text_attr(obj: Any, attr: str) -> str:
-    v = getattr(obj, attr, None)
-    o = val if isinstance(val := getattr(v, "value", v), str) else getattr(v, "name", val)
-    return "" if o is None or isinstance(v, bool) or isinstance(o, bool) else str(o).strip().lower()
-
-
-def _non_generate_runner(parsed: Any, runner_type: str | None = None) -> str | None:
+def _non_generate_runner(parsed: Any, runner_type: Any = None) -> str | None:
     ok_gen = ("", "auto", "generate")
     for f, ok in (("runner", ok_gen), ("task", ok_gen), ("convert", ("", "auto", "none"))):
-        if (val := _text_attr(parsed, f)) not in ok:
+        if (val := _attr(parsed, f)) not in ok:
             return f"--{f} {val}"
-    rt = _text_attr(parsed, "runner_type") or (
+    rt = _attr(parsed, "runner_type") or (
         runner_type.strip().lower() if isinstance(runner_type, str) else ""
     )
     return rt if rt and rt != "generate" else None
 
 
-def detect_runner_type(parsed: Any) -> str | None:
-    """Resolve vLLM's ``runner_type`` for ``--runner auto`` launches; ``None`` if unavailable."""
-    tag, raw = getattr(parsed, "model_tag", None), getattr(parsed, "model", None)
-    model = tag if isinstance(tag, str) and tag.strip() else raw
-    if not isinstance(model, str) or not model.strip():
-        return None
+def detect_runner_type(parsed: Any) -> str | RunnerProbeFailed:
+    """Resolve vLLM's ``runner_type`` for ``--runner auto`` launches."""
     try:
-        aea = importlib.import_module("vllm.engine.arg_utils").AsyncEngineArgs
-        ns = argparse.Namespace(**{**vars(parsed), "model": model})
-        return _text_attr(aea.from_cli_args(ns).create_model_config(), "runner_type") or None
+        return resolve_runner_type(parsed)
     except Exception as err:
         logger.debug("Runner type probe failed (%s: %s)", type(err).__name__, err, exc_info=True)
-        return None
+        return RunnerProbeFailed(err)
 
 
 def _compilation_config(parsed: Any) -> Any:
@@ -398,7 +391,7 @@ def _is_multinode(p: Any) -> bool:
         return True
     if (pos(g(p, "nnodes", None)) or 1) > 1 or g(p, "data_parallel_rank", None) is not None:
         return True
-    be = str(g(p, "distributed_executor_backend", None) or "").strip().lower()
+    be = _attr(p, "distributed_executor_backend")
     return (loc is not None and loc < (dp or 1)) or be == "external_launcher"
 
 
@@ -411,7 +404,7 @@ def _split_target(parsed: Any, config: Any) -> Any:
 
 
 def launch_settings(
-    parsed: Any, environ: Mapping[str, str] = os.environ, *, runner_type: str | None = None
+    parsed: Any, environ: Mapping[str, str] = os.environ, *, runner_type: Any = None
 ) -> dict[str, Any]:
     """The keyword arguments of :func:`derive_capture_cap`, read off a
     launcher's parsed namespace (the engine's flags: the scheduler's sizes,
@@ -431,11 +424,8 @@ def launch_settings(
     if explicit_sizes is None:
         hits = ((n, v) for n in _EXTRA_SIZES for v in (getattr(parsed, n, None), _field(config, n)))
         sizes_name, explicit_sizes = next(((n, v) for n, v in hits if v is not None), (None, None))
-    probe = (
-        Probe(None, "multi-node default", False)
-        if _is_multinode(parsed)
-        else detect_compute_capability()
-    )
+    multinode = _is_multinode(parsed)
+    probe = Probe(None, "multi-node default", False) if multinode else detect_compute_capability()
     return {
         "max_num_seqs": _positive_int_from_text(getattr(parsed, "max_num_seqs", None)),
         "max_num_batched_tokens": _positive_int_from_text(
@@ -447,7 +437,7 @@ def launch_settings(
         "enforce_eager": bool(getattr(parsed, "enforce_eager", False)),
         "cudagraph_mode": _field(config, "cudagraph_mode"),
         "speculative": bool(getattr(parsed, "speculative_config", None)),
-        "runner": _non_generate_runner(parsed, runner_type),
+        "runner": _non_generate_runner(parsed, None if multinode else runner_type),
         "setting": environ.get(CAPTURE_CAP_ENV),
         "compute_capability": probe.capability,
         "capability_note": probe.note,
@@ -457,7 +447,7 @@ def launch_settings(
 
 
 def apply_capture_cap(
-    parsed: Any, environ: Mapping[str, str] = os.environ, *, runner_type: str | None = None
+    parsed: Any, environ: Mapping[str, str] = os.environ, *, runner_type: Any = None
 ) -> CaptureCap:
     """Derive the cap for a launcher's parsed namespace and put a derived one
     where the engine reads it: the top-level ``max_cudagraph_capture_size``
@@ -470,13 +460,21 @@ def apply_capture_cap(
     cap = derive_capture_cap(**settings)
     if cap.cap is None:
         return cap
-    if (
-        not (isinstance(runner_type, str) and runner_type.strip())
-        and not _is_multinode(parsed)
-        and "generate" not in (_text_attr(parsed, "runner"), _text_attr(parsed, "runner_type"))
-        and (probed := detect_runner_type(parsed)) not in (None, "generate")
-    ):
-        return derive_capture_cap(**{**settings, "runner": probed})
+    runner_note: str | None = None
+    if not _is_multinode(parsed):
+        if isinstance(runner_type, RunnerProbeFailed):
+            runner_note = runner_type.note
+        elif not (isinstance(runner_type, str) and runner_type.strip()) and "generate" not in (
+            _attr(parsed, "runner"),
+            _attr(parsed, "runner_type"),
+        ):
+            probed = detect_runner_type(parsed)
+            if isinstance(probed, RunnerProbeFailed):
+                runner_note = probed.note
+            elif probed not in (None, "generate"):
+                return derive_capture_cap(**{**settings, "runner": probed})
+    if runner_note:
+        cap = dataclasses.replace(cap, detail=f"{cap.detail}; {runner_note}")
     if (target := _split_target(parsed, _compilation_config(parsed))) is not None:
         if target is not parsed and isinstance(target, Mapping):
             parsed.compilation_config = {**target, **{k: cap.cap for k in _SPLIT_CAP}}
