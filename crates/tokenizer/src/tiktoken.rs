@@ -1505,7 +1505,7 @@ impl TiktokenTokenizer {
         let unbilled_prompt_tokens = pending_ids.len() as u32;
         let bpe = Arc::clone(&self.tokenizer);
         let native = self.native.clone();
-        let job = EncodeJob::new(move || {
+        let job = EncodeJob::with_prefix(Some(pending_ids), move |pending_ids| {
             let native = native.as_deref();
             let mut allowed = LazySpecials::new(&bpe);
             let total_bytes: usize = segments.iter().map(|s| s.text_ref().len()).sum();
@@ -1519,7 +1519,7 @@ impl TiktokenTokenizer {
                 checkpoint_pieces,
                 &mut ids,
             )?;
-            ids.extend_from_slice(&pending_ids);
+            ids.extend_from_slice(pending_ids);
             encode_segments_with_session(
                 &mut allowed,
                 session.as_mut(),
@@ -2132,6 +2132,15 @@ impl TiktokenTokenizer {
 }
 
 impl Decoder for TiktokenTokenizer {
+    fn decoded_token_bytes(&self, id: TokenIdType, skip_special_tokens: bool) -> Option<&[u8]> {
+        let (bytes, special) = self.byte_level.as_ref()?.token_bytes(id)?;
+        Some(if special && skip_special_tokens {
+            &[]
+        } else {
+            bytes
+        })
+    }
+
     fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {
         if self.added_texts.contains_key(&token_id) || self.skip_token_ids.contains(&token_id) {
             return None;
@@ -5292,6 +5301,28 @@ mod tests {
             })
             .collect();
         assert_eq!(expected, pieces);
+    }
+
+    #[test]
+    fn k3_generation_prefix_excludes_assistant_prefill() {
+        let tokenizer = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
+        let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+        let prefill = r#"draft<|close|>think<|sep|><|open|>message role="assistant"<|sep|><|open|>response<|sep|>"#;
+        let expected = tokenizer.encode("<|open|>think<|sep|>", false).unwrap();
+        for (add_generation_prompt, prefix) in [(false, None), (true, Some(prefill))] {
+            let params = ChatTemplateParams {
+                add_generation_prompt,
+                thinking: Some(true),
+                ..Default::default()
+            };
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding(&messages, params, prefix)
+                .unwrap();
+            assert_eq!(
+                rendered.encoding.generation_prefix_ids(),
+                add_generation_prompt.then_some(expected.token_ids())
+            );
+        }
     }
 
     #[test]

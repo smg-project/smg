@@ -238,6 +238,7 @@ pub(crate) struct ProcessingState {
     pub prompt_thought: Option<PromptReplay>,
     /// Parser-only view of the last turn, consumed when assigning the response reader.
     pub replay_turn: Option<Box<str>>,
+    pub generation_prefix_ids: Option<Arc<[u32]>>,
     /// The output format selected during preparation, retained for request building.
     pub reading: Option<Reading>,
 

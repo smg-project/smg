@@ -14,22 +14,34 @@ use crate::{
         ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
     },
     decode_activity::note_prefix_mismatch,
+    encoders::kimi_k3_xtml::PendingIds,
     python_chat::PythonChatRenderer,
 };
 
 pub type TokenIdType = u32;
 
+type EncodeFn = Box<dyn FnOnce(&[u32]) -> Result<Encoding> + Send + 'static>;
+
 /// Run where `encode(&text, false)` would run. Wrappers must forward the job
 /// to preserve control boundaries and any separate parser replay text.
 #[must_use = "run the job where you would encode the prompt text"]
 pub struct EncodeJob {
-    encode: Box<dyn FnOnce() -> Result<Encoding> + Send + 'static>,
+    encode: EncodeFn,
+    generation_prefix: Option<PendingIds>,
     pub(crate) replay: Option<Box<str>>,
 }
 
 impl EncodeJob {
     pub(crate) fn new(f: impl FnOnce() -> Result<Encoding> + Send + 'static) -> Self {
+        Self::with_prefix(None, move |_| f())
+    }
+
+    pub(crate) fn with_prefix(
+        generation_prefix: Option<PendingIds>,
+        f: impl FnOnce(&[u32]) -> Result<Encoding> + Send + 'static,
+    ) -> Self {
         Self {
+            generation_prefix,
             encode: Box::new(f),
             replay: None,
         }
@@ -37,7 +49,7 @@ impl EncodeJob {
 
     /// Runs the deferred encode and returns the prompt's encoding.
     pub fn run(self) -> Result<Encoding> {
-        (self.encode)()
+        (self.encode)(self.generation_prefix.as_deref().unwrap_or_default())
     }
 }
 
@@ -183,6 +195,17 @@ pub enum PromptEncoding {
 }
 
 impl PromptEncoding {
+    /// Exact channel tokens inserted by the renderer before any assistant prefill.
+    pub fn generation_prefix_ids(&self) -> Option<&[u32]> {
+        match self {
+            Self::FromText => None,
+            Self::Deferred(job) => job
+                .generation_prefix
+                .as_deref()
+                .filter(|ids| !ids.is_empty()),
+        }
+    }
+
     /// Take the parser's view of the final turn when the flat text would replay
     /// literal spellings as control tokens. The model still receives the original IDs.
     pub fn take_replay(&mut self) -> Option<Box<str>> {
@@ -710,6 +733,12 @@ impl<'a> DecoderChain<'a> {
 /// Turns token ids back into text, whole or one generated token at a time.
 pub trait Decoder: Send + Sync {
     fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String>;
+
+    /// Bytes of one sampled token, where the decoder has a byte-level vocabulary.
+    /// An empty slice denotes a skipped special token.
+    fn decoded_token_bytes(&self, _id: TokenIdType, _skip_special_tokens: bool) -> Option<&[u8]> {
+        None
+    }
 
     /// Whether the configured decoder contains ByteFallback byte-run buffering.
     fn uses_byte_fallback(&self) -> bool {
