@@ -24,6 +24,37 @@ impl Remembered {
         let room = |tables: &Tables| (tables.leases.capacity(), tables.order.capacity());
         self.0.as_deref().map_or((0, 0), room)
     }
+
+    fn repeat_heap_bytes(&self) -> usize {
+        self.0.as_deref().map_or(0, |t| {
+            t.repeats
+                .values()
+                .map(|rq| match rq {
+                    super::RepeatQueue::One(..) => 0,
+                    super::RepeatQueue::Many(q, _) => {
+                        q.capacity() * size_of::<(Instant, LeaseId)>()
+                    }
+                })
+                .sum()
+        })
+    }
+
+    fn repeat_total_bytes(&self) -> usize {
+        self.0.as_deref().map_or(0, |t| {
+            let map_bytes =
+                t.repeats.capacity() * (size_of::<(GatewayId, super::RepeatQueue)>() + 1);
+            map_bytes + self.repeat_heap_bytes()
+        })
+    }
+
+    fn estimated_total_bytes(&self) -> usize {
+        self.0.as_deref().map_or(0, |t| {
+            let leases_map = t.leases.capacity() * (size_of::<(Key, Box<super::Kept>)>() + 1);
+            let kept_heap = t.leases.len() * size_of::<super::Kept>();
+            let order_heap = t.order.capacity() * size_of::<(Instant, Key)>();
+            size_of::<Tables>() + leases_map + kept_heap + order_heap + self.repeat_total_bytes()
+        })
+    }
 }
 
 fn key(gateway: u64, id: u64) -> Key {
@@ -117,7 +148,11 @@ fn a_file_remembers_the_last_4096_ends_and_the_oldest_leaves_first() {
     assert_eq!(of(&mut table, 1), [1, 2]);
     let [second, third] = [2, 3].map(|gateway| of(&mut table, gateway).len());
     assert_eq!(second + third, REMEMBERED - 2);
-    assert!(second.abs_diff(third) <= 1);
+    assert_eq!(
+        [second, third],
+        [(REMEMBERED - 2) / 2; 2],
+        "equal-count tie favors incoming gateway deterministically"
+    );
     table.forget_gateways(&[GatewayId(3)]);
     let left = second + 2;
     assert_eq!(table.held(), (left, left), "one that goes takes its places");
@@ -278,7 +313,11 @@ fn a_file_remembers_the_last_4096_ends_and_the_oldest_leaves_first() {
     );
     if let Some(tables) = table.0.as_mut() {
         assert!(
-            !super::reclaim_dead(&mut tables.order, &tables.leases, super::Kind::Order),
+            !super::reclaim_dead(&mut tables.order, |p| super::live_in(
+                &tables.leases,
+                p,
+                super::Kind::Order
+            )),
             "reclaim_dead returns false when every entry is distinct and live"
         );
     }
@@ -489,6 +528,7 @@ fn the_sweep_lets_every_aged_place_go_and_an_end_two_at_most() {
     assert!(!remembers(&mut table, 2, t2) && remembers(&mut table, 4, t2));
     keep(&mut table, REMEMBERED as u64 + 3, t2);
     assert!(!remembers(&mut table, 4, t2) && remembers(&mut table, 3, t2));
+    check_compact_repeat_queues_and_earliest_repeat(t0);
 }
 
 #[test]
@@ -753,4 +793,211 @@ fn sparse_offers_allocate_nothing_unused_and_evict_with_their_leases() {
     table.forget_gateways(&[GatewayId(1)]);
     assert_eq!(offers_len(&table), 1, "only removed gateway's offers leave");
     assert!(table.take_offer(&other).is_some());
+
+    let rep = key(3, 1);
+    keep_again(&mut table, rep, t0);
+    table.keep_offer(rep, kept_offer_stub());
+    assert_eq!(offers_len(&table), 1);
+    table.forget_aged(t0 + REMEMBERED_FOR);
+    assert_eq!(offers_len(&table), 0, "aged repeat sweep drops offer");
+}
+
+fn check_compact_repeat_queues_and_earliest_repeat(t0: Instant) {
+    assert_eq!(size_of::<super::RepeatQueue>(), 40);
+
+    // Equal-count tie-break favors incoming gateway regardless of id order, and deadline sweeps
+    // break equal-count ties by smallest gateway id.
+    for (first, incoming) in [(2_u64, 3_u64), (3, 2), (100, 1)] {
+        let mut table = Remembered::default();
+        let half = REMEMBERED as u64 / 2;
+        for id in 1..=half {
+            keep_again(&mut table, key(first, id), t0);
+            keep_again(&mut table, key(incoming, id), t0);
+        }
+        keep_again(&mut table, key(incoming, half + 1), t0);
+        assert!(remembers_of(&mut table, first, 1, t0));
+        assert!(!remembers_of(&mut table, incoming, 1, t0));
+        assert!(remembers_of(&mut table, incoming, half + 1, t0));
+    }
+    let mut table = Remembered::default();
+    let per = REMEMBERED as u64 / 4;
+    for gw in [10_u64, 2, 7, 4] {
+        for id in 1..=per {
+            keep_again(&mut table, key(gw, id), t0);
+        }
+    }
+    keep(&mut table, 1, t0);
+    assert!(!remembers_of(&mut table, 2, 1, t0));
+    assert!(remembers_of(&mut table, 4, 1, t0));
+
+    // 4,096 gateways x 1 repeat: zero heap deque bytes and < 2 MiB aggregate BEFORE sweep.
+    let mut table = Remembered::default();
+    for gw in 1..=REMEMBERED as u64 {
+        keep_again(&mut table, key(gw, 1), t0);
+    }
+    assert_eq!(table.repeat_heap_bytes(), 0, "singletons allocate no deque");
+    assert!(
+        table.repeat_total_bytes() < 400 * 1024,
+        "4,096 singleton repeat map stays < 400 KiB (got {})",
+        table.repeat_total_bytes()
+    );
+    assert!(
+        table.estimated_total_bytes() < 2 * 1024 * 1024,
+        "4,096 singleton gateways stay < 2 MiB before sweep (got {})",
+        table.estimated_total_bytes()
+    );
+    table.forget_aged(t0 + REMEMBERED_FOR);
+    assert_eq!((table.held(), table.room()), ((0, 0), (0, 0)));
+
+    // 2,048 gateways x 2 repeats stays well under 2 MiB too.
+    let mut table = Remembered::default();
+    for gw in 1..=(REMEMBERED as u64 / 2) {
+        keep_again(&mut table, key(gw, 1), t0);
+        keep_again(&mut table, key(gw, 2), t0);
+    }
+    assert!(
+        table.repeat_total_bytes() < 400 * 1024 && table.estimated_total_bytes() < 2 * 1024 * 1024,
+        "2,048 x 2 repeats stay < 2 MiB (repeat={}, total={})",
+        table.repeat_total_bytes(),
+        table.estimated_total_bytes()
+    );
+
+    // 32 sparse gateways fill-to-4096 / keep-first-and-last / reclaim stays tightly bounded.
+    let mut table = Remembered::default();
+    let mut kept = Vec::new();
+    for gw in 1..=32_u64 {
+        let fill = REMEMBERED as u64 - 2 * (gw - 1);
+        for id in 1..=fill {
+            keep_again(&mut table, key(gw, id), t0);
+        }
+        for id in 2..fill {
+            table.forget(&key(gw, id));
+        }
+        kept.push((gw, fill));
+    }
+    keep_again(&mut table, key(33, 1), t0);
+    assert!(
+        table.repeat_heap_bytes() < 32 * 1024,
+        "32 sparse gateways shrink tightly (heap={})",
+        table.repeat_heap_bytes()
+    );
+    for &(gw, last) in &kept {
+        assert!(remembers_of(&mut table, gw, 1, t0));
+        assert!(remembers_of(&mut table, gw, last, t0));
+    }
+
+    // Aging down to 1 collapses Many back to One (0 heap bytes) and updates live count accurately.
+    let mut table = Remembered::default();
+    let fresh = t0 + Duration::from_secs(60);
+    for id in 1..REMEMBERED as u64 {
+        keep_again(&mut table, key(1, id), t0);
+    }
+    keep_again(&mut table, key(1, REMEMBERED as u64), fresh);
+    table.forget_aged(t0 + REMEMBERED_FOR);
+    assert_eq!(table.held(), (1, 1));
+    assert_eq!(table.repeat_heap_bytes(), 0, "collapsed back to One");
+    for id in 1..=REMEMBERED as u64 {
+        keep_again(&mut table, key(2, id), fresh);
+    }
+    assert!(remembers_of(&mut table, 1, REMEMBERED as u64, fresh));
+    assert!(!remembers_of(&mut table, 2, 1, fresh));
+
+    // Evicting gw 1 down to 1 collapses Many back to One (0 heap bytes).
+    let mut table = Remembered::default();
+    for id in 1..=REMEMBERED as u64 {
+        keep_again(&mut table, key(1, id), t0);
+    }
+    for gw in 2..=REMEMBERED as u64 {
+        keep_again(&mut table, key(gw, 1), t0);
+    }
+    assert_eq!(
+        table.repeat_heap_bytes(),
+        0,
+        "evicted gw 1 collapsed to One"
+    );
+
+    // 3x/2x hysteresis bounds on Many.
+    let mut table = Remembered::default();
+    for id in 1..=2 {
+        keep_again(&mut table, key(1, id), t0);
+    }
+    for id in 3..=5 {
+        keep_again(&mut table, key(1, id), fresh);
+    }
+    table.forget_aged(t0 + REMEMBERED_FOR);
+    let cap = |t: &Remembered| {
+        t.0.as_deref()
+            .and_then(|tb| tb.repeats.get(&GatewayId(1)))
+            .map_or(0, |rq| match rq {
+                super::RepeatQueue::One(..) => 1,
+                super::RepeatQueue::Many(q, _) => q.capacity(),
+            })
+    };
+    assert_eq!(cap(&table), 8, "cap=8 at len=3 (8 <= 9) does not shrink");
+
+    let mut table = Remembered::default();
+    for id in 1..=3 {
+        keep_again(&mut table, key(1, id), t0);
+    }
+    for id in 4..=5 {
+        keep_again(&mut table, key(1, id), fresh);
+    }
+    table.forget_aged(t0 + REMEMBERED_FOR);
+    assert_eq!(cap(&table), 4, "cap=8 at len=2 (8 > 6) shrinks to 2*len=4");
+
+    let mut table = Remembered::default();
+    for id in 1..=23 {
+        keep_again(&mut table, key(1, id), t0);
+    }
+    for id in 24..=33 {
+        keep_again(&mut table, key(1, id), fresh);
+    }
+    table.forget_aged(t0 + REMEMBERED_FOR);
+    assert_eq!(cap(&table), 26, "stepwise 3x/2x shrink retains hysteresis");
+
+    // Cross-gateway AGED_AN_END budget caps aged repeat pops to 2 across gateways.
+    let mut table = Remembered::default();
+    for gw in [1_u64, 2] {
+        for id in 1..=2 {
+            keep_again(&mut table, key(gw, id), t0);
+        }
+    }
+    keep_again(&mut table, key(3, 1), t0 + REMEMBERED_FOR);
+    assert_eq!(table.held(), (3, 3));
+
+    // Dead singleton reclaimed at bound; out-of-order 2nd repeat sorts front; earliest_repeat tracks
+    // min across 2,048 fresh repeat queues + 2,048 deadline ends, eviction, and forget_gateways.
+    let mut table = Remembered::default();
+    let t1 = t0 + Duration::from_secs(1);
+    let t2 = t0 + Duration::from_secs(2);
+    let t10 = t0 + Duration::from_secs(10);
+    keep_again(&mut table, key(1, 1), t10);
+    assert_eq!(table.first_leaves(), Some(t10 + REMEMBERED_FOR));
+    assert!(
+        keep_again(&mut table, key(1, 2), t1),
+        "earlier 2nd repeat asks sweep"
+    );
+    assert_eq!(table.first_leaves(), Some(t1 + REMEMBERED_FOR));
+    keep_again(&mut table, key(2, 1), t2);
+    table.forget(&key(2, 1));
+    for gw in 3..=(REMEMBERED as u64 / 2) {
+        keep_again(&mut table, key(gw, 1), t10);
+    }
+    for id in 1..=(REMEMBERED as u64 / 2) {
+        keep(&mut table, 10_000 + id, t10);
+    }
+    assert!(remembers_of(&mut table, 1, 2, t10));
+    assert_eq!(table.first_leaves(), Some(t1 + REMEMBERED_FOR));
+    keep(&mut table, 20_000, t10);
+    assert!(
+        !remembers_of(&mut table, 1, 2, t10),
+        "oldest of gw 1 evicted"
+    );
+    assert_eq!(
+        table.first_leaves(),
+        Some(t10 + REMEMBERED_FOR),
+        "earliest_repeat recomputed after evicting minimum repeat"
+    );
+    table.forget_gateways(&[GatewayId(1)]);
+    assert_eq!(table.first_leaves(), Some(t10 + REMEMBERED_FOR));
 }
