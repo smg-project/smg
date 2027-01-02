@@ -302,6 +302,17 @@ impl KvEventMonitor {
         self.collector.reconcile_worker(worker, desired).await;
     }
 
+    /// Like [`Self::reconcile_worker`], for retryable callers that retire stalls on terminal end.
+    pub async fn reconcile_worker_retrying(
+        &self,
+        worker: &Arc<dyn Worker>,
+        desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+    ) {
+        self.collector
+            .reconcile_worker_retrying(worker, desired)
+            .await;
+    }
+
     /// Ends the KV event stream under `worker_url`, unless that stream belongs to the worker the
     /// registry now holds under the URL.
     pub async fn on_worker_removed(&self, worker_url: &str) {

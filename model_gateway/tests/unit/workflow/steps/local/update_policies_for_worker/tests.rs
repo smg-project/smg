@@ -136,7 +136,9 @@ async fn a_model_whose_last_live_worker_became_a_shadow_worker_lets_go_of_its_po
 
     let replacement = ready_worker("http://w3:8000", MODEL);
     registry.register(Arc::clone(&replacement)).unwrap();
-    UpdatePoliciesStep::register(&app_context, &[replacement], Some("least_load"), false).await;
+    UpdatePoliciesStep::register(&app_context, &[replacement], Some("least_load"), false)
+        .await
+        .expect("register");
     let next_labelled =
         smg_grand_central::document::RoutingSettings::label_profile("least_load", MODEL);
     assert_eq!(

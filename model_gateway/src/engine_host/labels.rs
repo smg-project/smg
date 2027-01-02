@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     sync::{
-        atomic::{fence, AtomicBool, AtomicU64, Ordering},
+        atomic::{fence, AtomicBool, Ordering},
         Arc, OnceLock,
     },
 };
@@ -13,25 +13,76 @@ use smg_grand_central::{
     engine::{PolicyLabelHost, PolicyLabels},
 };
 use smg_worker::identity::basic::WorkerType::{Decode, Encode, Prefill};
-use tokio::sync::Mutex as AsyncMutex;
-use tracing::{debug, info, warn};
+use tokio::sync::watch;
+use tracing::{debug, error, info, warn};
 
 use crate::{policies::LentTrees, routers::common::snapshot::WorkerRegistry};
 
 type Pd = Option<&'static str>;
 type RespecOut = Result<(PolicySpec, AppliedSpec, Option<String>), String>;
-pub(crate) type StreamSync = ([AtomicU64; 2], AsyncMutex<()>);
+pub(crate) type SyncSnap = (u64, Option<(u64, String)>);
 /// `labels` maps exact model IDs to policy preset names; the last argument is the generation.
 pub(crate) type Respec = Box<dyn Fn(&BTreeMap<String, String>, Pd, u64) -> RespecOut + Send + Sync>;
 
 pub(crate) type Labels = PolicyLabels<Host>;
+
+#[derive(Default)]
+struct PdState {
+    applied: Pd,
+    built: Pd,
+    limited: bool,
+    built_limited: bool,
+    warning: Option<String>,
+}
+
+#[derive(Default)]
+struct SyncState {
+    applied: u64,
+    reconciled: u64,
+    running: bool,
+    panic_seq: u64,
+}
+
+pub(crate) struct StreamSync {
+    state: Mutex<SyncState>,
+    tx: watch::Sender<SyncSnap>,
+}
+
+impl StreamSync {
+    pub(crate) fn claim(&self) -> Option<(u64, u64, watch::Receiver<SyncSnap>, bool)> {
+        let mut st = self.state.lock();
+        (st.applied > st.reconciled).then(|| {
+            let spawn = !std::mem::replace(&mut st.running, true);
+            (st.applied, st.panic_seq, self.tx.subscribe(), spawn)
+        })
+    }
+
+    pub(crate) fn finish(&self, out: Result<u64, String>) -> Option<u64> {
+        let mut st = self.state.lock();
+        let panic = match out {
+            Ok(g) => {
+                st.reconciled = st.reconciled.max(g);
+                None
+            }
+            Err(msg) => {
+                error!(panic = %msg, "PD stream reconciliation failed");
+                st.panic_seq = st.panic_seq.saturating_add(1);
+                Some((st.panic_seq, msg))
+            }
+        };
+        let next = (panic.is_none() && st.applied > st.reconciled).then_some(st.applied);
+        st.running = next.is_some();
+        let _ = self.tx.send((st.reconciled, panic));
+        next
+    }
+}
 
 struct Maker {
     respec: Respec,
     workers: Arc<WorkerRegistry>,
     trees: Arc<OnceLock<Arc<LentTrees>>>,
     keep_sent: Arc<AtomicBool>,
-    pd: Mutex<(Pd, Pd, bool, Option<String>)>,
+    pd: Mutex<PdState>,
     stream_sync: StreamSync,
 }
 
@@ -40,7 +91,7 @@ pub(crate) struct Host(OnceLock<Maker>);
 
 impl Host {
     pub(crate) fn pd_changed(&self) -> bool {
-        matches!(self.0.get(), Some(m) if pd_runtime(&m.workers) != m.pd.lock().0)
+        matches!(self.0.get(), Some(m) if pd_runtime(&m.workers) != m.pd.lock().applied)
     }
 
     pub(crate) fn stream_sync(&self) -> Option<&StreamSync> {
@@ -49,7 +100,7 @@ impl Host {
 
     pub(crate) fn init_limits(&self, spec: &AppliedSpec) {
         if let Some(m) = self.0.get() {
-            m.pd.lock().2 = spec.overload_switch() != OverloadSwitch::Off;
+            m.pd.lock().limited = spec.overload_switch() != OverloadSwitch::Off;
         }
     }
 
@@ -66,8 +117,11 @@ impl Host {
             workers,
             trees,
             keep_sent,
-            pd: Mutex::new((None, None, false, None)),
-            stream_sync: Default::default(),
+            pd: Mutex::default(),
+            stream_sync: StreamSync {
+                state: Mutex::default(),
+                tx: watch::channel((0, None)).0,
+            },
         };
         if self.0.set(maker).is_err() {
             warn!("a maker of policy specs is already set: the second one is not taken");
@@ -99,8 +153,9 @@ impl PolicyLabelHost for Host {
         let refused = match (maker.respec)(labels, pd, generation) {
             Ok((doc, spec, warn)) => {
                 let mut st = maker.pd.lock();
-                let off = spec.overload_switch() == OverloadSwitch::Off;
-                (st.1, st.3) = (pd, warn.filter(|_| off));
+                st.built = pd;
+                st.built_limited = spec.overload_switch() != OverloadSwitch::Off;
+                st.warning = warn.filter(|_| !st.built_limited);
                 return Some((doc, spec));
             }
             Err(refused) => refused,
@@ -114,7 +169,7 @@ impl PolicyLabelHost for Host {
                 );
             }
             None => warn!(
-                "The policy spec is not built again behind a model's last worker, and \
+                "The policy spec is not built again after a worker change, and \
                  the spec in force stays: {refused}"
             ),
         }
@@ -131,30 +186,36 @@ impl PolicyLabelHost for Host {
     fn unchanged(&self) {
         if let Some(m) = self.0.get() {
             let mut st = m.pd.lock();
-            st.0 = st.1;
+            st.applied = st.built;
+            st.warning = None;
         }
     }
 
     fn applied(&self, generation: u64, labels: usize) {
-        if let Some(maker) = self.0.get() {
-            let mut st = maker.pd.lock();
-            let (warn, had) = (st.3.take(), st.2);
-            (st.0, st.2) = (st.1, warn.is_none());
+        let mut pd = None;
+        if let Some(m) = self.0.get() {
+            let mut st = m.pd.lock();
+            let warn = st.warning.take().filter(|_| st.limited);
+            (st.applied, pd, st.limited) = (st.built, st.built, st.built_limited);
             drop(st);
-            if let Some(w) = warn.filter(|_| had) {
+            if let Some(w) = warn {
                 warn!("Grand Central: {w}");
             }
-            maker.stream_sync.0[0].fetch_max(generation, Ordering::Release);
-            maker.workers.publish_again();
+            m.workers.publish_again();
+            let mut s = m.stream_sync.state.lock();
+            s.applied = s.applied.max(generation);
         }
         info!(
             generation,
-            labels, "A policy spec is in force with the policies the workers' labels name"
+            labels,
+            pd_runtime = pd.unwrap_or("none"),
+            "A policy spec is in force for the current workers and labels"
         );
     }
 
     fn stale(&self, followed: Option<PolicySpec>, refusal: &dyn fmt::Display) {
         if let Some(maker) = self.0.get() {
+            maker.pd.lock().warning = None;
             trees_back(&maker.trees, followed);
         }
         warn!("A policy spec built for a worker's policy label is not applied: {refusal}");

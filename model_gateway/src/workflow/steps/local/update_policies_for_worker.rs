@@ -33,9 +33,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             })?;
 
         if let Some(source) = &context.data.expanded_zmq_source {
-            let mut unstarted = RetireUnstartedStalls(app_context, updated_workers);
+            let mut unstarted = RetireUnstartedStalls(app_context, updated_workers, false);
             RemoveFromPolicyRegistryStep::forget(app_context, std::slice::from_ref(source), &[])
-                .await;
+                .await?;
             unstarted.1 = &[];
             let hint = source
                 .metadata()
@@ -43,7 +43,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
                 .labels
                 .get("policy")
                 .map(String::as_str);
-            UpdatePoliciesStep::register(app_context, updated_workers, hint, true).await;
+            UpdatePoliciesStep::register(app_context, updated_workers, hint, true).await?;
             let connected = app_context.worker_registry.connect_signal_sender();
             for rank in updated_workers {
                 pd_admission::announce_decode_window(&app_context.worker_registry, rank);
@@ -106,18 +106,17 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             .init_pd_cache_aware_policies(&prefill_workers, &decode_workers);
 
         app_context.policy_registry.pd_sync(true);
-        let mut unstarted = RetireUnstartedStalls(app_context, updated_workers);
+        let mut unstarted = RetireUnstartedStalls(app_context, updated_workers, true);
         // An update that rebuilt a worker holds a new object under its URL, and the stream must
         // follow it; run near the end because each restart waits for the old task to end.
         for worker in updated_workers {
             pd_admission::follow_rebuilt_decode_window(&app_context.worker_registry, worker);
-            let needs_kv_events = app_context
-                .policy_registry
-                .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(app_context, worker, needs_kv_events, true).await;
+            start_kv_stream(app_context, worker, true).await;
             unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
         }
-        sync_pd_runtime(app_context).await;
+        let synced = sync_pd_runtime(app_context).await;
+        unstarted.2 = false;
+        synced?;
 
         Ok(StepResult::Success)
     }

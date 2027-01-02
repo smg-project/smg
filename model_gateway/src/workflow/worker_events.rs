@@ -109,7 +109,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     WorkerEvent::Registered { worker_id: id, .. }
                     | WorkerEvent::Replaced { worker_id: id, .. },
                 ) if !registered_by_no_workflow(&context, id) => {}
-                _ => sync_pd_runtime(&context).await,
+                _ => _ = sync_pd_runtime(&context).await,
             }
             if let Some(monitor) = &context.kv_event_monitor {
                 let registry = &context.worker_registry;

@@ -567,21 +567,24 @@ fn sglang_pd_decode_shortcut_validates_shared_and_profile_settings() {
         ..RoutingSettings::default()
     };
 
-    let mut huge_block = at_flag_defaults("cache_aware");
-    if let PolicySettings::CacheAware { block_size, .. } = &mut huge_block {
-        *block_size = usize::try_from(u32::MAX).expect("u32 fits usize") + 1;
-    }
-    assert!(matches!(
-        RoutingSettings {
-            policy: huge_block,
-            ..base()
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut huge_block = at_flag_defaults("cache_aware");
+        if let PolicySettings::CacheAware { block_size, .. } = &mut huge_block {
+            *block_size = usize::try_from(u32::MAX).expect("u32 fits usize") + 1;
         }
-        .policy_document(),
-        Err(RoutingSettingsError::UnsupportedSetting {
-            setting: "block_size",
-            ..
-        })
-    ));
+        assert!(matches!(
+            RoutingSettings {
+                policy: huge_block,
+                ..base()
+            }
+            .policy_document(),
+            Err(RoutingSettingsError::UnsupportedSetting {
+                setting: "block_size",
+                ..
+            })
+        ));
+    }
 
     let mut hash_no_bounds = at_flag_defaults("cache_aware");
     if let PolicySettings::CacheAware {

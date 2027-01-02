@@ -670,7 +670,9 @@ async fn live_pd_workers_drive_engine_aware_defaults_without_altering_supplied_s
         let ctx = Arc::clone(ctx);
         async move {
             ctx.worker_registry.register(Arc::clone(&w)).expect("reg");
-            UpdatePoliciesStep::register(&ctx, &[w], None, false).await;
+            UpdatePoliciesStep::register(&ctx, &[w], None, false)
+                .await
+                .expect("register");
         }
     };
     let remove = |ctx: &Arc<AppContext>, w: Arc<dyn Worker>| {
@@ -945,7 +947,9 @@ async fn register_pd_worker(ctx: &Arc<AppContext>, w: Arc<dyn Worker>, hint: Opt
     use crate::workflow::steps::shared::UpdatePoliciesStep;
 
     ctx.worker_registry.register(Arc::clone(&w)).expect("reg");
-    UpdatePoliciesStep::register(ctx, &[w], hint, false).await;
+    UpdatePoliciesStep::register(ctx, &[w], hint, false)
+        .await
+        .expect("register");
 }
 
 async fn remove_pd_worker(ctx: &Arc<AppContext>, w: Arc<dyn Worker>) {
@@ -1257,7 +1261,9 @@ async fn concurrent_on_worker_added_still_reconciles_pd_streams() {
         .on_worker_added("model-other", Some("round_robin"));
     assert!(monitor.get_indexer("model-d").is_none());
 
-    UpdatePoliciesStep::register(&ctx, &[vp], None, false).await;
+    UpdatePoliciesStep::register(&ctx, &[vp], None, false)
+        .await
+        .expect("register");
     assert!(
         monitor.get_indexer("model-d").is_some(),
         "UpdatePoliciesStep must reconcile even when concurrent on_worker_added committed mixed"
@@ -1483,7 +1489,9 @@ async fn concurrent_follow_spec_does_not_strand_cache_aware_label_on_loads() {
     assert!(monitor.slot_ids_for_test(w_reg.url()).await.0.is_some());
     assert!(monitor.get_indexer("model-r").is_none());
 
-    UpdatePoliciesStep::register(&ctx, &[w_reg], Some("cache_aware"), false).await;
+    UpdatePoliciesStep::register(&ctx, &[w_reg], Some("cache_aware"), false)
+        .await
+        .expect("register");
     assert!(
         monitor.get_indexer("model-r").is_some(),
         "on_worker_added label apply must upgrade w_reg from Loads to Events"
@@ -1613,5 +1621,509 @@ async fn worker_events_skips_local_registered_pd_sync_but_reconciles_mesh_and_re
     })
     .await
     .expect("mesh vLLM removal must downgrade local SGLang decode back to Loads");
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn delayed_registration_recomputes_stream_kind_under_slot_lock() {
+    use std::{future::Future, task::Context};
+
+    use futures::task::noop_waker_ref;
+
+    use crate::{
+        app_context::testing::started_app_context, config::RoutingMode,
+        workflow::steps::shared::UpdatePoliciesStep,
+    };
+
+    let mut cfg = RouterConfig::builder()
+        .mode(RoutingMode::PrefillDecode {
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            prefill_policy: None,
+            decode_policy: None,
+        })
+        .grpc_connection()
+        .policy(PolicyConfig::RoundRobin)
+        .build_unchecked();
+    cfg.grand_central = true;
+    cfg.enable_igw = true;
+    let mut ctx = started_app_context(cfg);
+    let loads = Arc::new(WorkerMonitor::new(
+        Arc::clone(&ctx.worker_registry),
+        Arc::clone(&ctx.policy_registry),
+        1,
+        false,
+        true,
+    ));
+    let monitor = Arc::new(KvEventMonitor::new());
+    monitor.set_worker_registry(&ctx.worker_registry);
+    ctx.worker_monitor = Some(loads);
+    ctx.kv_event_monitor = Some(Arc::clone(&monitor));
+    let ctx = Arc::new(ctx);
+
+    let vp = make_grpc_worker(
+        "grpc://127.0.0.1:23111",
+        "model-rr",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        false,
+    );
+    let old_d = make_grpc_worker(
+        "grpc://127.0.0.1:23112",
+        "model-rr",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, Arc::clone(&vp), None).await;
+    register_pd_worker(&ctx, Arc::clone(&old_d), None).await;
+    assert!(
+        monitor.slot_ids_for_test(old_d.url()).await.0.is_some(),
+        "mixed round-robin PD with default load limits needs Loads"
+    );
+
+    let hold = monitor.hold_reservation(old_d.url()).await;
+    let new_d = make_grpc_worker(
+        "grpc://127.0.0.1:23112",
+        "model-rr",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    ctx.worker_registry
+        .register_or_replace_clearing_drain(Arc::clone(&new_d));
+    let workers = vec![Arc::clone(&new_d)];
+    let mut delayed = Box::pin(UpdatePoliciesStep::register(&ctx, &workers, None, false));
+    {
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(
+            Future::poll(delayed.as_mut(), &mut cx).is_pending(),
+            "delayed registration parks behind old_d teardown reservation"
+        );
+    }
+
+    drop(hold);
+    remove_pd_worker(&ctx, vp).await;
+    delayed.await.expect("delayed register");
+
+    assert!(
+        monitor.slot_ids_for_test(new_d.url()).await.0.is_none(),
+        "delayed registration must recompute desired kind under slot lock and open no Loads stream on SGLang round-robin PD"
+    );
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn timed_out_workflows_coalesce_pd_sync_into_single_runner() {
+    use std::time::Duration;
+
+    use tokio::{runtime::Handle, task::yield_now, time::timeout};
+
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+    let sd = make_grpc_worker(
+        "grpc://127.0.0.1:23121",
+        "model-coal",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, Arc::clone(&sd), None).await;
+    assert!(monitor.get_indexer("model-coal").is_none());
+
+    let hold = monitor.hold_reservation(sd.url()).await;
+    let vp = make_grpc_worker(
+        "grpc://127.0.0.1:23122",
+        "model-coal",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        false,
+    );
+    ctx.worker_registry
+        .register(Arc::clone(&vp))
+        .expect("reg vp");
+
+    let _ = timeout(
+        Duration::from_millis(20),
+        UpdatePoliciesStep::register(&ctx, std::slice::from_ref(&vp), None, false),
+    )
+    .await;
+    yield_now().await;
+    let baseline = Handle::current().metrics().num_alive_tasks();
+
+    for _ in 0..10 {
+        let _ = timeout(
+            Duration::from_millis(10),
+            UpdatePoliciesStep::register(&ctx, std::slice::from_ref(&vp), None, false),
+        )
+        .await;
+    }
+    yield_now().await;
+    let after = Handle::current().metrics().num_alive_tasks();
+    assert_eq!(
+        after, baseline,
+        "timed-out workflows must coalesce into one background PD sync runner (baseline={baseline}, after={after})"
+    );
+
+    drop(hold);
+    timeout(Duration::from_secs(2), async {
+        while monitor.get_indexer("model-coal").is_none() {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("single runner must finish reconciling once stall clears");
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn pd_sync_panic_fails_awaiting_workflow_step_and_recovers() {
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use async_trait::async_trait;
+    use openai_protocol::worker::{WorkerSpec, WorkerStatus};
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{
+            basic::{ConnectionMode, WorkerMetadata, WorkerRuntime},
+            error::WorkerResult,
+        },
+        jobs::WorkerJobAsker,
+    };
+    use wfaas::{
+        FailureAction, StepDefinition, StepId, StepStatus, WorkflowDefinition, WorkflowEngine,
+        WorkflowId, WorkflowStatus,
+    };
+
+    use crate::{
+        observability::logging::test_support::every_line,
+        workflow::{
+            data::WorkerRegistrationMode,
+            steps::{
+                create_worker_workflow_data,
+                shared::{sync_pd_runtime, UpdatePoliciesStep},
+            },
+        },
+    };
+
+    #[derive(Debug)]
+    struct PanicOnRankWorker {
+        inner: Arc<dyn Worker>,
+        armed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Worker for PanicOnRankWorker {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self.inner.as_any()
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn base_url(&self) -> &str {
+            self.inner.base_url()
+        }
+        fn dp_rank(&self) -> Option<usize> {
+            assert!(
+                !self.armed.load(Ordering::SeqCst),
+                "injected follow_spec panic"
+            );
+            self.inner.dp_rank()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+            self.inner.runtime_state()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let logs = every_line();
+    let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+    let armed = Arc::new(AtomicBool::new(false));
+    let sd: Arc<dyn Worker> = Arc::new(PanicOnRankWorker {
+        inner: make_grpc_worker(
+            "grpc://127.0.0.1:23131",
+            "model-panic",
+            WorkerType::Decode,
+            RuntimeType::Sglang,
+            false,
+        ),
+        armed: Arc::clone(&armed),
+    });
+    register_pd_worker(&ctx, Arc::clone(&sd), None).await;
+    assert!(monitor.get_indexer("model-panic").is_none());
+
+    let vp = make_grpc_worker(
+        "grpc://127.0.0.1:23132",
+        "model-panic-p",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        false,
+    );
+    ctx.worker_registry
+        .register(Arc::clone(&vp))
+        .expect("reg vp");
+    armed.store(true, Ordering::SeqCst);
+
+    let engine = WorkflowEngine::new();
+    let def = WorkflowDefinition::new("pd_panic_wf", "pd sync panic").add_step(
+        StepDefinition::new(
+            "update_policies",
+            "Update Policies",
+            Arc::new(UpdatePoliciesStep),
+        )
+        .with_timeout(Duration::from_secs(5))
+        .with_failure_action(FailureAction::FailWorkflow),
+    );
+    engine.register_workflow(def).unwrap();
+    let mut data = create_worker_workflow_data(
+        WorkerSpec::new(vp.url()),
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&ctx),
+        WorkerJobAsker::Api,
+    );
+    data.actual_workers = Some(vec![Arc::clone(&vp)]);
+    let wf_id = engine
+        .start_workflow(WorkflowId::new("pd_panic_wf"), data)
+        .await
+        .unwrap();
+    let state = engine
+        .wait_for_terminal_state(wf_id, "pd_panic_wf", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        state.status,
+        WorkflowStatus::Failed,
+        "reconciliation panic must fail awaiting workflow step instead of reporting success"
+    );
+    assert_eq!(
+        state.step_states[&StepId::new("update_policies")].status,
+        StepStatus::Failed
+    );
+    assert!(
+        logs.contain("injected follow_spec panic"),
+        "reconciliation runner must log panic failure"
+    );
+    logs.assert(|lines: &[&str]| {
+        let count = lines
+            .iter()
+            .filter(|l| l.contains("ERROR") && l.contains("PD stream reconciliation failed"))
+            .count();
+        if count == 1 {
+            Ok(())
+        } else {
+            Err(format!("expected 1 ERROR panic log, got {count}"))
+        }
+    });
+
+    armed.store(false, Ordering::SeqCst);
+    sync_pd_runtime(&ctx).await.expect("recovery sync succeeds");
+    assert!(
+        monitor.get_indexer("model-panic").is_some(),
+        "subsequent PD sync must recover after earlier panic"
+    );
+
+    let hold = monitor.hold_reservation(vp.url()).await;
+    ctx.worker_registry.remove_by_url(vp.url());
+    armed.store(true, Ordering::SeqCst);
+    let sd2 = make_grpc_worker(
+        "grpc://127.0.0.1:23132",
+        "model-panic-p",
+        WorkerType::Prefill,
+        RuntimeType::Sglang,
+        false,
+    );
+    ctx.worker_registry
+        .register(Arc::clone(&sd2))
+        .expect("reg sd2");
+    {
+        use std::{future::Future, task::Context};
+
+        use futures::task::noop_waker_ref;
+
+        let workers = vec![Arc::clone(&sd2)];
+        let mut step = Box::pin(UpdatePoliciesStep::register(&ctx, &workers, None, false));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Future::poll(step.as_mut(), &mut cx).is_pending());
+    }
+    drop(hold);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let seen = AtomicUsize::new(0);
+        loop {
+            logs.assert(|lines: &[&str]| {
+                seen.store(
+                    lines
+                        .iter()
+                        .filter(|l| {
+                            l.contains("ERROR") && l.contains("PD stream reconciliation failed")
+                        })
+                        .count(),
+                    Ordering::SeqCst,
+                );
+                Ok(())
+            });
+            if seen.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("detached reconciliation panic must log ERROR");
+
+    armed.store(false, Ordering::SeqCst);
+    sync_pd_runtime(&ctx)
+        .await
+        .expect("sync recovers after detached panic");
+    assert!(
+        monitor.get_indexer("model-panic").is_none(),
+        "decode downgrades back to Loads after detached panic clears"
+    );
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn runtime_rebuild_logs_worker_change_refusal_and_pd_runtime_on_apply() {
+    use std::{
+        collections::BTreeMap,
+        sync::{atomic::AtomicBool, OnceLock},
+    };
+
+    use smg_grand_central::engine::PolicyLabelHost;
+
+    use crate::observability::logging::test_support::every_line;
+
+    let logs = every_line();
+    let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+    let sd = make_grpc_worker(
+        "grpc://127.0.0.1:23141",
+        "model-log",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, sd, None).await;
+    let vp = make_grpc_worker(
+        "grpc://127.0.0.1:23142",
+        "model-log",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        false,
+    );
+    register_pd_worker(&ctx, vp, None).await;
+
+    logs.assert(|lines: &[&str]| {
+        let saw_sglang = lines
+            .iter()
+            .any(|l| l.contains("INFO") && l.contains("pd_runtime") && l.contains("sglang"));
+        let saw_mixed = lines
+            .iter()
+            .any(|l| l.contains("INFO") && l.contains("pd_runtime") && l.contains("mixed"));
+        if saw_sglang && saw_mixed {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected INFO lines with pd_runtime sglang and mixed, saw: {lines:?}"
+            ))
+        }
+    });
+
+    let host = super::Host::default();
+    host.set_respec(
+        Box::new(|_, _, _| Err("refused for test".to_owned())),
+        Arc::new(WorkerRegistry::new()),
+        Arc::new(OnceLock::new()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert!(host.respec(&BTreeMap::new(), 2, None).is_none());
+    logs.assert(|lines: &[&str]| {
+        let saw_neutral = lines.iter().any(|l| {
+            l.contains("WARN")
+                && l.contains("The policy spec is not built again after a worker change")
+        });
+        let saw_old = lines
+            .iter()
+            .any(|l| l.contains("behind a model's last worker"));
+        if saw_neutral && !saw_old {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected neutral worker-change refusal without last-worker wording, saw: {lines:?}"
+            ))
+        }
+    });
     monitor.stop().await;
 }

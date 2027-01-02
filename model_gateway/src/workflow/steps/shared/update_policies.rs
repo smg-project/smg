@@ -1,13 +1,14 @@
-use std::sync::{atomic::Ordering, Arc};
+use std::{panic::AssertUnwindSafe, sync::Arc};
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
     kv_events::SubscriptionKind,
     labels::{shadow_set, SHADOW_LABEL},
     registry::WorkerOrigin,
 };
-use tokio::{runtime::Handle, task::JoinHandle};
+use tokio::{runtime::Handle, sync::watch::Receiver};
 use tracing::{debug, warn};
 use wfaas::{
     StepExecutor, StepResult, WorkflowContext, WorkflowData, WorkflowError, WorkflowResult,
@@ -15,7 +16,7 @@ use wfaas::{
 
 use crate::{
     app_context::AppContext,
-    engine_host::labels::cut_mark,
+    engine_host::labels::{cut_mark, SyncSnap},
     kv_events::event_monitor::KvEventMonitor,
     policies::PolicyRegistry,
     routers::common::snapshot::{WorkerMonitor, WorkerRegistry},
@@ -32,13 +33,12 @@ use crate::{
 /// events; direct ZMQ streams load records only. A worker that streams nothing still tells
 /// the monitor, which ends the stream a former object has under the URL (nothing else on the
 /// replace path stops it). A registration and an update that rebuilt the worker both come
-/// here, so they cannot choose differently. The monitor reads the registry under its slot
-/// lock before it stops or starts anything, so a worker removed or replaced again while the
-/// add waited for an old task to end gets no stream.
+/// here, so they cannot choose differently. The monitor reads the registry and desired kind
+/// under its slot lock on every turn, so a delayed add never opens a stream for a removed
+/// worker or reinstalls one retired by a newer spec.
 pub(crate) async fn start_kv_stream(
     app_context: &AppContext,
     worker: &Arc<dyn Worker>,
-    needs_kv_events: bool,
     retire_on_drop: bool,
 ) {
     if *worker.connection_mode() == ConnectionMode::Http {
@@ -48,10 +48,12 @@ pub(crate) async fn start_kv_stream(
         return;
     };
     let loads = app_context.worker_monitor.as_deref();
-    match stream_kind(loads, worker, needs_kv_events) {
-        Some(kind) if retire_on_drop => monitor.on_worker_added(worker, kind).await,
-        Some(kind) => monitor.on_worker_added_retrying(worker, kind).await,
-        None => monitor.on_worker_added_without_stream(worker).await,
+    let p = &app_context.policy_registry;
+    let desired = |w: &Arc<dyn Worker>| stream_kind(loads, w, p.worker_needs_kv_events(w.as_ref()));
+    if retire_on_drop {
+        monitor.reconcile_worker(worker, desired).await;
+    } else {
+        monitor.reconcile_worker_retrying(worker, desired).await;
     }
 }
 
@@ -94,26 +96,61 @@ pub(crate) async fn follow_spec(
     }
 }
 
-fn spawn_pd_sync(app: &AppContext, refresh: bool) -> Option<JoinHandle<()>> {
-    let ([a, r], _) = app.policy_registry.pd_sync(refresh)?;
-    (a.load(Ordering::Acquire) > r.load(Ordering::Acquire)).then_some(())?;
-    let (e, l) = (app.kv_event_monitor.clone()?, app.worker_monitor.clone()?);
-    let (p, w) = (app.policy_registry.clone(), app.worker_registry.clone());
-    Some(Handle::try_current().ok()?.spawn(async move {
-        if let Some(([a, r], lock)) = p.pd_sync(false) {
-            let _g = lock.lock().await;
-            while a.load(Ordering::Acquire) > r.load(Ordering::Acquire) {
-                let g = a.load(Ordering::Acquire);
-                follow_spec(&e, &l, &p, &w).await;
-                r.fetch_max(g, Ordering::Release);
-            }
+struct RunnerGuard(Option<Arc<PolicyRegistry>>);
+
+impl Drop for RunnerGuard {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take().as_ref().and_then(|p| p.pd_sync(false)) {
+            s.finish(Err("PD stream reconciliation task aborted".into()));
         }
-    }))
+    }
 }
 
-pub(crate) async fn sync_pd_runtime(app: &AppContext) {
-    if let Some(task) = spawn_pd_sync(app, true) {
-        let _ = task.await;
+fn ensure_pd_sync(app: &AppContext, refresh: bool) -> Option<(u64, u64, Receiver<SyncSnap>)> {
+    let sync = app.policy_registry.pd_sync(refresh)?;
+    let (e, l) = (app.kv_event_monitor.clone()?, app.worker_monitor.clone()?);
+    let handle = Handle::try_current().ok()?;
+    let (target, seq, rx, spawn) = sync.claim()?;
+    if spawn {
+        let (p, w) = (app.policy_registry.clone(), app.worker_registry.clone());
+        let mut guard = RunnerGuard(Some(Arc::clone(&p)));
+        handle.spawn(async move {
+            if let Some(s) = p.pd_sync(false) {
+                let mut g = target;
+                while let Some(next) = {
+                    let out = AssertUnwindSafe(follow_spec(&e, &l, &p, &w))
+                        .catch_unwind()
+                        .await
+                        .map(|()| g)
+                        .map_err(|err| {
+                            let s = err.downcast_ref::<String>().map(String::as_str);
+                            let m = err.downcast_ref::<&str>().copied().or(s).unwrap_or("panic");
+                            format!("PD stream reconciliation panicked: {m}")
+                        });
+                    s.finish(out)
+                } {
+                    g = next;
+                }
+            }
+            let _ = guard.0.take();
+        });
+    }
+    Some((target, seq, rx))
+}
+
+pub(crate) async fn sync_pd_runtime(app: &AppContext) -> WorkflowResult<()> {
+    let Some((target, base_seq, mut rx)) = ensure_pd_sync(app, true) else {
+        return Ok(());
+    };
+    let done = rx
+        .wait_for(|(r, p)| *r >= target || p.as_ref().is_some_and(|(s, _)| *s > base_seq))
+        .await;
+    match done.as_deref() {
+        Ok((r, Some((_, message)))) if *r < target => Err(WorkflowError::StepFailed {
+            step_id: wfaas::StepId::new("pd_stream_sync"),
+            message: message.clone(),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -126,6 +163,7 @@ pub(crate) fn retire_unstarted_stalls(app_context: &AppContext, workers: &[Arc<d
 pub(crate) struct RetireUnstartedStalls<'a>(
     pub(crate) &'a AppContext,
     pub(crate) &'a [Arc<dyn Worker>],
+    pub(crate) bool,
 );
 
 impl Drop for RetireUnstartedStalls<'_> {
@@ -133,7 +171,9 @@ impl Drop for RetireUnstartedStalls<'_> {
         if !self.1.is_empty() {
             retire_unstarted_stalls(self.0, self.1);
         }
-        let _ = spawn_pd_sync(self.0, false);
+        if self.2 {
+            let _ = ensure_pd_sync(self.0, false);
+        }
     }
 }
 
@@ -241,7 +281,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
 
         let policy_hint = labels.get("policy").map(|s| s.as_str());
 
-        Self::register(&app_context, workers, policy_hint, false).await;
+        Self::register(&app_context, workers, policy_hint, false).await?;
         Ok(StepResult::Success)
     }
 
@@ -271,11 +311,11 @@ impl UpdatePoliciesStep {
         workers: &[Arc<dyn Worker>],
         policy_hint: Option<&str>,
         retire_on_drop: bool,
-    ) {
+    ) -> WorkflowResult<()> {
         let mut updated_models = Vec::new();
         app_context.policy_registry.pd_sync(true);
         let slice = if retire_on_drop { workers } else { &[] };
-        let mut unstarted = RetireUnstartedStalls(app_context, slice);
+        let mut unstarted = RetireUnstartedStalls(app_context, slice, true);
 
         for worker in workers {
             let model_id = worker.model_id().to_string();
@@ -298,7 +338,7 @@ impl UpdatePoliciesStep {
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(app_context, worker, needs_kv_events, retire_on_drop).await;
+            start_kv_stream(app_context, worker, retire_on_drop).await;
             unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
 
             Self::warn_on_zmq_without_kv_events(&model_id, worker, needs_kv_events);
@@ -310,7 +350,9 @@ impl UpdatePoliciesStep {
                 updated_models.push(model_id);
             }
         }
-        sync_pd_runtime(app_context).await;
+        let synced = sync_pd_runtime(app_context).await;
+        unstarted.2 = false;
+        synced?;
 
         // A label that does not place its model is logged here, behind the step's last wait, so a
         // retried step writes no second line; its free-text value is not written.
@@ -349,6 +391,7 @@ impl UpdatePoliciesStep {
             workers.len(),
             updated_models.len()
         );
+        Ok(())
     }
 }
 

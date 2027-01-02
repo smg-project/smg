@@ -158,7 +158,9 @@ async fn sglang_pd_decode_reports_least_load_in_selection_metrics_and_evidence()
     );
     ctx.worker_registry.register(Arc::clone(&sp)).expect("sp");
     ctx.worker_registry.register(Arc::clone(&sd)).expect("sd");
-    UpdatePoliciesStep::register(&ctx, &[sp, sd], None, false).await;
+    UpdatePoliciesStep::register(&ctx, &[sp, sd], None, false)
+        .await
+        .expect("register");
 
     async fn place_once(ctx: &AppContext) -> (Vec<String>, Vec<String>) {
         use metrics_exporter_prometheus::PrometheusBuilder;
@@ -216,7 +218,9 @@ async fn sglang_pd_decode_reports_least_load_in_selection_metrics_and_evidence()
         RuntimeType::Vllm,
     );
     ctx.worker_registry.register(Arc::clone(&vp)).expect("vp");
-    UpdatePoliciesStep::register(&ctx, &[vp], None, false).await;
+    UpdatePoliciesStep::register(&ctx, &[vp], None, false)
+        .await
+        .expect("register");
 
     let (mixed_rows, mixed_lines) = place_once(&ctx).await;
     assert_eq!(

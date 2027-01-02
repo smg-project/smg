@@ -79,7 +79,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
             workers_to_remove,
             &context.data.removed_workers,
         )
-        .await;
+        .await?;
 
         Ok(StepResult::Success)
     }
@@ -95,7 +95,7 @@ impl RemoveFromPolicyRegistryStep {
         app_context: &AppContext,
         workers_to_remove: &[Arc<dyn Worker>],
         removed_workers: &[Arc<dyn Worker>],
-    ) {
+    ) -> WorkflowResult<()> {
         debug!(
             "Removing {} worker(s) from policy registry",
             workers_to_remove.len()
@@ -139,11 +139,12 @@ impl RemoveFromPolicyRegistryStep {
                 app_context.policy_registry.on_model_unserved(model_id);
             }
         }
-        sync_pd_runtime(app_context).await;
+        sync_pd_runtime(app_context).await?;
 
         debug!(
             "Removed {} worker(s) from policy registry",
             workers_to_remove.len()
         );
+        Ok(())
     }
 }

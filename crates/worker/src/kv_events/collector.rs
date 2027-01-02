@@ -660,6 +660,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
         self.apply_worker_stream(worker, true, true, desired).await;
     }
 
+    /// Like [`Self::reconcile_worker`], for retryable callers that retire stalls on terminal end.
+    pub async fn reconcile_worker_retrying(
+        &self,
+        worker: &Arc<dyn Worker>,
+        desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+    ) {
+        self.apply_worker_stream(worker, true, false, desired).await;
+    }
+
     /// Restarts an active or ended `kind` subscription held by `worker`, or reconciles `worker` to
     /// `kind` if absent or filed under another kind or slot. The slot's task is shared by every
     /// rank of the engine, so restarting any member replaces the stream (and any `Events` index)
