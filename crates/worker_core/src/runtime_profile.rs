@@ -1,6 +1,6 @@
-//! Static per-runtime capabilities held in [`PROFILES`].
+//! Static per-runtime capabilities held in `PROFILES`.
 //!
-//! Each `RuntimeType` fills one row of [`PROFILES`] via `runtime_profiles!`, so a new runtime
+//! Each `RuntimeType` fills one row of `PROFILES` via `runtime_profiles!`, so a new runtime
 //! does not build until its row decides each capability held here.
 
 use crate::worker::RuntimeType;
@@ -15,14 +15,14 @@ pub enum EncodeHandoff {
 
 #[cfg(any(test, feature = "runtime"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrefillBootstrapPolicy {
+pub enum PrefillBootstrapPolicy {
     Always,
     MooncakeOnly,
 }
 
 #[cfg(any(test, feature = "workflow"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MetadataRead {
+pub enum MetadataRead {
     /// The server's and the model's info routes (each under its older spelling too), then the
     /// model list for what they left open. Also how a runtime with no row is read.
     InfoRoutes,
@@ -45,25 +45,25 @@ enum GrpcOrder {
 
 #[cfg(any(test, feature = "workflow"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ZmqProfile {
+pub struct ZmqProfile {
     order: u8,
     supports_disaggregation: bool,
 }
 
 #[cfg(any(test, feature = "workflow"))]
 impl ZmqProfile {
-    pub(crate) const fn order(self) -> u8 {
+    pub const fn order(self) -> u8 {
         self.order
     }
 
-    pub(crate) const fn supports_disaggregation(self) -> bool {
+    pub const fn supports_disaggregation(self) -> bool {
         self.supports_disaggregation
     }
 }
 
 #[cfg(any(test, feature = "workflow"))]
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct HttpProbeProfile {
+pub struct HttpProbeProfile {
     order: u8,
     owners: &'static [&'static str],
     path: &'static str,
@@ -74,22 +74,22 @@ pub(crate) struct HttpProbeProfile {
 
 #[cfg(any(test, feature = "workflow"))]
 impl HttpProbeProfile {
-    pub(crate) const fn order(&self) -> u8 {
+    pub const fn order(&self) -> u8 {
         self.order
     }
-    pub(crate) const fn owners(&self) -> &'static [&'static str] {
+    pub const fn owners(&self) -> &'static [&'static str] {
         self.owners
     }
-    pub(crate) const fn path(&self) -> &'static str {
+    pub const fn path(&self) -> &'static str {
         self.path
     }
-    pub(crate) const fn legacy_path(&self) -> Option<&'static str> {
+    pub const fn legacy_path(&self) -> Option<&'static str> {
         self.legacy_path
     }
-    pub(crate) const fn metadata(&self) -> MetadataRead {
+    pub const fn metadata(&self) -> MetadataRead {
         self.metadata
     }
-    pub(crate) const fn reports_dp(&self) -> bool {
+    pub const fn reports_dp(&self) -> bool {
         self.reports_dp
     }
 }
@@ -107,7 +107,7 @@ struct WorkflowProfile {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct RuntimeProfile {
+pub struct RuntimeProfile {
     encode_handoff: Option<EncodeHandoff>,
     #[cfg(any(test, feature = "runtime"))]
     self_hosted: bool,
@@ -152,7 +152,7 @@ macro_rules! runtime_profiles {
             }),+
         ];
         impl RuntimeProfile {
-            pub(crate) const fn of(runtime: RuntimeType) -> &'static Self {
+            pub const fn of(runtime: RuntimeType) -> &'static Self {
                 let slot = match runtime {
                     $(RuntimeType::$variant => ProfileSlot::$variant as usize,)+
                 };
@@ -267,32 +267,32 @@ impl RuntimeProfile {
 
 #[cfg(any(test, feature = "runtime"))]
 impl RuntimeProfile {
-    pub(crate) const fn is_self_hosted(&self) -> bool {
+    pub const fn is_self_hosted(&self) -> bool {
         self.self_hosted
     }
 
-    pub(crate) const fn prefill_bootstrap_policy(&self) -> PrefillBootstrapPolicy {
+    pub const fn prefill_bootstrap_policy(&self) -> PrefillBootstrapPolicy {
         self.prefill_bootstrap
     }
 }
 
 #[cfg(any(test, feature = "workflow"))]
 impl RuntimeProfile {
-    pub(crate) const fn all() -> &'static [Self] {
+    pub const fn all() -> &'static [Self] {
         &PROFILES
     }
 
-    pub(crate) const fn runtime(&self) -> RuntimeType {
+    pub const fn runtime(&self) -> RuntimeType {
         self.workflow.runtime
     }
 
-    pub(crate) fn by_str(id: &str) -> Option<&'static Self> {
+    pub fn by_str(id: &str) -> Option<&'static Self> {
         PROFILES
             .iter()
             .find(|profile| profile.workflow.runtime.as_str() == id)
     }
 
-    pub(crate) const fn default_runtime() -> RuntimeType {
+    pub const fn default_runtime() -> RuntimeType {
         let (mut found, mut count, mut i) = (PROFILES[0].workflow.runtime, 0usize, 0);
         while i < PROFILES.len() {
             if PROFILES[i].workflow.default_runtime {
@@ -305,19 +305,19 @@ impl RuntimeProfile {
         found
     }
 
-    pub(crate) const fn supports_grpc_dp_width_fallback(&self) -> bool {
+    pub const fn supports_grpc_dp_width_fallback(&self) -> bool {
         self.workflow.grpc_dp_width_fallback
     }
 
-    pub(crate) const fn zmq(&self) -> Option<ZmqProfile> {
+    pub const fn zmq(&self) -> Option<ZmqProfile> {
         self.workflow.zmq
     }
 
-    pub(crate) const fn http_probe(&self) -> Option<&HttpProbeProfile> {
+    pub const fn http_probe(&self) -> Option<&HttpProbeProfile> {
         self.workflow.http_probe.as_ref()
     }
 
-    pub(crate) const fn http_probe_count() -> usize {
+    pub const fn http_probe_count() -> usize {
         let (mut count, mut i) = (0, 0);
         while i < PROFILES.len() {
             count += PROFILES[i].workflow.http_probe.is_some() as usize;
@@ -326,7 +326,7 @@ impl RuntimeProfile {
         count
     }
 
-    pub(crate) const fn grpc_runtime_count() -> usize {
+    pub const fn grpc_runtime_count() -> usize {
         let (mut count, mut i) = (0, 0);
         while i < PROFILES.len() {
             count += PROFILES[i].workflow.grpc_ranks.is_some() as usize;
@@ -357,11 +357,11 @@ impl RuntimeProfile {
         out
     }
 
-    pub(crate) const fn grpc_reach_runtimes<const N: usize>() -> [RuntimeType; N] {
+    pub const fn grpc_reach_runtimes<const N: usize>() -> [RuntimeType; N] {
         Self::ordered_grpc_runtimes(GrpcOrder::Reach)
     }
 
-    pub(crate) const fn grpc_detection_runtimes<const N: usize>() -> [RuntimeType; N] {
+    pub const fn grpc_detection_runtimes<const N: usize>() -> [RuntimeType; N] {
         Self::ordered_grpc_runtimes(GrpcOrder::Detection)
     }
 }

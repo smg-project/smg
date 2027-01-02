@@ -1,6 +1,7 @@
-// These worker-crate types are re-exported to keep the paths they had here.
+// Re-export pure worker wire types from `smg-worker-core` (`EngineDial` and gRPC transport
+// dial types remain in `smg-worker::worker`).
 #[doc(inline)]
-pub use smg_worker::{model_card, model_type, worker, UNKNOWN_MODEL_ID};
+pub use smg_worker_core::{model_card, model_type, worker, UNKNOWN_MODEL_ID};
 
 pub mod builders;
 pub mod chat;

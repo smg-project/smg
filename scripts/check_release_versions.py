@@ -93,6 +93,7 @@ GATEWAY = "smg"
 
 CRATES = (
     crate("openai-protocol", "crates/protocols", "openai-protocol"),
+    crate("smg-worker-core", "crates/worker_core", "smg-worker-core"),
     crate("smg-worker", "crates/worker", "smg-worker", wire=("crates/worker/proto/",)),
     crate("smg-service-discovery", "crates/service_discovery", "smg-service-discovery"),
     crate("smg-mm-rdma", "crates/mm_rdma", "smg-mm-rdma"),
