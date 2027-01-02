@@ -13,7 +13,7 @@ use engine_zmq_client::{
     connect_handshake,
     protocol::vllm::{
         logprobs::TokenLogprob,
-        output::{EngineCoreFinishReason, StopReason},
+        output::{EngineCoreFinishReason, RequestError, StopReason},
         request::EngineCoreRequest,
         sampling::EngineCoreSamplingParams,
     },
@@ -21,6 +21,7 @@ use engine_zmq_client::{
 };
 use futures::StreamExt;
 use mock_worker::{
+    admin,
     config::{Config, ReplayConfig, Role, SchedulerWire},
     engine::{EngineParams, TimingModel},
     http, script, zmq,
@@ -30,6 +31,7 @@ use smg_grpc_client::{
     sglang_proto as sg, tokenspeed_proto as ts, vllm_proto as vllm, SglangSchedulerClient,
     TokenSpeedSchedulerClient, VllmEngineClient,
 };
+use tokio::sync::oneshot;
 use ts::generate_response::Response as GenResp;
 
 mod common;
@@ -2549,78 +2551,56 @@ async fn http_generate_ignores_top_level_n_beside_sampling_params_n() -> anyhow:
     Ok(())
 }
 
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-static SUBPROCESS_BIND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn free_ports<const N: usize>() -> anyhow::Result<[u16; N]> {
-    let mut listeners = Vec::with_capacity(N);
-    let mut ports = [0u16; N];
-    for slot in &mut ports {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
-        *slot = listener.local_addr().context("listener address")?.port();
-        listeners.push(listener);
-    }
-    drop(listeners);
-    Ok(ports)
+async fn http_admin_ready(http: &reqwest::Client, http_port: u16, admin_port: u16) -> bool {
+    let h = http
+        .get(format!("http://127.0.0.1:{http_port}/health"))
+        .send()
+        .await;
+    let a = http
+        .get(format!(
+            "http://127.0.0.1:{admin_port}/admin/script/http:{http_port}"
+        ))
+        .send()
+        .await;
+    matches!((h, a), (Ok(hr), Ok(ar)) if hr.status().is_success() && ar.status().is_success())
 }
 
 #[tokio::test]
 async fn http_generate_batch_refusal_follows_live_script_sources() -> anyhow::Result<()> {
-    let bind_guard = SUBPROCESS_BIND.lock().await;
-    let [http_port, admin_port] = free_ports()?;
-    let _child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_mock-worker"))
-            .args([
+    let http = common::http_client();
+    let (_child, [http_port, admin_port], ()) = common::start_mock_on_ports_async(
+        env!("CARGO_BIN_EXE_mock-worker"),
+        common::MAX_BIND_ATTEMPTS,
+        Duration::from_secs(10),
+        common::free_ports,
+        |&[h, a]| {
+            [
                 "--http-base-port",
-                &http_port.to_string(),
+                &h.to_string(),
                 "--http-count",
                 "1",
                 "--grpc-count",
                 "0",
                 "--admin-port",
-                &admin_port.to_string(),
+                &a.to_string(),
                 "--model",
                 MODEL,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn mock-worker")?,
-    );
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+        },
+        |&[h, a]| {
+            let http = http.clone();
+            async move { http_admin_ready(&http, h, a).await.then_some(()) }
+        },
+    )
+    .await
+    .context("mock-worker did not become ready")?;
 
-    let http = common::http_client();
     let base = format!("http://127.0.0.1:{http_port}");
     let worker = format!("http:{http_port}");
     let admin = |scope: &str| format!("http://127.0.0.1:{admin_port}/admin/script/{scope}");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let http_ok = matches!(
-            http.get(format!("{base}/health")).send().await,
-            Ok(r) if r.status().is_success()
-        );
-        let admin_ok = matches!(
-            http.get(admin(&worker)).send().await,
-            Ok(r) if r.status().is_success()
-        );
-        if http_ok && admin_ok {
-            break;
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "mock-worker did not become ready"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    drop(bind_guard);
 
     let batch = json!({"input_ids": [[1, 2], [3, 4]]});
     let status_of = |scope: String| {
@@ -2753,62 +2733,54 @@ async fn http_generate_batch_ignores_grpc_only_recording() -> anyhow::Result<()>
         })],
     )?;
 
-    let bind_guard = SUBPROCESS_BIND.lock().await;
-    let [http_port, grpc_port, admin_port] = free_ports()?;
-    let _child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_mock-worker"))
-            .args([
+    let http = common::http_client();
+    let record_arg = record.to_string_lossy().into_owned();
+    let (_child, [http_port, grpc_port, admin_port], client) = common::start_mock_on_ports_async(
+        env!("CARGO_BIN_EXE_mock-worker"),
+        common::MAX_BIND_ATTEMPTS,
+        Duration::from_secs(10),
+        common::free_ports,
+        |&[h, g, a]| {
+            [
                 "--http-base-port",
-                &http_port.to_string(),
+                &h.to_string(),
                 "--http-count",
                 "1",
                 "--grpc-base-port",
-                &grpc_port.to_string(),
+                &g.to_string(),
                 "--grpc-count",
                 "1",
                 "--admin-port",
-                &admin_port.to_string(),
+                &a.to_string(),
                 "--model",
                 MODEL,
-            ])
-            .arg("--script")
-            .arg(&record)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn mock-worker")?,
-    );
+                "--script",
+                &record_arg,
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+        },
+        |&[h, g, a]| {
+            let http = http.clone();
+            async move {
+                if http_admin_ready(&http, h, a).await {
+                    TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{g}"))
+                        .await
+                        .ok()
+                } else {
+                    None
+                }
+            }
+        },
+    )
+    .await
+    .context("mock-worker did not become ready")?;
 
-    let http = common::http_client();
     let base = format!("http://127.0.0.1:{http_port}");
     let http_worker = format!("http:{http_port}");
     let grpc_worker = format!("grpc:{grpc_port}");
     let admin = |scope: &str| format!("http://127.0.0.1:{admin_port}/admin/script/{scope}");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let client = loop {
-        let http_ok = matches!(
-            http.get(format!("{base}/health")).send().await,
-            Ok(r) if r.status().is_success()
-        );
-        let admin_ok = matches!(
-            http.get(admin(&http_worker)).send().await,
-            Ok(r) if r.status().is_success()
-        );
-        if http_ok && admin_ok {
-            if let Ok(client) =
-                TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{grpc_port}")).await
-            {
-                break client;
-            }
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "mock-worker did not become ready"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    drop(bind_guard);
 
     let resp = http
         .post(format!("{base}/generate"))
@@ -3326,4 +3298,333 @@ async fn zmq_holds_a_stalled_answer_before_its_first_batch() {
         waited >= Duration::from_millis(300),
         "the first batch came after {waited:?}"
     );
+}
+
+#[tokio::test]
+async fn zmq_script_admin_delivers_error_cause_and_http_and_grpc_ignore_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (handshake, input, output) = (
+        endpoint("hs.sock"),
+        endpoint("in.sock"),
+        endpoint("out.sock"),
+    );
+    let rank = 4_805u32;
+    let cfg = Arc::new(config(None));
+
+    let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind admin");
+    let admin_port = admin_listener.local_addr().expect("admin addr").port();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stopped and joined before returning"
+    )]
+    let admin_task = tokio::spawn(admin::serve_with_listener_until(
+        cfg.clone(),
+        admin_listener,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serve loops until the test drops its handles"
+    )]
+    let _engine = tokio::spawn(zmq::serve(cfg.clone(), handshake.clone(), rank));
+    let transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
+        .await
+        .expect("frontend handshake");
+    let client = EngineCoreClient::new(transport);
+    let (http_base, http_name) = start_http(config(None)).await.expect("start http");
+    let (grpc_client, grpc_name) = start_grpc(config(None)).await.expect("start grpc");
+
+    let http_client = common::http_client();
+    let zmq_script_url = format!("http://127.0.0.1:{admin_port}/admin/script/zmq:{rank}");
+
+    let bad = http_client
+        .post(&zmq_script_url)
+        .json(&json!({"error": {"code": ""}}))
+        .send()
+        .await
+        .expect("post bad");
+    assert_eq!(bad.status(), 400);
+    assert_eq!(
+        bad.text().await.expect("bad body"),
+        "answer 0: error.code: must not be empty"
+    );
+    let status: Value = http_client
+        .get(&zmq_script_url)
+        .send()
+        .await
+        .expect("get status")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(status["queued"], 0);
+
+    http_client
+        .post(&zmq_script_url)
+        .json(&json!({
+            "error": {
+                "code": "validation_error",
+                "message": "admin scripted",
+                "retryable": false
+            }
+        }))
+        .send()
+        .await
+        .expect("post good")
+        .error_for_status()
+        .expect("200");
+
+    let mut stream = client
+        .submit(EngineCoreRequest {
+            request_id: "admin-scr-err".to_string(),
+            prompt_token_ids: Some(vec![9121, 9122]),
+            sampling_params: Some(EngineCoreSamplingParams::default()),
+            ..Default::default()
+        })
+        .await
+        .expect("submit");
+    let mut outputs = Vec::new();
+    while let Some(item) = stream.next().await {
+        outputs.push(item.expect("output ok"));
+    }
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].new_token_ids, Vec::<u32>::new());
+    assert_eq!(
+        outputs[0].finish_reason,
+        Some(EngineCoreFinishReason::Error)
+    );
+    assert_eq!(outputs[0].prefill_stats, None);
+    let want: RequestError = serde_json::from_value(json!({
+        "code": "validation_error",
+        "message": "admin scripted",
+        "retryable": false
+    }))
+    .expect("RequestError");
+    assert_eq!(outputs[0].error.as_deref(), Some(&want));
+
+    let parse_sse = |body: &str| -> Vec<Value> {
+        let data = sse_data(body).expect("valid SSE stream");
+        let (last, rest) = data.split_last().expect("non-empty SSE events");
+        assert_eq!(last, "[DONE]", "last SSE event must be [DONE]: {body}");
+        rest.iter()
+            .map(|d| {
+                serde_json::from_str(d)
+                    .unwrap_or_else(|e| panic!("non-JSON SSE event {d:?}: {e} (body: {body})"))
+            })
+            .collect()
+    };
+
+    // HTTP accepts and ignores `"error"` with output_text and also for a token-less error-only
+    // answer (`output_ids: []`, `output_text: None`) across completions (whole & streamed), chat
+    // (whole & streamed), `/generate` (whole & streamed), and `/v1/messages` (whole & streamed).
+    let http_script_url = format!("http://127.0.0.1:{admin_port}/admin/script/{http_name}");
+    let error_only = json!({"error": {"code": "validation_error", "message": "ignored on http"}});
+    http_client
+        .post(&http_script_url)
+        .json(&json!([
+            {
+                "output_text": "partial",
+                "error": {"code": "validation_error", "message": "ignored on http"}
+            },
+            error_only,
+            error_only,
+            error_only,
+            error_only,
+            error_only,
+            error_only,
+            error_only,
+            error_only
+        ]))
+        .send()
+        .await
+        .expect("post http")
+        .error_for_status()
+        .expect("200");
+
+    let http_resp = http_client
+        .post(format!("{http_base}/v1/completions"))
+        .json(&json!({"model": MODEL, "prompt": "hi", "max_tokens": 4}))
+        .send()
+        .await
+        .expect("http completion");
+    assert_eq!(http_resp.status(), 200);
+    let http_body: Value = http_resp.json().await.expect("http json");
+    assert_eq!(http_body["choices"].as_array().map(Vec::len), Some(1));
+    assert_eq!(http_body["choices"][0]["text"], "partial");
+    assert_eq!(http_body["choices"][0]["finish_reason"], "error");
+
+    let comp_whole = http_client
+        .post(format!("{http_base}/v1/completions"))
+        .json(&json!({"model": MODEL, "prompt": "hi", "max_tokens": 4}))
+        .send()
+        .await
+        .expect("completions whole");
+    assert_eq!(comp_whole.status(), 200);
+    let comp_whole_body: Value = comp_whole.json().await.expect("completions whole json");
+    assert_eq!(comp_whole_body["choices"].as_array().map(Vec::len), Some(1));
+    assert_eq!(comp_whole_body["choices"][0]["text"], "");
+    assert_eq!(comp_whole_body["choices"][0]["finish_reason"], "error");
+    assert_eq!(comp_whole_body["usage"]["completion_tokens"], 0);
+
+    let comp_stream = http_client
+        .post(format!("{http_base}/v1/completions"))
+        .json(&json!({"model": MODEL, "prompt": "hi", "max_tokens": 4, "stream": true}))
+        .send()
+        .await
+        .expect("completions stream");
+    assert_eq!(comp_stream.status(), 200);
+    let comp_chunks = parse_sse(&comp_stream.text().await.expect("completions stream text"));
+    assert_eq!(comp_chunks.len(), 1);
+    assert_eq!(
+        comp_chunks[0]["choices"],
+        json!([{"index": 0, "text": "", "finish_reason": "error"}])
+    );
+
+    let chat_whole = http_client
+        .post(format!("{http_base}/v1/chat/completions"))
+        .json(&json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}))
+        .send()
+        .await
+        .expect("chat whole");
+    assert_eq!(chat_whole.status(), 200);
+    let chat_whole_body: Value = chat_whole.json().await.expect("chat whole json");
+    assert_eq!(chat_whole_body["choices"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        chat_whole_body["choices"][0]["message"],
+        json!({"role": "assistant", "content": ""})
+    );
+    assert_eq!(chat_whole_body["choices"][0]["finish_reason"], "error");
+    assert_eq!(chat_whole_body["usage"]["completion_tokens"], 0);
+
+    let chat_stream = http_client
+        .post(format!("{http_base}/v1/chat/completions"))
+        .json(&json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "stream": true
+        }))
+        .send()
+        .await
+        .expect("chat stream");
+    assert_eq!(chat_stream.status(), 200);
+    let chat_chunks = parse_sse(&chat_stream.text().await.expect("chat stream text"));
+    assert_eq!(chat_chunks.len(), 2);
+    assert_eq!(
+        chat_chunks[0]["choices"],
+        json!([{"index": 0, "delta": {"role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null}])
+    );
+    assert_eq!(
+        chat_chunks[1]["choices"],
+        json!([{"index": 0, "delta": {}, "finish_reason": "error"}])
+    );
+
+    let gen_whole = http_client
+        .post(format!("{http_base}/generate"))
+        .json(&json!({"text": "hi", "sampling_params": {"max_new_tokens": 4}}))
+        .send()
+        .await
+        .expect("generate whole");
+    assert_eq!(gen_whole.status(), 200);
+    let gen_whole_body: Value = gen_whole.json().await.expect("generate whole json");
+    assert_eq!(gen_whole_body["text"], "");
+    assert_eq!(gen_whole_body["output_ids"], json!([]));
+    assert_eq!(gen_whole_body["meta_info"]["finish_reason"], "error");
+    assert_eq!(gen_whole_body["meta_info"]["completion_tokens"], 0);
+
+    let gen_stream = http_client
+        .post(format!("{http_base}/generate"))
+        .json(&json!({"text": "hi", "sampling_params": {"max_new_tokens": 4}, "stream": true}))
+        .send()
+        .await
+        .expect("generate stream");
+    assert_eq!(gen_stream.status(), 200);
+    let gen_chunks = parse_sse(&gen_stream.text().await.expect("generate stream text"));
+    assert_eq!(gen_chunks.len(), 1);
+    assert_eq!(gen_chunks[0]["text"], "");
+    assert_eq!(gen_chunks[0]["output_ids"], json!([]));
+    assert_eq!(gen_chunks[0]["meta_info"]["finish_reason"], "error");
+    assert_eq!(gen_chunks[0]["meta_info"]["completion_tokens"], 0);
+
+    for stream in [false, true] {
+        let msg_resp = http_client
+            .post(format!("{http_base}/v1/messages"))
+            .json(&json!({
+                "model": MODEL,
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": stream
+            }))
+            .send()
+            .await
+            .expect("messages resp");
+        assert_eq!(msg_resp.status(), 500, "stream={stream}");
+        let msg_body: Value = msg_resp.json().await.expect("messages json");
+        assert_eq!(
+            msg_body,
+            json!({"error": {"message": "injected", "type": "fault", "param": null, "code": 500}}),
+            "stream={stream}"
+        );
+    }
+
+    http_client
+        .post(format!(
+            "http://127.0.0.1:{admin_port}/admin/script/{grpc_name}"
+        ))
+        .json(&json!([
+            {
+                "output_ids": [7],
+                "error": {"code": "validation_error", "message": "ignored on grpc"}
+            },
+            {"error": {"code": "validation_error", "message": "ignored tokenless grpc"}},
+            {"error": {"code": "validation_error", "message": "ignored tokenless grpc stream"}}
+        ]))
+        .send()
+        .await
+        .expect("post grpc")
+        .error_for_status()
+        .expect("200");
+    let grpc_frames = generate(
+        &grpc_client,
+        grpc_request("grpc-err-ignored", &[1, 2], false, false),
+    )
+    .await
+    .expect("grpc frames");
+    assert_eq!(grpc_frames.len(), 1);
+    match grpc_frames[0].response.as_ref() {
+        Some(GenResp::Complete(c)) => {
+            assert_eq!(c.output_ids, vec![7]);
+            assert_eq!(c.finish_reason, "error");
+            assert_eq!(c.completion_tokens, 1);
+        }
+        other => panic!("expected Complete, got {other:?}"),
+    }
+    for (id, stream) in [
+        ("grpc-err-tokenless-unary", false),
+        ("grpc-err-tokenless-stream", true),
+    ] {
+        let frames = generate(&grpc_client, grpc_request(id, &[1, 2], stream, false))
+            .await
+            .expect("grpc tokenless frames");
+        assert_eq!(frames.len(), 1, "{id}");
+        match frames[0].response.as_ref() {
+            Some(GenResp::Complete(c)) => {
+                assert_eq!(c.output_ids, Vec::<u32>::new(), "{id}");
+                assert_eq!(c.finish_reason, "error", "{id}");
+                assert_eq!(c.completion_tokens, 0, "{id}");
+            }
+            other => panic!("{id}: expected Complete, got {other:?}"),
+        }
+    }
+
+    let _ = stop_tx.send(());
+    let _ = admin_task.await;
 }

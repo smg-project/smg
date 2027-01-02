@@ -145,6 +145,24 @@ def test_a_negative_count_reads_as_zero():
     assert (record.running_requests, record.max_running_requests) == (0, 0)
 
 
+def test_tokenspeed_resident_tokens_omits_negative_and_preserves_zero():
+    for raw in (-1, -(1 << 62)):
+        load = tokenspeed_scheduler_pb2.SchedulerLoad(num_running_reqs=1, num_resident_tokens=raw)
+        record = load_record.engine_load_from(load, queued_token_work=False)
+        assert not record.HasField("num_resident_tokens")
+
+    absent = tokenspeed_scheduler_pb2.SchedulerLoad(num_running_reqs=1)
+    assert not load_record.engine_load_from(absent, queued_token_work=False).HasField(
+        "num_resident_tokens"
+    )
+
+    for valid in (0, 12_345):
+        load = tokenspeed_scheduler_pb2.SchedulerLoad(num_running_reqs=1, num_resident_tokens=valid)
+        record = load_record.engine_load_from(load, queued_token_work=False)
+        assert record.HasField("num_resident_tokens")
+        assert record.num_resident_tokens == valid
+
+
 def test_core_only_clears_the_telemetry_and_keeps_the_core():
     record = _record(
         running_requests=2,

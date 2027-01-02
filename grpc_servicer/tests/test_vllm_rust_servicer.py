@@ -1444,7 +1444,7 @@ class _ManagerFromVllm035(_FakeManager):
     ],
 )
 def test_tracing_collects_engine_stats_even_when_logging_is_off(
-    monkeypatch, manager, keyword, disable_logs, endpoint, collect
+    monkeypatch, caplog, manager, keyword, disable_logs, endpoint, collect
 ):
     _install_fake_servicer(monkeypatch, lambda *, otlp_traces_endpoint=None: None)
     _stub_engine_core_launch(monkeypatch, _parallel())
@@ -1455,13 +1455,53 @@ def test_tracing_collects_engine_stats_even_when_logging_is_off(
     facts = rust.VllmLauncher().facts(args)
     ns = rust.headless_namespace(args, handshake_port=24321, data_parallel_size=2)
 
-    rust.launch_engine_cores(ns)
+    with caplog.at_level(logging.WARNING, logger=rust.logger.name):
+        rust.launch_engine_cores(ns)
 
     (started,) = _FakeManager.instances
     assert started.kwargs[keyword] is collect
     assert {"collect_stats", "log_stats"}.intersection(started.kwargs) == {keyword}
     assert facts["log_stats"] is collect
     assert facts.get("otlp_traces_endpoint") == endpoint
+    if not collect:
+        assert "--disable-log-stats" in caplog.text
+        assert "PrefillProbe" in caplog.text
+    else:
+        assert "--disable-log-stats" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"node_rank_within_dp": 1}, {"data_parallel_backend": "ray"}]
+)
+@pytest.mark.parametrize("endpoint, expect_warn", [(None, True), ("collector:4317", False)])
+def test_launch_engine_cores_warns_when_disable_log_stats_reaches_headless(
+    monkeypatch, caplog, overrides, endpoint, expect_warn
+):
+    _stub_engine_core_launch(monkeypatch, _parallel(**overrides))
+    launched: list[argparse.Namespace] = []
+    fallback = FakeEngine()
+
+    def fake_launch(ns):
+        launched.append(ns)
+        return fallback
+
+    monkeypatch.setattr(rust, "launch_headless_engine", fake_launch)
+    args = argparse.Namespace(
+        model="org/m",
+        host=None,
+        port=50051,
+        disable_log_stats=True,
+        otlp_traces_endpoint=endpoint,
+    )
+    ns = rust.headless_namespace(args, handshake_port=24321, data_parallel_size=2)
+
+    with caplog.at_level(logging.WARNING, logger=rust.logger.name):
+        assert rust.launch_engine_cores(ns) is fallback
+
+    assert _FakeManager.instances == []
+    assert launched == [ns]
+    assert ns.disable_log_stats is True
+    assert ("--disable-log-stats" in caplog.text) is expect_warn
 
 
 def test_older_binding_skips_request_tracing_with_a_warning(monkeypatch, caplog):

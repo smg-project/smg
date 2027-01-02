@@ -1,34 +1,31 @@
-use crate::identity::basic::RuntimeType;
+pub(super) use crate::runtime_profile::MetadataRead;
+use crate::{identity::basic::RuntimeType, runtime_profile::RuntimeProfile};
 
 pub(super) struct ZmqRuntime {
-    runtime: RuntimeType,
     pub(super) supports_disaggregation: bool,
 }
 
-const ZMQ_RUNTIMES: [ZmqRuntime; 3] = [
-    ZmqRuntime {
-        runtime: RuntimeType::Vllm,
-        supports_disaggregation: false,
-    },
-    ZmqRuntime {
-        runtime: RuntimeType::TokenSpeed,
-        supports_disaggregation: true,
-    },
-    ZmqRuntime {
-        runtime: RuntimeType::Sglang,
-        supports_disaggregation: false,
-    },
-];
-
-pub(super) fn zmq_runtime(runtime: RuntimeType) -> Option<&'static ZmqRuntime> {
-    ZMQ_RUNTIMES.iter().find(|row| row.runtime == runtime)
+pub(super) fn zmq_runtime(runtime: RuntimeType) -> Option<ZmqRuntime> {
+    RuntimeProfile::of(runtime).zmq().map(|zmq| ZmqRuntime {
+        supports_disaggregation: zmq.supports_disaggregation(),
+    })
 }
 
 pub(super) fn zmq_runtime_names() -> String {
-    let [first, second, last] = ZMQ_RUNTIMES.map(|row| row.runtime.as_str());
-    format!("{first}, {second} and {last}")
+    let mut rows: Vec<(u8, &'static str)> = RuntimeProfile::all()
+        .iter()
+        .filter_map(|p| p.zmq().map(|z| (z.order(), p.runtime().as_str())))
+        .collect();
+    rows.sort_by_key(|(order, _)| *order);
+    let names: Vec<&str> = rows.into_iter().map(|(_, name)| name).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct HttpRuntime {
     pub(super) runtime: RuntimeType,
     pub(super) owners: &'static [&'static str],
@@ -38,54 +35,59 @@ pub(super) struct HttpRuntime {
     pub(super) reports_dp: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MetadataRead {
-    /// The server's and the model's info routes (each under its older spelling too), then the
-    /// model list for what they left open. Also how a runtime with no row is read.
-    InfoRoutes,
-    ModelListAndPath,
+const HTTP_RUNTIME_COUNT: usize = RuntimeProfile::http_probe_count();
+const GRPC_RUNTIME_COUNT: usize = RuntimeProfile::grpc_runtime_count();
+
+const fn build_http_runtimes() -> [HttpRuntime; HTTP_RUNTIME_COUNT] {
+    let profiles = RuntimeProfile::all();
+    let mut out = [HttpRuntime {
+        runtime: RuntimeProfile::default_runtime(),
+        owners: &[],
+        path: "",
+        legacy_path: None,
+        metadata: MetadataRead::InfoRoutes,
+        reports_dp: false,
+    }; HTTP_RUNTIME_COUNT];
+    let mut seen = [false; HTTP_RUNTIME_COUNT];
+    let mut i = 0;
+    while i < profiles.len() {
+        if let Some(probe) = profiles[i].http_probe() {
+            let idx = probe.order() as usize;
+            assert!(idx < HTTP_RUNTIME_COUNT, "HTTP probe order out of bounds");
+            assert!(!seen[idx], "duplicate HTTP probe order");
+            out[idx] = HttpRuntime {
+                runtime: profiles[i].runtime(),
+                owners: probe.owners(),
+                path: probe.path(),
+                legacy_path: probe.legacy_path(),
+                metadata: probe.metadata(),
+                reports_dp: probe.reports_dp(),
+            };
+            seen[idx] = true;
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    while k < HTTP_RUNTIME_COUNT {
+        assert!(seen[k], "gap in HTTP probe order");
+        k += 1;
+    }
+    out
 }
 
 /// Where two rows' paths both answer, the worker runs the earlier row's runtime: a later row's path
 /// may be served by an earlier row's runtime too.
-pub(super) const HTTP_RUNTIMES: [HttpRuntime; 2] = [
-    HttpRuntime {
-        runtime: RuntimeType::Vllm,
-        owners: &["vllm"],
-        path: "/version",
-        legacy_path: None,
-        metadata: MetadataRead::ModelListAndPath,
-        reports_dp: false,
-    },
-    HttpRuntime {
-        runtime: RuntimeType::Sglang,
-        owners: &["sglang", "nvidia"],
-        path: "/server_info",
-        legacy_path: Some("/get_server_info"),
-        metadata: MetadataRead::InfoRoutes,
-        reports_dp: true,
-    },
-];
+pub(super) const HTTP_RUNTIMES: [HttpRuntime; HTTP_RUNTIME_COUNT] = build_http_runtimes();
 
-pub(super) const GRPC_RUNTIMES: [RuntimeType; 5] = [
-    RuntimeType::Sglang,
-    RuntimeType::Vllm,
-    RuntimeType::Trtllm,
-    RuntimeType::Mlx,
-    RuntimeType::TokenSpeed,
-];
+pub(super) const GRPC_RUNTIMES: [RuntimeType; GRPC_RUNTIME_COUNT] =
+    RuntimeProfile::grpc_reach_runtimes();
 
 /// The runtimes a gRPC detection asks one after another, in that order. The same five as
 /// [`GRPC_RUNTIMES`], the last two swapped; each list's failure text follows its own order.
-pub(super) const GRPC_DETECTION_ORDER: [RuntimeType; 5] = [
-    RuntimeType::Sglang,
-    RuntimeType::Vllm,
-    RuntimeType::Trtllm,
-    RuntimeType::TokenSpeed,
-    RuntimeType::Mlx,
-];
+pub(super) const GRPC_DETECTION_ORDER: [RuntimeType; GRPC_RUNTIME_COUNT] =
+    RuntimeProfile::grpc_detection_runtimes();
 
-pub(super) const DEFAULT_RUNTIME: RuntimeType = RuntimeType::Sglang;
+pub(super) const DEFAULT_RUNTIME: RuntimeType = RuntimeProfile::default_runtime();
 
 pub(super) fn http_runtime(runtime_type: &str) -> Option<&'static HttpRuntime> {
     HTTP_RUNTIMES
@@ -136,6 +138,30 @@ mod tests {
         };
         assert_eq!(sorted(&GRPC_RUNTIMES), sorted(&GRPC_DETECTION_ORDER));
         assert_eq!(sorted(&GRPC_RUNTIMES).len(), GRPC_RUNTIMES.len());
+    }
+
+    #[test]
+    fn grpc_lists_preserve_exact_reach_and_detection_order() {
+        assert_eq!(
+            GRPC_RUNTIMES,
+            [
+                RuntimeType::Sglang,
+                RuntimeType::Vllm,
+                RuntimeType::Trtllm,
+                RuntimeType::Mlx,
+                RuntimeType::TokenSpeed,
+            ]
+        );
+        assert_eq!(
+            GRPC_DETECTION_ORDER,
+            [
+                RuntimeType::Sglang,
+                RuntimeType::Vllm,
+                RuntimeType::Trtllm,
+                RuntimeType::TokenSpeed,
+                RuntimeType::Mlx,
+            ]
+        );
     }
 
     #[test]

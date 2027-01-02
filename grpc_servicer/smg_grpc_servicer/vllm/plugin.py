@@ -54,7 +54,7 @@ import os
 import sys
 import time
 import types
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # Loaded in every vLLM process: nothing heavier than the package init here.
 from smg_grpc_servicer import metrics_flag, servicer_impl_flag
@@ -72,6 +72,9 @@ from smg_grpc_servicer.vllm.launcher_switch import (
     install_launcher_switch,
 )
 from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
+
+if TYPE_CHECKING:
+    from smg_grpc_servicer.vllm.start_defaults import RunnerLookup
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +170,29 @@ def launches_engine(parser: argparse.ArgumentParser, parsed: Any) -> bool:
     return bool(getattr(parsed, "grpc", False) or getattr(parsed, "headless", False))
 
 
-def handoff_capture_cap(parser: argparse.ArgumentParser, parsed: Any) -> Any | None:
+def handoff_start_defaults(
+    parser: Any,
+    parsed: Any,
+    args: Any = None,
+    *,
+    explicit: bool = False,
+    runner_out: list[RunnerLookup] | None = None,
+):
+    if not launches_engine(parser, parsed):
+        return None
+    from smg_grpc_servicer.vllm.start_defaults import apply_start_defaults
+
+    argv = sys.argv[1:] if args is None else args
+    stated = explicit or getattr(parsed, "max_num_seqs", None) != parser.get_default("max_num_seqs")
+    try:
+        return apply_start_defaults(parsed, argv=argv, explicit=stated, runner_out=runner_out)
+    except ValueError as error:
+        parser.error(str(error))
+
+
+def handoff_capture_cap(
+    parser: argparse.ArgumentParser, parsed: Any, *, runner_type: RunnerLookup | None = None
+) -> Any | None:
     """After a parse that launches an engine for gRPC: the CUDA-graph capture
     cap derived from the admission step joins the namespace where the
     operator set none, and one line says what applies. A knob value the
@@ -179,7 +204,7 @@ def handoff_capture_cap(parser: argparse.ArgumentParser, parsed: Any) -> Any | N
     from smg_grpc_servicer.vllm.capture_cap import apply_capture_cap, log_capture_cap
 
     try:
-        cap = apply_capture_cap(parsed)
+        cap = apply_capture_cap(parsed, runner_type=runner_type)
     except ValueError as error:
         parser.error(str(error))
     log_capture_cap(cap)
@@ -444,7 +469,21 @@ def register() -> None:
         add_servicer_impl_argument(self)
         add_metrics_arguments(self)
         add_mm_arguments_to_grpc_parser(self)
-        parsed, extras = original(self, args, namespace)
+        k, unset, prev = "max_num_seqs", object(), getattr(namespace, "max_num_seqs", None)
+        had = namespace is not None and hasattr(namespace, k)
+        track = serves_grpc(self) and prev is None and any(a.dest == k for a in self._actions)  # noqa: SLF001
+        ns = (argparse.Namespace() if namespace is None else namespace) if track else namespace
+        if track:
+            setattr(ns, k, unset)
+        args = None if args is None else list(args)
+        try:
+            parsed, extras = original(self, args, ns)
+        finally:
+            wrote = track and getattr(ns, k, unset) is not unset
+            if track and not wrote:
+                setattr(ns, k, prev) if had else delattr(ns, k)
+        if track and not (wrote or had) and (dflt := self.get_default(k)) is not argparse.SUPPRESS:
+            setattr(parsed, k, dflt)
         impl = getattr(parsed, "servicer_impl", None)
         if impl:
             # The Python servicer's guard reads only the environment: carry the
@@ -461,9 +500,11 @@ def register() -> None:
         # process (so a flag stays `source=flag`), and the set values go into
         # the environment too; on every gRPC parse, the flags' origin aside.
         handoff_mm_flags(self, parsed)
+        r: list[RunnerLookup] = []
+        handoff_start_defaults(self, parsed, args, explicit=prev is not None or wrote, runner_out=r)
         # A launch that builds an engine for gRPC: the capture cap the
         # engine would default below the admission step is derived here.
-        handoff_capture_cap(self, parsed)
+        handoff_capture_cap(self, parsed, runner_type=r[0] if r else None)
         return parsed, extras
 
     FlexibleArgumentParser.parse_known_args = parse_known_args  # type: ignore[method-assign]

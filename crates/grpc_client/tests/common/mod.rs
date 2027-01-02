@@ -18,6 +18,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{metadata::MetadataValue, transport::Server, Request, Response, Status};
 
+pub mod measure;
+
 pub type GenerateTx = mpsc::Sender<Result<proto::GenerateResponse, Status>>;
 pub type SglangGenerateTx = mpsc::Sender<Result<sglang::GenerateResponse, Status>>;
 pub type TracedHeaders = (&'static str, Option<String>, Option<String>);
