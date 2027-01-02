@@ -200,6 +200,60 @@ fn link_sql_moves_an_item_the_conversation_already_has() {
 }
 
 #[test]
+fn link_items_sql_upserts_a_batch_with_unnest_and_extra_columns() {
+    assert_eq!(
+        link_items_sql(
+            "conversation_item_links",
+            &["conversation_id", "item_id", "added_at"]
+        ),
+        "INSERT INTO conversation_item_links (conversation_id, item_id, added_at) \
+         SELECT $1, t.item_id, t.added_at \
+         FROM UNNEST($2::text[], $3::timestamptz[]) AS t(item_id, added_at) \
+         ON CONFLICT (conversation_id, item_id) DO UPDATE SET added_at = EXCLUDED.added_at"
+    );
+    assert_eq!(
+        link_items_sql(
+            "app.\"links\"",
+            &["conv_id", "itm_id", "linked_at", "tenant", "team"]
+        ),
+        "INSERT INTO app.\"links\" (conv_id, itm_id, linked_at, tenant, team) \
+         SELECT $1, t.item_id, t.added_at, $4, $5 \
+         FROM UNNEST($2::text[], $3::timestamptz[]) AS t(item_id, added_at) \
+         ON CONFLICT (conv_id, itm_id) DO UPDATE SET \
+         linked_at = EXCLUDED.linked_at, tenant = EXCLUDED.tenant, team = EXCLUDED.team"
+    );
+    assert_eq!(
+        link_items_sql("l", &["conversation_id", "item_id"]),
+        "INSERT INTO l (conversation_id, item_id) SELECT $1, t.item_id \
+         FROM UNNEST($2::text[], $3::timestamptz[]) AS t(item_id, added_at) \
+         ON CONFLICT (conversation_id, item_id) DO NOTHING"
+    );
+    assert!(<Vec<&str> as ToSql>::accepts(
+        &tokio_postgres::types::Type::TEXT_ARRAY
+    ));
+    assert!(<Vec<DateTime<Utc>> as ToSql>::accepts(
+        &tokio_postgres::types::Type::TIMESTAMPTZ_ARRAY
+    ));
+}
+
+#[test]
+fn last_stamp_per_item_keeps_first_position_and_last_stamp() {
+    let t = |secs: i64| DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+    let deduped = last_stamp_per_item([
+        ("msg_a", t(1)),
+        ("msg_b", t(2)),
+        ("msg_a", t(5)),
+        ("msg_c", t(3)),
+        ("msg_b", t(4)),
+    ]);
+    assert_eq!(
+        deduped,
+        vec![("msg_a", t(5)), ("msg_b", t(4)), ("msg_c", t(3))]
+    );
+    assert!(last_stamp_per_item(std::iter::empty::<(&str, DateTime<Utc>)>()).is_empty());
+}
+
+#[test]
 fn update_if_open_sql_updates_the_row_under_its_id_only_while_its_status_is_open() {
     let open = open_predicate("raw_response");
     assert_eq!(

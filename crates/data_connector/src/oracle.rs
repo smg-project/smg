@@ -25,8 +25,9 @@ use super::core::{
 };
 use crate::{
     common::{
-        bound_count, build_response_select_base, extra_column_defs, parse_conversation_metadata,
-        parse_json_value, parse_raw_response, resolve_extra_column_values,
+        bound_count, build_response_select_base, extra_column_defs, last_stamp_per_item,
+        parse_conversation_metadata, parse_json_value, parse_raw_response,
+        resolve_extra_column_values,
     },
     config::OracleConfig,
     context::current_extra_columns,
@@ -863,8 +864,7 @@ impl ConversationItemStorage for OracleConversationItemStorage {
         let cid = conversation_id.0.clone();
         let schema = self.store.schema.clone();
         let hook_extra = current_extra_columns().unwrap_or_default();
-        let owned_items =
-            last_stamp_per_item(items.iter().map(|(id, ts)| (id.0.clone(), *ts)).collect());
+        let owned_items = last_stamp_per_item(items.iter().map(|(id, ts)| (id.0.clone(), *ts)));
 
         self.store
             .execute(move |conn| {
@@ -1677,22 +1677,6 @@ fn merge_links_sql(
         columns.join(", "),
         values.join(", ")
     )
-}
-
-/// Keep each ID's first position and last stamp to match sequential links.
-fn last_stamp_per_item(items: Vec<(String, DateTime<Utc>)>) -> Vec<(String, DateTime<Utc>)> {
-    let mut positions: HashMap<String, usize> = HashMap::new();
-    let mut rows: Vec<(String, DateTime<Utc>)> = Vec::with_capacity(items.len());
-    for (id, ts) in items {
-        match positions.get(&id) {
-            Some(&at) => rows[at].1 = ts,
-            None => {
-                positions.insert(id.clone(), rows.len());
-                rows.push((id, ts));
-            }
-        }
-    }
-    rows
 }
 
 fn update_if_open_sql(table: &str, columns: &[&str], open: Option<&str>) -> (String, Vec<String>) {

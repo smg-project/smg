@@ -12,12 +12,9 @@ wit_bindgen::generate!({
 });
 
 use exports::smg::storage::{
-    storage_hook_after::Guest as AfterGuest,
-    storage_hook_before::Guest as BeforeGuest,
+    storage_hook_after::Guest as AfterGuest, storage_hook_before::Guest as BeforeGuest,
 };
-use smg::storage::storage_hook_types::{
-    BeforeResult, ContextEntry, ExtraColumn, Operation,
-};
+use smg::storage::storage_hook_types::{BeforeResult, ContextEntry, ExtraColumn, Operation};
 
 struct StorageHookImpl;
 
@@ -76,8 +73,8 @@ impl BeforeGuest for StorageHookImpl {
                 BeforeResult::DoContinue(extra)
             }
 
-            // For CreateItem, pass through tenant_id if available
-            Operation::CreateItem | Operation::LinkItem => {
+            // For CreateItem / LinkItem / LinkItems, pass through tenant_id if available
+            Operation::CreateItem | Operation::LinkItem | Operation::LinkItems => {
                 let extra = match tenant_id {
                     Some(tid) => vec![ExtraColumn {
                         name: "TENANT_ID".to_string(),

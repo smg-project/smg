@@ -1,3 +1,6 @@
+use std::{collections::HashMap, hash::Hash};
+
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::{
@@ -118,6 +121,24 @@ pub(super) fn parse_json_value(raw: Option<String>) -> Result<Value, String> {
 /// Saturate oversized limits to cover every row. An unchecked cast could wrap negative.
 pub(super) fn bound_count(count: usize) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
+}
+
+/// Keep each ID's first position and last stamp to match sequential links.
+pub(super) fn last_stamp_per_item<K: Clone + Eq + Hash>(
+    items: impl IntoIterator<Item = (K, DateTime<Utc>)>,
+) -> Vec<(K, DateTime<Utc>)> {
+    let mut positions: HashMap<K, usize> = HashMap::new();
+    let mut rows: Vec<(K, DateTime<Utc>)> = Vec::new();
+    for (id, ts) in items {
+        match positions.get(&id) {
+            Some(&at) => rows[at].1 = ts,
+            None => {
+                positions.insert(id.clone(), rows.len());
+                rows.push((id, ts));
+            }
+        }
+    }
+    rows
 }
 
 #[cfg(test)]

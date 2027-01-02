@@ -1135,3 +1135,185 @@ async fn hooked_item_page_read_runs_the_list_hooks_over_the_inner_page_read() {
     }
     assert_eq!(seen[1].2, serde_json::to_value(&page).unwrap());
 }
+
+#[tokio::test]
+async fn hooked_link_items_carries_item_entries_forwards_extra_columns_and_handles_rejection() {
+    struct CapturingItemStorage {
+        inner: MemoryConversationItemStorage,
+        captured: parking_lot::Mutex<Option<ExtraColumns>>,
+    }
+
+    #[async_trait]
+    impl ConversationItemStorage for CapturingItemStorage {
+        async fn create_item(
+            &self,
+            item: NewConversationItem,
+        ) -> ConversationItemResult<ConversationItem> {
+            self.inner.create_item(item).await
+        }
+
+        async fn link_item(
+            &self,
+            conversation_id: &ConversationId,
+            item_id: &ConversationItemId,
+            added_at: DateTime<Utc>,
+        ) -> ConversationItemResult<()> {
+            self.inner
+                .link_item(conversation_id, item_id, added_at)
+                .await
+        }
+
+        async fn link_items(
+            &self,
+            conversation_id: &ConversationId,
+            items: &[(ConversationItemId, DateTime<Utc>)],
+        ) -> ConversationItemResult<()> {
+            *self.captured.lock() = current_extra_columns();
+            self.inner.link_items(conversation_id, items).await
+        }
+
+        async fn list_items(
+            &self,
+            conversation_id: &ConversationId,
+            params: ListParams,
+        ) -> ConversationItemResult<Vec<ConversationItem>> {
+            self.inner.list_items(conversation_id, params).await
+        }
+
+        async fn get_item(
+            &self,
+            item_id: &ConversationItemId,
+        ) -> ConversationItemResult<Option<ConversationItem>> {
+            self.inner.get_item(item_id).await
+        }
+
+        async fn is_item_linked(
+            &self,
+            conversation_id: &ConversationId,
+            item_id: &ConversationItemId,
+        ) -> ConversationItemResult<bool> {
+            self.inner.is_item_linked(conversation_id, item_id).await
+        }
+
+        async fn delete_item(
+            &self,
+            conversation_id: &ConversationId,
+            item_id: &ConversationItemId,
+        ) -> ConversationItemResult<()> {
+            self.inner.delete_item(conversation_id, item_id).await
+        }
+    }
+
+    struct InspectHook {
+        seen: parking_lot::Mutex<Vec<(StorageOperation, serde_json::Value)>>,
+        reject: parking_lot::Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl StorageHook for InspectHook {
+        async fn before(
+            &self,
+            operation: StorageOperation,
+            _context: Option<&RequestContext>,
+            payload: &serde_json::Value,
+        ) -> Result<BeforeHookResult, HookError> {
+            self.seen.lock().push((operation, payload.clone()));
+            if let Some(reason) = self.reject.lock().clone() {
+                return Ok(BeforeHookResult::Reject(reason));
+            }
+            let mut extra = ExtraColumns::new();
+            extra.insert("TENANT_ID".to_string(), json!("t1"));
+            Ok(BeforeHookResult::Continue(extra))
+        }
+
+        async fn after(
+            &self,
+            operation: StorageOperation,
+            _context: Option<&RequestContext>,
+            payload: &serde_json::Value,
+            _result: &serde_json::Value,
+            extra: &ExtraColumns,
+        ) -> Result<ExtraColumns, HookError> {
+            self.seen.lock().push((operation, payload.clone()));
+            Ok(extra.clone())
+        }
+    }
+
+    let inner = Arc::new(CapturingItemStorage {
+        inner: MemoryConversationItemStorage::new(),
+        captured: parking_lot::Mutex::new(None),
+    });
+    let hook = Arc::new(InspectHook {
+        seen: parking_lot::Mutex::new(Vec::new()),
+        reject: parking_lot::Mutex::new(None),
+    });
+    let hooked = HookedConversationItemStorage::new(inner.clone(), hook.clone());
+    let conv_id = ConversationId::from("conv_hook_batch");
+    let first = inner
+        .create_item(NewConversationItem {
+            id: Some(ConversationItemId::from("msg_b")),
+            response_id: None,
+            item_type: "message".to_string(),
+            role: Some("user".to_string()),
+            content: json!([]),
+            status: Some("completed".to_string()),
+            tenant: None,
+        })
+        .await
+        .unwrap();
+    let second = inner
+        .create_item(NewConversationItem {
+            id: Some(ConversationItemId::from("msg_a")),
+            response_id: None,
+            item_type: "message".to_string(),
+            role: Some("assistant".to_string()),
+            content: json!([]),
+            status: Some("completed".to_string()),
+            tenant: None,
+        })
+        .await
+        .unwrap();
+    let t1 = DateTime::<Utc>::from_timestamp(1_700_000_001, 0).unwrap();
+    let t2 = DateTime::<Utc>::from_timestamp(1_700_000_002, 0).unwrap();
+    let batch = [(first.id.clone(), t1), (second.id.clone(), t2)];
+
+    hooked.link_items(&conv_id, &batch).await.unwrap();
+
+    let expected_payload = json!({
+        "conversation_id": conv_id,
+        "items_count": 2,
+        "items": [
+            { "item_id": "msg_b", "added_at": t1 },
+            { "item_id": "msg_a", "added_at": t2 },
+        ]
+    });
+    assert_eq!(
+        *hook.seen.lock(),
+        vec![
+            (StorageOperation::LinkItems, expected_payload.clone()),
+            (StorageOperation::LinkItems, expected_payload),
+        ]
+    );
+    assert_eq!(
+        inner
+            .captured
+            .lock()
+            .as_ref()
+            .and_then(|e| e.get("TENANT_ID")),
+        Some(&json!("t1"))
+    );
+
+    *hook.reject.lock() = Some("denied batch".to_string());
+    let err = hooked
+        .link_items(&ConversationId::from("conv_rejected"), &batch)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ConversationItemStorageError::Rejected(ref msg) if msg == "denied batch"),
+        "expected Rejected error, got {err:?}"
+    );
+    assert!(!inner
+        .is_item_linked(&ConversationId::from("conv_rejected"), &first.id)
+        .await
+        .unwrap());
+}

@@ -247,6 +247,15 @@ impl MemoryConversationStorage {
         self.inner.write().evict(&self.bounds, now)
     }
 
+    fn with_tenant_of<R>(&self, id: &ConversationId, f: impl FnOnce(Option<&str>) -> R) -> R {
+        let store = self.inner.read();
+        let tenant = store
+            .conversations
+            .get(id)
+            .and_then(|conv| conv.tenant.as_deref());
+        f(tenant)
+    }
+
     #[cfg(test)]
     pub(super) fn stamp_of(&self, id: &ConversationId) -> Option<DateTime<Utc>> {
         self.inner.read().order.stamp_of(id)
@@ -350,6 +359,39 @@ impl ConversationItemInner {
             self.evict(bounds, item.created_at);
             Arc::clone(item)
         }
+    }
+
+    fn check_link_visibility<'a>(
+        &self,
+        item_ids: impl IntoIterator<Item = &'a ConversationItemId>,
+        conv_tenant: Option<&str>,
+    ) -> ConversationItemResult<()> {
+        let mut batch_tenant: Option<&str> = conv_tenant;
+        for item_id in item_ids {
+            let Some(stored) = self.items.get(item_id) else {
+                continue;
+            };
+            if let Some(expected) = conv_tenant {
+                if !stored.is_visible_to(Some(expected)) {
+                    return Err(ConversationItemStorageError::StorageError(format!(
+                        "cannot link item {}: the item under this id is held by another tenant",
+                        item_id.0
+                    )));
+                }
+            } else if let Some(item_tenant) = stored.tenant.as_deref() {
+                match batch_tenant {
+                    Some(expected) if expected != item_tenant => {
+                        return Err(ConversationItemStorageError::StorageError(format!(
+                            "cannot link item {}: the item under this id is held by another tenant",
+                            item_id.0
+                        )));
+                    }
+                    None => batch_tenant = Some(item_tenant),
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Remove the previous key when the stamp changes, or a list would show the item twice
@@ -518,6 +560,7 @@ impl ConversationItemInner {
 pub struct MemoryConversationItemStorage {
     inner: Arc<RwLock<ConversationItemInner>>,
     bounds: Bounds,
+    conversations: Option<MemoryConversationStorage>,
 }
 
 impl Default for MemoryConversationItemStorage {
@@ -536,6 +579,18 @@ impl MemoryConversationItemStorage {
         Self {
             inner: Arc::new(RwLock::new(ConversationItemInner::default())),
             bounds: Bounds::new(Some(config.max_items), config.retention()),
+            conversations: None,
+        }
+    }
+
+    pub(crate) fn with_conversations(
+        config: &MemoryConfig,
+        conversations: &MemoryConversationStorage,
+    ) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(ConversationItemInner::default())),
+            bounds: Bounds::new(Some(config.max_items), config.retention()),
+            conversations: Some(conversations.clone()),
         }
     }
 
@@ -583,7 +638,13 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         item_id: &ConversationItemId,
         added_at: DateTime<Utc>,
     ) -> ConversationItemResult<()> {
-        self.inner.write().link(conversation_id, item_id, added_at);
+        let mut store = self.inner.write();
+        if let Some(conversations) = &self.conversations {
+            conversations.with_tenant_of(conversation_id, |conv_tenant| {
+                store.check_link_visibility(std::iter::once(item_id), conv_tenant)
+            })?;
+        }
+        store.link(conversation_id, item_id, added_at);
         Ok(())
     }
 
@@ -593,6 +654,11 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         items: &[(ConversationItemId, DateTime<Utc>)],
     ) -> ConversationItemResult<()> {
         let mut store = self.inner.write();
+        if let Some(conversations) = &self.conversations {
+            conversations.with_tenant_of(conversation_id, |conv_tenant| {
+                store.check_link_visibility(items.iter().map(|(id, _)| id), conv_tenant)
+            })?;
+        }
         for (item_id, added_at) in items {
             store.link(conversation_id, item_id, *added_at);
         }

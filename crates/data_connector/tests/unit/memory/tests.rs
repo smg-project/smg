@@ -1063,6 +1063,105 @@ async fn a_link_is_written_only_for_an_item_the_store_holds() {
 }
 
 #[tokio::test]
+async fn a_wired_memory_store_refuses_to_link_an_evicted_item_replaced_by_another_tenant() {
+    use crate::{create_storage, HistoryBackend, StorageFactoryConfig};
+
+    let config = MemoryConfig {
+        max_responses: 10,
+        max_items: 2,
+        retention_secs: None,
+    };
+    let bundle = create_storage(StorageFactoryConfig {
+        backend: &HistoryBackend::Memory,
+        oracle: None,
+        postgres: None,
+        redis: None,
+        memory: Some(&config),
+        hook: None,
+    })
+    .await
+    .unwrap();
+    let conv_b = bundle
+        .conversation_storage
+        .create_conversation(NewConversation {
+            id: None,
+            metadata: None,
+            tenant: Some("tenant-b".to_string()),
+        })
+        .await
+        .unwrap();
+    let items = bundle.conversation_item_storage;
+
+    let item_for = |id: &str, tenant: &str, text: &str| NewConversationItem {
+        id: Some(ConversationItemId::from(id)),
+        response_id: None,
+        item_type: "message".to_string(),
+        role: Some("user".to_string()),
+        content: json!([{"type": "input_text", "text": text}]),
+        status: Some("completed".to_string()),
+        tenant: Some(tenant.to_string()),
+    };
+
+    let first = items
+        .create_item(item_for("msg_reused", "tenant-b", "original"))
+        .await
+        .unwrap();
+    let second = items
+        .create_item(item_for("msg_b2", "tenant-b", "second"))
+        .await
+        .unwrap();
+    let third = items
+        .create_item(item_for("msg_b3", "tenant-b", "third"))
+        .await
+        .unwrap();
+    assert!(
+        items.get_item(&first.id).await.unwrap().is_none(),
+        "msg_reused was evicted once the third item arrived"
+    );
+
+    items
+        .create_item(item_for("msg_reused", "tenant-a", "secret"))
+        .await
+        .unwrap();
+
+    let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+    let batch = [
+        (first.id.clone(), now),
+        (second.id.clone(), now + TimeDelta::microseconds(1)),
+        (third.id.clone(), now + TimeDelta::microseconds(2)),
+    ];
+    let err = items.link_items(&conv_b.id, &batch).await.unwrap_err();
+    assert!(
+        matches!(err, ConversationItemStorageError::StorageError(ref msg) if msg.contains("held by another tenant")),
+        "replacement by another tenant must fail the batch: {err:?}"
+    );
+    assert!(
+        items
+            .list_items(
+                &conv_b.id,
+                ListParams {
+                    limit: 10,
+                    order: SortOrder::Asc,
+                    after: None,
+                },
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "no item in the rejected batch is linked"
+    );
+
+    let single_err = items
+        .link_item(&conv_b.id, &first.id, now)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(single_err, ConversationItemStorageError::StorageError(ref msg) if msg.contains("held by another tenant")),
+        "single link_item must also refuse another tenant's replacement: {single_err:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_conversation_item_storage_clone_shares_state() {
     let store = MemoryConversationItemStorage::new();
     let clone = store.clone();

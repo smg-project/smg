@@ -10,12 +10,9 @@ wit_bindgen::generate!({
 });
 
 use exports::smg::storage::{
-    storage_hook_after::Guest as AfterGuest,
-    storage_hook_before::Guest as BeforeGuest,
+    storage_hook_after::Guest as AfterGuest, storage_hook_before::Guest as BeforeGuest,
 };
-use smg::storage::storage_hook_types::{
-    BeforeResult, ContextEntry, ExtraColumn, Operation,
-};
+use smg::storage::storage_hook_types::{BeforeResult, ContextEntry, ExtraColumn, Operation};
 
 struct PassthroughHook;
 
@@ -27,7 +24,8 @@ impl BeforeGuest for PassthroughHook {
             | Operation::CreateConversation
             | Operation::UpdateConversation
             | Operation::CreateItem
-            | Operation::LinkItem => {
+            | Operation::LinkItem
+            | Operation::LinkItems => {
                 vec![ExtraColumn {
                     name: "HOOK_ACTIVE".to_string(),
                     value: "true".to_string(),
