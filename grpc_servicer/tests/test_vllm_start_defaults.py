@@ -1654,7 +1654,6 @@ def test_plugin_standalone_headless_capture_cap_runner_probe_failure_warns_stder
 
     # Default auto mode with explicit cap env override also emits the applied 1024 cap on stderr.
     calls.clear()
-    capture_cap._logged.clear()
     monkeypatch.setenv(capture_cap.CAPTURE_CAP_ENV, "1024")
     with _no_handlers_anywhere():
         capsys.readouterr()
