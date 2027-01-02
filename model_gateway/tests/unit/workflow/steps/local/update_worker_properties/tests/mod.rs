@@ -1760,7 +1760,7 @@ async fn malformed_mamba_cache_label_update_is_refused() {
     let mut ctx = make_context(
         Arc::clone(&app_ctx),
         Arc::clone(&worker),
-        labels_of(&[("uses_mamba_radix_cache", "ture")]),
+        labels_of(&[("uses_mamba_radix_cache", "yes")]),
     );
     let err = UpdateWorkerPropertiesStep
         .execute(&mut ctx)

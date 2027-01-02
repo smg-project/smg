@@ -193,8 +193,8 @@ fn moving_existing_hash_to_another_prefix_does_not_carry_old_children() {
 
     let ab = request_prefix_hashes(&[ca, cb]);
     assert_eq!(view.cap(&ab, 2, 16).depth, 0);
-    let abd = request_prefix_hashes(&[ca, cb, cd]);
-    assert_eq!(view.cap(&abd, 3, 16).depth, 3);
+    let ab_d = request_prefix_hashes(&[ca, cb, cd]);
+    assert_eq!(view.cap(&ab_d, 3, 16).depth, 3);
 }
 
 #[test]
@@ -225,20 +225,16 @@ fn group_views_bounded_inferred_lookup_matches_per_worker_cap_and_cleans_on_remo
         }
     }
 
-    let mut prefixes = Vec::new();
+    let prefixes =
+        request_prefix_hashes(&hashes.iter().copied().map(ContentHash).collect::<Vec<_>>());
     let mut kept: Vec<(u32, u32)> = (0..64u32).map(|w| (w, 64)).chain([(70, 40)]).collect();
-    groups.cap_deepest(&hashes, 16, 1, &mut kept, &mut prefixes);
-    assert!(kept.contains(&(7, 64)));
-    assert!(
-        !kept.contains(&(9, 32)),
-        "early exit at cap=1 stops above depth 32"
-    );
+    groups.cap_deepest(&hashes, 16, 1, &mut |_| 0, &mut kept);
+    assert_eq!(kept, vec![(7, 64)]);
 
     // With cap=2, worker 7 (64) and plain worker 70 (40) satisfy cap=2 above depth 32.
     let mut kept2: Vec<(u32, u32)> = (0..64u32).map(|w| (w, 64)).chain([(70, 40)]).collect();
-    groups.cap_deepest(&hashes, 16, 2, &mut kept2, &mut prefixes);
-    assert!(kept2.contains(&(7, 64)) && kept2.contains(&(70, 40)));
-    assert!(!kept2.contains(&(9, 32)));
+    groups.cap_deepest(&hashes, 16, 2, &mut |_| 0, &mut kept2);
+    assert_eq!(kept2, vec![(7, 64), (70, 40)]);
 
     // Removing worker 7 drops its checkpoint from the shared index; reusing id 7 without a leaf
     // at 64 does not inherit stale checkpoints, so cap=2 now reaches worker 9 (32).
@@ -253,9 +249,8 @@ fn group_views_bounded_inferred_lookup_matches_per_worker_cap_and_cleans_on_remo
     reused.main_stored(None, &chain);
     reused.main_stored(Some(chain[63].0), &[extra]);
     let mut kept3: Vec<(u32, u32)> = (0..64u32).map(|w| (w, 64)).chain([(70, 40)]).collect();
-    groups.cap_deepest(&hashes, 16, 2, &mut kept3, &mut prefixes);
-    assert!(!kept3.iter().any(|&(w, _)| w == 7));
-    assert!(kept3.contains(&(70, 40)) && kept3.contains(&(9, 32)));
+    groups.cap_deepest(&hashes, 16, 2, &mut |_| 0, &mut kept3);
+    assert_eq!(kept3, vec![(70, 40), (9, 32)]);
 }
 
 #[test]
@@ -362,15 +357,18 @@ fn mixed_fleet_keeps_shared_lookup_for_inferred_holders() {
     // Holding v0.inner.write() proves cap_deepest uses the shared index (never v0.cap()) both when
     // explicit worker 80 is absent from candidates and when worker 80 is also a candidate.
     let _hold_v0 = v0.inner.write();
-    let mut prefixes = Vec::new();
     let mut kept = vec![(0u32, 8u32)];
-    groups.cap_deepest(&hashes, 16, 1, &mut kept, &mut prefixes);
+    groups.cap_deepest(&hashes, 16, 1, &mut |_| 0, &mut kept);
     assert_eq!(kept, vec![(0, 5)]);
 
     // Explicit candidate (raw 8 -> capped 2) must not suppress inferred candidate (cp 5) at cap=1.
     let mut mixed = vec![(80u32, 8u32), (0u32, 8u32)];
-    groups.cap_deepest(&hashes, 16, 1, &mut mixed, &mut prefixes);
-    assert!(mixed.contains(&(0, 5)) && mixed.contains(&(80, 2)));
+    groups.cap_deepest(&hashes, 16, 1, &mut |_| 0, &mut mixed);
+    assert_eq!(mixed, vec![(0, 5)]);
+
+    let mut mixed2 = vec![(80u32, 8u32), (0u32, 8u32)];
+    groups.cap_deepest(&hashes, 16, 2, &mut |_| 0, &mut mixed2);
+    assert_eq!(mixed2, vec![(0, 5), (80, 2)]);
 }
 
 #[test]
@@ -408,30 +406,222 @@ fn single_eligible_worker_intersects_bitsets_and_handles_high_worker_ids() {
     v_hit.set_inferred_state(true);
     v_hit.main_stored(None, &chain[..10]);
 
-    let mut prefixes = Vec::new();
     let mut only_hi = vec![(1500u32, 16u32)];
-    groups.cap_deepest(&hashes, 16, 1, &mut only_hi, &mut prefixes);
+    groups.cap_deepest(&hashes, 16, 1, &mut |_| 0, &mut only_hi);
     assert!(only_hi.is_empty());
 
     let mut both_hi = vec![(1500u32, 16u32), (1501u32, 10u32)];
-    groups.cap_deepest(&hashes, 16, 1, &mut both_hi, &mut prefixes);
+    groups.cap_deepest(&hashes, 16, 1, &mut |_| 0, &mut both_hi);
     assert_eq!(both_hi, vec![(1501, 10)]);
 
     // Scratch retains bitset capacity for high worker IDs across repeated calls.
     let cap_before = SWEEP_SCRATCH.with(|c| {
         let s = c.take();
-        let cap = s.live.capacity();
+        let cap = s.live.words.capacity();
         c.set(s);
         cap
     });
     assert!(cap_before > 1500 / 64);
     let mut again = vec![(1500u32, 16u32)];
-    groups.cap_deepest(&hashes, 16, 1, &mut again, &mut prefixes);
+    groups.cap_deepest(&hashes, 16, 1, &mut |_| 0, &mut again);
     let cap_after = SWEEP_SCRATCH.with(|c| {
         let s = c.take();
-        let cap = s.live.capacity();
+        let cap = s.live.words.capacity();
         c.set(s);
         cap
     });
     assert_eq!(cap_before, cap_after);
+}
+
+#[test]
+fn cutoff_tie_at_cap_one_materializes_only_sampled_winner() {
+    use crate::{ChainBlockMap, StoredBlock};
+
+    let chain = ChainIndex::with_max_workers(512);
+    let groups = GroupViews::new();
+    let hashes: Vec<u64> = (1..=8u64).collect();
+    let stored: Vec<StoredBlock> = hashes
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| StoredBlock {
+            seq_hash: SequenceHash(500 + i as u64),
+            content_hash: ContentHash(h),
+        })
+        .collect();
+    let named: Vec<(SequenceHash, ContentHash)> = stored
+        .iter()
+        .map(|b| (b.seq_hash, b.content_hash))
+        .collect();
+
+    let mut within = [0u64; 4];
+    for i in 0..256u32 {
+        let w = chain.intern_worker(&format!("w-{i}")).expect("intern");
+        let mut map = ChainBlockMap::new();
+        chain
+            .apply_stored(w, &stored, None, &mut map)
+            .expect("store");
+        let v = groups.get_or_create(w);
+        v.set_inferred_state(true);
+        v.main_stored(None, &named);
+        within[w as usize / 64] |= 1u64 << (w & 63);
+    }
+
+    let mut kept = Vec::new();
+    let mut draws = Vec::new();
+    groups.deepest_into(
+        &chain,
+        &hashes,
+        16,
+        &within,
+        1,
+        &mut |n| {
+            draws.push(n);
+            137
+        },
+        &mut kept,
+    );
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].1, 8);
+    assert_eq!(draws, vec![256]);
+
+    let first_winner = kept[0].0;
+    let mut kept_other = Vec::new();
+    groups.deepest_into(&chain, &hashes, 16, &within, 1, &mut |_| 0, &mut kept_other);
+    assert_eq!(kept_other.len(), 1);
+    assert_ne!(kept_other[0].0, first_winner);
+
+    let mut draws3 = Vec::new();
+    let mut kept3 = Vec::new();
+    groups.deepest_into(
+        &chain,
+        &hashes,
+        16,
+        &within,
+        3,
+        &mut |n| {
+            draws3.push(n);
+            n / 2
+        },
+        &mut kept3,
+    );
+    assert_eq!(draws3, vec![256, 255, 254]);
+    assert_eq!(kept3.len(), 3);
+    assert!(kept3.iter().all(|&(_, d)| d == 8));
+    assert_ne!(kept3[0].0, kept3[1].0);
+    assert_ne!(kept3[1].0, kept3[2].0);
+    assert_ne!(kept3[0].0, kept3[2].0);
+
+    // Partial-run depths on ChainIndex (non-uniform lengths) match per-worker cap rules.
+    let mut partial_within = [0u64; 5];
+    let w_short = chain.intern_worker("short").expect("short");
+    let mut short_map = ChainBlockMap::new();
+    chain
+        .apply_stored(w_short, &stored[..3], None, &mut short_map)
+        .expect("short store");
+    let v_short = groups.get_or_create(w_short);
+    v_short.set_inferred_state(true);
+    v_short.main_stored(None, &named[..3]);
+
+    let w_deep_ext = chain.intern_worker("deep-ext").expect("deep-ext");
+    let mut ext_map = ChainBlockMap::new();
+    let mut ext_blocks = stored.clone();
+    ext_blocks.push(StoredBlock {
+        seq_hash: SequenceHash(999),
+        content_hash: ContentHash(999),
+    });
+    chain
+        .apply_stored(w_deep_ext, &ext_blocks, None, &mut ext_map)
+        .expect("ext store");
+    let v_ext = groups.get_or_create(w_deep_ext);
+    v_ext.set_inferred_state(true);
+    v_ext.main_stored(
+        None,
+        &ext_blocks
+            .iter()
+            .map(|b| (b.seq_hash, b.content_hash))
+            .collect::<Vec<_>>(),
+    );
+
+    for w in [w_short, w_deep_ext] {
+        partial_within[w as usize / 64] |= 1u64 << (w & 63);
+    }
+    let mut partial_kept = Vec::new();
+    groups.deepest_into(
+        &chain,
+        &hashes,
+        16,
+        &partial_within,
+        1,
+        &mut |_| 0,
+        &mut partial_kept,
+    );
+    assert_eq!(partial_kept, vec![(w_short, 3)]);
+}
+
+#[test]
+fn wide_branch_reverse_eviction_stays_linear() {
+    let view = WorkerGroups::new();
+    view.set_inferred_state(true);
+    let root = (SequenceHash(1), ContentHash(1));
+    view.main_stored(None, &[root]);
+    const FANOUT: u64 = 15_000;
+    for i in 0..FANOUT {
+        let h = SequenceHash(10 + i);
+        let c = ContentHash(10 + i);
+        view.main_stored(Some(root.0), &[(h, c)]);
+    }
+    // Remove a middle child, a front child, then all remaining in reverse order and verify slots.
+    view.main_removed(&[SequenceHash(10 + FANOUT / 2), SequenceHash(10)]);
+    {
+        let inner = view.inner.read();
+        let state = inner.inferred_state.as_ref().expect("inferred state");
+        let kids = state
+            .children
+            .get(&(0, root.0, SequenceHash(1)))
+            .expect("children");
+        assert_eq!(kids.len(), (FANOUT - 2) as usize);
+        for (idx, &ch) in kids.iter().enumerate() {
+            let block = state.blocks.get(&(0, ch)).expect("child block");
+            assert_eq!(block.parent_slot as usize, idx);
+        }
+    }
+    let started = std::time::Instant::now();
+    for i in (1..FANOUT).rev() {
+        if i == FANOUT / 2 {
+            continue;
+        }
+        view.main_removed(&[SequenceHash(10 + i)]);
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_millis() < 200,
+        "reverse-order wide-branch eviction took {elapsed:?} for {FANOUT} children"
+    );
+    assert_eq!(view.cap(&[SequenceHash(1)], 1, 16).depth, 1);
+}
+
+#[test]
+fn pending_copy_credit_cancelled_by_removal_before_placement() {
+    let view = WorkerGroups::new();
+    view.set_inferred_state(true);
+    let all: Vec<(SequenceHash, ContentHash)> = contents(3)
+        .into_iter()
+        .enumerate()
+        .map(|(at, content)| (engine(at), content))
+        .collect();
+    let path = prefixes(3);
+
+    // Credit host C on rank 1 before placement, then remove host C before placement.
+    view.main_copies_for_rank(1, 1, &[engine(2)]);
+    view.main_removed_for_rank(1, 1, &[], &[engine(2)]);
+    {
+        let inner = view.inner.read();
+        let state = inner.inferred_state.as_ref().expect("inferred state");
+        assert!(state.pending_copies.is_empty());
+    }
+
+    // Storing device ABC and removing device C must now retire C cleanly.
+    view.main_stored_for_rank(1, 0, None, &all, false);
+    view.main_removed_for_rank(1, 0, &[], &[engine(2)]);
+    assert_eq!(view.cap(&path, 3, 16).depth, 2);
 }

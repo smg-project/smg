@@ -1312,8 +1312,7 @@ fn dp_ranks_resolve_and_refresh_inferred_state_per_row() {
     assert_eq!(rig.capped_overlap(r1, &full).depth, 3);
 
     // Patch rank 1 to cap 2 -> immediately lifts cap on rank 1 while retaining blocks.
-    let mut sig = objects.subscribe_event_signals();
-    let carrier_oid = objects.object(r0).expect("rank 0 object id");
+    let sig = objects.subscribe_event_signals();
     assert!(objects
         .patch(
             &store,
@@ -1325,10 +1324,12 @@ fn dp_ranks_resolve_and_refresh_inferred_state_per_row() {
             1,
         )
         .is_some());
-    assert_eq!(rig.capped_overlap(r1, &interior).depth, 2);
+    assert!(rig.worker_view(r1).is_none());
+    assert_eq!(rig.raw_overlaps(&interior).get(&r1), Some(&2));
     assert!(!sig.has_changed().expect("watch open"));
 
-    // Patch rank 0 to cap 1 -> drops stale uncapped blocks, requests carrier resync, and caps new stores.
+    // Patch rank 0 to cap 1 -> drops only rank 0's stale uncapped blocks without resetting the
+    // shared carrier stream, preserves rank 1, and caps new stores on rank 0.
     assert!(objects
         .patch(
             &store,
@@ -1340,10 +1341,10 @@ fn dp_ranks_resolve_and_refresh_inferred_state_per_row() {
             1,
         )
         .is_some());
-    assert!(sig.has_changed().expect("watch open"));
-    assert!(objects.take_signals_reset().contains(&carrier_oid));
-    sig.mark_unchanged();
+    assert!(!sig.has_changed().expect("watch open"));
+    assert!(objects.take_signals_reset().is_empty());
     assert_eq!(rig.raw_overlaps(&interior).get(&r0), None);
+    assert_eq!(rig.raw_overlaps(&interior).get(&r1), Some(&2));
     let b0_next = make_batch(2, 0, None, [groupless(&[(30, 1), (31, 2), (32, 3)])]);
     assert_eq!(
         sink.admit(stream, 0, batch_facts(&b0_next), &b0_next),
@@ -1352,7 +1353,8 @@ fn dp_ranks_resolve_and_refresh_inferred_state_per_row() {
     assert_eq!(rig.capped_overlap(r0, &interior).depth, 0);
     assert_eq!(rig.capped_overlap(r0, &full).depth, 3);
 
-    // Patch rank 1 back to cap 1 while populated -> clears rank 1 and signals carrier resync too.
+    // Patch rank 1 back to cap 1 while populated -> clears only rank 1, preserves rank 0, and
+    // leaves the carrier stream uninterrupted.
     assert!(objects
         .patch(
             &store,
@@ -1364,7 +1366,117 @@ fn dp_ranks_resolve_and_refresh_inferred_state_per_row() {
             2,
         )
         .is_some());
-    assert!(sig.has_changed().expect("watch open"));
-    assert!(objects.take_signals_reset().contains(&carrier_oid));
+    assert!(!sig.has_changed().expect("watch open"));
+    assert!(objects.take_signals_reset().is_empty());
     assert_eq!(rig.raw_overlaps(&interior).get(&r1), None);
+    assert_eq!(rig.capped_overlap(r0, &full).depth, 3);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn disabling_last_inferred_lane_retires_view_and_restores_empty_group_views() {
+    use crate::store::WorkerPatch;
+
+    let store = Arc::new(MemoryStore::new());
+    let tables = Arc::new(KvTables::default());
+    let objects = Arc::new(
+        Objects::new(Arc::new(WorkerRegistry::<Members>::new()))
+            .with_kv_tables(Arc::clone(&tables)),
+    );
+
+    let mut cap1 = BTreeMap::new();
+    cap1.insert("uses_mamba_radix_cache".to_owned(), "true".to_owned());
+    cap1.insert("mamba_path_state_cap".to_owned(), "1".to_owned());
+    let mut cap2 = BTreeMap::new();
+    cap2.insert("uses_mamba_radix_cache".to_owned(), "true".to_owned());
+    cap2.insert("mamba_path_state_cap".to_owned(), "2".to_owned());
+
+    let mut facts = rank_facts(ENGINE_URL.to_owned(), 0, 1);
+    facts.labels = cap1.clone();
+    let r0 = objects
+        .upsert(&store, facts, Registrant::Control)
+        .expect("row upsert")
+        .id();
+
+    let host = KvHost::new(Arc::clone(&objects));
+    let w0 = objects.registry().get_by_url(ENGINE_URL).expect("worker");
+    let (sink, stream) = host
+        .open(host.enroll(&w0, MODEL), &w0, MODEL)
+        .expect("feed");
+    let groupless = |pairs: &[(i64, u32)]| {
+        Data::Stored(KvBlocksStored {
+            blocks: pairs
+                .iter()
+                .map(|&(hash, block_id)| KvBlock {
+                    block_hash: hash,
+                    token_ids: tokens_for(block_id).to_vec(),
+                    block_size: BLOCK_SIZE as i32,
+                    ..KvBlock::default()
+                })
+                .collect(),
+            ..KvBlocksStored::default()
+        })
+    };
+
+    let b1 = make_batch(1, 0, None, [groupless(&[(10, 1), (11, 2), (12, 3)])]);
+    assert_eq!(
+        sink.admit(stream, 0, batch_facts(&b1), &b1),
+        BatchOutcome::Applied
+    );
+
+    let lent = tables.lend(MODEL).expect("model index lent");
+    assert!(!lent.chain().1.is_empty());
+
+    assert!(objects
+        .patch(
+            &store,
+            r0,
+            WorkerPatch {
+                labels: Some(cap2),
+                ..Default::default()
+            },
+            1,
+        )
+        .is_some());
+    assert!(
+        lent.chain().1.is_empty(),
+        "disabling the last inferred-only lane must retire its GroupViews entry"
+    );
+
+    // Subsequent batches drop the cached worker view handle and keep GroupViews empty.
+    let b2 = make_batch(2, 0, None, [groupless(&[(20, 4), (21, 5), (22, 6)])]);
+    assert_eq!(
+        sink.admit(stream, 0, batch_facts(&b2), &b2),
+        BatchOutcome::Applied
+    );
+    assert!(lent.chain().1.is_empty());
+
+    // Re-enabling inference attaches a fresh view and caps new stores again.
+    assert!(objects
+        .patch(
+            &store,
+            r0,
+            WorkerPatch {
+                labels: Some(cap1),
+                ..Default::default()
+            },
+            2,
+        )
+        .is_some());
+    let b3 = make_batch(3, 0, None, [groupless(&[(30, 7), (31, 8), (32, 9)])]);
+    assert_eq!(
+        sink.admit(stream, 0, batch_facts(&b3), &b3),
+        BatchOutcome::Applied
+    );
+    assert!(!lent.chain().1.is_empty());
+    let rig = Rig {
+        tables: Arc::clone(&tables),
+        sink: Arc::clone(&sink),
+        stream,
+        ranks: vec![r0],
+    };
+    let interior = prompt_hashes(&[7, 8], NS_PLAIN);
+    let full = prompt_hashes(&[7, 8, 9], NS_PLAIN);
+    assert_eq!(rig.capped_overlap(r0, &interior).depth, 0);
+    assert_eq!(rig.capped_overlap(r0, &full).depth, 3);
 }

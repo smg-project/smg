@@ -2345,7 +2345,7 @@ async fn malformed_configured_bootstrap_port_label_is_rejected_before_merge() {
 #[tokio::test]
 async fn malformed_configured_mamba_cache_label_is_rejected_before_merge() {
     for (key, bad) in [
-        ("uses_mamba_radix_cache", "ture"),
+        ("uses_mamba_radix_cache", "yes"),
         ("uses_mamba_radix_cache", "true\n"),
         ("mamba_path_state_cap", "0"),
         ("mamba_path_state_cap", "two"),

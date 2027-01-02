@@ -1771,8 +1771,6 @@ fn unpinned_dp_worker_isolates_inferred_topology_and_removals_per_rank() {
     let ab = tokens_for(2, 100);
     let mut abc = ab.clone();
     abc.extend_from_slice(&tokens_for(1, 500));
-    let mut abd = ab.clone();
-    abd.extend_from_slice(&tokens_for(1, 600));
 
     let ranked = |seq: u64, rank: i32, events: Vec<KvCacheEvent>| KvEventBatch {
         dp_rank: Some(rank),

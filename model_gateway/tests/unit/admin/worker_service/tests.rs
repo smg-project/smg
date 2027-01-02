@@ -1995,7 +1995,7 @@ fn malformed_mamba_cache_labels_are_rejected_and_valid_or_absent_pass() {
     validate_labels(&valid).expect("valid mamba labels pass");
 
     for (key, bad) in [
-        ("uses_mamba_radix_cache", "ture"),
+        ("uses_mamba_radix_cache", "yes"),
         ("mamba_path_state_cap", "0"),
         ("mamba_max_states_per_path", "abc"),
         ("hybrid_cache_checkpoints_level", "1"),

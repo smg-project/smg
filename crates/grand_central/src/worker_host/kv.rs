@@ -182,6 +182,7 @@ struct Applied {
     /// The lane's [`LaneWriter::emptied`] when the state was last applied, `None` before the first
     /// batch. A batch that reads another resets the state first: the tables emptied the rank.
     emptied: Option<u64>,
+    views_gen: u64,
     released: bool,
     /// The generation of the newest feed of the row's stream.
     feed: u64,
@@ -755,11 +756,16 @@ impl KvAdapter {
             state,
             lane: cached_lane,
             emptied,
+            views_gen,
             ..
         } = &mut *locked;
         let (outcome, note) =
             self.tables
                 .admit_noted_cached(row, rank, cached_lane, facts, &mut |lane| {
+                    if *views_gen != lane.views_gen() {
+                        state.groups = None;
+                        *views_gen = lane.views_gen();
+                    }
                     state.set_inferred_state(lane.infer_state());
                     if *emptied != Some(lane.emptied()) {
                         state.index_emptied_in(&Lane(lane), lane.worker());

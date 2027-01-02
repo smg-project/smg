@@ -44,6 +44,7 @@ struct Held {
     worker: u32,
     map: ChainBlockMap,
     emptied: u64,
+    views_gen: u64,
     infer_state: bool,
 }
 
@@ -83,6 +84,10 @@ impl LaneWriter<'_> {
 
     pub(crate) fn infer_state(&self) -> bool {
         self.held.infer_state
+    }
+
+    pub(crate) fn views_gen(&self) -> u64 {
+        self.held.views_gen
     }
 
     pub(crate) fn map(&mut self) -> &mut ChainBlockMap {
@@ -441,21 +446,16 @@ pub struct KvTables {
 }
 
 impl KvTables {
-    #[cfg(test)]
-    pub(super) fn member(&self, row: &WorkerRow) -> Option<Refusal> {
-        self.member_with_resync(row).0
-    }
-
     /// Called under the holder's lock; the caller reports the refusal once it has let that go.
-    /// The boolean is true when enabling inference cleared a populated lane and needs a resync.
-    pub(super) fn member_with_resync(&self, row: &WorkerRow) -> (Option<Refusal>, bool) {
+    pub(super) fn member(&self, row: &WorkerRow) -> Option<Refusal> {
         let facts = &row.facts;
         let model = indexed_under(row);
         let infer_state = infers_mamba_state_labels(|k| facts.labels.get(k).map(String::as_str));
         let stands = self.holds_lane_of(row.id, model.map(String::as_str), facts.dp_rank);
         match stands {
             Some(true) => {
-                return (None, self.set_lane_infer_state(row.id, infer_state));
+                self.set_lane_infer_state(row.id, infer_state);
+                return None;
             }
             Some(false) => self.free_lane(row.id),
             None => {}
@@ -464,9 +464,7 @@ impl KvTables {
         let table = &mut *table;
         let refused = table.overflowed.get_mut(&row.id);
         let stood = refused.is_some_and(|refused| mem::take(&mut refused.stands));
-        let Some(model) = model else {
-            return (None, false);
-        };
+        let model = model?;
         let held = table
             .indexes
             .entry(model.as_str().into())
@@ -486,7 +484,7 @@ impl KvTables {
             {
                 refused.count += 1;
             }
-            return (Some(Refusal { first }), false);
+            return Some(Refusal { first });
         };
         held.index.take(worker);
         held.lanes += 1;
@@ -505,6 +503,7 @@ impl KvTables {
                 worker,
                 map: ChainBlockMap::new(),
                 emptied: emptying(),
+                views_gen: emptying(),
                 infer_state,
             }),
         };
@@ -522,10 +521,10 @@ impl KvTables {
                 lane: Arc::new(LaneSlot::new(lane)),
             },
         );
-        (None, false)
+        None
     }
 
-    fn set_lane_infer_state(&self, id: WorkerId, infer_state: bool) -> bool {
+    fn set_lane_infer_state(&self, id: WorkerId, infer_state: bool) {
         let slot = self
             .table
             .lock()
@@ -533,32 +532,32 @@ impl KvTables {
             .get(&id)
             .map(|e| Arc::clone(&e.lane));
         let Some(slot) = slot else {
-            return false;
+            return;
         };
         let mut lane = slot.lock();
         let Some(held) = &mut lane.held else {
-            return false;
+            return;
         };
         if held.infer_state == infer_state {
-            return false;
+            return;
         }
         held.infer_state = infer_state;
         if !infer_state {
             if let Some(view) = held.index.groups.get(held.worker) {
                 view.set_inferred_state(false);
+                if view.groups().is_empty() && view.pending_blocks() == 0 {
+                    held.index.groups.remove(held.worker);
+                    held.views_gen = emptying();
+                }
             }
-            false
         } else if !held.map.is_empty()
             && !held
                 .index
                 .groups
                 .get(held.worker)
-                .is_some_and(|view| !view.groups().is_empty())
+                .is_some_and(|view| !view.groups().is_empty() || view.pending_blocks() > 0)
         {
-            lane.start_over();
-            true
-        } else {
-            false
+            held.cleared();
         }
     }
 

@@ -252,7 +252,7 @@ fn a_patch_is_held_to_the_bounds_of_the_row_it_would_make() {
 fn malformed_mamba_cache_labels_are_refused_on_registration_and_patch() {
     let bare = facts(&spec(), None).expect("a bare row");
     for (k, v) in [
-        ("uses_mamba_radix_cache", "ture"),
+        ("uses_mamba_radix_cache", "yes"),
         ("mamba_path_state_cap", "one"),
         ("mamba_path_state_cap", "0"),
         ("mamba_max_states_per_path", "-2"),

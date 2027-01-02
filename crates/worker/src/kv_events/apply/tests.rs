@@ -2885,3 +2885,116 @@ fn held_copy_credits_from_parentless_and_refused_stores_keep_inferred_checkpoint
     assert_eq!(view2.cap(&ab_prefixes, 2, 4).depth, 2);
     assert_eq!(view2.cap(&ab_prefixes, 1, 4).depth, 0);
 }
+
+#[test]
+fn unpinned_rank_preserves_host_copy_credited_before_first_placement() {
+    let indexer = KvIndex::chain();
+    let w = indexer
+        .intern_worker("http://unpinned-pending:8000")
+        .unwrap();
+    let mut wb = WorkerIndexState::default();
+    wb.set_inferred_state(true);
+
+    let full: Vec<u32> = TOKENS
+        .iter()
+        .chain(SECOND.iter())
+        .chain(THIRD.iter())
+        .copied()
+        .collect();
+    let full_hashes = compute_request_content_hashes(&full, 4);
+    let full_prefixes = request_prefix_hashes(&full_hashes);
+
+    let batch = |rank: i32, events: Vec<KvCacheEvent>| KvEventBatch {
+        dp_rank: Some(rank),
+        events,
+        ..Default::default()
+    };
+    let abc_store = || KvBlocksStored {
+        blocks: vec![block(1, &TOKENS), block(2, &SECOND), block(3, &THIRD)],
+        ..Default::default()
+    };
+    let mut host_c = KvBlocksStored {
+        blocks: vec![block(3, &THIRD)],
+        parent_block_hash: Some(2),
+        tier: Some(KvCacheTier::Host as i32),
+        ..Default::default()
+    };
+    host_c.blocks[0].block_size = 4;
+
+    let url = "http://unpinned-pending:8000";
+    // Rank 0 stores ABC and evicts B.
+    apply_batch_measured(
+        &batch(0, vec![store_event(abc_store())]),
+        url,
+        w,
+        &indexer,
+        &mut wb,
+    );
+    apply_batch_measured(
+        &batch(
+            0,
+            vec![KvCacheEvent {
+                data: Some(kv_cache_event::Data::Removed(removed_event(2))),
+                ..Default::default()
+            }],
+        ),
+        url,
+        w,
+        &indexer,
+        &mut wb,
+    );
+
+    // Rank 1 reports host C under missing B before rank 1 has any placement of C, then stores
+    // device ABC and removes device C. Host C must keep rank 1's checkpoint at C (depth 3).
+    apply_batch_measured(
+        &batch(1, vec![store_event(host_c)]),
+        url,
+        w,
+        &indexer,
+        &mut wb,
+    );
+    apply_batch_measured(
+        &batch(1, vec![store_event(abc_store())]),
+        url,
+        w,
+        &indexer,
+        &mut wb,
+    );
+    apply_batch_measured(
+        &batch(
+            1,
+            vec![KvCacheEvent {
+                data: Some(kv_cache_event::Data::Removed(removed_event(3))),
+                ..Default::default()
+            }],
+        ),
+        url,
+        w,
+        &indexer,
+        &mut wb,
+    );
+
+    let view = indexer.groups().get(w).expect("inferred view");
+    assert_eq!(overlap(&indexer, w, &full_hashes), 3);
+    assert_eq!(view.cap(&full_prefixes, 3, 4).depth, 3);
+    // Rank 0 evicted B leaving A (depth 1) as a leaf, while rank 1's B is not a leaf while Host C lives.
+    assert_eq!(view.cap(&full_prefixes, 2, 4).depth, 1);
+
+    // Removing rank 1's host copy of C retires C and promotes B to a leaf checkpoint.
+    let mut rm_host_c = removed_event(3);
+    rm_host_c.tier = Some(KvCacheTier::Host as i32);
+    apply_batch_measured(
+        &batch(
+            1,
+            vec![KvCacheEvent {
+                data: Some(kv_cache_event::Data::Removed(rm_host_c)),
+                ..Default::default()
+            }],
+        ),
+        url,
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.cap(&full_prefixes, 3, 4).depth, 2);
+}

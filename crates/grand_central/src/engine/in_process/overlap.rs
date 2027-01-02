@@ -17,7 +17,7 @@ use std::{
 use arc_swap::ArcSwapOption;
 use kv_index::{
     hash_token_head, live_holders_in, record_in, salt::content_hash_with_seed, ChainIndex,
-    GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree, Tree as StringTree,
+    GroupViews, PlacementMap, TenantId, TokenTree, Tree as StringTree,
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -168,18 +168,15 @@ pub fn deepest_within_groups(
         index.deepest_into(block_hashes, |hash| *hash, within, cap, below, kept);
         return;
     }
-    kept.clear();
-    index.score_into(
+    groups.deepest_into(
+        index,
         block_hashes,
-        |hash| *hash,
-        false,
-        |worker, depth| {
-            if is_set(within, worker as usize) {
-                kept.push((worker, depth));
-            }
-        },
+        block_size as usize,
+        within,
+        cap,
+        below,
+        kept,
     );
-    keep_within_groups(Some(groups), block_hashes, block_size, cap, below, kept);
 }
 
 /// [`deepest_within_groups`] over `holders` a host scored by an index of its own, each a worker's
@@ -203,30 +200,14 @@ pub fn deepest_of_within_groups(
     kept.clear();
     let holders = holders.into_iter();
     kept.extend(holders.filter(|&(worker, _)| is_set(within, worker as usize)));
-    let groups = (!groups.is_empty()).then_some(groups);
-    keep_within_groups(groups, block_hashes, block_size, cap, below, kept);
-}
-
-thread_local! {
-    static PREFIXES: Cell<Vec<SequenceHash>> = const { Cell::new(Vec::new()) };
-}
-
-fn keep_within_groups(
-    groups: Option<&GroupViews>,
-    block_hashes: &[u64],
-    block_size: u32,
-    cap: usize,
-    below: &mut dyn FnMut(u32) -> u32,
-    kept: &mut Vec<(u32, u32)>,
-) {
-    if let Some(groups) = groups {
-        let mut prefixes = PREFIXES.try_with(Cell::take).unwrap_or_default();
-        groups.cap_deepest(block_hashes, block_size as usize, cap, kept, &mut prefixes);
-        let _ = PREFIXES.try_with(|list| list.set(prefixes));
+    if groups.is_empty() {
+        keep_deepest(kept, cap, below);
+    } else {
+        groups.cap_deepest(block_hashes, block_size as usize, cap, below, kept);
     }
-    keep_deepest(kept, cap, below);
 }
 
+#[cfg(feature = "test-util")]
 fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u32) -> u32) {
     if kept.len() <= cap {
         return;

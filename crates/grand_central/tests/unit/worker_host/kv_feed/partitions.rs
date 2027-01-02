@@ -1072,3 +1072,232 @@ async fn an_engine_that_moved_keeps_its_new_streams_blocks_when_its_old_stream_f
     assert_eq!(bed.tables.overlaps(MODEL, &[content_hash(4).0]), Vec::new());
     feed.collector().stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn enabling_inference_on_upper_dp_rank_keeps_live_stream_and_sibling_prefixes() {
+    use std::collections::{BTreeMap, HashSet};
+
+    use smg_worker::common_proto::KvBlock;
+
+    use crate::{engine::overlap::deepest_within_groups, store::WorkerPatch};
+
+    let store = MemoryStore::new();
+    let tables = Arc::new(KvTables::default());
+    let trees = Arc::new(SentTrees::default());
+    let (engine, mut subscribes) = FakeEngine::channel();
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Arc::new(
+        Objects::new(Arc::clone(&registry))
+            .with_connector(Arc::new(engine))
+            .with_host_local_unchecked()
+            .with_kv_tables(Arc::clone(&tables))
+            .with_sent_trees(Arc::clone(&trees)),
+    );
+    let feed = KvFeed::new(Arc::clone(&objects));
+
+    let cap2: BTreeMap<String, String> = [
+        ("uses_mamba_radix_cache".to_owned(), "true".to_owned()),
+        ("mamba_path_state_cap".to_owned(), "2".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let cap1: BTreeMap<String, String> = [
+        ("uses_mamba_radix_cache".to_owned(), "true".to_owned()),
+        ("mamba_path_state_cap".to_owned(), "1".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+
+    let r0 = objects
+        .upsert(
+            &store,
+            WorkerFacts {
+                key: WORKER_URL.to_owned(),
+                engine: WORKER_URL.to_owned(),
+                incarnation: 1,
+                models: vec![MODEL.to_owned()],
+                wire_modes: WireModes::GRPC,
+                dp_rank: 0,
+                dp_size: 2,
+                labels: cap2.clone(),
+                signals: Signals {
+                    events: true,
+                    ..Signals::default()
+                },
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        )
+        .expect("rank 0 upsert")
+        .id();
+    let r1_url = format!("{WORKER_URL}#1");
+    let r1 = objects
+        .upsert(
+            &store,
+            WorkerFacts {
+                key: r1_url.clone(),
+                engine: WORKER_URL.to_owned(),
+                incarnation: 1,
+                models: vec![MODEL.to_owned()],
+                wire_modes: WireModes::GRPC,
+                dp_rank: 1,
+                dp_size: 2,
+                labels: cap2.clone(),
+                signals: Signals {
+                    events: true,
+                    ..Signals::default()
+                },
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        )
+        .expect("rank 1 upsert")
+        .id();
+
+    let (id0, w0) = (
+        registry.get_id_by_url(WORKER_URL).expect("rank 0 id"),
+        registry.get_by_url(WORKER_URL).expect("rank 0 worker"),
+    );
+    feed.tell(&id0, &w0).await;
+    let first = timeout(WAIT_BOUND, subscribes.recv())
+        .await
+        .expect("initial subscribe")
+        .expect("channel open");
+    let tx = first.open_stream();
+
+    let ranked = |seq: u64, rank: i32, blocks: Vec<KvBlock>| KvEventBatch {
+        dp_rank: Some(rank),
+        ..live_batch(seq, vec![stored_event(None, blocks)])
+    };
+    tx.send(Ok(ranked(
+        1,
+        0,
+        vec![kv_block(10, 1), kv_block(11, 2), kv_block(12, 3)],
+    )))
+    .expect("rank 0 seq 1");
+    tx.send(Ok(ranked(
+        1,
+        1,
+        vec![kv_block(20, 1), kv_block(21, 2), kv_block(22, 3)],
+    )))
+    .expect("rank 1 seq 1");
+    wait_applied(&tables, r0, 1).await;
+    for _ in 0..1_024 {
+        if tables.cursor(r1, 1).map(|c| c.applied) == Some(1) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(tables.indexed_blocks(r0, 0), 3);
+    assert_eq!(tables.indexed_blocks(r1, 1), 3);
+
+    // Patch rank 1 to cap=1 and run KvFeed signal reconciliation (with an active signal watcher,
+    // matching KvFeed::run).
+    let _sig = objects.subscribe_event_signals();
+    let mut told = HashSet::from([WORKER_URL.to_owned(), r1_url.clone()]);
+    assert!(objects
+        .patch(
+            &store,
+            r1,
+            WorkerPatch {
+                labels: Some(cap1),
+                ..Default::default()
+            },
+            1,
+        )
+        .is_some());
+    feed.reconcile_signals_for_test(&mut told).await;
+
+    assert!(
+        subscribes.try_recv().is_err(),
+        "enabling inference on upper DP rank must not restart the shared carrier stream"
+    );
+    assert_eq!(
+        tables.indexed_blocks(r0, 0),
+        3,
+        "sibling rank 0 must retain its indexed prefixes"
+    );
+    assert_eq!(
+        tables.indexed_blocks(r1, 1),
+        0,
+        "patched rank 1 must invalidate its stale uncapped blocks"
+    );
+
+    // Live stream continues without restart: rank 0 keeps its prefixes and rank 1 recovers with
+    // inferred checkpoints on subsequent live stores.
+    tx.send(Ok(KvEventBatch {
+        dp_rank: Some(0),
+        ..live_batch(2, vec![stored_event(Some(12), vec![kv_block(13, 4)])])
+    }))
+    .expect("rank 0 seq 2");
+    tx.send(Ok(ranked(
+        2,
+        1,
+        vec![kv_block(30, 10), kv_block(31, 11), kv_block(32, 12)],
+    )))
+    .expect("rank 1 seq 2");
+    wait_applied(&tables, r0, 2).await;
+    for _ in 0..1_024 {
+        if tables.cursor(r1, 1).map(|c| c.applied) == Some(2) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(tables.indexed_blocks(r0, 0), 4);
+    assert_eq!(tables.indexed_blocks(r1, 1), 3);
+
+    // Verify rank 0 kept its uncapped [1, 2, 3, 4] overlap while rank 1 now caps interior [10, 11]
+    // to 0 and keeps its leaf checkpoint [10, 11, 12] at 3.
+    let lent = tables.lend(MODEL).expect("model index lent");
+    let (chain, groups) = lent.chain();
+    let (n0, n1) = (
+        lent.number_of(r0).expect("rank 0 number"),
+        lent.number_of(r1).expect("rank 1 number"),
+    );
+    let r0_probe = [
+        content_hash(1).0,
+        content_hash(2).0,
+        content_hash(3).0,
+        content_hash(4).0,
+    ];
+    let r1_interior = [content_hash(10).0, content_hash(11).0];
+    let r1_full = [content_hash(10).0, content_hash(11).0, content_hash(12).0];
+    let mut kept = Vec::new();
+    let mask = [(1u64 << n0) | (1u64 << n1)];
+    deepest_within_groups(
+        chain,
+        groups,
+        &r0_probe,
+        BLOCK_SIZE,
+        &mask,
+        2,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, vec![(n0, 4)]);
+    deepest_within_groups(
+        chain,
+        groups,
+        &r1_interior,
+        BLOCK_SIZE,
+        &mask,
+        2,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert!(kept.is_empty(), "rank 1 interior must be capped to 0");
+    deepest_within_groups(
+        chain,
+        groups,
+        &r1_full,
+        BLOCK_SIZE,
+        &mask,
+        2,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, vec![(n1, 3)]);
+
+    feed.collector().stop().await;
+    drop(tx);
+}

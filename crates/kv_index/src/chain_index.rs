@@ -100,7 +100,7 @@ mod slab;
 #[cfg(test)]
 #[path = "../tests/unit/chain_index/tests.rs"]
 pub(crate) mod tests;
-mod walk;
+pub(crate) mod walk;
 
 use arena::*;
 use pair::*;

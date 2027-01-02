@@ -229,13 +229,10 @@ struct Held {
 }
 
 impl Held {
-    /// The caller reports the refusal and requests a resync after it lets the `held` lock go.
+    /// The caller reports the refusal after it lets the `held` lock go.
     #[must_use]
-    fn state(&mut self, row: &WorkerRow) -> (Option<Refusal>, bool) {
-        let (refusal, resync) = self
-            .tables
-            .as_ref()
-            .map_or((None, false), |tables| tables.member_with_resync(row));
+    fn state(&mut self, row: &WorkerRow) -> Option<Refusal> {
+        let refusal = self.tables.as_ref().and_then(|tables| tables.member(row));
         let (address, place) = (dial_address(&row.facts), (row.facts.dp_rank, row.id));
         let ranked = self.ranks.get(address);
         // A row stated again in place keeps its place, and with it its rank's events.
@@ -246,17 +243,7 @@ impl Held {
         if let (Some(tables), Some(rows)) = (&self.tables, self.ranks.get_mut(address)) {
             tables.lanes_first(rows);
         }
-        (refusal, resync)
-    }
-
-    fn carrier_object(&self, row: &WorkerRow) -> Option<ObjectId> {
-        let carrier = self
-            .ranks
-            .get(dial_address(&row.facts))?
-            .iter()
-            .find(|&&(rank, _)| rank == 0)
-            .map(|&(_, id)| id)?;
-        self.objects.get(&carrier).map(|(oid, _)| oid.clone())
+        refusal
     }
 
     /// Frees the lane of a row that is stated or ends later: until then a batch goes to a row beside
@@ -1390,19 +1377,9 @@ impl<G: Generation> Objects<G> {
         notify_after_end(id);
     }
 
-    fn request_kv_resync(&self, carrier: Option<ObjectId>) {
-        let Some(oid) = carrier else { return };
-        let mut pending = self.signals_reset.lock();
-        if self.signals_changed.receiver_count() > 0 {
-            pending.insert(oid);
-            drop(pending);
-            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
-        }
-    }
-
     pub(super) fn restate(&self, row: &WorkerRow) {
         let dialed = self.dials_row(row.facts.reachable_from);
-        let (object, refusal, carrier) = {
+        let (object, refusal) = {
             let held = &mut *self.held.write();
             let standing = held.objects.get(&row.id);
             let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
@@ -1415,18 +1392,12 @@ impl<G: Generation> Objects<G> {
                 ..standing
             };
             held.replace(row.id, Some((id, laid)));
-            let (refusal, resync) = if dialed {
-                held.state(row)
-            } else {
-                (None, false)
-            };
-            let carrier = resync.then(|| held.carrier_object(row)).flatten();
-            (object, refusal, carrier)
+            let refusal = if dialed { held.state(row) } else { None };
+            (object, refusal)
         };
         if let Some(refusal) = refusal {
             refusal.report(row, object.redacted_url());
         }
-        self.request_kv_resync(carrier);
     }
 
     fn build_again(&self, row: &WorkerRow) -> Arc<dyn Worker> {
@@ -1578,14 +1549,14 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.get(&id).map(|w| self.host_count(&id, &w))
         };
-        let (standing, laid, refusal, carrier) = {
+        let (standing, laid, refusal) = {
             let mut entries = self.held.write();
             // The URL keeps its registry entry, so the count exported under it goes on.
             if let (Some(tables), Some(refused)) = (&entries.tables, refused) {
                 tables.keep_refused(row.id, refused);
             }
             // The ranks first: a row laid again leaves the rank its standing object dials.
-            let (refusal, resync) = entries.state(row);
+            let refusal = entries.state(row);
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
             let old_count = entries.rows.get(&id).map(|standing| &standing.count);
@@ -1622,8 +1593,7 @@ impl<G: Generation> Objects<G> {
                 ..laid.clone()
             };
             let standing = entries.replace(row.id, Some((id.clone(), first)));
-            let carrier = resync.then(|| entries.carrier_object(row)).flatten();
-            (standing, laid, refusal, carrier)
+            (standing, laid, refusal)
         };
         if let Some(refusal) = refusal {
             refusal.report(row, object.redacted_url());
@@ -1675,7 +1645,6 @@ impl<G: Generation> Objects<G> {
         if standing.is_some() || left.is_some() {
             self.held.write().replace(row.id, Some((id, laid)));
         }
-        self.request_kv_resync(carrier);
     }
 
     fn put_alone(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {

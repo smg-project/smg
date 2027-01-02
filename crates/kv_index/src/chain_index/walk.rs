@@ -38,6 +38,28 @@ impl ChainIndex {
         }
     }
 
+    pub(crate) fn score_words_into<T>(
+        &self,
+        content_hashes: &[T],
+        hash_of: impl Fn(&T) -> u64,
+        within: &[u64],
+        on_word: impl FnMut(usize, u64, u32),
+    ) -> usize {
+        let Some(first) = content_hashes.first() else {
+            return 0;
+        };
+        match self.head_entry(hash_of(first)) {
+            Some(entry) => self.walk_from(
+                entry,
+                content_hashes,
+                hash_of,
+                false,
+                &mut WithinWords { within, on_word },
+            ),
+            None => 0,
+        }
+    }
+
     /// Of the score the cap cuts, as many workers as fit are drawn by `below`, asked for a value
     /// under its argument (at least two); an answer at or past it reads as the last.
     pub fn deepest_into<T>(
@@ -543,6 +565,29 @@ impl<F: FnMut(u32, u32)> Holders for Each<F> {
     }
 }
 
+struct WithinWords<'a, F> {
+    within: &'a [u64],
+    on_word: F,
+}
+
+impl<F: FnMut(usize, u64, u32)> Holders for WithinWords<'_, F> {
+    #[inline]
+    fn word(&mut self, index: usize, word: u64, score: u32) {
+        if score == 0 {
+            return;
+        }
+        let bits = word & self.within.get(index).copied().unwrap_or(0);
+        if bits != 0 {
+            (self.on_word)(index, bits, score);
+        }
+    }
+
+    #[inline]
+    fn one(&mut self, worker: u32, score: u32) {
+        self.word((worker / 64) as usize, 1u64 << (worker & 63), score);
+    }
+}
+
 /// Pre-sizes `find_matches`'s score map once from the first confirmed run's holders.
 struct Scored<'a>(&'a mut FxHashMap<u32, u32>);
 
@@ -699,7 +744,7 @@ impl WordTree {
 
 /// `nth` must be under the word's count of set bits.
 #[inline]
-pub(super) fn select(word: u64, mut nth: u32) -> u32 {
+pub(crate) fn select(word: u64, mut nth: u32) -> u32 {
     let pairs = word - ((word >> 1) & 0x5555_5555_5555_5555);
     let fours = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
     let bytes = (fours + (fours >> 4)) & 0x0f0f_0f0f_0f0f_0f0f;
