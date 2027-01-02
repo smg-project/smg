@@ -15,7 +15,8 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 BENCHMARKS = sorted(WORKFLOWS.glob("benchmark-*.yml"))
 VERDICT = "./.github/workflows/_comment-only.yml"
-DEFAULT_RUNNER = "ubuntu-latest"
+DEFAULT_RUNNER = "ubuntu-24.04-arm"
+HOSTED_X86_RUNNERS = {"ubuntu-latest", "ubuntu-24.04", "ubuntu-26.04"}
 
 
 def jobs_of(workflow: Path) -> dict[str, dict]:
@@ -58,15 +59,19 @@ def test_every_job_of_a_benchmark_waits_for_the_verdict(workflow: Path) -> None:
     gated = {name for name, job in jobs.items() if job.get("needs") == "comment-only"}
     assert gated
     for name in gated:
-        # The verdict queues on the pool its benchmark uses, never on one the benchmark did not.
+        # Hosted x86_64 benchmarks take the hosted ARM pool; a benchmark on its own pool
+        # passes that pool's label, never queueing on a pool the benchmark does not use.
         job = jobs[name]
         if job.get("uses") == "./.github/workflows/_gateway-benches.yml":
             runners = {
                 row["runs-on"] for row in jobs_of(WORKFLOWS / "_gateway-benches.yml").values()
             }
-            assert runners == {DEFAULT_RUNNER}
+            assert runners and runners <= HOSTED_X86_RUNNERS
+            assert verdict.get("with", {}).get("runs-on", DEFAULT_RUNNER) == DEFAULT_RUNNER
+        elif job["runs-on"] in HOSTED_X86_RUNNERS:
+            assert verdict.get("with", {}).get("runs-on", DEFAULT_RUNNER) == DEFAULT_RUNNER
         else:
-            assert verdict.get("with", {}).get("runs-on", DEFAULT_RUNNER) == job["runs-on"]
+            assert verdict.get("with", {}).get("runs-on") == job["runs-on"]
         condition = jobs[name]["if"]
         assert not starts(condition, verdict="true")
         assert starts(condition, verdict="false")

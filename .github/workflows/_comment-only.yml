@@ -17,7 +17,7 @@ on:
       runs-on:
         description: "The runner for the verdict: a benchmark on its own pool passes that pool's label"
         type: string
-        default: ubuntu-latest
+        default: ubuntu-24.04-arm
     outputs:
       plan:
         description: Gateway benchmarks grouped by Cargo features
