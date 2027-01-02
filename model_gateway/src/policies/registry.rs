@@ -15,7 +15,7 @@ use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
 use smg_grand_central::{
-    document::{AppliedSpec, Needs, OverloadSwitch, PolicySpec},
+    document::{AppliedSpec, Needs, PolicySpec},
     engine::{Engine, InProcess, PeerGroup, Phase},
     service::worker_follower::{self, UnderControllerCell},
 };
@@ -43,6 +43,7 @@ use crate::{
     engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels},
     kv_events::event_monitor::KvEventMonitor,
     mesh::adapters::TreeSyncAdapter,
+    middleware::TokenBucket,
     observability::{cache_trace, metrics::Metrics},
     routers::common::{
         copies::Copies,
@@ -397,8 +398,10 @@ pub struct EngineHost {
     /// controller's address ([`Self::wait_place`]): fewer than its bound
     /// on requests in flight (`RouterConfig::hold_room`). `None` where
     /// nothing bounds them here: with that bound off, and with no
-    /// controller, where the spec's own check holds its caps under it.
+    /// controller; bypassed in `wait_place()` while `outer_limiter.is_bypassed()`.
     hold_room: Option<Arc<Semaphore>>,
+    /// Outer concurrency limiter checked by `wait_place` to skip `hold_room` while bypassed.
+    outer_limiter: Option<Arc<TokenBucket>>,
     single_pool_holds: Arc<SinglePoolHolds>,
 }
 
@@ -543,6 +546,11 @@ impl PolicyRegistry {
         self.host.pd_pairing_mode = mode;
         self
     }
+
+    pub(crate) fn with_outer_limiter(mut self, limiter: Option<Arc<TokenBucket>>) -> Self {
+        self.host.outer_limiter = limiter;
+        self
+    }
 }
 
 /// The host's public methods under the registry's own path, so a call such as
@@ -615,6 +623,7 @@ impl EngineHost {
             labels: Arc::default(),
             callers: Arc::default(),
             hold_room: None,
+            outer_limiter: None,
             single_pool_holds: Arc::default(),
         }
     }
@@ -993,6 +1002,9 @@ impl EngineHost {
     /// `Ok(None)` where nothing bounds the held requests; `Err` where one more would reach the
     /// gateway's bound on requests in flight, and that request does not wait.
     pub(crate) fn wait_place(&self) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        if self.outer_limiter.as_ref().is_some_and(|b| b.is_bypassed()) {
+            return Ok(None);
+        }
         let room = self.hold_room.clone();
         room.map(Semaphore::try_acquire_owned).transpose()
     }
@@ -1028,7 +1040,7 @@ impl EngineHost {
         spec: AppliedSpec,
     ) -> Result<(), smg_grand_central::store::StaleGeneration> {
         let shed = RouterConfig::shed_word_of(&document);
-        let overload_on = spec.overload_switch() != OverloadSwitch::Off;
+        let (prev_roles, roles) = (engine.spec().overload_roles(), spec.overload_roles());
         let trees = &self.lent_trees;
         let followed = labels::trees_under(trees, workers, document, &spec, &self.keep_lent_sent);
         let applied = {
@@ -1061,12 +1073,12 @@ impl EngineHost {
         // Lower vetoes before writing the shed word and raise them after so readers never pair a
         // new shed word with vetoes the old document suppressed.
         let under = self.controller();
-        if let Some(under) = under.as_deref().filter(|_| !overload_on) {
-            under.state_overload_switch(false);
+        if let Some(under) = under.as_deref() {
+            under.state_overload_roles(prev_roles.intersection(roles));
         }
         workers.set_overload_shed(shed);
-        if let Some(under) = under.as_deref().filter(|_| overload_on) {
-            under.state_overload_switch(true);
+        if let Some(under) = under.as_deref() {
+            under.state_overload_roles(roles);
         }
         // The retirement comes last: it can wait for a store's timer and walks each tree it
         // empties, while requests read the answers stored above.

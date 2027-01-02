@@ -510,6 +510,7 @@ impl<const N: usize> Tenants<N> {
         for (held, next) in locked.iter_mut().zip(&mut next.shards) {
             let next = next.0.get_mut();
             std::mem::swap(&mut held.counters, &mut next.counters);
+            held.past_bound = next.past_bound;
             held.inherited = next.inherited;
             held.dirty = None;
         }

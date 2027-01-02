@@ -327,7 +327,7 @@ fn a_spec_that_a_start_would_refuse_is_the_starts_own_error_line_and_exit_one() 
     let listener = ["--host", "127.0.0.1", "--port", port.as_str()];
     let mut scheduler = listener.to_vec();
     scheduler.push("--priority-scheduler-enabled");
-    let mut off = vec!["launch", "--policy-spec", holding];
+    let mut off = vec!["launch", "--grand-central", "off", "--policy-spec", holding];
     off.extend_from_slice(&listener);
     for start in [line(no_spec, &listener), line(holding, &scheduler), off] {
         let mut check = start.clone();
@@ -365,4 +365,44 @@ fn the_parser_refuses_the_switch_with_no_file_and_beside_the_print() {
         said.contains("--print-policy-spec") && said.contains("--check-policy-spec"),
         "{said}"
     );
+}
+
+#[test]
+fn default_concurrency_accepts_deep_scheduler_while_explicit_bound_refuses_it() {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let default_bound = (cores * 1024).max(4096);
+    let needed = (default_bound / usize::from(u16::MAX)) + 1;
+    let mut admissions = String::new();
+    let mut bindings = String::new();
+    for i in 0..needed {
+        admissions.push_str(&format!(
+            "  q{i}:\n    load_limits:\n      single:\n        - limit: 4\n          metrics: [{{ name: sent.requests }}]\n    scheduler:\n      retry_after_s: {{ min: 1, max: 2 }}\n      queues:\n        - priority: -1\n          size: {}\n          timeout_ms: 1000\n",
+            u16::MAX
+        ));
+        bindings.push_str(&format!(
+            "  - match: {{ model: \"m{i}\" }}\n    profile: default\n    admission: q{i}\n"
+        ));
+    }
+    let deep = format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nadmissions:\n{admissions}bindings:\n{bindings}"
+    );
+    let file = file_of(&deep).expect("deep holding spec");
+    let path = file.path().to_str().expect("utf-8 path");
+
+    let default_check = run(&line(path, &["--check-policy-spec"])).expect("binary runs");
+    assert_eq!(
+        default_check.status.code(),
+        Some(0),
+        "default -1 must accept deep scheduler: {}",
+        text(&default_check.stderr)
+    );
+
+    let explicit_check = run(&line(
+        path,
+        &["--max-concurrent-requests", "500", "--check-policy-spec"],
+    ))
+    .expect("binary runs");
+    assert_eq!(explicit_check.status.code(), Some(1));
+    let stderr = text(&explicit_check.stderr);
+    assert!(stderr.contains("max_concurrent_requests"), "{stderr}");
 }

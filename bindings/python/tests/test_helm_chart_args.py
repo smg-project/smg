@@ -1250,7 +1250,43 @@ def test_without_a_controllers_address_the_router_is_passed_neither_flag(setting
     args = router_container(documents)["args"]
     assert not {"--grand-central", "--grand-central-address"} & set(args)
     parsed = launcher_args(args)
-    assert (parsed.grand_central, parsed.grand_central_address) == ("off", None)
+    assert (parsed.grand_central, parsed.grand_central_address) == ("on", None)
+
+
+@needs_helm
+@pytest.mark.parametrize("mode", ["on", "off"])
+def test_router_grand_central_value_passes_flag(mode):
+    """``router.grandCentral`` passes ``--grand-central on|off`` to the router."""
+    _, documents = render(f"router.grandCentral={mode}")
+    args = router_container(documents)["args"]
+    at = args.index("--grand-central")
+    assert args[at : at + 2] == ["--grand-central", mode]
+    parsed = launcher_args(args)
+    assert (parsed.grand_central, parsed.grand_central_address) == (mode, None)
+
+
+@needs_helm
+def test_router_grand_central_on_with_controller_address_emits_flag_once():
+    """``router.grandCentral=on`` beside ``router.grandCentralAddress`` emits ``--grand-central`` once."""
+    _, documents = render(
+        "router.grandCentral=on", f"router.grandCentralAddress={CONTROLLER_ADDRESS}"
+    )
+    args = router_container(documents)["args"]
+    assert args.count("--grand-central") == 1
+    assert (launcher_args(args).grand_central, launcher_args(args).grand_central_address) == (
+        "on",
+        CONTROLLER_ADDRESS,
+    )
+
+
+@needs_helm
+def test_router_grand_central_off_with_controller_address_is_refused():
+    """``router.grandCentral=off`` beside ``router.grandCentralAddress`` fails at render."""
+    error = render_error(
+        "router.grandCentral=off",
+        f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
+    )
+    assert "router.grandCentral=off cannot be combined with router.grandCentralAddress" in error
 
 
 @needs_helm

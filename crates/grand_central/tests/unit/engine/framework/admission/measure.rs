@@ -1446,3 +1446,36 @@ fn measure_stays_unbounded_where_a_usable_worker_states_no_window() {
         .staffed(&room.load_limits, 0, list, None, &room.clock, start);
     assert_eq!(room.load_limits.measure(0), Measure::NONE);
 }
+
+#[test]
+fn measure_is_full_when_usable_workers_do_not_exceed_turns_out() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));
+    let req_rule = report_only_request_rule(1, 50);
+    let room = room_holding(sizing(COUNT_ONLY), |_| vec![sends, req_rule], 2);
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&report_running(&room, &[(0, 10), (1, 0)], start), start);
+    let t1 = start + Duration::from_secs(1);
+    room.admitted.reported(
+        &report_running(&room, &[(0, 8), (1, 0)], t1),
+        &room.clock,
+        t1,
+    );
+    assert!(
+        !room.load_limits.measure(0).full(),
+        "one usable worker, zero turns out"
+    );
+    assert!(room.load_limits.book(of(1), FIRST));
+    assert_eq!(
+        room.load_limits.measure(0),
+        Measure::FULL,
+        "usable (1) <= turns_out (1) must short-circuit measure to FULL even with free=2"
+    );
+    room.admitted.hear_no_report();
+    assert!(
+        !room.load_limits.measure(0).full(),
+        "hears_no_report bypasses usable_beyond_turns in measure"
+    );
+    room.load_limits.unbook(FIRST);
+}

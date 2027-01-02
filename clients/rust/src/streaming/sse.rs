@@ -30,25 +30,7 @@ pub(crate) fn sse_stream(
 
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        let bytes = if incomplete.is_empty() {
-                            chunk.to_vec()
-                        } else {
-                            let mut combined = std::mem::take(&mut incomplete);
-                            combined.extend_from_slice(&chunk);
-                            combined
-                        };
-                        match String::from_utf8(bytes) {
-                            Ok(s) => buffer.push_str(&s),
-                            Err(e) => {
-                                let valid_up_to = e.utf8_error().valid_up_to();
-                                let raw = e.into_bytes();
-                                // SAFETY: valid_up_to is guaranteed valid UTF-8.
-                                buffer.push_str(
-                                    std::str::from_utf8(&raw[..valid_up_to]).unwrap_or_default(),
-                                );
-                                incomplete = raw[valid_up_to..].to_vec();
-                            }
-                        }
+                        append_utf8_chunk(&mut buffer, &mut incomplete, &chunk);
                     }
                     Some(Err(e)) => {
                         return Some((
@@ -57,6 +39,10 @@ pub(crate) fn sse_stream(
                         ));
                     }
                     None => {
+                        if !incomplete.is_empty() {
+                            buffer.push(char::REPLACEMENT_CHARACTER);
+                            incomplete.clear();
+                        }
                         if let Some(event) = state.flush(&mut buffer) {
                             return Some((Ok(event), (stream, state, buffer, incomplete)));
                         }
@@ -66,6 +52,35 @@ pub(crate) fn sse_stream(
             }
         },
     ))
+}
+
+fn append_utf8_chunk(buffer: &mut String, incomplete: &mut Vec<u8>, chunk: &[u8]) {
+    let mut combined;
+    let mut rest = if incomplete.is_empty() {
+        chunk
+    } else {
+        combined = std::mem::take(incomplete);
+        combined.extend_from_slice(chunk);
+        &combined
+    };
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                buffer.push_str(valid);
+                return;
+            }
+            Err(err) => {
+                let (valid, after) = rest.split_at(err.valid_up_to());
+                buffer.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                let Some(len) = err.error_len() else {
+                    incomplete.extend_from_slice(after);
+                    return;
+                };
+                buffer.push(char::REPLACEMENT_CHARACTER);
+                rest = &after[len..];
+            }
+        }
+    }
 }
 
 #[derive(Default)]

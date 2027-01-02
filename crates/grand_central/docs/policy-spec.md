@@ -559,12 +559,13 @@ The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a qu
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both send `Retry-After` and default to 429.
 A shutdown answers each held request 503 under `server_shutting_down`.
-A placed request that a queue with `can_preempt` puts out ahead of its first data frame (including on a stream) answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
+A request put out ahead of its first data frame re-queues on a `single` binding, over gRPC, unless it names its own `rid`.
+HTTP, `pd-pair`, `epd`, client-`rid`, refused put-back, and controllers answer 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
-The gateway's start refuses a written `scheduler` beside its priority scheduler, and refuses a pushed spec that states one too.
-With no controller it also refuses the admission at which the caps of the written schedulers sum to `--max-concurrent-requests` or more.
-Under a controller a scheduler's cap is the fleet's, so the gateway refuses no spec by it.
-It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
+The gateway refuses a `scheduler` beside its priority scheduler, at start and on a push.
+Under default `--max-concurrent-requests -1`, the outer concurrency bound is disabled process-wide while any bound `scheduler` holds requests.
+With an explicit positive bound and no controller, it refuses the admission where written schedulers' caps reach that bound.
+Under a controller the cap is fleet-wide, so with an explicit positive bound each gateway keeps fewer held requests than that limit instead.
 
 The block, with every word of every entry written.
 A value shown is the default or an example, and an empty value has no default:
@@ -873,8 +874,9 @@ A queue states what the scheduler keeps for the priorities it holds:
 - The ticket of a put-back is filed over the queue's `size` and the scheduler's cap.
   Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.
 
-- The standalone SMG gateway and the controller both read `always` as `before_first_byte` and never requeue.
-  On eviction before the first data frame, the gateway holds the 200 head back and answers 503 `policy_preempted`.
+- The standalone SMG gateway and controller read `always` as `before_first_byte`.
+  Before the first data frame, a standalone gateway re-queues on a `single` binding, over gRPC, without a client `rid`.
+  Other paths and refused put-backs hold the 200 head back and answer 503 `policy_preempted`.
 
 - A host that stops watching at the first byte calls `Preemptible::commit` before sending it.
   If the call succeeds, no later arrival can put the request out, even while the host still holds the wait.
@@ -1870,8 +1872,8 @@ A standalone controller builds its workers with one default set of thresholds, s
 | Host | What it reads | What it refuses |
 |---|---|---|
 | A gateway that runs the spec in its own process | The shed word, from the spec it starts with. The switch has no reader there. | At its start, a spec whose bindings differ on the shed word. |
-| A gateway under a controller | The shed word and the switch, from its start spec and each spec its controller pushes; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
-| A standalone controller | The switch, on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
+| A gateway under a controller | The shed word and the role-scoped switch, from its start spec and each pushed spec; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
+| A standalone controller | The switch, scoped by role on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
 
 - A gateway refuses either threshold flag beside a supplied spec.
 
@@ -1881,6 +1883,8 @@ A standalone controller builds its workers with one default set of thresholds, s
   `PolicySpec::shed_word` returns their common value or the position and value of the first binding that differs from the first.
 
 - Where every binding says `enabled: false`, a controller's workers take no default threshold.
+
+- Where a pair binding carries load limits beside a `single` binding with none, `single` workers take no default threshold while pair roles keep them.
 
 - A standalone controller's decision reads the verdict its load monitor writes on the worker.
   Its overload series count that monitor's verdicts.
@@ -2835,7 +2839,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
   Every binding of its spec matches by the model alone.
 
-- A standalone controller requires `labels` on a `shadow` and refuses one whose profile runs a stage that keeps worker load reports.
+- A standalone controller requires `labels` on a `shadow`.
 
 **What a gateway does with a copy.**
 

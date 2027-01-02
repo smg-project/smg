@@ -49,15 +49,15 @@ def dp4():
 
 
 def test_distinct_dp4_loads_with_per_engine_capacity(dp4):
-    """Use per-engine capacity and include skipped requests for each rank."""
+    """Use per-engine capacity and exclude skipped deferred requests from runnable waiting."""
     result = loads.build_loads_response(dp4, pb.GetLoadsRequest(), "test-version")
     assert result.version == "test-version"
     assert result.timestamp
     assert result.dp_rank_count == 4
     assert [item.dp_rank for item in result.loads] == [0, 1, 2, 3]
     assert [item.num_running_reqs for item in result.loads] == [1, 2, 3, 4]
-    assert [item.num_waiting_reqs for item in result.loads] == [0, 2, 4, 6]
-    assert [item.num_total_reqs for item in result.loads] == [1, 4, 7, 10]
+    assert [item.num_waiting_reqs for item in result.loads] == [0, 1, 2, 3]
+    assert [item.num_total_reqs for item in result.loads] == [1, 3, 5, 7]
     assert [item.num_used_tokens for item in result.loads] == [125, 250, 375, 500]
     assert all(item.max_total_num_tokens == 1000 for item in result.loads)
     assert all(item.max_running_requests == 256 for item in result.loads)
@@ -156,11 +156,13 @@ def test_capacity_int32_boundary_is_representable():
     assert result.loads[0].num_used_tokens == 2**31 - 1
 
 
-@pytest.mark.parametrize("usage", [None, float("nan"), float("inf"), -0.1, 1.1])
+@pytest.mark.parametrize("usage", [None, False, True, float("nan"), float("inf"), -0.1, 1.1])
 def test_invalid_usage_is_omitted(usage):
-    """Nonfinite and out-of-range utilization omit the snapshot."""
-    logger = NS(last_scheduler_stats=stats(usage=usage), aggregated=False)
-    assert not loads.build_loads_response(engine([logger], (0,)), pb.GetLoadsRequest()).loads
+    """Nonfinite, boolean, and out-of-range utilization omit the snapshot."""
+    logger = NS(last_scheduler_stats=stats(running=1, usage=usage), aggregated=False)
+    eng = engine([logger], (0,))
+    assert not loads.build_loads_response(eng, pb.GetLoadsRequest()).loads
+    assert loads.load_record_lookup(eng)(0) is None
 
 
 @pytest.mark.parametrize(
@@ -170,9 +172,11 @@ def test_invalid_usage_is_omitted(usage):
         (0, -1, 0),
         (0, 0, -1),
         (True, 0, 0),
+        (0, 0, True),
         (2**31, 0, 0),
+        (0, 2**31, 0),
+        (0, 0, 2**31),
         (2**31 - 1, 1, 0),
-        (0, 2**31 - 1, 1),
     ],
 )
 def test_invalid_or_overflowing_request_counts_are_omitted(running, waiting, skipped):
@@ -506,17 +510,17 @@ def test_waiting_uncached_tokens_overflow_clamps_without_dropping_ranks(dp4):
 
     max_int32 = 2**31 - 1
     trackers = LoadTracker(clock=lambda: 1000.0)
-    trackers.submitted("big-a", 2**30, rank=1)
-    trackers.submitted("big-b", 2**30, rank=1)
-    trackers.submitted("normal", 400, rank=2)
+    trackers.submitted("normal", 400, rank=1)
+    trackers.submitted("big-a", 2**30, rank=2)
+    trackers.submitted("big-b", 2**30, rank=2)
 
     result = loads.build_loads_response(dp4, pb.GetLoadsRequest(), trackers=trackers)
     assert [item.dp_rank for item in result.loads] == [0, 1, 2, 3]
-    assert [item.num_waiting_uncached_tokens for item in result.loads] == [0, max_int32, 400, 0]
+    assert [item.num_waiting_uncached_tokens for item in result.loads] == [0, 400, max_int32, 0]
 
     lookup = loads.load_record_lookup(dp4, trackers=trackers)
-    assert lookup(1).waiting_uncached_tokens == max_int32
-    assert lookup(2).waiting_uncached_tokens == 400
+    assert lookup(1).waiting_uncached_tokens == 400
+    assert lookup(2).waiting_uncached_tokens == max_int32
 
 
 @pytest.mark.asyncio
@@ -531,13 +535,13 @@ async def test_get_loads_clamps_overflowing_waiting_uncached_tokens_instead_of_a
         raise AssertionError(f"unexpected abort: {code}: {details}")
 
     trackers = LoadTracker(clock=lambda: 1000.0)
-    trackers.submitted("big-a", 2**30, rank=1)
-    trackers.submitted("big-b", 2**30, rank=1)
-    trackers.submitted("normal", 400, rank=2)
+    trackers.submitted("normal", 400, rank=1)
+    trackers.submitted("big-a", 2**30, rank=2)
+    trackers.submitted("big-b", 2**30, rank=2)
 
     result = await get_loads(NS(engine=dp4, _loads=trackers), pb.GetLoadsRequest(), NS(abort=abort))
     assert [item.dp_rank for item in result.loads] == [0, 1, 2, 3]
-    assert [item.num_waiting_uncached_tokens for item in result.loads] == [0, max_int32, 400, 0]
+    assert [item.num_waiting_uncached_tokens for item in result.loads] == [0, 400, max_int32, 0]
 
 
 def test_negative_waiting_uncached_tokens_estimate_clamps_to_zero(dp4):
@@ -693,3 +697,75 @@ def test_single_rank_get_loads_looks_up_only_the_requested_rank_capacity():
         (item.dp_rank, item.max_total_num_tokens, item.num_used_tokens) for item in result.loads
     ] == [(2, 3000, 1500)]
     assert cap_map.lookups == 1
+
+
+def test_scheduler_loads_and_push_records_populate_active_token_usage():
+    """Valid vLLM V1 kv_cache_usage populates active_token_usage on GetLoads and pushed records."""
+    has_active = "active_token_usage" in pb.SchedulerLoad.DESCRIPTOR.fields_by_name
+    raw_stats = {
+        0: stats(running=0, waiting=0, usage=0.0),
+        1: stats(running=0, waiting=1, usage=0.25),
+        2: stats(running=3, waiting=0, usage=0.5),
+        3: stats(running=4, waiting=2, usage=1.0),
+    }
+    eng = engine([NS(last_scheduler_stats_dict=raw_stats)], (0, 1, 2, 3), capacity=4000)
+
+    response = loads.build_loads_response(eng, pb.GetLoadsRequest())
+    lookup = loads.load_record_lookup(eng)
+    for rank, expected in ((0, 0.0), (1, 0.25), (2, 0.5), (3, 1.0)):
+        item = response.loads[rank]
+        record = lookup(rank)
+        assert record is not None
+        if has_active:
+            assert item.HasField("active_token_usage")
+            assert item.active_token_usage == expected
+            assert record.HasField("active_token_usage")
+            assert record.active_token_usage == expected
+        elif "active_token_usage" in record.DESCRIPTOR.fields_by_name:
+            assert not record.HasField("active_token_usage")
+
+
+def test_deferred_skipped_waiting_excluded_from_runnable_waiting_and_token_estimates():
+    """Deferred WAITING_FOR_REMOTE_KVS pulls do not inflate waiting_requests or queued tokens."""
+    from smg_grpc_servicer.vllm.loads import LoadTracker
+
+    max_int32 = 2**31 - 1
+    per_rank = {
+        # Deferred-only (e.g. NIXL pulls awaiting remote KV transfer)
+        0: stats(running=4, waiting=0, usage=0.30, skipped=8),
+        # Mixed runnable + deferred (1 runnable slot alongside 8 deferred)
+        1: stats(running=2, waiting=1, usage=0.40, skipped=8),
+        # Older vLLM without num_skipped_waiting_reqs attribute
+        2: NS(num_running_reqs=1, num_waiting_reqs=2, kv_cache_usage=0.20),
+        # Explicit None for num_skipped_waiting_reqs
+        3: stats(running=1, waiting=2, usage=0.20, skipped=None),
+    }
+    eng = engine([NS(last_scheduler_stats_dict=per_rank)], (0, 1, 2, 3))
+    trackers = LoadTracker(clock=lambda: 1000.0)
+    trackers.submitted("rank0-unstarted", 4000, rank=0)
+    trackers.submitted("older-unstarted", 4000, rank=1)
+    trackers.submitted("newer-unstarted", 500, rank=1)
+
+    result = loads.build_loads_response(eng, pb.GetLoadsRequest(), trackers=trackers)
+    assert [(x.dp_rank, x.num_waiting_reqs, x.num_total_reqs) for x in result.loads] == [
+        (0, 0, 4),
+        (1, 1, 3),
+        (2, 2, 3),
+        (3, 2, 3),
+    ]
+    assert [x.num_waiting_uncached_tokens for x in result.loads] == [0, 500, 0, 0]
+
+    lookup = loads.load_record_lookup(eng, trackers=trackers)
+    assert (lookup(0).waiting_requests, lookup(0).waiting_uncached_tokens) == (0, 0)
+    assert (lookup(1).waiting_requests, lookup(1).waiting_uncached_tokens) == (1, 500)
+    assert lookup(2).waiting_requests == 2
+    assert lookup(3).waiting_requests == 2
+
+    # High skipped count alongside MAX_INT32 runnable waiting does not overflow waiting.
+    boundary = engine(
+        [NS(last_scheduler_stats=stats(running=0, waiting=max_int32, usage=0.5, skipped=1))],
+        (0,),
+    )
+    boundary_resp = loads.build_loads_response(boundary, pb.GetLoadsRequest())
+    assert boundary_resp.loads[0].num_waiting_reqs == max_int32
+    assert boundary_resp.loads[0].num_total_reqs == max_int32

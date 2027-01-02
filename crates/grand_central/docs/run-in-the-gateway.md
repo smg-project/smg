@@ -56,18 +56,19 @@ A scheduler file of several thousand tenants prints more than that, so such a ga
 
 `--print-policy-spec` also exits 1 when flags leave a served request family (`single`, `pd-pair` or `epd`) without a plan, while still printing the spec.
 It names the omitted families and the refusal that left them out.
-A start with the same flags and `--grand-central on` warns once and answers those requests 501; under `off`, the built-in policies serve them.
+A start with the same flags under `--grand-central on` refuses to start; pass `--grand-central off` for the built-in policies.
+A gateway under a controller starts with such flags and warns once: until the controller's first spec arrives, it answers each such request 501.
 
 ## The four flags
 
 | Flag | What it does | Default |
 |---|---|---|
-| `--grand-central on` or `off` | Whether Grand Central chooses the workers, for the whole gateway. | `off` |
+| `--grand-central on` or `off` | Whether Grand Central chooses the workers, for the whole gateway. | `on` |
 | `--policy-spec FILE` | Runs this spec in place of the one the routing flags mean. | none |
 | `--print-policy-spec` | Prints the spec the routing flags mean, then exits. | off |
 | `--check-policy-spec` | Checks the file of `--policy-spec` as startup would, lists each profile's stages on success, then exits. | off |
 
-With `--grand-central off`, the gateway's built-in policies choose, as before.
+With `--grand-central off`, the gateway's built-in policies choose for this release.
 The start then refuses `--policy-spec`: a spec runs under `on` alone.
 
 `--print-policy-spec` needs neither `--grand-central on` nor `--host` and `--port`.
@@ -86,9 +87,9 @@ A gateway that only forwards to an outside provider (`--backend openai`, `anthro
 Add `--policy-spec`, and such a gateway refuses to start: no routing policy places its requests, so the spec would go unused.
 `--enable-igw` turns on IGW (Inference Gateway) mode, the gateway's mode for several models.
 
-## Turn it on with no spec
+## Run with no spec
 
-Add `--grand-central on` to your current start line, and keep your routing flags.
+Grand Central is on by default (`--grand-central on`), and your routing flags keep working.
 The gateway builds the spec those flags mean, the same one `--print-policy-spec` shows.
 Grand Central then places the gateway's requests.
 The spec states the rule of your flags' policy as a profile: its filters, its scorer and its picker.
@@ -140,9 +141,9 @@ Set the limits in the policy instead.
 
 When no binding of the generated spec has a load limit, the spec writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
-Where a pair has limits beside a `single` binding, as under `--enable-igw`, the switch stays on, and a standalone controller judges plain workers by its own defaults.
+Where a pair has limits beside a bare `single` binding, as under `--enable-igw`, the switch stays on for pair roles while plain `single` workers omit controller defaults.
 A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
-Under a controller, the gateway honors that switch for default-judged followed workers.
+Under a controller, the gateway applies the same role-scoped switch to default-judged followed workers.
 
 The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
 The warning names the role and binding, or the profile for an implicit binding.
@@ -234,22 +235,27 @@ It holds no time, no level and no source file, and a warning is one row: a line 
 
 The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
 A line at the error level is a `WARNING:` row too.
-A start's warning outside that check is not printed, but for the five below.
+A start's warning outside that check is not printed, except for the spec warnings below.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
 
-A start can give five more warnings when it takes a spec, and the check prints each as one row once the spec passes.
+A start can also warn when it takes a spec, and the check prints each warning as one row once the spec passes.
 One is for [a hash ring that no request can key](policy-spec.md#the-requests-key): its row names the spec's generation and each such binding by its place.
 One is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
 A spec that a start would refuse prints its `Error:` line alone.
 
-The third is for a `pd-pair` or `epd` binding that stands behind a `single` binding which shares a model with it.
+Another is for a `pd-pair` or `epd` binding that stands behind a `single` binding which shares a model with it.
 A pair's request that the `single` binding matches is declined, and the pair's binding is not reached.
 No row is written where a binding ahead of the `single` one takes those pairs first.
 The row names both bindings by their places, and says to write the pair's bindings first.
 
-The fourth is for [values of the priority table that stand above every cap](policy-spec.md#tenants): no request can claim them.
+Another names any binding hidden behind an earlier unconditional binding of the same plan.
 
-The fifth names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
+Another is for [values of the priority table that stand above every cap](policy-spec.md#tenants): no request can claim them.
+
+Another names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
+
+Another is for a binding or side whose scorer does not order that phase, such as [`bucket`](stages.md#bucket) outside `prefill`, where it returns `0.0`.
+Profiles reachable via `override: allowed` count too.
 
 ## Edit the file while the gateway runs
 
@@ -325,7 +331,7 @@ A request that the spec holds in a queue is refused at once: a 503 with the code
 A fleet of gateways with no controller takes a new spec one file at a time, in any order.
 Each gateway reads its own file and decides alone, so the old spec and the new one run side by side until the last file is written.
 
-To turn Grand Central off again, restart with `--grand-central off`, or without the flag.
+To turn Grand Central off for this release, restart with `--grand-central off`.
 Take `--policy-spec` out, and put back the routing flags that the spec replaced: the built-in policies choose, as before.
 
 ## Run several gateways

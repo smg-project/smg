@@ -1,6 +1,6 @@
 mod common;
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use engine_zmq_adapter::{to_tokenspeed_response, EosTokenIds, ZmqEngineClient};
@@ -1574,10 +1574,6 @@ async fn tokenspeed_rank_refuses_unserved_configs_before_dialing() {
     let mut cfg_max_batch = (*ts_realistic_config(293, 4, 64)).clone();
     cfg_max_batch.engine.max_batched_tokens = 0;
     check_refused("realistic-max-batched-zero", cfg_max_batch, 293, None).await;
-
-    let mut cfg_overhead = (*ts_realistic_config(294, 4, 64)).clone();
-    cfg_overhead.engine.request_overhead_ms = 5.0;
-    check_refused("realistic-overhead-positive", cfg_overhead, 294, None).await;
 }
 
 fn ts_realistic_config(start_index: u32, max_running: usize, kv_pages: u64) -> Arc<Config> {
@@ -1675,6 +1671,11 @@ async fn tokenspeed_realistic_pre_dispatch_load_on_final_batch_and_client_idle()
             tokens.extend(&item.output_ids);
             completions.push(item.completion_tokens);
             if let Some(reason) = item.finish_reason.clone() {
+                assert_eq!(
+                    item.output_ids.len(),
+                    1,
+                    "realistic final row must join the last token with its finish reason"
+                );
                 final_load = Some(load);
                 finish = Some(reason);
             }
@@ -1684,7 +1685,7 @@ async fn tokenspeed_realistic_pre_dispatch_load_on_final_batch_and_client_idle()
     .expect("raw lone timeout");
 
     assert_eq!(tokens.len(), 3);
-    assert_eq!(completions, vec![1, 2, 3, 3]);
+    assert_eq!(completions, vec![1, 2, 3]);
     assert_eq!(finish.as_deref(), Some("length"));
     let final_load = final_load.expect("final batch load");
     assert_eq!(final_load.num_running, 1);
@@ -1758,7 +1759,7 @@ async fn tokenspeed_realistic_pre_dispatch_load_on_final_batch_and_client_idle()
 
     let (t1, c1, f1) = run_one("cold", shared_prefix.clone(), 3).await;
     assert_eq!(t1.len(), 3);
-    assert_eq!(c1, vec![0, 0, 0, 0]);
+    assert_eq!(c1, vec![0, 0, 0]);
     assert_eq!(f1.as_deref(), Some("length"));
     let load1 = client
         .engine_load(idx)
@@ -1769,7 +1770,7 @@ async fn tokenspeed_realistic_pre_dispatch_load_on_final_batch_and_client_idle()
 
     let (t2, c2, f2) = run_one("warm", shared_prefix, 2).await;
     assert_eq!(t2.len(), 2);
-    assert_eq!(c2, vec![16, 16, 16]);
+    assert_eq!(c2, vec![16, 16]);
     assert_eq!(f2.as_deref(), Some("length"));
     let load2 = client
         .engine_load(idx)
@@ -1833,19 +1834,57 @@ async fn tokenspeed_realistic_pre_dispatch_load_on_final_batch_and_client_idle()
         .json()
         .await
         .expect("zmq stats json");
-    assert_eq!(zmq_stats["batch_messages"], 8);
-    assert_eq!(zmq_stats["outputs"], 8);
+    assert_eq!(zmq_stats["batch_messages"], 6);
+    assert_eq!(zmq_stats["outputs"], 6);
+
+    // Two concurrent requests produce 12 output rows across 6..=12 pass messages in any
+    // interleaving; exact multi-row counter proof is gated behind a paused engine in unit tests.
+    let (mut s_a, mut s_b) = (
+        client
+            .submit(ts_request("conc-a", (200..216).collect(), Some(6)))
+            .await
+            .expect("submit conc-a"),
+        client
+            .submit(ts_request("conc-b", (300..316).collect(), Some(6)))
+            .await
+            .expect("submit conc-b"),
+    );
+    timeout(TIMEOUT, async {
+        while let Some(item) = s_a.next().await {
+            item.expect("conc-a ok");
+        }
+        while let Some(item) = s_b.next().await {
+            item.expect("conc-b ok");
+        }
+    })
+    .await
+    .expect("concurrent drain");
+    let _ = stop2_tx.send(());
+    timeout(TIMEOUT, rank2)
+        .await
+        .expect("rank2 stop")
+        .expect("rank2 join");
+    let zmq_stats_after: serde_json::Value = http
+        .get(format!("{base}/admin/zmq/zmq:{idx}"))
+        .send()
+        .await
+        .expect("zmq stats after get")
+        .json()
+        .await
+        .expect("zmq stats after json");
+    let delta_msgs = zmq_stats_after["batch_messages"].as_u64().expect("msgs") - 6;
+    let delta_outs = zmq_stats_after["outputs"].as_u64().expect("outs") - 6;
+    assert_eq!(delta_outs, 12);
+    assert!(
+        (6..=delta_outs).contains(&delta_msgs),
+        "two 6-token requests must emit 6..={delta_outs} batch messages for {delta_outs} rows (msgs={delta_msgs})"
+    );
 
     let _ = admin_stop_tx.send(());
     timeout(TIMEOUT, admin_task)
         .await
         .expect("admin stop")
         .expect("admin join");
-    let _ = stop2_tx.send(());
-    timeout(TIMEOUT, rank2)
-        .await
-        .expect("rank2 stop")
-        .expect("rank2 join");
 }
 
 #[tokio::test]
@@ -2430,6 +2469,97 @@ async fn tokenspeed_realistic_zero_kv_capacity_reports_no_load() {
 }
 
 #[tokio::test]
+async fn tokenspeed_realistic_request_overhead_delivers_monotonic_per_pass_load() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 295u32;
+    let mut cfg = (*ts_realistic_config(idx, 4, 64)).clone();
+    cfg.engine.timing = mock_worker::engine::TimingModel::Linear {
+        prefill_tps: 100_000.0,
+        decode_base_ms: 100.0,
+        decode_per_req_ms: 0.0,
+    };
+    cfg.engine.pass_time_scale = 1.0;
+    cfg.engine.request_overhead_ms = 250.0;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        Arc::new(cfg),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs")
+        .expect("hs ok");
+    let eid = transport.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+    let (p, a) =
+        TokenSpeedProtocol::encode_add(&ts_request("oh-1", (1..=14).collect(), Some(4)), &layout)
+            .expect("encode oh-1");
+    timeout(
+        TIMEOUT,
+        send_message(
+            &mut transport.input_send,
+            &eid,
+            TokenSpeedProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        ),
+    )
+    .await
+    .expect("send oh-1 timeout")
+    .expect("send oh-1");
+
+    let mut pages = Vec::new();
+    let mut running = Vec::new();
+    let mut waiting = Vec::new();
+    let mut final_row_toks = 0usize;
+    let mut final_reason = String::new();
+    timeout(TIMEOUT, async {
+        while pages.len() < 4 {
+            let msg = transport
+                .output_socket
+                .recv()
+                .await
+                .expect("recv")
+                .into_vec();
+            let raw: rmpv::Value = rmp_serde::from_slice(&msg[0]).expect("raw msgpack");
+            let arr = raw.as_array().expect("positional array");
+            running.push(arr[10].as_u64().expect("num_running"));
+            waiting.push(arr[11].as_u64().expect("num_waiting"));
+            pages.push(arr[12].as_u64().expect("kv_active_pages"));
+            assert_eq!(arr[13].as_u64(), Some(64));
+            let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
+            assert_eq!(batch.outputs.len(), 1);
+            if let Some(reason) = batch.outputs[0].finish_reason.clone() {
+                final_row_toks = batch.outputs[0].output_ids.len();
+                final_reason = reason;
+            }
+        }
+    })
+    .await
+    .expect("overhead stream drain");
+
+    // 14-token prompt + 4 tokens at block_size = 16: passes 1-2 fit in 1 block; passes 3-4 use 2
+    // blocks, with pass 4 joining the 4th token and finish_reason into one row.
+    assert_eq!(pages, vec![1, 1, 2, 2]);
+    assert_eq!(running, vec![1, 1, 1, 1]);
+    assert_eq!(waiting, vec![0, 0, 0, 0]);
+    assert_eq!(final_row_toks, 1);
+    assert_eq!(final_reason, "length");
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
 async fn tokenspeed_realistic_duplicate_live_rid_frees_old_slot() {
     let dir = TempDir::new().expect("tempdir");
     let (hs, inp, out) = ipc_endpoints(&dir);
@@ -2695,8 +2825,8 @@ async fn tokenspeed_realistic_overlapping_finish_reports_pre_dispatch_running_on
     .expect("send short-a");
 
     let mut non_final_active_pages = None;
-    let mut last_token_load = None;
     let mut final_load = None;
+    let mut final_batch_rows = 0usize;
     timeout(TIMEOUT, async {
         while final_load.is_none() {
             let msg = transport
@@ -2710,14 +2840,25 @@ async fn tokenspeed_realistic_overlapping_finish_reports_pre_dispatch_running_on
             let kv_active_pages = arr[12].as_u64().expect("kv_active_pages");
             assert_eq!(arr[13].as_u64(), Some(512));
             let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
+            let mut seen = HashSet::with_capacity(batch.outputs.len());
             for item in &batch.outputs {
+                assert!(
+                    seen.insert(item.request_id.as_str()),
+                    "duplicate request id {} in a single BatchTokenIDOutSlim",
+                    item.request_id.as_str()
+                );
                 if item.request_id.as_str() == "short-a" {
                     if item.finish_reason.as_deref() == Some("length") {
+                        assert_eq!(item.completion_tokens, 3);
+                        assert_eq!(
+                            item.output_ids.len(),
+                            1,
+                            "final row must join the 3rd token and finish_reason"
+                        );
                         final_load = batch.load;
+                        final_batch_rows = batch.outputs.len();
                     } else if item.completion_tokens == 1 {
                         non_final_active_pages = Some(kv_active_pages);
-                    } else if item.completion_tokens == 3 {
-                        last_token_load = batch.load;
                     }
                 }
             }
@@ -2733,15 +2874,14 @@ async fn tokenspeed_realistic_overlapping_finish_reports_pre_dispatch_running_on
         "non-final row while long-b runs must count peer pages from snapshot num_used_tokens \
          (got {non_final_active_pages}, short-a alone holds {short_a_own_pages})"
     );
-    let last_token_load = last_token_load.expect("short-a last token row load");
     let final_load = final_load.expect("short-a final row load");
     assert_eq!(
-        last_token_load.num_running, 2,
-        "last token row must use Finishing view (peer + finishing req)"
+        final_load.num_running, 2,
+        "final pass batch must report pre-retirement running (peer + finishing req)"
     );
     assert_eq!(
-        final_load.num_running, 2,
-        "terminal row must use Finishing view (peer + finishing req)"
+        final_batch_rows, 2,
+        "overlapping pass must pack both short-a's joined terminal row and long-b's token in one message"
     );
 
     let abort_payload = TokenSpeedProtocol::encode_abort("long-b").expect("encode abort");

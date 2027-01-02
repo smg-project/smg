@@ -83,7 +83,7 @@ index:
     peer_reads:                    # how a request names a peer: the worker its own worker reads a cached prefix from
       enabled: true                # false = no request names one
       min_tokens: 2048             # the fewest tokens a peer must hold past the worker's own share of the prompt
-      domain_label:                # example: rack; name only a peer with the worker's own value of this label
+      domain_label:                # example: rack; overrides pairing_protocol; name only a peer with the worker's own value of it
 
 # ====================================================================================================
 # 4. signals: named values from worker reports

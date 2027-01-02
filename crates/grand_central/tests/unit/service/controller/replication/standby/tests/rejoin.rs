@@ -825,7 +825,7 @@ async fn a_same_writer_backlog_resync_preserves_behind_and_holds_while_another_t
     let gamma_at = leader_a.1.head();
     let tail_after_cut = entries(&leader_a.1, cut_3_at);
     assert!(
-        standby.follower.log.behind(removed_at),
+        standby.follower.log.behind(removed_at, None),
         "same-writer forward resync must keep behind true so a (T, n+1) watcher waits instead of reviving a removed worker"
     );
     assert!(
@@ -955,10 +955,13 @@ async fn a_same_writer_backlog_resync_preserves_behind_and_holds_while_another_t
         "different-take restore must mark term 1 reused and keep that mark across later same-writer resyncs"
     );
     assert!(
-        !standby_b.follower.log.behind(Position {
-            seq: b_cut_2_at.seq + 1,
-            term: 1,
-        }),
+        !standby_b.follower.log.behind(
+            Position {
+                seq: b_cut_2_at.seq + 1,
+                term: 1,
+            },
+            None,
+        ),
         "different-take restore must exclude term 1 from behind even after a later same-writer resync"
     );
 }

@@ -14,16 +14,20 @@ use crate::document::spec::{
     PeerReadSpec, ProfileNames, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
-use crate::engine::{sticky_sessions::SessionTable, Refusals};
+use crate::engine::{
+    framework::{slot, Profile, PHASES},
+    sticky_sessions::SessionTable,
+    Refusals,
+};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
         AdmissionRateLimit, DecodePick, Digest, HashDepth, Needs, OverloadSwitch, Pairing,
-        PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
+        PlanName, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
     },
     engine::{
         framework::Engine,
-        view::{blocks_within, HashKind, Phase, RequestFacts},
+        view::{blocks_within, HashKind, Phase, RequestFacts, Role},
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
@@ -40,6 +44,16 @@ struct BuiltFrom {
 }
 
 #[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnorderingScorer {
+    pub(crate) binding: u32,
+    pub(crate) phase: Phase,
+    pub(crate) profile: u16,
+    pub(crate) scorer: &'static str,
+    pub(crate) by_override: bool,
+}
+
+#[cfg(feature = "in-process")]
 #[derive(Debug)]
 pub(crate) struct NamedProfile {
     pub(crate) binding: u32,
@@ -47,6 +61,53 @@ pub(crate) struct NamedProfile {
     /// The validated override, or `None` to use the original spec for the binding's own
     /// profile (for a pair, the name shared by prefill and decode).
     pub(crate) spec: Option<AppliedSpec>,
+}
+
+/// Roles inheriting controller default overload thresholds ([`AppliedSpec::overload_roles`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverloadRoles(pub(crate) u8);
+
+impl OverloadRoles {
+    pub const NONE: Self = Self(0);
+    pub const SINGLE: Self = Self(1);
+    pub const PAIR: Self = Self(2);
+    pub const ALL: Self = Self(3);
+
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[must_use]
+    pub const fn includes(self, role: Role) -> bool {
+        let bit = match role {
+            Role::Single => Self::SINGLE,
+            Role::Prefill | Role::Decode | Role::Encode => Self::PAIR,
+        };
+        self.0 & bit.0 != 0
+    }
+
+    fn of(doc: &PolicySpec, sw: OverloadSwitch) -> Self {
+        match sw {
+            OverloadSwitch::Off => return Self::NONE,
+            OverloadSwitch::Differ => return Self::ALL,
+            OverloadSwitch::On => {}
+        }
+        let (mut pair, mut bare) = (false, false);
+        for b in &doc.bindings {
+            let a = b.admission.as_ref().and_then(|n| doc.admissions.get(n));
+            let has = |r| a.is_some_and(|a| a.load_limits.contains_key(r));
+            match b.plan.unwrap_or_default() {
+                PlanName::Single => bare |= !has("single"),
+                p => pair |= p.sides().iter().any(|&r| has(r)),
+            }
+        }
+        if pair && bare {
+            Self::PAIR
+        } else {
+            Self::ALL
+        }
+    }
 }
 
 /// A decision must load the gateway's vetoes, engine and generation number together from one
@@ -75,6 +136,8 @@ pub struct AppliedSpec {
     #[cfg(feature = "in-process")]
     keyless_rings: Box<[u32]>,
     #[cfg(feature = "in-process")]
+    unordering_scorers: Box<[UnorderingScorer]>,
+    #[cfg(feature = "in-process")]
     unreached_preemptible: Box<[Box<str>]>,
     #[cfg(feature = "in-process")]
     held_under: u64,
@@ -87,6 +150,7 @@ pub struct AppliedSpec {
     named: Box<[NamedProfile]>,
     keys_whole: bool,
     overload_switch: OverloadSwitch,
+    overload_roles: OverloadRoles,
     signal_columns: Arc<[SignalColumn]>,
     #[cfg(feature = "in-process")]
     refusals: Arc<Refusals>,
@@ -157,20 +221,12 @@ impl AppliedSpec {
                 let Some(shadow) = &b.shadow else {
                     continue;
                 };
-                let what = if shadow.labels.is_empty() {
-                    "a `shadow` with no `labels`"
-                } else if b.profile.as_ref().is_some_and(|p| {
-                    p.names()
-                        .any(|n| built.engine().keeper_profile_names().any(|k| k == n))
-                }) {
-                    "a `shadow` whose profile has a stage that keeps worker load reports"
-                } else {
-                    continue;
-                };
-                return Err(SpecError::NotInBuild {
-                    path: format!("bindings[{at}].shadow"),
-                    what,
-                });
+                if shadow.labels.is_empty() {
+                    return Err(SpecError::NotInBuild {
+                        path: format!("bindings[{at}].shadow"),
+                        what: "a `shadow` with no `labels`",
+                    });
+                }
             }
             let copies = Some(Box::new(built));
             Self { copies, ..spec }
@@ -194,6 +250,7 @@ impl AppliedSpec {
                 .iter()
                 .all(|binding| binding.compare.is_none());
         let no_block = depth.read == HashDepth::Unread && !engine.needs().affinity;
+        let overload_switch = OverloadSwitch::of(&document.bindings);
         Self {
             engine,
             #[cfg(feature = "in-process")]
@@ -231,11 +288,14 @@ impl AppliedSpec {
                 .iter()
                 .flatten()
                 .all(KeySources::hands_values_whole),
-            overload_switch: OverloadSwitch::of(&document.bindings),
+            overload_switch,
+            overload_roles: OverloadRoles::of(document, overload_switch),
             #[cfg(feature = "in-process")]
             names_key_source: key_sources.iter().any(Option::is_some),
             #[cfg(feature = "in-process")]
             keyless_rings: keyless_rings(document, &key_sources),
+            #[cfg(feature = "in-process")]
+            unordering_scorers: Box::default(),
             #[cfg(feature = "in-process")]
             unreached_preemptible: document.unreached_preemptible(),
             #[cfg(feature = "in-process")]
@@ -291,6 +351,7 @@ impl AppliedSpec {
             }
         }
         self.named = named.into_boxed_slice();
+        self.unordering_scorers = unordering_scorers(document, &self.engine, &self.named);
         self
     }
 
@@ -322,6 +383,8 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             keyless_rings: Box::default(),
             #[cfg(feature = "in-process")]
+            unordering_scorers: Box::default(),
+            #[cfg(feature = "in-process")]
             unreached_preemptible: Box::default(),
             #[cfg(feature = "in-process")]
             held_under: 0,
@@ -334,6 +397,7 @@ impl AppliedSpec {
             named: Box::default(),
             keys_whole: true,
             overload_switch: OverloadSwitch::On,
+            overload_roles: OverloadRoles::ALL,
             #[cfg(feature = "in-process")]
             refusals: Arc::default(),
             #[cfg(feature = "in-process")]
@@ -652,6 +716,12 @@ impl AppliedSpec {
         &self.keyless_rings
     }
 
+    /// Bindings and sides whose scorer returns `false` from `Scorer::orders_at` for that phase.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn unordering_scorers(&self) -> &[UnorderingScorer] {
+        &self.unordering_scorers
+    }
+
     #[cfg(feature = "in-process")]
     pub(crate) fn unreached_preemptible(&self) -> &[Box<str>] {
         &self.unreached_preemptible
@@ -716,6 +786,13 @@ impl AppliedSpec {
     #[must_use]
     pub fn overload_switch(&self) -> OverloadSwitch {
         self.overload_switch
+    }
+
+    /// Roles inheriting controller default overload thresholds: `NONE` when `overload_switch()` is
+    /// `Off`, `PAIR` when `On` with pair `load_limits` beside a bare `single` binding, else `ALL`.
+    #[must_use]
+    pub const fn overload_roles(&self) -> OverloadRoles {
+        self.overload_roles
     }
 
     /// The spec's `plans.pd-pair.pairing` mode for deriving a model's pair classes.
@@ -835,6 +912,109 @@ fn keyless_rings(document: &PolicySpec, key_sources: &[Option<KeySources>]) -> B
     places
         .filter_map(|(at, _)| u32::try_from(at).ok())
         .collect()
+}
+
+#[cfg(feature = "in-process")]
+fn unordering_scorers(
+    document: &PolicySpec,
+    engine: &Engine,
+    named: &[NamedProfile],
+) -> Box<[UnorderingScorer]> {
+    let profiles = engine.profiles();
+    let inert = |p: &Arc<Profile>| {
+        p.scorers
+            .iter()
+            .any(|s| PHASES.iter().any(|&phase| !s.scorer.orders_at(phase)))
+    };
+    if document.is_for_copies() || !profiles.iter().any(inert) {
+        return Box::default();
+    }
+    let mut scratch = Vec::new();
+    let mut by_name = BTreeMap::new();
+    for (idx, p) in profiles.iter().enumerate() {
+        let Ok(idx) = u16::try_from(idx) else { break };
+        if !inert(p) {
+            continue;
+        }
+        let per_phase: [Box<[&'static str]>; 4] = PHASES.map(|phase| {
+            scratch.clear();
+            scratch.extend(
+                p.scorers
+                    .iter()
+                    .filter(|s| !s.scorer.orders_at(phase))
+                    .map(|s| s.scorer.name()),
+            );
+            scratch.sort_unstable();
+            scratch.dedup();
+            scratch.as_slice().into()
+        });
+        by_name.insert(p.name.as_str(), (idx, per_phase));
+    }
+    let mut places = Vec::new();
+    let side_phase = |side: &str| PHASES.into_iter().find(|phase| phase.name() == side);
+    let mut mark = |binding: u32, phase: Phase, name: &str, by_override: bool| {
+        let Some((profile, per_phase)) = by_name.get(name) else {
+            return;
+        };
+        for &scorer in &per_phase[slot(phase)] {
+            places.push(UnorderingScorer {
+                binding,
+                phase,
+                profile: *profile,
+                scorer,
+                by_override,
+            });
+        }
+    };
+    if document.bindings.is_empty() {
+        if let Some(p) = profiles.first() {
+            mark(0, Phase::Single, &p.name, false);
+        }
+    }
+    for (at, b) in document.bindings.iter().enumerate() {
+        let Ok(at) = u32::try_from(at) else { break };
+        for names in b.profile.iter().chain(b.canary.iter().map(|c| &c.profile)) {
+            if let Some(n) = names.one() {
+                mark(at, Phase::Single, n, false);
+            }
+            for (p, n) in names.sides().filter_map(|(s, n)| Some((side_phase(s)?, n))) {
+                mark(at, p, n, false);
+            }
+        }
+        match &b.compare {
+            Some(ShadowSpec::Profile(n)) => mark(at, Phase::Single, n, false),
+            Some(ShadowSpec::Sides(sides)) => {
+                for (p, n) in sides.iter().filter_map(|(s, n)| Some((side_phase(s)?, n))) {
+                    mark(at, p, n, false);
+                }
+            }
+            None => {}
+        }
+        let first = named.partition_point(|e| e.binding < at);
+        let phases: &[Phase] = if b.plan.unwrap_or_default() == PlanName::Single {
+            &[Phase::Single]
+        } else {
+            &[Phase::Prefill, Phase::Decode]
+        };
+        for entry in named[first..].iter().take_while(|e| e.binding == at) {
+            if entry.spec.is_some() {
+                phases.iter().for_each(|&p| mark(at, p, &entry.name, true));
+            }
+        }
+    }
+    places.sort_unstable_by_key(|h| {
+        (
+            h.binding,
+            h.phase.name(),
+            h.profile,
+            h.scorer,
+            h.by_override,
+        )
+    });
+    places.dedup_by(|a, b| {
+        (a.binding, a.phase, a.profile, a.scorer) == (b.binding, b.phase, b.profile, b.scorer)
+    });
+    places.into_boxed_slice()
 }
 
 #[cfg(test)]

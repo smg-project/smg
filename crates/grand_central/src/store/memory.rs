@@ -17,6 +17,14 @@ use tokio::sync::watch;
 
 #[cfg(feature = "worker-host")]
 use crate::engine::view::fingerprint;
+#[cfg(feature = "controller")]
+use crate::engine::{
+    explain::shadow::{ShadowCount, ShadowsRead},
+    framework::admission::Admitted,
+    in_process::RevisionChange,
+    sticky_sessions::SessionVerdict,
+    CacheIndexes,
+};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -36,17 +44,6 @@ use crate::{
         lease::{Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL},
         HostCount,
     },
-};
-#[cfg(feature = "controller")]
-use crate::{
-    engine::{
-        explain::shadow::{ShadowCount, ShadowsRead},
-        framework::admission::Admitted,
-        in_process::RevisionChange,
-        sticky_sessions::SessionVerdict,
-        CacheIndexes,
-    },
-    stages::Lifecycle,
 };
 
 mod blocks;
@@ -411,7 +408,7 @@ impl MemoryStore {
         };
         #[cfg(feature = "controller")]
         {
-            let revs = if self.world.load().spec().engine().keeps_loads() {
+            let revs = if self.world.load().applied().keeps_loads() {
                 workers
                     .rows
                     .iter()
@@ -863,7 +860,7 @@ impl MemoryStore {
             let shown = self.world.load();
             #[cfg(feature = "controller")]
             {
-                let revs = if shown.spec().engine().keeps_loads() {
+                let revs = if shown.applied().keeps_loads() {
                     workers
                         .rows
                         .iter()
@@ -1010,6 +1007,11 @@ impl MemoryStore {
             lifecycle_faults: self.lifecycle_faults(),
             engine_faults: self.world.load().applied().faults(),
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn copies_faults(&self) -> EngineFaults {
+        self.world.load().applied().copies_faults()
     }
 
     #[cfg(feature = "controller")]
@@ -2794,14 +2796,14 @@ impl Leases {
             self.due.pop_front();
             *steps -= 1;
             if waits && !self.waits_on(&key, now) {
-                return self.abandon_due(&key, now);
+                return self.abandon_due(&key, false, now);
             }
         }
         None
     }
 
     #[cold]
-    fn abandon_due(&mut self, key: &Key, now: Instant) -> Option<Sides> {
+    fn abandon_due(&mut self, key: &Key, again: bool, now: Instant) -> Option<Sides> {
         let held = self.records.get(key);
         let keyed = held.is_some_and(|held| held.keyed);
         // A pair's first-decision values sit beside its decode side, and
@@ -2822,7 +2824,8 @@ impl Leases {
             };
             decode.due_ended = true;
         }
-        if self.remembered.keep(*key, found, keyed, said, now) {
+        let ends = (keyed, again);
+        if self.remembered.keep_as(*key, found, ends, said, now) {
             self.next_due.ask();
         }
         Some(found)
@@ -2877,7 +2880,7 @@ impl Leases {
     }
 
     #[cfg(feature = "controller")]
-    fn end_asked_again(&mut self, gateway: GatewayId, request: u64) -> Option<Sides> {
+    fn end_asked_again(&mut self, gateway: GatewayId, request: u64, now: Instant) -> Option<Sides> {
         let waits = |key: &Key| {
             key.0 == gateway
                 && self
@@ -2887,6 +2890,13 @@ impl Leases {
                     .is_some_and(|held| held.record.request == request && self.waits(key, held))
         };
         let key = self.due.iter().map(|&(_, key)| key).find(waits)?;
+        if self
+            .records
+            .get(&key)
+            .is_some_and(|held| held.record.decode.is_none())
+        {
+            return self.abandon_due(&key, true, now);
+        }
         self.abandon(&key)
     }
 }
@@ -3128,16 +3138,19 @@ impl MemoryStore {
 
     #[cfg(feature = "controller")]
     #[cold]
-    pub(crate) fn asked_again(&self, gateway: GatewayId, request: u64) -> bool {
+    pub(crate) fn asked_again(&self, gateway: GatewayId, request: u64, now: Instant) -> bool {
         let at = self.acting();
         let mut leases = self.files[at].take();
         if !self.applied(at, &mut leases) {
             return false;
         }
-        let Some(found) = leases.end_asked_again(gateway, request) else {
+        #[cfg(test)]
+        seam::turned();
+        let Some(found) = leases.end_asked_again(gateway, request, now) else {
             return false;
         };
         let mut one = turn::OneLoad::default();
+        self.remember_offer(&mut leases, one.world(self), &found);
         self.tell_abandoned(at, one.world(self), &found);
         true
     }
@@ -3530,6 +3543,9 @@ impl MemoryStore {
         let key = (record.gateway, id);
         let on_file = leases.records.get(&key);
         if let Some(found) = on_file.map(|held| leases.sides(&key, held)) {
+            if found.record.picked.is_mirror() != page.record.picked.is_mirror() {
+                return Listed::Refused;
+            }
             let own_side = if found.decode.is_some() {
                 Side::Prefill
             } else {
@@ -3557,8 +3573,19 @@ impl MemoryStore {
             }
             return Listed::Sent([own, decode]);
         }
+        if leases.remembered.get(&key, now).is_some_and(|k| {
+            k.again() && k.sides.record.picked.is_mirror() == page.record.picked.is_mirror()
+        }) {
+            leases.remembered.forget(&key);
+        }
         let known = leases.remembered.get(&key, now);
         let known = known.map(|k| (k.sides, k.keyed, k.said()));
+        if known
+            .as_ref()
+            .is_some_and(|(f, _, _)| f.record.picked.is_mirror() != page.record.picked.is_mirror())
+        {
+            return Listed::Refused;
+        }
         let (mut found, keyed, said) = known.unwrap_or((page, true, UNSAID));
         let Some([own, decode]) = listed_places(&found, &page) else {
             return Listed::Refused;
@@ -3600,7 +3627,7 @@ impl MemoryStore {
         &self,
         gateway: GatewayId,
         pairs: bool,
-    ) -> Vec<(LeaseId, Option<Side>)> {
+    ) -> Vec<(LeaseId, Option<Side>, bool)> {
         let sent = |state: LeaseState| matches!(state, LeaseState::Dispatched { .. });
         let mut sides = Vec::new();
         for at in 0..self.files.len() {
@@ -3614,7 +3641,8 @@ impl MemoryStore {
                 for (key, held) in part.filter(|(key, _)| key.0 == gateway) {
                     let found = leases.sides(key, held);
                     let Some(decode) = found.decode else {
-                        sides.extend(sent(found.record.state).then_some((key.1, None)));
+                        let mirror = found.record.picked.is_mirror();
+                        sides.extend(sent(found.record.state).then_some((key.1, None, mirror)));
                         continue;
                     };
                     let live = [
@@ -3622,7 +3650,7 @@ impl MemoryStore {
                         (Side::Decode, decode.state),
                     ];
                     let live = live.into_iter().filter(|(_, state)| pairs && sent(*state));
-                    sides.extend(live.map(|(side, _)| (key.1, Some(side))));
+                    sides.extend(live.map(|(side, _)| (key.1, Some(side), false)));
                 }
             }
         }
