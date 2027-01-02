@@ -27,7 +27,7 @@ use std::{
 
 use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage, ThinkingType},
-    common::{invalid, Tool, ToolChoice},
+    common::{invalid, validate_stop_limit, StringOrArray, Tool, ToolChoice, DEFAULT_STOP_LIMIT},
     ext::{
         kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
         ProviderExt,
@@ -253,6 +253,14 @@ fn for_model_registered(
             Registered::Alias { profile, .. } | Registered::Contract { profile, .. } => *profile,
         });
     registered.unwrap_or_else(|| ProviderProfile::from_model_segments(model))
+}
+
+fn is_registered(model: &str) -> bool {
+    REGISTRY.get().is_some_and(|lock| {
+        lock.read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(model)
+    })
 }
 
 /// Whether `model` is served under a name that satisfies `names`. An alias naming its
@@ -496,11 +504,72 @@ impl ProviderProfile {
         Ok(effort)
     }
 
-    /// Recheck `tool_choice`. Live aliases recover original thinking inputs and non-Flash
-    /// sampling. DeepSeek projects thinking; Kimi and MiniMax default to streaming usage.
-    /// K3 checks sampling, `n`, thinking and strict tools. GLM checks thinking and fills
-    /// defaults; GLM-5.3/5.4 map efforts and Flash/GLM-5.4 apply `do_sample`, zero `top_p`,
-    /// and tool-reference rules. Stripped message extensions cannot be recovered.
+    /// Resolve the active dispatch profile: a directly served vendor model shadows any startup
+    /// alias on its name, while registered contracts and opaque aliases keep their bound profile.
+    pub fn effective_dispatch_profile(self, requested: &str, canonical: Option<&str>) -> Self {
+        if canonical.is_some_and(|served| served != requested) {
+            return self;
+        }
+        let own = Self::for_served_model(requested);
+        if own != Self::Generic {
+            own
+        } else if canonical.is_some() {
+            for_model_in(&REGISTRY, requested)
+        } else {
+            self
+        }
+    }
+
+    /// Maximum number of Chat Completions `stop` sequences accepted under this profile.
+    pub(crate) const fn chat_stop_limit(self) -> usize {
+        match self {
+            ProviderProfile::DeepSeek => deepseek::MAX_CHAT_STOP_SEQUENCES,
+            ProviderProfile::Generic
+            | ProviderProfile::OpenAi
+            | ProviderProfile::Kimi
+            | ProviderProfile::Minimax
+            | ProviderProfile::Zai => DEFAULT_STOP_LIMIT,
+        }
+    }
+
+    /// Ingress `stop` count limit for Chat Completions, accepting unregistered SGLang
+    /// `base:adapter` selectors whose base resolves to DeepSeek while exact registered names keep
+    /// their own limit.
+    pub(crate) fn chat_stop_limit_for_ingress(self, model: &str) -> usize {
+        if let Some((base, adapter)) = model.rsplit_once(':') {
+            if !adapter.trim().is_empty() && !is_registered(model) {
+                return self
+                    .chat_stop_limit()
+                    .max(for_model_in(&REGISTRY, base).chat_stop_limit());
+            }
+        }
+        self.chat_stop_limit()
+    }
+
+    /// Validate a Chat Completions `stop` field against this profile's count limit.
+    pub fn validate_chat_stop(
+        self,
+        stop: &StringOrArray,
+    ) -> Result<(), validator::ValidationError> {
+        validate_stop_limit(stop, self.chat_stop_limit())
+            .map_err(|err| crate::common::on_field(err, "stop"))
+    }
+
+    /// Whether an unaliased Chat Completions request may still need [`Self::prepare_resolved_chat`]
+    /// because a directly served model ID can shadow a startup alias or retain an unstripped
+    /// `:adapter` selector whose ingress stop limit was relaxed.
+    pub fn needs_unaliased_chat_check(self, req: &ChatCompletionRequest) -> bool {
+        (self == Self::Kimi && req.thinking.is_some())
+            || (req.stop.is_some()
+                && (self == Self::DeepSeek
+                    || self.chat_stop_limit_for_ingress(&req.model) > self.chat_stop_limit()))
+    }
+
+    /// Recheck `tool_choice` and the served model's stop limit. Live aliases recover original
+    /// thinking inputs and non-Flash sampling. DeepSeek projects thinking; Kimi and MiniMax
+    /// default to streaming usage. K3 checks sampling, `n`, thinking and strict tools. GLM checks
+    /// thinking and fills defaults; GLM-5.3/5.4 map efforts and Flash/GLM-5.4 apply `do_sample`,
+    /// zero `top_p`, and tool-reference rules. Stripped message extensions cannot be recovered.
     pub fn prepare_resolved_chat(
         self,
         req: &mut ChatCompletionRequest,
@@ -510,11 +579,17 @@ impl ProviderProfile {
         if let Some(tool_choice) = &req.tool_choice {
             crate::chat::validate_tool_choice(req, self, tool_choice)?;
         }
+        let routed = canonical.is_some();
+        if let Some(stop) = &req.stop {
+            let stop_profile = self.effective_dispatch_profile(requested, canonical);
+            if stop_profile != Self::DeepSeek {
+                stop_profile.validate_chat_stop(stop)?;
+            }
+        }
         let flash =
             self == Self::Zai && self.is_resolved_series(requested, canonical, zai::is_flash_name);
         let k3 =
             self == Self::Kimi && self.is_resolved_series(requested, canonical, kimi::is_k3_name);
-        let routed = canonical.is_some();
         if let Some(original) = req.profile_rewrites.take() {
             if !flash {
                 original.restore_sampling(req, k3)?;

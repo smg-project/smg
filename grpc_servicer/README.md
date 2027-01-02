@@ -279,7 +279,9 @@ audio-carrying fleet steered to its `mm_item_detail` subset, `hint_fallback`
 one the router preprocessed for sizing hints, `detail_fallback` one the router
 preprocessed because a detail-resizing family's image or video set non-default
 `detail` on a fleet lacking uniform `mm_item_detail` / `PreparedInput` detail
-support, and `detail_dropped` a detail-only request on a worker-only or
+support or because a low-detail-capped family's image (such as DeepSeek-V4.1)
+set `detail="low"` under `worker` or `auto` regardless of fleet labels, and
+`detail_dropped` a detail-only request on a worker-only or
 audio-carrying model forwarded without `detail` because neither the router nor
 any worker/compatible pair in the fleet can apply it), and the startup line
 `multimodal processing mode` names the value and its source (`flag`, `env` or
@@ -845,7 +847,12 @@ forwards non-default `detail` only when workers report `mm_item_detail="true"`
 (or an unhinted SGLang `PreparedInput` encode pool carries it via
 `ImageOption.detail`), placing those requests on capable workers alone (first
 attempt and retries). Known-spec families whose spec does not resize by
-`detail` clear the ignored `detail` and forward regardless. Requests pinned to
+`detail` clear the ignored `detail` and forward regardless, except
+`detail="low"` images of a family with a low-detail cap (such as
+DeepSeek-V4.1), which fall back to router preprocessing (`detail_fallback`)
+under both `worker` and `auto` (and are refused on managed SGLang
+`PreparedInput` with `multimodal_low_detail_unsupported_in_prepared_input`).
+Requests pinned to
 SGLang (a LoRA adapter, scoring) stay with the router when the router can
 serve them. Otherwise the router preprocesses the request itself
 (`hint_fallback` when sizing hints triggered fallback, `detail_fallback` when
@@ -862,8 +869,9 @@ request on a detail-resizing family, an unopted-in model still records
 `model_not_opted_in` first and a model with no workers records `auto_none`,
 while otherwise it forwards when the fleet uniformly advertises
 `mm_item_detail="true"` (or is an SGLang `PreparedInput` encode pool), records
-`detail_fallback` on a fleet that would otherwise forward it, and `auto_mixed`
-or `auto_epd` on any other (or `detail_steered` / `detail_dropped` when the
+`detail_fallback` on a fleet that would otherwise forward it (or for a
+`detail="low"` image of a low-detail-capped family regardless of fleet labels),
+and `auto_mixed` or `auto_epd` on any other (or `detail_steered` / `detail_dropped` when the
 router cannot preprocess the plan).
 
 The in-flight cap, the saturation refusal, the advertised `mm_processor` /

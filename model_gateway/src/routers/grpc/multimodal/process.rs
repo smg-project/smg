@@ -484,7 +484,8 @@ async fn fetch_media_from(
         .with_video_frame_sampling(frame_sampling)
         .with_image_transparency(ctx.transparency)
         .with_minimax_sglang_resize(selected_resize)
-        .with_minimax_image_resize(aligned_sizes);
+        .with_minimax_image_resize(aligned_sizes)
+        .with_low_detail_image_long_side(ctx.spec.low_detail_image_long_side());
 
     for part in plan.into_parts(aligned_sizes) {
         tracker

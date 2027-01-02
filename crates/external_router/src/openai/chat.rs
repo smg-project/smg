@@ -164,6 +164,25 @@ pub(super) async fn route_chat(
         }
     };
 
+    if let Some(stop) = &body.stop {
+        let served = worker.canonical_model_id(model);
+        let canonical = served.as_deref().filter(|id| *id != model);
+        let profile = ProviderProfile::for_resolved_model(model, canonical)
+            .effective_dispatch_profile(model, canonical);
+        if let Err(err) = profile.validate_chat_stop(stop) {
+            Metrics::record_router_error(
+                metrics_labels::ROUTER_OPENAI,
+                metrics_labels::BACKEND_EXTERNAL,
+                metrics_labels::CONNECTION_HTTP,
+                model,
+                metrics_labels::ENDPOINT_CHAT,
+                metrics_labels::ERROR_VALIDATION,
+                metrics_labels::REASON_INVALID_REQUEST,
+            );
+            return openai_protocol::validated::validation_error_response(&err);
+        }
+    }
+
     let mut payload = match to_value_exact(&body) {
         Ok(v) => v,
         Err(e) => {

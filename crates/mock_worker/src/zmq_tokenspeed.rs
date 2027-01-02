@@ -2459,4 +2459,71 @@ mod tests {
             "ended engine must emit only ENGINE_CORE_DEAD with zero batch messages"
         );
     }
+
+    #[tokio::test]
+    async fn tokenspeed_zmq_live_rank_takes_no_stated_load() {
+        use engine_zmq_client::protocol::{
+            tokenspeed::TokenSpeedProtocol, EngineLoad, EngineProtocol,
+        };
+        use tokio::time::timeout;
+        use zeromq::SocketRecv;
+
+        async fn run_one(r: &mut WireTestRank, rid: &str) -> EngineLoad {
+            r.add(rid, (1..=14).collect(), 1).await;
+            let frames = timeout(WIRE_BOUND, r.t.output_socket.recv())
+                .await
+                .expect("recv timeout")
+                .expect("recv ok")
+                .into_vec();
+            let decoded =
+                TokenSpeedProtocol::decode_batch(&frames, &r.layout).expect("decode batch");
+            assert_eq!(decoded.outputs.len(), 1);
+            let out = &decoded.outputs[0];
+            assert_eq!(out.request_id.as_str(), rid);
+            assert_eq!(
+                out.finish_reason.as_deref(),
+                Some("length"),
+                "{rid}: expected normal length finish, not abort"
+            );
+            assert_eq!(
+                out.output_ids.len(),
+                1,
+                "{rid}: expected 1 generated token before accepting load"
+            );
+            decoded.load.expect("realistic TokenSpeed load")
+        }
+
+        let idx = 6_003u32;
+        let name = format!("zmq:{idx}");
+        let mut r = WireTestRank::start(idx, wire_test_cfg(idx, 4, 64, false)).await;
+
+        let before = run_one(&mut r, "ts-before").await;
+        assert_eq!(
+            (
+                before.num_running,
+                before.num_waiting,
+                before.num_skipped_waiting
+            ),
+            (1, 0, 0)
+        );
+        assert!((before.kv_cache_usage - 1.0 / 64.0).abs() < 1e-9);
+
+        // Live TokenSpeed ZMQ ranks do not register in stated_load, so POST /admin/load/{name}
+        // answers 404 ("unknown worker") and the rank's emitted load does not change.
+        assert_eq!(
+            crate::stated_load::replace(
+                &name,
+                Some(serde_json::json!({
+                    "num_waiting_reqs": 9,
+                    "num_skipped_waiting_reqs": 4,
+                })),
+            ),
+            Ok(None),
+            "live TokenSpeed ZMQ rank {name} must not register in stated_load"
+        );
+
+        let after = run_one(&mut r, "ts-after").await;
+        assert_eq!(after, before);
+        r.stop().await;
+    }
 }

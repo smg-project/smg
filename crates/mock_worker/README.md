@@ -159,9 +159,22 @@ the Python vLLM servicer's `INTERNAL` status with vLLM `v0.35.0`'s
 through `grpc_code_for` in `grpc_servicer/smg_grpc_servicer/vllm/errors.py`) is
 not sent.
 
-Only TokenSpeed reports resident tokens (`num_resident_tokens`) and active
-KV usage (`active_token_usage`) through `GetLoads` and pushed records.
-A canned worker reports these figures only when a test supplies them.
+Only TokenSpeed reports resident tokens (`num_resident_tokens`) through
+`GetLoads` and pushed records (a canned worker reports it only when stated). On
+the vLLM gRPC wire, `GetLoads` and pushed load records populate
+`active_token_usage` from the post-overlay `token_usage` when finite, in
+`0.0..=1.0`, and consistent with running work (`token_usage > 0.0`, or
+`token_usage == 0.0` with `num_running_reqs == 0` — reporting the realistic
+engine's referenced-blocks ratio, `0.0` when idle with a warm prefix cache, and
+`0.0` on an idle canned worker; outside `0.0..=1.0` it is left unset), unless
+`POST /admin/load` states `active_token_usage` (including explicit `null`,
+which leaves it unset). While the real vLLM servicer itself passes `Some(0.0)`
+through when an engine's stats state `num_running_reqs > 0` with
+`kv_cache_usage == 0.0`, the mock derives no value for that pair because its
+canned worker has no block pool and would otherwise report `0.0` for as long as
+it is busy; a test that wants that pair states `active_token_usage: 0` through
+`POST /admin/load`. On the SGLang and TokenSpeed gRPC wires,
+`active_token_usage` is reported only when `POST /admin/load` states it.
 
 TokenSpeed, vLLM and SGLang support the admin fan-out's `FlushCache` (every
 rank's cache cleared at once, `success: true`), `StartProfile` and `StopProfile`
@@ -1152,10 +1165,18 @@ engines do not expose:
   JSON object stand in every load report of the worker, in the place of its
   own counts, until a later statement replaces them all or `DELETE` clears
   them. It takes `num_running_reqs`, `num_waiting_reqs`,
-  `num_waiting_uncached_tokens`, `num_used_tokens`, `max_total_num_tokens`,
-  `max_running_requests`, `token_usage`, `active_token_usage`,
-  `num_resident_tokens` and `values`. Each named value has a `name` and a
-  `value`, with an optional `unit` and `age_ms`. Common fields apply to
+  `num_skipped_waiting_reqs`, `num_waiting_uncached_tokens`, `num_used_tokens`,
+  `max_total_num_tokens`, `max_running_requests`, `token_usage`,
+  `active_token_usage`, `num_resident_tokens` and `values`. On vLLM-dialect
+  ZMQ ranks, `num_skipped_waiting_reqs` sets
+  `scheduler_stats.num_skipped_waiting_reqs` alongside runnable
+  `num_waiting_reqs` (nothing is subtracted, and it defaults to `0` when
+  omitted); gRPC `GetLoads`/pushed records and HTTP `/v1/loads` accept the
+  statement and ignore `num_skipped_waiting_reqs` (they have no such field),
+  while TokenSpeed and SGLang ZMQ ranks take no stated load at all (their
+  `zmq:<index>` names are not registered, so `/admin/load/{worker}` answers
+  `404`). Each named
+  value has a `name` and a `value`, with an optional `unit` and `age_ms`. Common fields apply to
   every rank. An optional `ranks` array has one object per rank, in order,
   whose fields take precedence on that rank. A count is not negative. A
   body it cannot read is answered 400 with the field's name, and what was

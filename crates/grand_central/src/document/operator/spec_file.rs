@@ -30,7 +30,6 @@ use super::{spec_store::NOT_A_FILE, ApplyOutcome, Format, SpecRejected, MAX_DOCU
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::InProcess,
-    store::StaleGeneration,
 };
 
 /// A watch may publish bytes only under the lead sampled before the read, so overlapping looks on
@@ -1055,7 +1054,7 @@ type Checked = Option<(PolicySpec, AppliedSpec)>;
 
 struct Hands {
     check: Box<dyn FnMut(PolicySpec) -> Result<Checked, String> + Send>,
-    put: Box<dyn FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send>,
+    put: Box<dyn FnMut(PolicySpec, AppliedSpec) -> Result<(), SpecRejected> + Send>,
     handed: bool,
 }
 
@@ -1137,17 +1136,20 @@ pub struct SpecFileWatch {
 
 impl SpecFileWatch {
     /// Call inside a Tokio runtime.
-    pub fn start(
+    pub fn start<E>(
         path: PathBuf,
         engine: &'static InProcess,
         check: impl FnMut(PolicySpec) -> Result<Option<(PolicySpec, AppliedSpec)>, String>
             + Send
             + 'static,
-        put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
-    ) -> Self {
+        mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), E> + Send + 'static,
+    ) -> Self
+    where
+        E: Into<SpecRejected>,
+    {
         let hands = Hands {
             check: Box::new(check),
-            put: Box::new(put),
+            put: Box::new(move |doc, spec| put(doc, spec).map_err(Into::into)),
             handed: false,
         };
         let door = HostDoor {

@@ -50,6 +50,7 @@ use crate::{
         header_utils::{
             extract_routing_key_hint_named, parse_routing_tokens_hint, ROUTING_KEY_HINT_MAX_BYTES,
         },
+        pair_index::PdWire,
         place_request::Callers,
         snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
     },
@@ -268,12 +269,15 @@ pub struct PolicyRegistry {
     made_or_asked: Arc<AtomicUsize>,
 }
 
-/// Tracks in-flight and held `Phase::Single` asks per model and pool when multiple single-phase
-/// router families are mounted, so upkeep withholds conflicting pools.
+const SINGLE_HOLDS: u8 = 1 << 0;
+const PAIR_HOLDS: u8 = 1 << 1;
+
+/// Tracks in-flight and held asks per model and pool when multiple router families share a phase,
+/// so upkeep withholds conflicting pools within that phase.
 #[derive(Debug, Default)]
 pub(crate) struct SinglePoolHolds {
-    enabled: AtomicBool,
-    counts: DashMap<Arc<str>, [usize; 3], FxBuildHasher>,
+    enabled: AtomicU8,
+    counts: DashMap<Arc<str>, [usize; Self::SLOTS], FxBuildHasher>,
 }
 
 #[must_use]
@@ -284,6 +288,9 @@ pub(crate) struct ArmedSlot(Arc<str>, usize);
 pub(crate) struct SinglePoolHold(Arc<SinglePoolHolds>, ArmedSlot);
 
 impl SinglePoolHolds {
+    const FIRST_PAIR: usize = 3;
+    const SLOTS: usize = Self::FIRST_PAIR + PdWire::COUNT;
+
     fn slot(pool: RoutingPool) -> Option<usize> {
         match pool {
             RoutingPool::HttpRegular => Some(0),
@@ -293,22 +300,33 @@ impl SinglePoolHolds {
         }
     }
 
-    pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
+    pub(crate) fn set_enabled(&self, single: bool, pair: bool) {
+        let mask = (u8::from(single) * SINGLE_HOLDS) | (u8::from(pair) * PAIR_HOLDS);
+        self.enabled.store(mask, Ordering::Release);
     }
 
     #[must_use = "the slot stays counted until it goes to keep or release"]
     pub(crate) fn arm(&self, model: &str, pool: RoutingPool) -> Option<ArmedSlot> {
-        if !self.enabled.load(Ordering::Acquire) {
+        self.arm_slot(model, SINGLE_HOLDS, Self::slot(pool)?)
+    }
+
+    #[must_use = "the slot stays counted until it goes to keep or release"]
+    pub(crate) fn arm_pair(&self, model: &str, wire: PdWire) -> Option<ArmedSlot> {
+        self.arm_slot(model, PAIR_HOLDS, Self::FIRST_PAIR + wire.index())
+    }
+
+    fn arm_slot(&self, model: &str, bit: u8, slot: usize) -> Option<ArmedSlot> {
+        if self.enabled.load(Ordering::Acquire) & bit == 0 {
             return None;
         }
-        let slot = Self::slot(pool)?;
         let key = if let Some(mut entry) = self.counts.get_mut(model) {
             entry[slot] += 1;
             Arc::clone(entry.key())
         } else {
             let key: Arc<str> = Arc::from(model);
-            self.counts.entry(Arc::clone(&key)).or_insert([0; 3])[slot] += 1;
+            self.counts
+                .entry(Arc::clone(&key))
+                .or_insert([0; Self::SLOTS])[slot] += 1;
             key
         };
         // Pairs with `has_other`'s fence so this shard write cannot reorder past the caller's
@@ -328,22 +346,39 @@ impl SinglePoolHolds {
     fn unarm(&self, model: &str, slot: usize) {
         let removed = self.counts.remove_if_mut(model, |_, counts| {
             counts[slot] -= 1;
-            counts == &[0; 3]
+            counts == &[0; Self::SLOTS]
         });
         drop(removed);
     }
 
     pub(crate) fn has_other(&self, model: &str, allowed: RoutingPool) -> bool {
-        let Some(slot) = Self::slot(allowed) else {
-            return false;
-        };
-        if !self.enabled.load(Ordering::Acquire) {
+        Self::slot(allowed)
+            .is_some_and(|slot| self.has_other_in(model, SINGLE_HOLDS, 0..Self::FIRST_PAIR, slot))
+    }
+
+    pub(crate) fn has_other_pair(&self, model: &str, allowed: PdWire) -> bool {
+        self.has_other_in(
+            model,
+            PAIR_HOLDS,
+            Self::FIRST_PAIR..Self::SLOTS,
+            Self::FIRST_PAIR + allowed.index(),
+        )
+    }
+
+    fn has_other_in(
+        &self,
+        model: &str,
+        bit: u8,
+        range: std::ops::Range<usize>,
+        slot: usize,
+    ) -> bool {
+        if self.enabled.load(Ordering::Acquire) & bit == 0 {
             return false;
         }
         fence(Ordering::SeqCst);
         self.counts
             .get(model)
-            .is_some_and(|e| e.iter().enumerate().any(|(i, &c)| i != slot && c != 0))
+            .is_some_and(|e| range.into_iter().any(|i| i != slot && e[i] != 0))
     }
 
     #[cfg(test)]

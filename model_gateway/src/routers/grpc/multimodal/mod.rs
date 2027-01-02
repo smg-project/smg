@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fmt::Display,
     sync::{
@@ -90,10 +91,10 @@ pub(crate) use process::process_multimodal_plan;
 pub(crate) use refs::{
     assemble_media_refs, check_forwarded_references, ensure_selection_supports_media_refs,
     media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_detail,
-    plan_has_hints, pool_processes_media_refs, registration_lacks_media_processing,
-    resolve_mm_processing_for, worker_accepts_media_refs, worker_applies_hints,
-    worker_supports_ec_transfer, worker_takes_item_detail, MmProcessing, MmRefsError,
-    GATEWAY_PIPELINE_PROCESSOR,
+    plan_has_hints, plan_has_low_detail, pool_processes_media_refs,
+    registration_lacks_media_processing, resolve_mm_processing_for, worker_accepts_media_refs,
+    worker_applies_hints, worker_supports_ec_transfer, worker_takes_item_detail, MmProcessing,
+    MmRefsError, GATEWAY_PIPELINE_PROCESSOR,
 };
 #[cfg(test)]
 pub(crate) use refs::{MM_ITEM_DETAIL_LABEL, MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
@@ -322,6 +323,7 @@ pub(crate) struct MultimodalIntermediate {
     image_prompt_tokens: Option<u32>,
     /// `true` until the spec says otherwise.
     language_model_reads_grids: bool,
+    mm_hash_salt: Option<Cow<'static, str>>,
 }
 
 impl MultimodalIntermediate {
@@ -347,6 +349,7 @@ impl MultimodalIntermediate {
             encoder_input_format: EncoderInputFormat::Reference,
             image_prompt_tokens: None,
             language_model_reads_grids: true,
+            mm_hash_salt: None,
         })
     }
 
@@ -397,6 +400,19 @@ impl MultimodalIntermediate {
                 .keys()
                 .any(|key| VLLM_MROPE_GRID_KEYS.contains(&key.as_str()))
         })
+    }
+
+    pub(crate) fn set_mm_hash_salt(&mut self, salt: impl Into<Cow<'static, str>>) {
+        self.mm_hash_salt = Some(salt.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mm_hash_salt(&self) -> Option<&str> {
+        self.mm_hash_salt.as_deref()
+    }
+
+    pub(crate) fn take_mm_hash_salt(&mut self) -> Option<Cow<'static, str>> {
+        self.mm_hash_salt.take()
     }
 
     pub(crate) fn into_batches(self) -> Vec<PrecomputedMultimodalIntermediate> {
