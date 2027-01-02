@@ -2342,6 +2342,79 @@ async fn malformed_configured_bootstrap_port_label_is_rejected_before_merge() {
     }
 }
 
+#[tokio::test]
+async fn malformed_configured_mamba_cache_label_is_rejected_before_merge() {
+    for (key, bad, control_char) in [
+        ("uses_mamba_radix_cache", "yes", false),
+        ("uses_mamba_radix_cache", "true\n", true),
+        ("mamba_path_state_cap", "0", false),
+        ("mamba_path_state_cap", "-2", false),
+        ("mamba_path_state_cap", "two", false),
+        ("mamba_max_states_per_path", "0", false),
+        ("mamba_max_states_per_path", "1\r", true),
+        ("hybrid_cache_checkpoints_level", "4", false),
+        ("hybrid_cache_checkpoint_policy", "unknown", false),
+    ] {
+        let host = ordinary_host();
+        let mut spec = WorkerSpec::new("http://worker-m:8000");
+        spec.labels = labels_of(&[(key, bad)]);
+        let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+        data.discovered_labels = labels_of(&[
+            ("served_model_name", "m"),
+            ("uses_mamba_radix_cache", "true"),
+            ("mamba_path_state_cap", "1"),
+        ]);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let err = CreateLocalWorkerStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("malformed operator mamba label must fail");
+        let text = err.to_string();
+        assert!(
+            text.contains(key),
+            "unexpected error for {key}={bad:?}: {text}"
+        );
+        if control_char {
+            assert!(
+                text.contains("control characters") && !text.contains(bad),
+                "control-char error must hide raw value for {key}={bad:?}: {text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn valid_configured_mamba_cache_override_replaces_discovered_label() {
+    let host = ordinary_host();
+    let mut spec = WorkerSpec::new("http://worker-m:8000");
+    spec.labels = labels_of(&[("mamba_path_state_cap", "-1")]);
+    let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+    data.discovered_labels = labels_of(&[
+        ("served_model_name", "m"),
+        ("uses_mamba_radix_cache", "true"),
+        ("mamba_path_state_cap", "1"),
+    ]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    CreateLocalWorkerStep
+        .execute(&mut ctx)
+        .await
+        .expect("valid operator override must succeed");
+    assert_eq!(
+        ctx.data
+            .final_labels
+            .get("uses_mamba_radix_cache")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        ctx.data
+            .final_labels
+            .get("mamba_path_state_cap")
+            .map(String::as_str),
+        Some("-1")
+    );
+}
+
 fn class_labels_from(labels: &[(&str, &str)]) -> (HashMap<u32, String>, u32) {
     let spec = WorkerSpec::new("http://worker:8080");
     let card = build_model_card("m", &spec, &labels_of(labels), &HashMap::new());

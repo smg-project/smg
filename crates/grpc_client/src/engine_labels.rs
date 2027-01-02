@@ -5,7 +5,11 @@ use std::collections::HashMap;
 
 use openai_protocol::worker::ConstrainedDecoding;
 use smg_worker::{
-    labels::{flat_labels, SUPPORTS_VISION_LABEL},
+    labels::{
+        flat_labels, HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL, HYBRID_CACHE_CHECKPOINT_POLICY_LABEL,
+        MAMBA_MAX_STATES_PER_PATH_LABEL, MAMBA_PATH_STATE_CAP_LABEL, SUPPORTS_VISION_LABEL,
+        USES_MAMBA_RADIX_CACHE_LABEL,
+    },
     pd::prepared_input,
 };
 
@@ -150,6 +154,11 @@ const SGLANG_GRPC_KEYS: &[&str] = &[
     // `GetModelInfo.supports_vision` bool.
     "supports_vision",
     "cache_partition_fields",
+    USES_MAMBA_RADIX_CACHE_LABEL,
+    MAMBA_PATH_STATE_CAP_LABEL,
+    MAMBA_MAX_STATES_PER_PATH_LABEL,
+    HYBRID_CACHE_CHECKPOINTS_LEVEL_LABEL,
+    HYBRID_CACHE_CHECKPOINT_POLICY_LABEL,
 ];
 
 /// TokenSpeed spells its parallelism `attn_tp_size` / `pipeline_parallel_size` /
@@ -949,5 +958,103 @@ mod tests {
         assert_eq!(labels.get("unset"), None);
         assert_eq!(labels.get("whole").map(String::as_str), Some("8"));
         assert_eq!(labels.get("part").map(String::as_str), Some("0.5"));
+    }
+
+    #[test]
+    fn server_info_to_labels_sglang_carries_recurrent_state_cache_labels() {
+        let bool_value = |b: bool| prost_types::Value {
+            kind: Some(prost_types::value::Kind::BoolValue(b)),
+        };
+        let num_value = |n: f64| prost_types::Value {
+            kind: Some(prost_types::value::Kind::NumberValue(n)),
+        };
+        let str_value = |s: &str| prost_types::Value {
+            kind: Some(prost_types::value::Kind::StringValue(s.to_string())),
+        };
+        let hybrid = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+            server_args: Some(prost_types::Struct {
+                fields: BTreeMap::from([
+                    ("uses_mamba_radix_cache".to_string(), bool_value(true)),
+                    ("mamba_path_state_cap".to_string(), num_value(1.0)),
+                    ("hybrid_cache_checkpoints_level".to_string(), num_value(2.0)),
+                    (
+                        "hybrid_cache_checkpoint_policy".to_string(),
+                        str_value("decode"),
+                    ),
+                ]),
+            }),
+            ..Default::default()
+        }))
+        .to_labels();
+        assert_eq!(
+            hybrid.get("uses_mamba_radix_cache").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            hybrid.get("mamba_path_state_cap").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            hybrid
+                .get("hybrid_cache_checkpoints_level")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            hybrid
+                .get("hybrid_cache_checkpoint_policy")
+                .map(String::as_str),
+            Some("decode")
+        );
+
+        let plain = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+            server_args: Some(prost_types::Struct {
+                fields: BTreeMap::from([
+                    ("uses_mamba_radix_cache".to_string(), bool_value(false)),
+                    ("mamba_max_states_per_path".to_string(), num_value(-1.0)),
+                    ("hybrid_cache_checkpoints_level".to_string(), num_value(3.0)),
+                    (
+                        "hybrid_cache_checkpoint_policy".to_string(),
+                        str_value("both"),
+                    ),
+                ]),
+            }),
+            ..Default::default()
+        }))
+        .to_labels();
+        assert_eq!(
+            plain.get("uses_mamba_radix_cache").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            plain.get("mamba_max_states_per_path").map(String::as_str),
+            Some("-1")
+        );
+        assert_eq!(
+            plain
+                .get("hybrid_cache_checkpoints_level")
+                .map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            plain
+                .get("hybrid_cache_checkpoint_policy")
+                .map(String::as_str),
+            Some("both")
+        );
+
+        let omitted = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+            server_args: Some(prost_types::Struct {
+                fields: BTreeMap::from([
+                    ("mamba_path_state_cap".to_string(), num_value(0.0)),
+                    ("hybrid_cache_checkpoint_policy".to_string(), str_value("")),
+                ]),
+            }),
+            ..Default::default()
+        }))
+        .to_labels();
+        assert!(!omitted.contains_key("uses_mamba_radix_cache"));
+        assert!(!omitted.contains_key("mamba_path_state_cap"));
+        assert!(!omitted.contains_key("hybrid_cache_checkpoint_policy"));
     }
 }
