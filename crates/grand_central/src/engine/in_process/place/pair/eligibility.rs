@@ -127,8 +127,9 @@ pub(in crate::engine::in_process::place) fn meeting<'m>(
     Ok(stated)
 }
 
-/// A cached rule must depend only on worker construction: its sorted whole-list result cut by
-/// `among` must agree with [`taken_ahead`] on that subset.
+/// A cached rule must depend only on worker construction: its sorted result over the places it
+/// was asked of (the whole list, or the stated places of a `decode_places_kept` request) cut by
+/// `among`, a subset of those places, must agree with [`taken_ahead`] on that subset.
 pub(super) fn cut_by<'a>(
     request: &PlaceRequest<'_>,
     list: LentList<'_>,

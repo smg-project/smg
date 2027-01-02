@@ -481,6 +481,7 @@ fn a_mixed_demand_borrows_the_unchanged_side_from_the_rule_cell() {
         admits: Some(&admits),
         admits_kept: Some(&cell),
         decode_places_kept: true,
+        budget_micros: 10_000_000,
         demands: Demands {
             prefill_vision: true,
             ..Demands::default()
@@ -488,8 +489,11 @@ fn a_mixed_demand_borrows_the_unchanged_side_from_the_rule_cell() {
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
     };
 
-    let first = engine.place(&prefill_req).expect("first mixed placement");
-    drop(first);
+    let mut cold_call = Call::default();
+    let cold_ahead =
+        Ahead::apart(engine.loaded(), &prefill_req, &pair, &mut cold_call).expect("cold ahead");
+    assert!(cold_ahead.takes_of_both);
+    assert!(cold_call.began.is_some(), "cold cell must start call clock");
     assert_eq!(kept(&cell), keeps("Some(Some(3))", "Some(Some(2))"));
 
     let mut call = Call::default();
@@ -534,6 +538,7 @@ fn a_mixed_demand_borrows_the_unchanged_side_from_the_rule_cell() {
         admits: Some(&admits),
         admits_kept: Some(&cell),
         decode_places_kept: true,
+        budget_micros: 10_000_000,
         demands: Demands {
             output_window: 2,
             ..Demands::default()
@@ -545,7 +550,7 @@ fn a_mixed_demand_borrows_the_unchanged_side_from_the_rule_cell() {
     let mut call = Call::default();
     let ahead = Ahead::apart(engine.loaded(), &decode_req, &pair, &mut call).expect("decode ahead");
     assert!(ahead.takes_of_both);
-    assert!(call.began.is_none());
+    assert!(call.began.is_none(), "warm cell must not start call clock");
     let held = ahead.held(&pair).expect("decode held");
     assert_eq!(held.prefill_places, Some(&[0_u32, 1, 2][..]));
     assert_eq!(held.decode_places, Some(&[0_u32][..]));
@@ -574,6 +579,7 @@ fn a_mixed_demand_borrows_the_unchanged_side_from_the_rule_cell() {
         admits: Some(&admits_prefills_only),
         admits_kept: Some(&cell_all_stated),
         decode_places_kept: true,
+        budget_micros: 10_000_000,
         demands: Demands {
             prefill_vision: true,
             ..Demands::default()
@@ -583,6 +589,7 @@ fn a_mixed_demand_borrows_the_unchanged_side_from_the_rule_cell() {
     let mut call = Call::default();
     let ahead =
         Ahead::apart(engine.loaded(), &all_stated_req, &pair, &mut call).expect("all stated");
+    assert!(call.began.is_some(), "cold cell must start call clock");
     let held = ahead.held(&pair).expect("all stated held");
     assert_eq!(held.prefill_places, Some(&[1_u32, 2][..]));
     assert!(
