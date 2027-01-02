@@ -62,6 +62,9 @@ pub(super) struct Loads {
     feed: Mutex<(u64, u64, Option<LoadReceiver>)>,
     newest: ArcSwapOption<KeptLoad>,
     has_loads: AtomicBool,
+    /// Set by the first feed or kept snapshot and never cleared: from then on `newest` alone holds
+    /// loads that every stage has heard.
+    fed: AtomicBool,
     /// Complete-rank sample high-water mark in microseconds on `InProcess::clock`.
     pub(super) latest_sample: AtomicU64,
     /// A `published_loads()` value read before the borrow and stored after `newest`, under `feed`;
@@ -80,6 +83,11 @@ impl fmt::Debug for Loads {
 
 impl Loads {
     #[inline]
+    pub(super) fn is_fed(&self) -> bool {
+        self.fed.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub(super) fn newest(&self) -> Guard<Option<Arc<KeptLoad>>> {
         self.newest.load()
     }
@@ -90,13 +98,14 @@ impl Loads {
     }
 
     /// Owned, so the task holds no guard while stages hear it.
-    fn kept(&self) -> Option<Arc<LoadSnapshot>> {
+    pub(super) fn kept(&self) -> Option<Arc<LoadSnapshot>> {
         self.newest.load_full().map(|kept| Arc::clone(&kept.1))
     }
 
     fn hand_over(&self, loads: LoadReceiver) {
         let mut feed = self.feed.lock();
         *feed = (feed.0 + 1, feed.1 + 1, Some(loads));
+        self.fed.store(true, Ordering::Release);
         self.seen_published.store(UNSEEN, Ordering::Release);
     }
 
@@ -153,6 +162,7 @@ impl Loads {
     ) {
         let _feed = self.feed.lock();
         if is_current() {
+            self.fed.store(true, Ordering::Release);
             self.has_loads.store(true, Ordering::Release);
             self.newest.store(Some(Arc::new(KeptLoad(
                 Some((generation, list_revision)),
@@ -203,6 +213,11 @@ impl InProcess {
     pub fn set_loads(&self, loads: LoadReceiver) {
         self.loads.hand_over(loads);
         self.found_seen.store(UNSEEN, Ordering::Relaxed);
+        if self.has_overflow_pools.load(Ordering::Acquire) {
+            for index in self.live_overflow_pools() {
+                index.mark_load_feed_attached();
+            }
+        }
     }
 
     /// Spawn once on a runtime with timers enabled; the first poll runs upkeep and takes any
@@ -375,6 +390,23 @@ impl InProcess {
 }
 
 impl Loaded<'_, '_> {
+    #[inline]
+    pub(super) fn has_load_feed(self) -> bool {
+        self.loads.fed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn latest_loads(self) -> Option<Arc<LoadSnapshot>> {
+        #[cfg(feature = "controller")]
+        let list_revision = self.list_revision;
+        #[cfg(not(feature = "controller"))]
+        let list_revision = None;
+        let kept = self.loads.newest();
+        kept.as_deref()
+            .and_then(|k| k.snapshot_for(self.document.spec.generation(), list_revision))
+            .cloned()
+    }
+
     #[inline]
     pub(super) fn loads_read<'a>(self, maker: &'a impl RequestMaker) -> LoadsRead<'a> {
         match maker.loads() {

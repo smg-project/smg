@@ -32,8 +32,8 @@ pub(crate) use smg_grand_central::{
 use smg_grand_central::{
     engine::{
         fingerprint, Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists,
-        Filter, InProcess, IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource,
-        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, Prompt, References,
+        Filter, InProcess, IssuedSession, LiftedVeto, LimitAmount, LocalOverflow, MediaCounts,
+        OverlapSource, PairAdmission, PairLists, PairSide, Phase, PlaceRequest, Prompt, References,
         Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, SelectionClass,
         ShedReason, Ticket, TokenCharge, Turn, Unplaced, WorkerLists,
     },
@@ -3388,6 +3388,14 @@ pub(crate) fn note_tried(tried: &mut Vec<String>, engine: &str) {
     }
 }
 
+/// Outcome of a `pd-pair` selection when bidirectional local overflow
+/// (`plans.pd-pair.overflow`) is enabled: either a normal disaggregated pair or
+/// a single worker serving the request locally without KV transfer.
+pub(crate) enum PlacedPdSelection {
+    Pair(PlacedPair),
+    Local(Placed),
+}
+
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -3416,6 +3424,81 @@ pub(crate) fn select_pair(
         answer,
     )?;
     Ok(accept_pair(picked, prefill_capacity))
+}
+
+/// Local-overflow eligibility inputs passed only by callers that can execute a
+/// single-worker local pick on a `pd-pair` binding.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LocalOverflowInputs<'a> {
+    pub filter: Option<CandidateFilter<'a>>,
+    pub prompt_tokens: Option<u32>,
+}
+
+/// Like [`select_pair`], but preserves a single-worker local overflow decision
+/// emitted under `plans.pd-pair.overflow`.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pair placement's own arguments, local-overflow inputs, and stated request facts"
+)]
+pub(crate) fn select_pd_selection(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    inputs: PlacementInputs<'_>,
+    local: LocalOverflowInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    answer: Option<AskedPair<'_>>,
+) -> Result<PlacedPdSelection, Box<PairFailure>> {
+    let (picked, lifted) = if let Some(engine) = policies.engine() {
+        pair_or_local_by_engine(
+            engine,
+            registry,
+            policies,
+            model_id,
+            pairs,
+            wire,
+            prefill_capacity,
+            inputs,
+            stated,
+            None::<NoEncode>,
+            |_| {},
+            answer,
+            Some(local),
+        )
+        .map_err(|miss| miss.into_failure(model_id))?
+    } else {
+        debug_assert!(
+            answer.is_none(),
+            "a pair placed with no engine is handed a controller's answer"
+        );
+        let pair = classic_pair(
+            registry,
+            policies,
+            model_id,
+            pairs,
+            wire,
+            prefill_capacity,
+            inputs,
+        )?;
+        (
+            PlacedPdSelection::Pair(PlacedPair::from(pair)),
+            LiftedVetoes::NONE,
+        )
+    };
+    match picked {
+        PlacedPdSelection::Pair(pair) => Ok(PlacedPdSelection::Pair(accept_pair(
+            (pair, lifted),
+            prefill_capacity,
+        ))),
+        PlacedPdSelection::Local(worker) => {
+            count_pair_fallback(lifted);
+            Ok(PlacedPdSelection::Local(worker))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3575,6 +3658,7 @@ impl Asking {
             None,
             None,
             inputs,
+            None,
             stated,
             encode,
             |request| {
@@ -3839,6 +3923,7 @@ fn with_pair_request<'e, R>(
     prefill_capacity: Option<&PrefillSelectionContext<'_>>,
     claimed: Option<&WorkerLoadGuard>,
     inputs: PlacementInputs<'_>,
+    local: Option<LocalOverflowInputs<'_>>,
     stated: Stated,
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     ask: impl FnOnce(&mut PlaceRequest<'_>) -> R,
@@ -3953,6 +4038,13 @@ fn with_pair_request<'e, R>(
     request.asked_again = again;
     // An ask made again states no ticket: the first ask handed the turn back.
     request.ticket = inputs.hold.filter(|_| !again).and_then(RequestHold::stated);
+    let local_overflow = local.filter(|_| encode.is_none()).map(|local| {
+        let mut ov = LocalOverflow::default();
+        ov.admits = local.filter;
+        ov.prompt_tokens = local.prompt_tokens;
+        ov
+    });
+    request.local_overflow = local_overflow.as_ref();
     if engine.issues_session_ids() {
         let own = request.explain_id_header.unwrap_or_default();
         let issued = IssuedSession::over(request.headers, own);
@@ -4016,6 +4108,85 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     read: impl FnOnce(&Placement<'_>),
     answer: Option<AskedPair<'_>>,
 ) -> Result<(PlacedPair, LiftedVetoes), EngineMiss> {
+    let (picked, lifted) = pair_or_local_by_engine(
+        engine,
+        registry,
+        policies,
+        model_id,
+        pairs,
+        wire,
+        prefill_capacity,
+        inputs,
+        stated,
+        encode,
+        read,
+        answer,
+        None,
+    )?;
+    match picked {
+        PlacedPdSelection::Pair(pair) => Ok((pair, lifted)),
+        PlacedPdSelection::Local(_) => Err(EngineMiss::Pair(Box::new(PairFailure {
+            role: WorkerRole::Decode,
+            verdict: PlacementFailure::Unavailable,
+        }))),
+    }
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pair placement's own arguments, the engine it asks, and local-overflow inputs"
+)]
+fn retry_pair_or_local_by_engine(
+    engine: &'static InProcess,
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    inputs: PlacementInputs<'_>,
+    stated: Stated,
+    local: Option<LocalOverflowInputs<'_>>,
+) -> Result<(PlacedPdSelection, LiftedVetoes), EngineMiss> {
+    fn ignore_placement(_: &Placement<'_>) {}
+    pair_or_local_by_engine(
+        engine,
+        registry,
+        policies,
+        model_id,
+        pairs,
+        wire,
+        prefill_capacity,
+        inputs,
+        stated_before(stated),
+        None::<NoEncode>,
+        ignore_placement,
+        no_answer(),
+        local,
+    )
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pair placement's own arguments, the encode side's, and local-overflow inputs"
+)]
+fn pair_or_local_by_engine<'e>(
+    engine: &'static InProcess,
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
+    read: impl FnOnce(&Placement<'_>),
+    answer: Option<AskedPair<'_>>,
+    local: Option<LocalOverflowInputs<'_>>,
+) -> Result<(PlacedPdSelection, LiftedVetoes), EngineMiss> {
     let fail = |role, verdict| EngineMiss::Pair(Box::new(PairFailure { role, verdict }));
     if encode.is_some() && !pairs.can_pair() {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
@@ -4045,8 +4216,8 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     let mut lifted = LiftedVetoes::NONE;
     let wait = ask_wait(answer.as_ref().map(|a| &*a.0));
     let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
-    let local = OnceLock::new();
-    let missed = inputs.missed.unwrap_or(&local);
+    let local_missed = OnceLock::new();
+    let missed = inputs.missed.unwrap_or(&local_missed);
     let inputs = PlacementInputs {
         missed: Some(missed),
         ..inputs
@@ -4065,6 +4236,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         prefill_capacity,
         None,
         inputs,
+        local.filter(|_| encode.is_none() && answer.is_none()),
         stated,
         encode,
         #[inline(always)]
@@ -4098,26 +4270,33 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 }
                 let again = placement.decode_chosen();
                 let keys = placement.key_read();
-                (
-                    labels,
-                    share,
-                    again,
-                    keys,
-                    PlacedPair::by_engine(placement, stated),
-                )
+                let selected = if local.is_some() && encode.is_none() && placement.decode.is_none()
+                {
+                    Placed::try_from(placement)
+                        .ok()
+                        .map(PlacedPdSelection::Local)
+                } else {
+                    PlacedPair::by_engine(placement, stated).map(PlacedPdSelection::Pair)
+                };
+                (labels, share, again, keys, selected)
             })
         },
         |placed, issued| {
-            placed.map(|(labels, share, again, keys, pair)| {
-                let pair = pair.map(|mut pair| {
-                    pair.decode = pair.decode.issuing(issued);
-                    pair
+            placed.map(|(labels, share, again, keys, selected)| {
+                let selected = selected.map(|selected| match selected {
+                    PlacedPdSelection::Pair(mut pair) => {
+                        pair.decode = pair.decode.issuing(issued);
+                        PlacedPdSelection::Pair(pair)
+                    }
+                    PlacedPdSelection::Local(worker) => {
+                        PlacedPdSelection::Local(worker.issuing(issued))
+                    }
                 });
-                (labels, share, again, keys, pair)
+                (labels, share, again, keys, selected)
             })
         },
     );
-    let (labels, (blocks, of), again, keys, pair) = match placed {
+    let (labels, (blocks, of), again, keys, selected) = match placed {
         Ok(placed) => placed,
         Err(Unplaced::PrefillsFull) => {
             return Err(fail(
@@ -4164,7 +4343,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     asked_again: true,
                     ..inputs
                 };
-                return pair_by_engine(
+                return retry_pair_or_local_by_engine(
                     engine,
                     registry,
                     policies,
@@ -4173,10 +4352,9 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     wire,
                     prefill_capacity,
                     inputs,
-                    stated_before(stated),
-                    no_answer,
-                )
-                .map_err(EngineMiss::Pair);
+                    stated,
+                    local,
+                );
             }
             return Err(EngineMiss::Pair(pair_unplaced(
                 registry,
@@ -4192,49 +4370,75 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
             )));
         }
     };
-    let Some(pair) = pair else {
+    let Some(selected) = selected else {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
     };
-    for (role, worker, side, label, seen) in [
-        (
-            metrics_labels::WORKER_PREFILL,
-            &pair.prefill,
-            PREFILL_ROW,
-            labels.0,
-            prefill_seen,
-        ),
-        (
-            metrics_labels::WORKER_DECODE,
-            &pair.decode,
-            DECODE_ROW,
-            labels.1,
-            decode_seen,
-        ),
-    ] {
-        let transport = worker.connection_mode().as_metric_label();
-        // The name of the side's row, read once for its count and its row:
-        // a side's policy named between two reads cannot part them.
-        let named = side_row(side, label);
-        let counted_under = if named.is_empty() {
-            policies.side_policy_name(side.0)
-        } else {
-            named
-        };
-        Metrics::record_worker_selection(role, transport, model_id, counted_under);
-        // A decode that stands chosen may be decided again after the record is written: no row
-        // names the one decided first.
-        let seen = seen.filter(|_| side != DECODE_ROW || !again);
-        engine_row(seen, || named, Some(worker.worker()));
+    match &selected {
+        PlacedPdSelection::Pair(pair) => {
+            for (role, worker, side, label, seen) in [
+                (
+                    metrics_labels::WORKER_PREFILL,
+                    &pair.prefill,
+                    PREFILL_ROW,
+                    labels.0,
+                    prefill_seen,
+                ),
+                (
+                    metrics_labels::WORKER_DECODE,
+                    &pair.decode,
+                    DECODE_ROW,
+                    labels.1,
+                    decode_seen,
+                ),
+            ] {
+                let transport = worker.connection_mode().as_metric_label();
+                // The name of the side's row, read once for its count and its row:
+                // a side's policy named between two reads cannot part them.
+                let named = side_row(side, label);
+                let counted_under = if named.is_empty() {
+                    policies.side_policy_name(side.0)
+                } else {
+                    named
+                };
+                Metrics::record_worker_selection(role, transport, model_id, counted_under);
+                // A decode that stands chosen may be decided again after the record is written: no row
+                // names the one decided first.
+                let seen = seen.filter(|_| side != DECODE_ROW || !again);
+                engine_row(seen, || named, Some(worker.worker()));
+            }
+            observe_match_ratio(blocks, of);
+            debug!(
+                prefill = %pair.prefill.redacted_url(),
+                decode = %pair.decode.redacted_url(),
+                "Grand Central placed a PD pair"
+            );
+            count_key_read(keys[0]);
+            count_key_read(keys[1]);
+        }
+        PlacedPdSelection::Local(worker) => {
+            let (role, side, seen) = if matches!(worker.worker_type(), WorkerType::Prefill) {
+                (metrics_labels::WORKER_PREFILL, PREFILL_ROW, prefill_seen)
+            } else {
+                (metrics_labels::WORKER_DECODE, DECODE_ROW, decode_seen)
+            };
+            let transport = worker.connection_mode().as_metric_label();
+            let named = side_row(side, labels.0);
+            let counted_under = if named.is_empty() {
+                policies.side_policy_name(side.0)
+            } else {
+                named
+            };
+            Metrics::record_worker_selection(role, transport, model_id, counted_under);
+            engine_row(seen, || named, Some(worker.worker()));
+            debug!(
+                worker = %worker.redacted_url(),
+                role,
+                "Grand Central placed a local PD overflow worker"
+            );
+            count_key_read(keys[0]);
+        }
     }
-    observe_match_ratio(blocks, of);
-    debug!(
-        prefill = %pair.prefill.redacted_url(),
-        decode = %pair.decode.redacted_url(),
-        "Grand Central placed a PD pair"
-    );
-    count_key_read(keys[0]);
-    count_key_read(keys[1]);
-    Ok((pair, lifted))
+    Ok((selected, lifted))
 }
 
 #[cold]
@@ -4521,6 +4725,7 @@ impl DecodeCall<'_> {
             None,
             claimed,
             self.inputs,
+            None,
             stated,
             None::<NoEncode>,
             ask,

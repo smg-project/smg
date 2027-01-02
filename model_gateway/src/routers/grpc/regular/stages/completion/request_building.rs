@@ -9,8 +9,8 @@ use crate::routers::{
         backend_client::BackendClient,
         common::stages::{helpers, BuildStage},
         context::{
-            stage_output, AttemptStamp, BuildOutput, ClientSelection, ExecutionPlan, PlanSettings,
-            PreparationOutput, RequestContext, WorkerSelection,
+            stage_output, AttemptStamp, BuildOutput, ClientSelection, ExecutionPlan,
+            ExecutionPlanKind, PlanSettings, PreparationOutput, RequestContext, WorkerSelection,
         },
         proto_wrapper::ProtoGenerateRequest,
         spec::{CompletionResponseSpec, ResponseSpec},
@@ -29,13 +29,13 @@ impl CompletionRequestBuildingStage {
     /// PD bootstrap rooms are minted per call, so injection runs per sub-request rather than
     /// build-once-then-clone.
     fn build_proto_request(
-        &self,
         builder_client: &BackendClient,
         request_id: String,
         token_ids: Vec<u32>,
         completion_request: &CompletionRequest,
         sampling_mask: Option<helpers::SamplingDefaultsMask>,
         workers: Option<&WorkerSelection>,
+        inject_pd_metadata: bool,
     ) -> Result<(ProtoGenerateRequest, Option<helpers::SamplingBaseline>), Response> {
         let mut proto_request = builder_client
             .build_completion_request(request_id, completion_request, String::new(), token_ids)
@@ -54,7 +54,7 @@ impl CompletionRequestBuildingStage {
         let sampling_baseline =
             helpers::apply_sampling_defaults(&mut proto_request, sampling_mask, workers);
 
-        if self.settings.inject_pd_metadata {
+        if inject_pd_metadata {
             if let Some(workers) = workers {
                 helpers::maybe_inject_pd_metadata(&mut proto_request, workers);
             }
@@ -107,9 +107,10 @@ impl BuildStage for CompletionRequestBuildingStage {
             ClientSelection::Disaggregated { prefill, .. } => prefill,
         };
 
-        let disaggregated = matches!(clients, ClientSelection::Disaggregated { .. });
+        let disaggregated = self.settings.plan_kind != ExecutionPlanKind::Single;
         let request_type = &ctx.input.request_type;
         let workers = ctx.state.workers.as_ref();
+        let effective = self.settings.for_selection(workers);
         let sampling_mask = helpers::SamplingDefaultsMask::from_request_type(request_type);
         let mut sampling_baseline = None;
         let tokenizer = ctx.tokenizer_arc();
@@ -128,19 +129,20 @@ impl BuildStage for CompletionRequestBuildingStage {
                     "cmpl_",
                     disaggregated,
                 );
-                let (mut proto_request, baseline) = self.build_proto_request(
+                let (mut proto_request, baseline) = Self::build_proto_request(
                     builder_client,
                     request_id,
                     std::mem::take(&mut item.token_ids),
                     &completion_request,
                     sampling_mask,
                     workers,
+                    effective.inject_pd_metadata,
                 )?;
                 sampling_baseline = baseline;
                 ctx.state.response.router_stop_obligations = builder_client
                     .finalize_generate_request(&mut proto_request, tokenizer.as_ref());
                 (
-                    ExecutionPlan::generate(self.settings.plan_kind, proto_request),
+                    ExecutionPlan::generate(effective.plan_kind, proto_request),
                     id_stamp,
                 )
             }
@@ -153,13 +155,14 @@ impl BuildStage for CompletionRequestBuildingStage {
                 );
                 let mut requests = Vec::with_capacity(batch_items.len());
                 for (i, item) in batch_items.iter_mut().enumerate() {
-                    let (mut proto_request, baseline) = self.build_proto_request(
+                    let (mut proto_request, baseline) = Self::build_proto_request(
                         builder_client,
                         helpers::batch_sub_id(&shared_request_id, i, batch_stamp.unique_subs),
                         std::mem::take(&mut item.token_ids),
                         &completion_request,
                         sampling_mask,
                         workers,
+                        effective.inject_pd_metadata,
                     )?;
                     if sampling_baseline.is_none() {
                         sampling_baseline = baseline;
@@ -172,7 +175,7 @@ impl BuildStage for CompletionRequestBuildingStage {
                 }
                 (
                     ExecutionPlan::Batch {
-                        kind: self.settings.plan_kind,
+                        kind: effective.plan_kind,
                         shared_request_id,
                         requests,
                     },

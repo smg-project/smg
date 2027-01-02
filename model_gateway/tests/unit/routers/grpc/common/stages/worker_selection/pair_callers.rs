@@ -750,3 +750,620 @@ async fn a_pair_takes_the_binding_its_estimated_uncached_tokens_name() {
         "under the bound"
     );
 }
+
+#[tokio::test]
+async fn grpc_pd_worker_selection_bidirectional_overflow_and_load_guard_lifecycle() {
+    use smg_grand_central::engine::{Members, WorkerData};
+    use smg_worker::{
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    };
+    use tokio::sync::watch;
+
+    use crate::{
+        config::PolicyConfig,
+        routers::{
+            common::{
+                pair_index::PdWire,
+                placement::{select_pair, PlacementInputs, Stated},
+            },
+            grpc::context::{CompletionItem, LoadGuards},
+        },
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    for i in 0..2 {
+        let prefill = BasicWorkerBuilder::new(format!("grpc://prefill-{i}:30000"))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new(MODEL))
+            .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+            .health_config(no_health_check())
+            .build();
+        let decode = BasicWorkerBuilder::new(format!("grpc://decode-{i}:30001"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new(MODEL))
+            .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+            .health_config(no_health_check())
+            .build();
+        registry.register(Arc::new(prefill)).unwrap();
+        registry.register(Arc::new(decode)).unwrap();
+    }
+    let prefills: Vec<Arc<dyn Worker>> = registry.get_workers_filtered(
+        Some(MODEL),
+        Some(WorkerType::Prefill),
+        Some(ConnectionMode::Grpc),
+        None,
+        false,
+    );
+    let decodes: Vec<Arc<dyn Worker>> = registry.get_workers_filtered(
+        Some(MODEL),
+        Some(WorkerType::Decode),
+        Some(ConnectionMode::Grpc),
+        None,
+        false,
+    );
+    assert_eq!((prefills.len(), decodes.len()), (2, 2));
+
+    let load_snapshot = |p_loads: [(i32, f64); 2], d_loads: [(i32, f64); 2]| {
+        let mut entries = Vec::with_capacity(4);
+        for (worker, (queued, kv)) in prefills.iter().zip(p_loads) {
+            entries.push((
+                worker.url().to_owned(),
+                one_rank_load_reqs_only(queued, kv, 0.0),
+            ));
+        }
+        for (worker, (queued, kv)) in decodes.iter().zip(d_loads) {
+            entries.push((
+                worker.url().to_owned(),
+                one_rank_load_reqs_only(queued, kv, 0.0),
+            ));
+        }
+        LoadSnapshot::from_loads_for_test(entries)
+    };
+
+    let (feed, loads) = watch::channel(load_snapshot(
+        [(0, 0.20), (0, 0.30)],
+        [(0, 0.20), (0, 0.30)],
+    ));
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 3,
+                        "max_overflow_prompt_tokens": 16,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": {
+                "rr": { "filter": ["healthy"], "pick": "round-robin" }
+            },
+            "bindings": [
+                { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "rr", "decode": "rr" } }
+            ]
+        }"#,
+    )
+    .expect("valid overflow spec");
+    let config = RouterConfig::default();
+    let spec = config
+        .hosted_policy(&doc, &config.stage_table(None))
+        .expect("hosted overflow spec");
+    let members = Arc::clone(&registry) as Arc<dyn Members>;
+    let data = WorkerData::of(members, Some(loads), None);
+    let (engine, task) = InProcess::start(spec, data);
+    let mut task = std::pin::pin!(task);
+    assert!(futures::poll!(&mut task).is_pending());
+
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    policies.set_engine(engine);
+    let prefill_admission = Arc::new(PrefillAdmission::new(3, 16, Duration::from_secs(1)));
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::clone(&policies),
+        WorkerSelectionMode::PrefillDecode,
+        Some(prefill_admission),
+    );
+
+    let select_tokens = |tokens: usize| {
+        let registry = Arc::clone(&registry);
+        let stage = &stage;
+        async move {
+            let mut ctx = prepared_ctx_of(
+                registry,
+                None,
+                serde_json::json!({ "model": MODEL, "text": "hi" }),
+            );
+            ctx.state.preparation = Some(PreparationOutput::Generate {
+                original_text: None,
+                token_ids: vec![7; tokens],
+            });
+            stage.execute(&mut ctx).await.expect("selection succeeds");
+            (
+                ctx.state.workers.expect("workers"),
+                ctx.state.pd_prefill_guard,
+            )
+        }
+    };
+
+    let (workers, guard) = select_tokens(8).await;
+    assert!(matches!(workers, WorkerSelection::Disaggregated { .. }));
+    assert!(guard.is_some());
+    drop(guard);
+
+    let _p0_guards: Vec<_> = (0..3)
+        .map(|_| WorkerLoadGuard::with_key(Arc::clone(&prefills[0]), None))
+        .collect();
+    let _p1_guards: Vec<_> = (0..3)
+        .map(|_| WorkerLoadGuard::with_key(Arc::clone(&prefills[1]), None))
+        .collect();
+    feed.send(load_snapshot(
+        [(3, 0.25), (3, 0.25)],
+        [(0, 0.35), (0, 0.15)],
+    ))
+    .unwrap();
+    let _ = futures::poll!(&mut task);
+    let (workers, guard) = select_tokens(16).await;
+    assert!(guard.is_none());
+    let WorkerSelection::Single { worker } = &workers else {
+        panic!("expected WorkerSelection::Single on P->D overflow");
+    };
+    assert_eq!(worker.url(), decodes[1].url());
+    assert_eq!(decodes[1].load(), 0);
+    {
+        let _load_guard = LoadGuards::new(&workers, None);
+        assert_eq!(decodes[1].load(), 1);
+    }
+    assert_eq!(decodes[1].load(), 0);
+
+    // Pair-only callers (`select_pair` / HTTP PD) stay paired under overflow saturation.
+    let pairs = registry
+        .get_routing_snapshot(MODEL)
+        .pd_pairs(PdWire::Grpc, policies.pd_pairing_mode());
+    let pair = select_pair(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs {
+            tokens: Some(&[7; 8]),
+            ..PlacementInputs::default()
+        },
+        Stated::nothing,
+        None,
+    )
+    .expect("pair-only caller stays paired instead of returning 503");
+    assert_eq!(pair.prefill.worker_type(), &WorkerType::Prefill);
+    assert_eq!(pair.decode.worker_type(), &WorkerType::Decode);
+
+    drop(_p0_guards);
+    drop(_p1_guards);
+    let (workers, guard) = select_tokens(17).await;
+    assert!(matches!(workers, WorkerSelection::Disaggregated { .. }));
+    assert!(guard.is_some());
+    drop(guard);
+
+    // Multi-prompt batch with short first item (4) + long second item (20) stays paired.
+    let mut bctx = prepared_ctx_of(
+        Arc::clone(&registry),
+        None,
+        serde_json::json!({ "model": MODEL, "text": "hi" }),
+    );
+    bctx.state.preparation = Some(PreparationOutput::Completion {
+        items: vec![
+            CompletionItem {
+                text: "a".to_string(),
+                token_ids: vec![1; 4],
+            },
+            CompletionItem {
+                text: "b".to_string(),
+                token_ids: vec![2; 20],
+            },
+        ],
+        joined_routing_text: Some("a b".to_string()),
+    });
+    stage.execute(&mut bctx).await.expect("batch selects");
+    assert!(
+        matches!(
+            bctx.state.workers,
+            Some(WorkerSelection::Disaggregated { .. })
+        ),
+        "batch whose total tokens exceed max_overflow_prompt_tokens must stay paired"
+    );
+    drop(bctx);
+
+    feed.send(load_snapshot(
+        [(0, 0.50), (0, 0.20)],
+        [(2, 0.72), (2, 0.85)],
+    ))
+    .unwrap();
+    let _ = futures::poll!(&mut task);
+    let (workers, guard) = select_tokens(64).await;
+    assert!(guard.is_none());
+    let WorkerSelection::Single { worker } = &workers else {
+        panic!("expected WorkerSelection::Single on D->P overflow");
+    };
+    assert_eq!(worker.url(), prefills[1].url());
+    assert_eq!(prefills[1].load(), 0);
+    {
+        let _load_guard = LoadGuards::new(&workers, None);
+        assert_eq!(prefills[1].load(), 1);
+    }
+    assert_eq!(prefills[1].load(), 0);
+
+    // Disaggregated-only workers (without supports_local_overflow label) never take local picks.
+    let plain_registry = Arc::new(WorkerRegistry::new());
+    register_pd_workers(&plain_registry, MODEL, 2);
+    let plain_prefills = plain_registry.get_workers_filtered(
+        Some(MODEL),
+        Some(WorkerType::Prefill),
+        Some(ConnectionMode::Grpc),
+        None,
+        false,
+    );
+    let plain_decodes = plain_registry.get_workers_filtered(
+        Some(MODEL),
+        Some(WorkerType::Decode),
+        Some(ConnectionMode::Grpc),
+        None,
+        false,
+    );
+    let plain_entries: Vec<_> = plain_prefills
+        .iter()
+        .map(|w| (w.url().to_owned(), one_rank_load_reqs_only(5, 0.20, 0.0)))
+        .chain(
+            plain_decodes
+                .iter()
+                .map(|w| (w.url().to_owned(), one_rank_load_reqs_only(0, 0.10, 0.0))),
+        )
+        .collect();
+    let (_plain_feed, plain_loads) =
+        watch::channel(LoadSnapshot::from_loads_for_test(plain_entries));
+    let plain_spec = config
+        .hosted_policy(&doc, &config.stage_table(None))
+        .expect("hosted spec");
+    let plain_members = Arc::clone(&plain_registry) as Arc<dyn Members>;
+    let (plain_engine, plain_task) = InProcess::start(
+        plain_spec,
+        WorkerData::of(plain_members, Some(plain_loads), None),
+    );
+    let mut plain_task = std::pin::pin!(plain_task);
+    assert!(futures::poll!(&mut plain_task).is_pending());
+    let plain_policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    plain_policies.set_engine(plain_engine);
+    let plain_stage = WorkerSelectionStage::new(
+        Arc::clone(&plain_registry),
+        plain_policies,
+        WorkerSelectionMode::PrefillDecode,
+        None,
+    );
+    let mut pctx = prepared_ctx_of(
+        plain_registry,
+        None,
+        serde_json::json!({ "model": MODEL, "text": "hi" }),
+    );
+    pctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; 8],
+    });
+    plain_stage.execute(&mut pctx).await.expect("plain selects");
+    assert!(
+        matches!(
+            pctx.state.workers,
+            Some(WorkerSelection::Disaggregated { .. })
+        ),
+        "workers without supports_local_overflow label must remain paired"
+    );
+
+    // Enforcing admission booking: local overflow (`Side::Single`) releases on cancel and completion.
+    let admit_doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 3,
+                        "max_overflow_prompt_tokens": 16,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 1 },
+                        "queues": [{ "priority": 0, "size": 1, "timeout_ms": 200 }]
+                    }
+                }
+            },
+            "bindings": [
+                { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "rr", "decode": "rr" }, "admission": "cap" }
+            ]
+        }"#,
+    )
+    .expect("valid enforcing overflow spec");
+    let (admit_feed, admit_loads) = watch::channel(load_snapshot(
+        [(4, 0.25), (4, 0.25)],
+        [(0, 0.35), (0, 0.15)],
+    ));
+    let admit_spec = config
+        .hosted_policy(&admit_doc, &config.stage_table(None))
+        .expect("hosted enforcing spec");
+    let admit_members = Arc::clone(&registry) as Arc<dyn Members>;
+    let (admit_engine, admit_task) = InProcess::start(
+        admit_spec,
+        WorkerData::of(admit_members, Some(admit_loads), None),
+    );
+    let mut admit_task = std::pin::pin!(admit_task);
+    assert!(futures::poll!(&mut admit_task).is_pending());
+    let admit_policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    admit_policies.set_engine(admit_engine);
+    let admit_stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        admit_policies,
+        WorkerSelectionMode::PrefillDecode,
+        None,
+    );
+    let run_admit = || {
+        let registry = Arc::clone(&registry);
+        let stage = &admit_stage;
+        async move {
+            let mut ctx = prepared_ctx_of(
+                registry,
+                None,
+                serde_json::json!({ "model": MODEL, "text": "hi" }),
+            );
+            ctx.state.preparation = Some(PreparationOutput::Generate {
+                original_text: None,
+                token_ids: vec![7; 8],
+            });
+            stage.execute(&mut ctx).await.expect("admitted local pick");
+            ctx.state.workers.expect("workers")
+        }
+    };
+    let first = run_admit().await;
+    assert!(matches!(first, WorkerSelection::Single { .. }));
+    drop(first); // Cancelled before dispatch must release Key::Seed booking.
+    let second = run_admit().await;
+    let WorkerSelection::Single { worker } = second else {
+        panic!("expected local overflow after cancellation release");
+    };
+    let guard = worker.guard(None);
+    worker.ended(200, || true);
+    drop(guard);
+    drop(worker); // Completed dispatch must also release Key::Seed booking.
+    let third = run_admit().await;
+    assert!(matches!(third, WorkerSelection::Single { .. }));
+    drop(third);
+    drop(admit_feed);
+
+    // Combined-phase gateway check: D->P must not overflow an 8K output request onto a 4K prefill.
+    let window_registry = Arc::new(WorkerRegistry::new());
+    let narrow_prefill = BasicWorkerBuilder::new("grpc://narrow-p:30000")
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Grpc)
+        .model(ModelCard::new(MODEL).with_context_length(4_096))
+        .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+        .health_config(no_health_check())
+        .build();
+    let wide_decode = BasicWorkerBuilder::new("grpc://wide-d:30001")
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .model(ModelCard::new(MODEL).with_context_length(32_768))
+        .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+        .health_config(no_health_check())
+        .build();
+    window_registry.register(Arc::new(narrow_prefill)).unwrap();
+    window_registry.register(Arc::new(wide_decode)).unwrap();
+    let (_w_feed, w_loads) = watch::channel(LoadSnapshot::from_loads_for_test(vec![
+        (
+            "grpc://narrow-p:30000".to_owned(),
+            one_rank_load_reqs_only(0, 0.20, 0.0),
+        ),
+        (
+            "grpc://wide-d:30001".to_owned(),
+            one_rank_load_reqs_only(2, 0.85, 0.0),
+        ),
+    ]));
+    let w_spec = config
+        .hosted_policy(&doc, &config.stage_table(None))
+        .expect("hosted window spec");
+    let w_members = Arc::clone(&window_registry) as Arc<dyn Members>;
+    let (w_engine, w_task) =
+        InProcess::start(w_spec, WorkerData::of(w_members, Some(w_loads), None));
+    let mut w_task = std::pin::pin!(w_task);
+    assert!(futures::poll!(&mut w_task).is_pending());
+    let w_policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    w_policies.set_engine(w_engine);
+    let w_stage = WorkerSelectionStage::new(
+        Arc::clone(&window_registry),
+        w_policies,
+        WorkerSelectionMode::PrefillDecode,
+        None,
+    );
+    let mut wctx = prepared_ctx_of(
+        window_registry,
+        None,
+        serde_json::json!({
+            "model": MODEL,
+            "text": "hi",
+            "sampling_params": { "max_new_tokens": 8192 }
+        }),
+    );
+    wctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; 64],
+    });
+    w_stage
+        .execute(&mut wctx)
+        .await
+        .expect("stays paired instead of overflowing onto narrow prefill");
+    assert!(
+        matches!(
+            wctx.state.workers,
+            Some(WorkerSelection::Disaggregated { .. })
+        ),
+        "D->P must retain pair when prefill context window cannot hold max_new_tokens"
+    );
+
+    // Combined-phase gateway check: P->D must not overflow an image request onto a language-only decode.
+    let vision_registry = Arc::new(WorkerRegistry::new());
+    let vision_prefill = BasicWorkerBuilder::new("grpc://vision-p:30000")
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .model(ModelCard::new(MODEL))
+        .label("supports_vision", "true")
+        .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+        .health_config(no_health_check())
+        .build();
+    let lang_decode = BasicWorkerBuilder::new("grpc://lang-d:30001")
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .model(ModelCard::new(MODEL))
+        .label("supports_vision", "false")
+        .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+        .health_config(no_health_check())
+        .build();
+    vision_registry.register(Arc::new(vision_prefill)).unwrap();
+    vision_registry.register(Arc::new(lang_decode)).unwrap();
+    let (_v_feed, v_loads) = watch::channel(LoadSnapshot::from_loads_for_test(vec![
+        (
+            "grpc://vision-p:30000".to_owned(),
+            one_rank_load_reqs_only(5, 0.25, 0.0),
+        ),
+        (
+            "grpc://lang-d:30001".to_owned(),
+            one_rank_load_reqs_only(0, 0.10, 0.0),
+        ),
+    ]));
+    let v_spec = config
+        .hosted_policy(&doc, &config.stage_table(None))
+        .expect("hosted vision spec");
+    let v_members = Arc::clone(&vision_registry) as Arc<dyn Members>;
+    let (v_engine, v_task) =
+        InProcess::start(v_spec, WorkerData::of(v_members, Some(v_loads), None));
+    let mut v_task = std::pin::pin!(v_task);
+    assert!(futures::poll!(&mut v_task).is_pending());
+    let v_policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    v_policies.set_engine(v_engine);
+    let v_stage = WorkerSelectionStage::new(
+        Arc::clone(&vision_registry),
+        v_policies,
+        WorkerSelectionMode::PrefillDecode,
+        None,
+    );
+    let mut vctx = prepared_ctx_of(
+        vision_registry,
+        None,
+        serde_json::json!({ "model": MODEL, "text": "describe" }),
+    );
+    vctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; 8],
+    });
+    vctx.state.multimodal_intermediate = Some(tests::image_intermediate(None));
+    v_stage
+        .execute(&mut vctx)
+        .await
+        .expect("stays paired instead of overflowing image onto language-only decode");
+    assert!(
+        matches!(
+            vctx.state.workers,
+            Some(WorkerSelection::Disaggregated { .. })
+        ),
+        "P->D must retain pair when decode lacks vision capability"
+    );
+
+    // Direct ZMQ PD pool: D->P must not overflow an 8K output request onto a 4K ZMQ prefill.
+    let zmq_registry = Arc::new(WorkerRegistry::new());
+    let zmq_narrow_prefill = BasicWorkerBuilder::new("zmq://narrow-p:30000")
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Zmq)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL).with_context_length(4_096))
+        .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+        .health_config(no_health_check())
+        .build();
+    let zmq_wide_decode = BasicWorkerBuilder::new("zmq://wide-d:30001")
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Zmq)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL).with_context_length(32_768))
+        .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+        .health_config(no_health_check())
+        .build();
+    zmq_registry.register(Arc::new(zmq_narrow_prefill)).unwrap();
+    zmq_registry.register(Arc::new(zmq_wide_decode)).unwrap();
+    let (_z_feed, z_loads) = watch::channel(LoadSnapshot::from_loads_for_test(vec![
+        (
+            "zmq://narrow-p:30000".to_owned(),
+            one_rank_load_reqs_only(0, 0.20, 0.0),
+        ),
+        (
+            "zmq://wide-d:30001".to_owned(),
+            one_rank_load_reqs_only(2, 0.85, 0.0),
+        ),
+    ]));
+    let z_spec = config
+        .hosted_policy(&doc, &config.stage_table(None))
+        .expect("hosted zmq spec");
+    let z_members = Arc::clone(&zmq_registry) as Arc<dyn Members>;
+    let (z_engine, z_task) =
+        InProcess::start(z_spec, WorkerData::of(z_members, Some(z_loads), None));
+    let mut z_task = std::pin::pin!(z_task);
+    assert!(futures::poll!(&mut z_task).is_pending());
+    let z_policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    z_policies.set_engine(z_engine);
+    let z_stage = WorkerSelectionStage::new(
+        Arc::clone(&zmq_registry),
+        z_policies,
+        WorkerSelectionMode::PrefillDecode,
+        None,
+    );
+    let mut zctx = prepared_ctx_of(
+        zmq_registry,
+        None,
+        serde_json::json!({
+            "model": MODEL,
+            "text": "hi",
+            "sampling_params": { "max_new_tokens": 8192 }
+        }),
+    );
+    zctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; 64],
+    });
+    z_stage
+        .execute(&mut zctx)
+        .await
+        .expect("ZMQ pool stays paired instead of overflowing onto narrow ZMQ prefill");
+    let z_workers = zctx.state.workers.as_ref().expect("selected ZMQ workers");
+    assert!(
+        matches!(z_workers, WorkerSelection::Disaggregated { .. }),
+        "D->P must retain ZMQ pair when prefill window cannot hold max_new_tokens"
+    );
+    use crate::routers::grpc::common::stages::{enforce_context_length, enforce_output_budget};
+    assert!(
+        enforce_context_length(zctx.state.preparation.as_ref().unwrap(), z_workers, MODEL).is_ok()
+    );
+    assert!(enforce_output_budget(&zctx.input.request_type, z_workers, MODEL).is_ok());
+
+    drop(feed);
+}

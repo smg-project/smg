@@ -24,7 +24,7 @@ use crate::service::client::Link;
 use crate::{
     document::{spec::AppliedSpec, FoundKeys, KeySources, SessionKey, SessionSource},
     engine::{
-        decision::{Decision, LimitAmount, ShedReason, MAX_TARGETS},
+        decision::{Decision, LimitAmount, PairSide, ShedReason, MAX_TARGETS},
         decision_engine::{Plain, Request, RequestMaker},
         framework::{Canary, Plan, ShedOver},
         in_process::lists::LentList,
@@ -963,6 +963,10 @@ impl Made<'_, '_> {
         AskFlags::of(self.request.passed, self.turnless)
     }
 
+    pub(super) fn local_overflow(&self) -> Option<&super::request::LocalOverflow<'_>> {
+        self.request.local_overflow
+    }
+
     /// Call right after the decision and before any host callback that can place on this
     /// thread (such as sampling's explain-ID read), which rewrites `pair::shed_over`.
     #[inline(always)]
@@ -1008,6 +1012,42 @@ impl Made<'_, '_> {
                     }
                 }
             });
+        sent.keep(place, sendable);
+        kept.set(sent);
+        sendable
+    }
+
+    pub(super) fn asks_local(&self, list: LentList<'_>, side: PairSide, place: u32) -> bool {
+        let kept = match side {
+            PairSide::Prefill => &self.sent,
+            PairSide::Decode => &self.decodes,
+        };
+        if let Some(answer) = kept.get().answer(place) {
+            return answer;
+        }
+        let Some(worker) = list.workers.get(place as usize) else {
+            return false;
+        };
+        let worker = worker.as_ref();
+        if self.panicked.get().is_some() {
+            return false;
+        }
+        let check = |res: std::thread::Result<bool>| match res {
+            Ok(admitted) => admitted,
+            Err(panic) => {
+                drop(self.panicked.set(panic));
+                false
+            }
+        };
+        let sendable = ready(worker)
+            && match self.request.local_overflow.and_then(|ov| ov.admits) {
+                Some(admits) => check(catch_unwind(AssertUnwindSafe(|| admits(worker)))),
+                None => self
+                    .request
+                    .admits
+                    .is_none_or(|admits| check(catch_unwind(AssertUnwindSafe(|| admits(worker))))),
+            };
+        let mut sent = kept.get();
         sent.keep(place, sendable);
         kept.set(sent);
         sendable

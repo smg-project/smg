@@ -711,3 +711,125 @@ fn a_tenant_without_any_cap_may_state_any_priority() {
         assert_eq!(refused.field_path(), "tenants.acme.priority");
     }
 }
+
+#[test]
+fn pd_pair_overflow_defaults_needs_and_loud_validation_errors() {
+    use crate::document::spec::PdOverflowSpec;
+
+    let base_profiles = r#""profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}}"#;
+    let base_binding = r#""bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}}]"#;
+
+    // 1. Omitted overflow keeps pd_overflow = None.
+    let without: PolicySpec = serde_json::from_str(&format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,{base_profiles},{base_binding}}}"#
+    ))
+    .expect("spec without overflow");
+    let applied_without = crate::document::AppliedSpec::validate(&without).expect("valid");
+    assert_eq!(applied_without.pd_overflow(), None);
+
+    // 2. Empty overflow block parses to documented bidirectional overflow defaults and declares load + prompt_size needs.
+    let with_defaults: PolicySpec = serde_json::from_str(&format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,"plans":{{"pd-pair":{{"overflow":{{}}}}}},{base_profiles},{base_binding}}}"#
+    ))
+    .expect("spec with default overflow");
+    let applied = crate::document::AppliedSpec::validate(&with_defaults).expect("valid defaults");
+    assert_eq!(applied.pd_overflow(), Some(PdOverflowSpec::default()));
+    let overflow = applied.pd_overflow().unwrap();
+    assert_eq!(overflow.prefill_load_threshold, 4);
+    assert_eq!(overflow.max_overflow_prompt_tokens, 12_288);
+    assert_eq!(overflow.decode_kv_ceiling_permille, 450);
+    assert_eq!(overflow.decode_surge_kv_threshold_permille, 680);
+    assert_eq!(overflow.prefill_kv_ceiling_permille, 650);
+    assert!(applied.engine().needs().loads);
+    assert!(applied.engine().needs().prompt_size);
+
+    #[cfg(feature = "in-process")]
+    {
+        let controller_catalog = StageRegistry::builtin().asking_controller();
+        let err = with_defaults
+            .validate_in(&controller_catalog, &[])
+            .expect_err("controller-backed catalog must refuse plans.pd-pair.overflow");
+        assert_eq!(err.field_path(), "plans.pd-pair.overflow");
+
+        let labelled_p2: PolicySpec = serde_json::from_str(
+            r#"{
+                "apiVersion":"smg.policy/v1",
+                "generation":1,
+                "view":{"labels":["tier=gold"]},
+                "plans":{"pd-pair":{"overflow":{}}},
+                "profiles":{
+                    "p2":{"filter":["healthy"],"score":["least-requests"],"pick":"power-of-two"}
+                },
+                "bindings":[
+                    {"match":{"model":"gold"},"plan":"pd-pair","labels":["tier=gold"],"profile":{"prefill":"p2","decode":"p2"}},
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p2","decode":"p2"}}
+                ]
+            }"#,
+        )
+        .expect("labelled + unlabelled power-of-two overflow spec");
+        let applied_p2 = crate::document::AppliedSpec::validate_in(
+            &labelled_p2,
+            &StageRegistry::builtin().holding_labels(),
+            &[],
+        )
+        .expect("valid");
+        assert!(
+            !applied_p2.engine().pairs_drawn(),
+            "hold_to_labels must not re-enable pairs_drawn when pd_overflow is active"
+        );
+    }
+
+    let unknown = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,"plans":{{"pd-pair":{{"overflow":{{"unknown_knob":1}}}}}},{base_profiles},{base_binding}}}"#
+    );
+    assert!(serde_json::from_str::<PolicySpec>(&unknown).is_err());
+
+    let bad_cases = [
+        (
+            r#"{"prefill_load_threshold":0}"#,
+            "plans.pd-pair.overflow.prefill_load_threshold",
+        ),
+        (
+            r#"{"max_overflow_prompt_tokens":0}"#,
+            "plans.pd-pair.overflow.max_overflow_prompt_tokens",
+        ),
+        (
+            r#"{"decode_kv_ceiling_permille":1001}"#,
+            "plans.pd-pair.overflow.decode_kv_ceiling_permille",
+        ),
+        (
+            r#"{"decode_surge_kv_threshold_permille":0}"#,
+            "plans.pd-pair.overflow.decode_surge_kv_threshold_permille",
+        ),
+        (
+            r#"{"decode_surge_kv_threshold_permille":1001}"#,
+            "plans.pd-pair.overflow.decode_surge_kv_threshold_permille",
+        ),
+        (
+            r#"{"prefill_kv_ceiling_permille":1001}"#,
+            "plans.pd-pair.overflow.prefill_kv_ceiling_permille",
+        ),
+        (
+            r#"{"decode_kv_ceiling_permille":680,"decode_surge_kv_threshold_permille":680}"#,
+            "plans.pd-pair.overflow.decode_kv_ceiling_permille",
+        ),
+        (
+            r#"{"decode_kv_ceiling_permille":750,"decode_surge_kv_threshold_permille":680}"#,
+            "plans.pd-pair.overflow.decode_kv_ceiling_permille",
+        ),
+    ];
+    for (block, expected_path) in bad_cases {
+        let doc: PolicySpec = serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,"plans":{{"pd-pair":{{"overflow":{block}}}}},{base_profiles},{base_binding}}}"#
+        ))
+        .unwrap_or_else(|e| panic!("parse {block}: {e}"));
+        let Err(err) = doc.validate() else {
+            panic!("expected validation failure for {block}");
+        };
+        assert_eq!(
+            err.field_path(),
+            expected_path,
+            "wrong field path for {block}: {err}"
+        );
+    }
+}

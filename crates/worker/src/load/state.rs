@@ -14,6 +14,7 @@ use std::{
     time::Instant,
 };
 
+use once_cell::race::OnceBox;
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 
@@ -1234,6 +1235,11 @@ pub struct LoadCursor {
 }
 
 impl LoadCursor {
+    #[inline]
+    pub(crate) const fn from_parts(stream: u64, sequence: u64) -> Self {
+        Self { stream, sequence }
+    }
+
     /// Whether `self` is strictly later than `other` on the same non-zero publisher stream.
     #[inline]
     pub fn is_after(self, other: Self) -> bool {
@@ -1341,7 +1347,7 @@ impl<'a> Iterator for ChangedKeysIter<'a> {
 }
 
 /// An immutable point-in-time view of every published worker load.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
     scored_rows: ScoredRows,
@@ -1355,6 +1361,48 @@ pub struct LoadSnapshot {
     sequence: u64,
     delta_len: u8,
     deltas: [ChangedKeys; DELTA_HISTORY],
+    /// Lazily allocated lock-free per-generation pin state for feedless overflow retry discovery;
+    /// stays uninitialized behind a load feed so `LoadSnapshot` clone and drop add no work.
+    internal_pins: OnceBox<Arc<AtomicU64>>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_PIN_COUNTER_CAS_HOOK: std::cell::Cell<Option<fn()>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_pin_counter_cas_hook(hook: Option<fn()>) {
+    BEFORE_PIN_COUNTER_CAS_HOOK.set(hook);
+}
+
+#[cfg(test)]
+#[inline]
+fn before_pin_counter_cas_hook() {
+    if let Some(f) = BEFORE_PIN_COUNTER_CAS_HOOK.get() {
+        f();
+    }
+}
+
+impl Clone for LoadSnapshot {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            scored_rows: self.scored_rows.clone(),
+            counts: self.counts.clone(),
+            placeholder_waiting: self.placeholder_waiting,
+            prefill_pending: self.prefill_pending,
+            unread: self.unread.clone(),
+            baselines: self.baselines.clone(),
+            latest_complete_at: self.latest_complete_at,
+            stream: self.stream,
+            sequence: self.sequence,
+            delta_len: self.delta_len,
+            deltas: self.deltas.clone(),
+            internal_pins: OnceBox::new(),
+        }
+    }
 }
 
 fn advance_complete(slot: &mut Option<Instant>, sample: Option<&Reading>) {
@@ -1372,6 +1420,26 @@ impl std::fmt::Debug for LoadSnapshot {
 }
 
 impl LoadSnapshot {
+    #[inline]
+    pub(crate) const fn stream_sequence(&self) -> (u64, u64) {
+        (self.stream, self.sequence)
+    }
+
+    #[inline]
+    pub(crate) fn pin_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(self.internal_pins.get_or_init(|| {
+            let fresh = Box::new(Arc::new(AtomicU64::new(0)));
+            #[cfg(test)]
+            before_pin_counter_cas_hook();
+            fresh
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn existing_pin_counter(&self) -> Option<Arc<AtomicU64>> {
+        self.internal_pins.get().cloned()
+    }
+
     pub fn get(&self, url: &str) -> Option<&WorkerLoadResponse> {
         Some(self.entries.get(url)?.live()?.load.as_ref())
     }
@@ -2351,6 +2419,19 @@ impl<G: Generation> LoadState<G> {
 
     pub(crate) fn snapshot(&self) -> Arc<LoadSnapshot> {
         self.tx.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_report_for_test(
+        &self,
+        worker: &Arc<dyn Worker>,
+        resp: WorkerLoadResponse,
+    ) -> Arc<LoadSnapshot> {
+        self.publish(vec![(
+            Arc::clone(worker),
+            LoadOutcome::report(Arc::new(resp)),
+        )]);
+        self.snapshot()
     }
 
     /// Only the current registration may change a URL's load, and only while Ready unless it

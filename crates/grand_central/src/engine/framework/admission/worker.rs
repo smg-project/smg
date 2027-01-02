@@ -14,15 +14,15 @@ use std::{
 };
 
 use arc_swap::Guard;
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, overflow::PrefillVerdicts};
 use tracing::warn;
 
 use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, WorkerLoad,
-    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
-    USAGE_WARNED,
+    NOT_READY, OVER_MASK, PREFILL_SEQ_IN_FLIGHT_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK,
+    UNREPORTED, USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -31,6 +31,25 @@ use crate::{
     },
     load::{ReportSignals, SignalColumn},
 };
+
+#[cfg(test)]
+std::thread_local! {
+    static PREFILL_RESTATED_AFTER_CAS_HOOK: std::cell::Cell<Option<fn()>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_prefill_restated_after_cas_hook_for_test(hook: Option<fn()>) {
+    PREFILL_RESTATED_AFTER_CAS_HOOK.set(hook);
+}
+
+#[inline(always)]
+fn prefill_restated_after_cas_hook() {
+    #[cfg(test)]
+    if let Some(f) = PREFILL_RESTATED_AFTER_CAS_HOOK.get() {
+        f();
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Verdicts<'a> {
@@ -60,12 +79,50 @@ impl WorkerVerdicts<'_> {
             Self::Sized(v) => v,
         }
     }
+
+    #[inline]
+    pub(crate) fn prefill_verdicts(&self) -> PrefillVerdicts {
+        match self {
+            Self::Plain(v) => v.prefill_verdicts(false),
+            Self::Sized(v) => v.0.prefill_verdicts(v.0.limits.request_pools & 1 != 0),
+        }
+    }
 }
 
 impl<'a> Verdicts<'a> {
     pub(crate) const fn shut(mut self, shut: bool) -> Self {
         self.shut = shut;
         self
+    }
+
+    #[inline]
+    fn prefill_verdicts(&self, sized_prefill: bool) -> PrefillVerdicts {
+        if self.pools & 1 == 0 {
+            return PrefillVerdicts::None;
+        }
+        let lim = self.limits;
+        if lim.has_prefill_cut.load(Acquire) || lim.members[0].load(Acquire) != 2 {
+            return PrefillVerdicts::Mixed;
+        }
+        if self.shut && lim.queue_pools & 1 != 0 {
+            return PrefillVerdicts::AllOverloaded;
+        }
+        let seq = lim.prefill_verdict_seq.load(SeqCst);
+        if seq & PREFILL_SEQ_IN_FLIGHT_MASK != 0 {
+            return PrefillVerdicts::Mixed;
+        }
+        let room = lim.prefill_room[self.level].load(SeqCst);
+        let refused = lim.prefill_refused[self.level].load(SeqCst);
+        if lim.prefill_verdict_seq.load(SeqCst) != seq {
+            return PrefillVerdicts::Mixed;
+        }
+        if room <= 0 && refused > 0 {
+            return PrefillVerdicts::AllOverloaded;
+        }
+        if !sized_prefill && !self.shut && refused <= 0 && room > 0 {
+            return PrefillVerdicts::AllHaveRoom;
+        }
+        PrefillVerdicts::Mixed
     }
 
     #[cold]
@@ -444,6 +501,27 @@ impl LoadLimits {
         if by != 0 {
             self.refused.fetch_add(by, SeqCst);
         }
+        if pool == 0 {
+            let levels = self.hold.entries.levels();
+            let was_live = was & RETIRED == 0;
+            let is_live = is & RETIRED == 0;
+            let was_word = self.verdict_word(was);
+            let is_word = self.verdict_word(is);
+            for level in 0..levels {
+                let was_open = was_live && has_room(was_word, level);
+                let is_open = is_live && has_room(is_word, level);
+                let open_delta = i32::from(is_open) - i32::from(was_open);
+                if open_delta != 0 {
+                    self.prefill_room[level].fetch_add(open_delta, SeqCst);
+                }
+                let was_refused = was_live && !was_open;
+                let is_refused = is_live && !is_open;
+                let refused_delta = i32::from(is_refused) - i32::from(was_refused);
+                if refused_delta != 0 {
+                    self.prefill_refused[level].fetch_add(refused_delta, SeqCst);
+                }
+            }
+        }
         if !self.takes_ends {
             return;
         }
@@ -455,6 +533,7 @@ impl LoadLimits {
 
     #[inline]
     fn mark_load(&self, load: &WorkerLoad, pool: usize, marks: u64) -> u64 {
+        let _verdict_move = self.begin_prefill_verdict_move(pool);
         let was = load.over.fetch_or(marks, SeqCst);
         #[cfg(test)]
         super::tests::load_panics::run_the_mark_step(load, marks);
@@ -925,8 +1004,21 @@ impl Since {
     #[inline]
     fn remark(&self, was: u64, next: u64) -> Result<u64, u64> {
         let over = &self.load.over;
+        if was == next {
+            #[cfg(test)]
+            if self.pool == 0 {
+                super::record_prefill_unchanged_remark_for_test();
+            }
+            return over.compare_exchange(was, next, SeqCst, SeqCst);
+        }
+        let _verdict_move = self.load_limits.begin_prefill_verdict_move(self.pool);
         over.compare_exchange(was, next, SeqCst, SeqCst)
-            .inspect(|_| self.load_limits.moved_over(self.pool, was, next))
+            .inspect(|_| {
+                if self.pool == 0 && was & !next & OVER_MASK != 0 {
+                    prefill_restated_after_cas_hook();
+                }
+                self.load_limits.moved_over(self.pool, was, next);
+            })
     }
 
     #[cold]
@@ -1177,30 +1269,27 @@ impl Since {
             }
             #[cfg(test)]
             super::tests::run_the_rejudge_step();
-            match self.remark(was, next) {
-                Ok(_) => {
-                    self.mark_sizing_dirty();
-                    let added = next & !was;
-                    let cleared = was & !next;
-                    let mid = was | next;
-                    if added != 0 && pending.apply_closing(was, mid) {
-                        load_limits.close(self.pool);
-                    }
-                    if cleared != 0 {
-                        pending.defer(mid, next);
-                    }
-                    // Full Dekker fence behind both set and clear CAS transitions so
-                    // the follow-up `worker.load()` (`Acquire`) read is totally
-                    // ordered against racing `SeqCst` increments and decrements.
-                    fence(SeqCst);
-                    return RecheckStep {
-                        cleared,
-                        added,
-                        deferred: false,
-                        reads_full,
-                    };
+            if self.remark(was, next).is_ok() {
+                self.mark_sizing_dirty();
+                let added = next & !was;
+                let cleared = was & !next;
+                let mid = was | next;
+                if added != 0 && pending.apply_closing(was, mid) {
+                    load_limits.close(self.pool);
                 }
-                Err(_) => continue,
+                if cleared != 0 {
+                    pending.defer(mid, next);
+                }
+                // Full Dekker fence behind both set and clear CAS transitions so
+                // the follow-up `worker.load()` (`Acquire`) read is totally
+                // ordered against racing `SeqCst` increments and decrements.
+                fence(SeqCst);
+                return RecheckStep {
+                    cleared,
+                    added,
+                    deferred: false,
+                    reads_full,
+                };
             }
         }
     }

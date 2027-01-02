@@ -140,7 +140,8 @@ pub struct Targets {
     /// Entries from `len` on are stale: read and compare only those below it.
     items: [Target; MAX_TARGETS],
     /// [`Self::lead`] and [`Self::clear`] retain placement. [`Self::pair_under`] transfers it.
-    /// A [`Placing`] below the pick's class. Ahead of `len`: decisions run slower the other way.
+    /// A [`Placing`] below the pick's class (codes `1..=15`) or local overflow side (`16..=17`,
+    /// marked by [`Self::LOCAL_SIDE_BIT`]). Ahead of `len`: decisions run slower the other way.
     placing: u8,
     len: u8,
     overlap: Overlap,
@@ -159,16 +160,25 @@ impl Eq for Targets {}
 
 impl fmt::Debug for Targets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Targets")
-            .field("items", &self.as_slice())
+        let mut s = f.debug_struct("Targets");
+        s.field("items", &self.as_slice())
             .field("placing", &Placing::of(self.placing))
             .field("class", &(self.placing >> Placing::BITS))
-            .field("overlap", &self.overlap)
-            .finish()
+            .field("overlap", &self.overlap);
+        if let Some(side) = self.local_side() {
+            s.field("local_side", &side);
+        }
+        s.finish()
     }
 }
 
 impl Targets {
+    /// Bit 7 distinguishes local overflow codes (`16..=17`) from `SelectionClass` codes (`1..=15`).
+    const LOCAL_SIDE_BIT: u8 = 16 << Placing::BITS;
+    const LOCAL_SIDE_PREFILL: u8 = 16 << Placing::BITS;
+    const LOCAL_SIDE_DECODE: u8 = 17 << Placing::BITS;
+    const LOCAL_SIDE_MASK: u8 = !Placing::MASK;
+
     pub const fn new() -> Self {
         Self {
             items: [Target {
@@ -183,6 +193,27 @@ impl Targets {
         }
     }
 
+    /// Which side's pool a local-overflow `pd-pair` pick targets directly without KV transfer;
+    /// `None` for normal single or paired decisions.
+    #[inline]
+    #[must_use]
+    pub const fn local_side(&self) -> Option<PairSide> {
+        match self.placing & Self::LOCAL_SIDE_MASK {
+            Self::LOCAL_SIDE_PREFILL => Some(PairSide::Prefill),
+            Self::LOCAL_SIDE_DECODE => Some(PairSide::Decode),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_local_side(&mut self, side: PairSide) {
+        let bits = match side {
+            PairSide::Prefill => Self::LOCAL_SIDE_PREFILL,
+            PairSide::Decode => Self::LOCAL_SIDE_DECODE,
+        };
+        self.placing = (self.placing & Placing::MASK) | bits;
+    }
+
     pub(crate) const fn untold() -> Self {
         Self {
             placing: Placing::RuleUntold as u8,
@@ -192,7 +223,9 @@ impl Targets {
 
     pub(crate) fn state(&mut self, overlap: Overlap) {
         self.overlap = overlap;
-        self.placing &= Placing::MASK;
+        if self.placing & Self::LOCAL_SIDE_BIT == 0 {
+            self.placing &= Placing::MASK;
+        }
     }
 
     pub(crate) fn keep_overlap(&mut self, overlap: Overlap) {
@@ -292,7 +325,8 @@ impl Targets {
         self.overlap = Overlap::NONE;
     }
 
-    /// Clears targets, overlap and selection class, retaining placement and booking.
+    /// Clears targets, overlap, local overflow side and selection class, retaining placement and
+    /// booking.
     pub fn clear(&mut self) {
         self.len = 0;
         self.placing &= Placing::MASK;
@@ -303,6 +337,9 @@ impl Targets {
     pub fn lead(&mut self, target: Target) {
         let mut led = Self::new();
         led.placing = self.placing & Placing::MASK;
+        if let Some(side) = self.local_side() {
+            led.set_local_side(side);
+        }
         led.push(target);
         for t in self.as_slice() {
             if *t != target {
@@ -725,6 +762,13 @@ impl Pick {
     /// The first target's prompt overlap.
     pub const fn overlap(&self) -> Overlap {
         self.targets.overlap
+    }
+
+    /// Which side's pool a `pd-pair` local-overflow decision selected directly without KV
+    /// transfer; `None` for normal single or paired picks.
+    #[must_use]
+    pub const fn local_side(&self) -> Option<PairSide> {
+        self.targets.local_side()
     }
 
     /// The class of a single named-holder pick, stated with its overlap; `None` for any other pick.

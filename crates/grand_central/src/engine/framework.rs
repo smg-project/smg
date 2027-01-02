@@ -21,7 +21,7 @@ use super::{
     RefusedPlaces,
 };
 use crate::{
-    document::spec::{Assignment, Needs},
+    document::spec::{Assignment, Needs, PdOverflowSpec},
     engine::{
         decision::{
             Decision, LiftedVeto, Overlap, PairSide, Pick, Shed, ShedReason, Survivors, Target,
@@ -77,8 +77,17 @@ mod limit_hint;
 #[cfg(feature = "in-process")]
 pub(crate) mod limits;
 mod pair;
+#[cfg(all(test, feature = "in-process"))]
+pub(crate) use pair::{
+    ranked_overflow_scans_for_test, reset_ranked_overflow_scans_for_test,
+    set_before_pd_overflow_hook_for_test, MAX_RANKED_SCANS_FOR_TEST,
+};
 pub(crate) mod pair_classes;
 mod pair_pools;
+#[cfg(any(test, feature = "in-process"))]
+pub(crate) use pair_pools::PairOverflow;
+#[cfg(feature = "in-process")]
+pub(crate) use pair_pools::{LocalAdmits, OverflowLookup};
 mod places;
 mod profiles;
 mod request_match;
@@ -1082,6 +1091,8 @@ pub struct Scratch {
     /// source, so a decision that sets `single.turned` sets this key too.
     #[cfg(feature = "in-process")]
     prefill_key: u32,
+    #[cfg(feature = "in-process")]
+    overflow_retired: bool,
 }
 
 /// The list a decision shed its request over, by the decision's own word
@@ -1945,6 +1956,18 @@ impl Buffers {
 impl Scratch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn set_overflow_retired(&mut self, retired: bool) {
+        self.overflow_retired = retired;
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn take_overflow_retired(&mut self) -> bool {
+        std::mem::replace(&mut self.overflow_retired, false)
     }
 
     #[cfg(any(test, feature = "in-process"))]
@@ -6016,6 +6039,7 @@ pub struct Engine {
     hears: EventSet,
     stages_hear: EventSet,
     plans: Vec<StagePlan>,
+    pd_overflow: Option<Box<PdOverflowSpec>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7519,7 +7543,31 @@ impl Engine {
             front_rows: RowWords::said(needs.active_sessions, true, window),
             hears,
             stages_hear,
+            pd_overflow: None,
         }
+    }
+
+    pub(crate) fn set_pd_overflow(&mut self, overflow: Option<PdOverflowSpec>) {
+        self.pd_overflow = overflow.map(Box::new);
+        #[cfg(feature = "in-process")]
+        if overflow.is_some() {
+            for entry in &mut self.bindings {
+                entry.pair_drawn = DrawnPair::No;
+            }
+            self.pairs_drawn = false;
+            self.pairs_drawn_in = [false, false];
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pd_overflow(&self) -> Option<PdOverflowSpec> {
+        self.pd_overflow.as_deref().copied()
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn has_pd_overflow(&self) -> bool {
+        self.pd_overflow.is_some()
     }
 
     pub fn generation(&self) -> u64 {

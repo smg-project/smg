@@ -6,6 +6,8 @@ mod single;
 pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
 
+#[cfg(feature = "in-process")]
+use std::sync::OnceLock;
 use std::{
     any::Any,
     cell::{Cell, OnceCell, RefCell},
@@ -24,8 +26,15 @@ use std::{
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+#[cfg(all(test, feature = "in-process"))]
+use smg_worker::overflow::PoolOverflowSnapshot;
+#[cfg(feature = "in-process")]
+use smg_worker::overflow::{
+    OverflowScope, OverflowSideRule, PoolOverflowIndex, PoolOverflowRoster,
+};
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
+    labels::spec_supports_local_overflow,
     load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
     runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
@@ -836,6 +845,14 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
 
 type Held = Guard<Option<Arc<Reported>>>;
 
+#[cold]
+#[inline(never)]
+fn mark_local_overflow(workers: &[Arc<dyn Worker>], fixed: &mut [Candidate]) {
+    for (row, worker) in fixed.iter_mut().zip(workers) {
+        row.local_overflow = spec_supports_local_overflow(&worker.metadata().spec);
+    }
+}
+
 /// One list of worker objects as the engine reads it: records built once per membership, and the
 /// list's reports as one load snapshot holds them.
 #[derive(Debug)]
@@ -870,6 +887,12 @@ pub struct PoolRecords {
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
+    #[cfg(feature = "in-process")]
+    overflow_rule: Option<OverflowSideRule>,
+    #[cfg(feature = "in-process")]
+    overflow_roster: Option<Arc<PoolOverflowRoster>>,
+    #[cfg(feature = "in-process")]
+    overflow: OnceLock<Option<Arc<PoolOverflowIndex>>>,
 }
 
 impl PoolRecords {
@@ -977,10 +1000,49 @@ impl PoolRecords {
         let kinds = Kinds::of(fixed.len(), stated_at, |places| {
             RoundRobin::set_key(&fixed, places)
         });
+        let states = states.unwrap_or_default();
+        let pd_overflow = spec.pd_overflow();
+        if pd_overflow.is_some() {
+            mark_local_overflow(workers, &mut fixed);
+        }
+        #[cfg(feature = "in-process")]
+        let overflow_rule = pd_overflow.and_then(|ov| {
+            let mut has_prefill = false;
+            let mut has_decode = false;
+            for row in &fixed {
+                match row.role {
+                    Role::Prefill => has_prefill = true,
+                    Role::Decode => has_decode = true,
+                    Role::Single | Role::Encode => {}
+                }
+            }
+            match (has_prefill, has_decode) {
+                (true, false) => Some(OverflowSideRule::Prefill {
+                    load_threshold: ov.prefill_load_threshold,
+                    target_ceiling_permille: ov.prefill_kv_ceiling_permille,
+                }),
+                (false, true) => Some(OverflowSideRule::Decode {
+                    surge_kv_threshold_permille: ov.decode_surge_kv_threshold_permille,
+                    target_ceiling_permille: ov.decode_kv_ceiling_permille,
+                }),
+                (true, true) => Some(OverflowSideRule::TargetsOnly {
+                    target_ceiling_permille: ov
+                        .prefill_kv_ceiling_permille
+                        .max(ov.decode_kv_ceiling_permille),
+                }),
+                (false, false) => None,
+            }
+        });
         Self {
-            states: states.unwrap_or_default(),
+            states,
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
+            #[cfg(feature = "in-process")]
+            overflow_rule,
+            #[cfg(feature = "in-process")]
+            overflow_roster: None,
+            #[cfg(feature = "in-process")]
+            overflow: OnceLock::new(),
             fixed,
             ids,
             demand_facts,
@@ -1016,6 +1078,75 @@ impl PoolRecords {
         if !self.states.is_empty() {
             self.summary = Some(Arc::clone(summary));
         }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn set_overflow_roster(&mut self, roster: &Arc<PoolOverflowRoster>) {
+        debug_assert_eq!(roster.len(), self.fixed.len());
+        self.overflow_roster = Some(Arc::clone(roster));
+    }
+
+    /// Lazily attach the policy's overflow index to a pre-built publication-time
+    /// [`PoolOverflowRoster`]. Does no work when no roster was attached or when local overflow is
+    /// disabled or never requested on this pool.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn overflow_index(&self) -> Option<&Arc<PoolOverflowIndex>> {
+        let rule = self.overflow_rule?;
+        let roster = self.overflow_roster.as_ref()?;
+        self.overflow
+            .get_or_init(|| {
+                let cut_places: Vec<&[u32]> =
+                    self.carrying.iter().map(|c| c.places.as_ref()).collect();
+                PoolOverflowIndex::from_roster(roster, rule, &cut_places).map(Arc::new)
+            })
+            .as_ref()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn overflow_snapshot_status(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        loads: Option<&Arc<LoadSnapshot>>,
+    ) -> smg_worker::overflow::SnapshotLookup {
+        match self.overflow_index() {
+            Some(index) => index.snapshot_for_status(workers, loads),
+            None => smg_worker::overflow::SnapshotLookup::Unavailable,
+        }
+    }
+
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn overflow_snapshot(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        loads: Option<&Arc<LoadSnapshot>>,
+    ) -> Option<Arc<PoolOverflowSnapshot>> {
+        self.overflow_index()?.snapshot_for(workers, loads)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn overflow_scope(&self, places: Option<&[u32]>) -> OverflowScope {
+        let Some(places) = places else {
+            return OverflowScope::All;
+        };
+        if places.is_empty() {
+            return OverflowScope::Empty;
+        }
+        if let Some(cut) = self.carrying.iter().position(|cut| {
+            ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
+        }) {
+            return OverflowScope::Cut(cut);
+        }
+        OverflowScope::Custom
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn worker_in_flight(&self, pos: u32) -> Option<u32> {
+        self.states
+            .get(pos as usize)
+            .map(|state| u32::try_from(state.load()).unwrap_or(u32::MAX))
     }
 
     pub(crate) fn set_decode_members(&mut self, members: DecodeMembers) {
@@ -1795,7 +1926,7 @@ impl PoolRecords {
         let unread_table = loads.unread_table();
         let mut unread = vec![None; usize::from(check_unread) * self.fixed.len()];
         let (mut any_unread, mut unread_covered) = (false, check_unread);
-        let rows = self
+        let rows: Box<[Candidate]> = self
             .fixed
             .iter()
             .zip(workers)

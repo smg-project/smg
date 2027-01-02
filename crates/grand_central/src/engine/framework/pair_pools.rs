@@ -1,18 +1,126 @@
+#[cfg(feature = "in-process")]
+use std::sync::Arc;
+
 use rustc_hash::FxHashMap;
+#[cfg(feature = "in-process")]
+use smg_worker::{
+    identity::basic::Worker,
+    overflow::{OverflowTarget, PoolOverflowSnapshot, PrefillVerdicts, PressureStatus},
+};
 
 #[cfg(feature = "in-process")]
 use super::pair_classes::PartnerClasses;
 #[cfg(doc)]
 use super::Engine;
 use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
+#[cfg(feature = "in-process")]
+use crate::engine::{
+    in_process::request::LocalWorkerRule, records::PoolRecords, view::Constraints,
+};
 use crate::{
     engine::{
         decision::PairSide,
+        demands::{DemandFacts, Demands},
         view::{AffinityFacts, Candidate, Phase, RequestFacts, WorkerId},
     },
     load::signals::SignalCells,
     Draw,
 };
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy)]
+pub(crate) struct OverflowLookup<'a> {
+    pub(crate) records: &'a PoolRecords,
+    pub(crate) workers: &'a [Arc<dyn Worker>],
+    pub(crate) snapshot: Option<&'a PoolOverflowSnapshot>,
+    pub(crate) retired: bool,
+    /// Original pre-`vetoes::written` side masks so scoped profiles keep request vetoes.
+    pub(crate) stalled: &'a [u32],
+    pub(crate) held: &'a [u32],
+    pub(crate) prefill_verdicts: PrefillVerdicts,
+}
+
+#[cfg(feature = "in-process")]
+impl<'a> OverflowLookup<'a> {
+    #[inline]
+    pub(crate) fn pressure_status(self, cx: &Constraints<'_>) -> PressureStatus {
+        if self.retired {
+            return PressureStatus::Retired;
+        }
+        let Some(snapshot) = self.snapshot else {
+            return PressureStatus::Fallback;
+        };
+        let scope = self.records.overflow_scope(cx.places);
+        let stalled = if self.stalled.is_empty() {
+            cx.stalled
+        } else {
+            self.stalled
+        };
+        let held = if self.held.is_empty() {
+            cx.held
+        } else {
+            self.held
+        };
+        snapshot.pressure_status(scope, stalled, held, self.prefill_verdicts)
+    }
+
+    #[inline]
+    pub(crate) fn targets_for(self, cx: &Constraints<'_>) -> Option<(&'a [OverflowTarget], bool)> {
+        let snapshot = self.snapshot?;
+        let scope = self.records.overflow_scope(cx.places);
+        Some(snapshot.targets_for(scope))
+    }
+
+    #[inline]
+    pub(crate) fn live_in_flight(self, pos: u32, fallback: u32) -> u32 {
+        if let Some(load) = self.records.worker_in_flight(pos) {
+            return load;
+        }
+        self.workers
+            .get(pos as usize)
+            .map_or(fallback, |w| u32::try_from(w.load()).unwrap_or(u32::MAX))
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy)]
+pub(crate) struct LocalAdmits<'a> {
+    pub(crate) prefills: &'a [Arc<dyn Worker>],
+    pub(crate) decodes: &'a [Arc<dyn Worker>],
+    pub(crate) rule: LocalWorkerRule<'a>,
+}
+
+#[cfg(feature = "in-process")]
+impl LocalAdmits<'_> {
+    #[inline]
+    pub(crate) fn keep(self, side: PairSide, position: u32) -> bool {
+        let workers = match side {
+            PairSide::Prefill => self.prefills,
+            PairSide::Decode => self.decodes,
+        };
+        workers
+            .get(position as usize)
+            .is_some_and(|worker| (self.rule)(worker.as_ref()))
+    }
+}
+
+/// Optional overflow-only inputs carried behind a single reference on [`PairPools`] so non-overflow
+/// pair decisions avoid copying them.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PairOverflow<'a> {
+    #[cfg(feature = "in-process")]
+    pub(crate) prefill_overflow: Option<OverflowLookup<'a>>,
+    #[cfg(feature = "in-process")]
+    pub(crate) decode_overflow: Option<OverflowLookup<'a>>,
+    pub(crate) prefill_demands: Option<&'a [DemandFacts]>,
+    pub(crate) decode_demands: Option<&'a [DemandFacts]>,
+    pub(crate) local_demands: Demands,
+    pub(crate) overflow_prompt_tokens: Option<u32>,
+    #[cfg(feature = "in-process")]
+    pub(crate) local_admits: Option<LocalAdmits<'a>>,
+    #[cfg(feature = "in-process")]
+    pub(crate) retry_on_retired: bool,
+}
 
 /// Open prefills and decodes, each row carrying its [`Candidate::pair_class`].
 #[derive(Clone, Copy, Default)]
@@ -35,6 +143,7 @@ pub struct PairPools<'a> {
     pub(crate) decode_places: Option<&'a FxHashMap<WorkerId, u32>>,
     #[cfg(feature = "in-process")]
     pub(crate) classes: Option<&'a PartnerClasses>,
+    pub(crate) overflow: Option<&'a PairOverflow<'a>>,
 }
 
 /// Maps each prefill class to its partner decode classes.

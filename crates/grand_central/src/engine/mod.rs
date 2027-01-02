@@ -90,7 +90,7 @@ pub use in_process::request::issued::IssuedSession;
 pub use in_process::request::RuleCell;
 #[cfg(feature = "in-process")]
 pub use in_process::request::{
-    Copied, HeaderRead, PlaceRequest, Prompt, PromptEntry, Ticket, WorkerRule,
+    Copied, HeaderRead, LocalOverflow, PlaceRequest, Prompt, PromptEntry, Ticket, WorkerRule,
 };
 #[cfg(feature = "in-process")]
 pub use in_process::request_hold::RequestHold;

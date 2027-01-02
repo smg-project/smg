@@ -32,6 +32,19 @@ use crate::{
     Draw,
 };
 
+/// Combined-phase admissibility rule for local overflow targets (`Sync` so `Request` stays shareable).
+pub type LocalWorkerRule<'a> = &'a (dyn Fn(&dyn Worker) -> bool + Sync);
+
+/// Caller opt-in and combined-phase context for single-worker `pd-pair` local overflow.
+#[derive(Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct LocalOverflow<'a> {
+    /// Combined-phase admissibility filter for local overflow targets.
+    pub admits: Option<LocalWorkerRule<'a>>,
+    /// Explicit prompt token budget for `P→D` overflow (e.g. batch total).
+    pub prompt_tokens: Option<u32>,
+}
+
 /// A request's headers as the engine reads them: only the spec's routing, client, target, priority
 /// and view headers, plus host-named headers for decision lookup and profile selection.
 pub trait HeaderRead {
@@ -379,6 +392,8 @@ pub struct PlaceRequest<'a> {
     pub decode_place_flags: Option<&'a [bool]>,
     /// Whether `PairLists::decode_places` is fixed for the generation owning `admits_kept`.
     pub decode_places_kept: bool,
+    /// Caller opt-in and combined-phase context for single-worker `pd-pair` local overflow.
+    pub local_overflow: Option<&'a LocalOverflow<'a>>,
     pub ticket: Option<Ticket>,
     pub(crate) unjudged: bool,
     pub lifted_veto_kept: Option<&'a Cell<LiftedVeto>>,
@@ -433,6 +448,7 @@ impl<'a> PlaceRequest<'a> {
             admits_kept: None,
             decode_place_flags: None,
             decode_places_kept: false,
+            local_overflow: None,
             ticket: None,
             unjudged: false,
             lifted_veto_kept: None,

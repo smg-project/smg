@@ -6,11 +6,12 @@ use std::{
 };
 
 pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
+use crate::worker::WorkerSpec;
 #[cfg(feature = "runtime")]
 use crate::{
     identity::basic::{Worker, NIXL_CONNECTOR},
     pd::encode::{encode_handoff, EncodeHandoff},
-    worker::{ConnectionMode, RuntimeType, WorkerSpec, WorkerType},
+    worker::{ConnectionMode, RuntimeType, WorkerType},
 };
 
 /// Which discovery provider owns the worker: `kubernetes`, `inference-pool`,
@@ -47,6 +48,26 @@ pub fn shadow_set(worker: &dyn Worker) -> Option<&str> {
 /// engine says so in its server info instead, and that deliberate `false` is
 /// kept. An absent label reads as unknown, never as a refusal.
 pub const SUPPORTS_VISION_LABEL: &str = "supports_vision";
+
+/// Opt-in label (`"true"`) marking a disaggregated worker able to serve
+/// standalone generation locally without PD bootstrap metadata.
+pub const SUPPORTS_LOCAL_OVERFLOW_LABEL: &str = "supports_local_overflow";
+
+/// Whether `spec` advertises standalone local-overflow generation support.
+pub fn spec_supports_local_overflow(spec: &WorkerSpec) -> bool {
+    if spec.labels.is_empty() {
+        return false;
+    }
+    spec.labels
+        .get(SUPPORTS_LOCAL_OVERFLOW_LABEL)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// Whether `worker` advertises standalone local-overflow generation support.
+#[cfg(feature = "runtime")]
+pub fn supports_local_overflow(worker: &dyn Worker) -> bool {
+    spec_supports_local_overflow(&worker.metadata().spec)
+}
 
 /// The value is comma-separated, for example `cache_salt,extra_key`; an absent label means none.
 pub const CACHE_PARTITION_FIELDS_LABEL: &str = "cache_partition_fields";

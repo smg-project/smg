@@ -811,6 +811,18 @@ impl AppliedSpec {
         self.decode_pick
     }
 
+    /// The spec's optional `plans.pd-pair.overflow` bidirectional local overflow rules.
+    #[must_use]
+    pub fn pd_overflow(&self) -> Option<super::spec::PdOverflowSpec> {
+        self.engine.pd_overflow()
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn has_pd_overflow(&self) -> bool {
+        self.engine.has_pd_overflow()
+    }
+
     /// Lists used to build worker candidate rows.
     #[must_use]
     pub fn lists(&self) -> &ViewLists {

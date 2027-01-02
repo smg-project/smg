@@ -81,7 +81,9 @@ fn side_shadows<'c>(
                 first,
             })
         };
-        let Some(pick) = live.pick().filter(|_| left >= SHADOW_FLOOR) else {
+        // No side's profile picks a local overflow target, and its pick opens no partner classes.
+        let by_profile = |pick: &&Pick| left >= SHADOW_FLOOR && pick.local_side().is_none();
+        let Some(pick) = live.pick().filter(by_profile) else {
             return said(ShadowKind::Skipped, None);
         };
         if engine.side_shown(at, side) {

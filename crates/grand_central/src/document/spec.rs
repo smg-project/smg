@@ -876,6 +876,46 @@ pub enum DecodePick {
     AfterPrefill,
 }
 
+/// Bidirectional local overflow (`P↔D`) thresholds under `plans.pd-pair`.
+/// Validation requires `decode_kv_ceiling_permille < decode_surge_kv_threshold_permille`
+/// so both directions stay mutually exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct PdOverflowSpec {
+    /// Minimum per-worker load across alive prefills for `P→D` overflow.
+    #[schemars(range(min = 1))]
+    pub prefill_load_threshold: u32,
+    /// Maximum prompt size in tokens eligible for `P→D` local overflow.
+    #[schemars(range(min = 1))]
+    pub max_overflow_prompt_tokens: u32,
+    /// Maximum KV usage permille (`0..=1000`) on a decode target; strictly below surge threshold.
+    #[schemars(range(min = 0, max = 1000))]
+    pub decode_kv_ceiling_permille: u16,
+    /// Minimum KV usage permille (`1..=1000`) across alive decodes for `D→P` surge overflow.
+    #[schemars(range(min = 1, max = 1000))]
+    pub decode_surge_kv_threshold_permille: u16,
+    /// Maximum KV usage permille (`0..=1000`) on a prefill target for `D→P` overflow.
+    #[schemars(range(min = 0, max = 1000))]
+    pub prefill_kv_ceiling_permille: u16,
+}
+
+impl PdOverflowSpec {
+    pub(crate) const DEFAULT: Self = Self {
+        prefill_load_threshold: 4,
+        max_overflow_prompt_tokens: 12_288,
+        decode_kv_ceiling_permille: 450,
+        decode_surge_kv_threshold_permille: 680,
+        prefill_kv_ceiling_permille: 650,
+    };
+}
+
+impl Default for PdOverflowSpec {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// The `pd-pair` plan's rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -885,6 +925,9 @@ pub struct PdPairPlanSpec {
     /// When a pair's decode side is picked: `with-prefill` (the default)
     /// or `after-prefill`.
     pub decode: DecodePick,
+    /// Optional bidirectional local overflow rules; absent keeps paired routing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<Box<PdOverflowSpec>>,
 }
 
 /// The plans' rules, by plan name.

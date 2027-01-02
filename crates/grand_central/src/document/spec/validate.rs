@@ -17,12 +17,12 @@ use self::{
 use super::{
     routing_key::{BindingSources, KeySources},
     selector, Admission, Assignment, BindingSpec, Bounds, HashDepth, HashDepths, HeaderMatch,
-    IndexKind, IndexSpec, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
-    PolicySpec, PrioritySpec, ProfileNames, ProfileSpec, RoutingKeySpec, SessionsSpec, ShadowSpec,
-    SignalSpec, SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS,
-    MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES,
-    MAX_LABELS, MAX_PRIORITY_VALUES, MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES,
-    SIDES, STOCK,
+    IndexKind, IndexSpec, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PlansSpec,
+    PluginFailure, PolicySpec, PrioritySpec, ProfileNames, ProfileSpec, RoutingKeySpec,
+    SessionsSpec, ShadowSpec, SignalSpec, SpecError, ViewSpec, API_VERSION, DENIED_HEADERS,
+    DENIED_KEY_HEADERS, MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS,
+    MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS, MAX_PRIORITY_VALUES, MAX_SIGNALS, MAX_SIGNAL_NAME,
+    MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
 #[cfg(feature = "in-process")]
 use super::{FilterSpec, PickSpec, ScoreSpec, FILTERS, PICKERS, SCORERS};
@@ -110,6 +110,61 @@ fn at_or_above_zero(v: f32) -> bool {
 
 fn unit_interval(v: f32) -> bool {
     v.is_finite() && (0.0..=1.0).contains(&v)
+}
+
+fn check_plans(plans: &PlansSpec, catalog: &StageRegistry) -> Result<(), SpecError> {
+    if let Some(overflow) = plans.pd_pair.overflow.as_deref() {
+        let at = At::new("plans.pd-pair.overflow");
+        #[cfg(feature = "in-process")]
+        if catalog.asks_controller() {
+            return Err(SpecError::BadField {
+                path: "plans.pd-pair.overflow".to_owned(),
+                value: "set".to_owned(),
+                reason: "supported only for in-process routing, not controller-backed policies",
+            });
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = catalog;
+        at.nonzero(
+            "prefill_load_threshold",
+            Some(overflow.prefill_load_threshold),
+        )?;
+        at.nonzero(
+            "max_overflow_prompt_tokens",
+            Some(overflow.max_overflow_prompt_tokens),
+        )?;
+        if overflow.decode_kv_ceiling_permille > 1000 {
+            return Err(at.bad(
+                "decode_kv_ceiling_permille",
+                overflow.decode_kv_ceiling_permille,
+                "between 0 and 1000",
+            ));
+        }
+        if overflow.decode_surge_kv_threshold_permille == 0
+            || overflow.decode_surge_kv_threshold_permille > 1000
+        {
+            return Err(at.bad(
+                "decode_surge_kv_threshold_permille",
+                overflow.decode_surge_kv_threshold_permille,
+                "between 1 and 1000",
+            ));
+        }
+        if overflow.prefill_kv_ceiling_permille > 1000 {
+            return Err(at.bad(
+                "prefill_kv_ceiling_permille",
+                overflow.prefill_kv_ceiling_permille,
+                "between 0 and 1000",
+            ));
+        }
+        if overflow.decode_kv_ceiling_permille >= overflow.decode_surge_kv_threshold_permille {
+            return Err(at.bad(
+                "decode_kv_ceiling_permille",
+                overflow.decode_kv_ceiling_permille,
+                "below decode_surge_kv_threshold_permille",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn at_least_one<T: Into<f64>>(v: T) -> bool {
@@ -1754,6 +1809,7 @@ impl PolicySpec {
         check_view(&self.view, denied_headers)?;
         check_index(&self.index, &self.view)?;
         check_signals(&self.signals)?;
+        check_plans(&self.plans, catalog)?;
         let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
         let signal_columns = resolve_signals(&self.signals);
         let mut deferred = Deferred::default();
@@ -1993,7 +2049,12 @@ impl PolicySpec {
             });
         }
         needs.headers |= !self.view.headers.is_empty();
+        if self.plans.pd_pair.overflow.is_some() {
+            needs.loads = true;
+            needs.prompt_size = true;
+        }
         let mut engine = Engine::built(build, bindings, self.generation, needs);
+        engine.set_pd_overflow(self.plans.pd_pair.overflow.as_deref().copied());
         #[cfg(feature = "in-process")]
         {
             let states = self.tenants.values().any(|tenant| tenant.states_priority());

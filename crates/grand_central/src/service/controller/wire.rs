@@ -447,6 +447,7 @@ impl Checked {
             places: None,
             target_worker: None,
             counted: false,
+            allow_local_overflow: false,
         }
     }
 }

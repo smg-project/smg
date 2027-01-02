@@ -515,6 +515,20 @@ pub(crate) struct PlanSettings {
 }
 
 impl PlanSettings {
+    /// When a PD pipeline routes a request locally to a single worker (such as
+    /// bidirectional `pd-pair` overflow), execute it as a single-worker plan
+    /// without injecting PD bootstrap metadata.
+    pub(crate) fn for_selection(self, workers: Option<&WorkerSelection>) -> Self {
+        if matches!(workers, Some(WorkerSelection::Single { .. })) {
+            Self {
+                inject_pd_metadata: false,
+                plan_kind: ExecutionPlanKind::Single,
+            }
+        } else {
+            self
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn signature(self) -> String {
         format!(
@@ -550,6 +564,47 @@ impl ExecutionPlan {
             ExecutionPlanKind::Single => Self::Single(ProtoRequest::Generate(request)),
             ExecutionPlanKind::PrefillDecode => Self::PrefillDecode(request),
             ExecutionPlanKind::EncodePrefillDecode => Self::EncodePrefillDecode { request },
+        }
+    }
+
+    /// Aligns a retained generate plan with a retry attempt's worker selection when
+    /// bidirectional `pd-pair` overflow switches between a single worker and a PD pair.
+    pub(crate) fn align_with_workers(&mut self, workers: &WorkerSelection) {
+        let single = matches!(workers, WorkerSelection::Single { .. });
+        match self {
+            Self::PrefillDecode(_) if single => {
+                let placeholder = Self::EmbedBatch {
+                    shared_request_id: String::new(),
+                    requests: Vec::new(),
+                };
+                if let Self::PrefillDecode(req) = std::mem::replace(self, placeholder) {
+                    *self = Self::Single(ProtoRequest::Generate(req));
+                }
+            }
+            Self::Single(ProtoRequest::Generate(_)) if !single => {
+                let placeholder = Self::EmbedBatch {
+                    shared_request_id: String::new(),
+                    requests: Vec::new(),
+                };
+                if let Self::Single(ProtoRequest::Generate(req)) =
+                    std::mem::replace(self, placeholder)
+                {
+                    *self = Self::PrefillDecode(req);
+                }
+            }
+            Self::Batch {
+                kind: kind @ ExecutionPlanKind::PrefillDecode,
+                ..
+            } if single => {
+                *kind = ExecutionPlanKind::Single;
+            }
+            Self::Batch {
+                kind: kind @ ExecutionPlanKind::Single,
+                ..
+            } if !single => {
+                *kind = ExecutionPlanKind::PrefillDecode;
+            }
+            _ => {}
         }
     }
 

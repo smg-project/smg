@@ -234,6 +234,15 @@ impl InProcess {
             } else if let Some(decode_members) = lent.cell.standalone_members() {
                 records.set_decode_members(decode_members);
             }
+            if spec.has_pd_overflow() {
+                if let Some(roster) = lent
+                    .cell
+                    .overflow_roster()
+                    .filter(|roster| roster.covers(lent.workers))
+                {
+                    records.set_overflow_roster(roster);
+                }
+            }
         }
         members
     }

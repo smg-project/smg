@@ -8,7 +8,11 @@ use std::{
     time::Instant,
 };
 
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::LoadSnapshot,
+    overflow::{PoolOverflowIndex, PoolOverflowSnapshot, PrefillVerdicts, SnapshotLookup},
+};
 
 use self::side_shadows::ask_sides;
 pub(super) use self::side_shadows::{count_sides, sides_under, Room, SidesSaid};
@@ -24,15 +28,17 @@ use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{
-            shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, SUBSET_HINT,
+            shed, Decision, PairSide, Pick, ShedReason, Target, BINDING_LABELS, SUBSET_HINT,
             TARGET_WORKER, WIRES,
         },
         decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
         demands::{Demands, UnmetDemand},
         framework::{
-            admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
-            written, Apart, Engine, FollowsBy, Issuing, PairPools, PairTurns, PrefillHolders,
-            Scratch, ShedOver, UNWRITTEN_ROOM,
+            admission::{LoadLimits, WorkerVerdicts},
+            limits::Charged,
+            pair_classes::PartnerClasses,
+            prefill_row, written, Apart, Engine, FollowsBy, Issuing, LocalAdmits, OverflowLookup,
+            PairOverflow, PairPools, PairTurns, PrefillHolders, Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -145,6 +151,372 @@ impl GatesRead {
             },
         );
     }
+}
+
+struct BuiltPairOverflow<'a> {
+    prefill: Option<Arc<PoolOverflowSnapshot>>,
+    prefill_retired: bool,
+    decode: Option<Arc<PoolOverflowSnapshot>>,
+    decode_retired: bool,
+    retry_on_retired: bool,
+    prefill_records: &'a PoolRecords,
+    decode_records: &'a PoolRecords,
+    prefill_workers: &'a [Arc<dyn Worker>],
+    decode_workers: &'a [Arc<dyn Worker>],
+    prefill_vetoes: (&'a [u32], &'a [u32]),
+    decode_vetoes: (&'a [u32], &'a [u32]),
+    prefill_verdicts: PrefillVerdicts,
+    local_demands: Demands,
+    overflow_prompt_tokens: Option<u32>,
+    local_admits: Option<LocalAdmits<'a>>,
+}
+
+impl<'a> BuiltPairOverflow<'a> {
+    fn as_pair_overflow(&self) -> PairOverflow<'_> {
+        PairOverflow {
+            prefill_overflow: Some(OverflowLookup {
+                records: self.prefill_records,
+                workers: self.prefill_workers,
+                snapshot: self.prefill.as_deref(),
+                retired: self.prefill_retired,
+                stalled: self.prefill_vetoes.0,
+                held: self.prefill_vetoes.1,
+                prefill_verdicts: self.prefill_verdicts,
+            }),
+            decode_overflow: Some(OverflowLookup {
+                records: self.decode_records,
+                workers: self.decode_workers,
+                snapshot: self.decode.as_deref(),
+                retired: self.decode_retired,
+                stalled: self.decode_vetoes.0,
+                held: self.decode_vetoes.1,
+                prefill_verdicts: PrefillVerdicts::None,
+            }),
+            prefill_demands: (!self.prefill_records.demand_facts().is_empty())
+                .then_some(self.prefill_records.demand_facts()),
+            decode_demands: (!self.decode_records.demand_facts().is_empty())
+                .then_some(self.decode_records.demand_facts()),
+            local_demands: self.local_demands,
+            overflow_prompt_tokens: self.overflow_prompt_tokens,
+            local_admits: self.local_admits,
+            retry_on_retired: self.retry_on_retired,
+        }
+    }
+}
+
+type OverflowSideInput<'a> = (
+    &'a [Arc<dyn Worker>],
+    &'a PoolRecords,
+    (&'a [u32], &'a [u32]),
+);
+
+const MAX_OVERFLOW_RETIRE_RETRIES: u8 = 2;
+
+fn unpack_snapshot_lookup(lookup: SnapshotLookup) -> (Option<Arc<PoolOverflowSnapshot>>, bool) {
+    match lookup {
+        SnapshotLookup::Matched(snap) => (Some(snap), false),
+        SnapshotLookup::Retired => (None, true),
+        SnapshotLookup::Unavailable => (None, false),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "gathers both pool overflow snapshots and request-local overflow inputs on the cold path"
+)]
+fn build_pair_overflow<'a>(
+    object: &InProcess,
+    loads: Option<&'a Arc<LoadSnapshot>>,
+    demands: Demands,
+    (workers, prefill_records, prefill_vetoes): OverflowSideInput<'a>,
+    (decode_workers, decode_records, decode_vetoes): OverflowSideInput<'a>,
+    prefill_verdicts: PrefillVerdicts,
+    local: Option<&'a super::request::LocalOverflow<'a>>,
+    retry_on_retired: bool,
+) -> BuiltPairOverflow<'a> {
+    if let Some(index) = prefill_records.overflow_index() {
+        object.register_overflow_pool(index);
+    }
+    if let Some(index) = decode_records.overflow_index() {
+        object.register_overflow_pool(index);
+    }
+    let (prefill, prefill_retired) =
+        unpack_snapshot_lookup(prefill_records.overflow_snapshot_status(workers, loads));
+    let (decode, decode_retired) =
+        unpack_snapshot_lookup(decode_records.overflow_snapshot_status(decode_workers, loads));
+    BuiltPairOverflow {
+        prefill,
+        prefill_retired,
+        decode,
+        decode_retired,
+        retry_on_retired,
+        prefill_records,
+        decode_records,
+        prefill_workers: workers,
+        decode_workers,
+        prefill_vetoes,
+        decode_vetoes,
+        prefill_verdicts,
+        local_demands: demands.held_by_local(),
+        overflow_prompt_tokens: local.and_then(|ov| ov.prompt_tokens),
+        local_admits: local.and_then(|ov| ov.admits).map(|rule| LocalAdmits {
+            prefills: workers,
+            decodes: decode_workers,
+            rule,
+        }),
+    }
+}
+
+/// The newest loads a retired decision can retry on: later than `current` on its stream. Behind a
+/// feed, only the kept snapshot qualifies, since the indexes read a report before the stages do.
+#[cold]
+#[inline(never)]
+fn next_overflow_loads(
+    loaded: Loaded<'_, '_>,
+    prefill_records: &PoolRecords,
+    decode_records: &PoolRecords,
+    current: Option<&Arc<LoadSnapshot>>,
+) -> Option<Arc<LoadSnapshot>> {
+    let is_newer = PoolOverflowIndex::is_newer_loads;
+    if loaded.has_load_feed() {
+        return loaded
+            .latest_loads()
+            .filter(|next| current.is_none_or(|cur| is_newer(next, cur)));
+    }
+    PoolOverflowIndex::next_pair_loads(
+        prefill_records.overflow_index().map(Arc::as_ref),
+        decode_records.overflow_index().map(Arc::as_ref),
+        current.map(Arc::as_ref),
+    )
+}
+
+struct OverflowRetryContext<'a, 'l> {
+    prefill: &'a PoolMembers,
+    decode: &'a PoolMembers,
+    prefill_records: &'a PoolRecords,
+    decode_records: &'a PoolRecords,
+    prefill_workers: &'a [Arc<dyn Worker>],
+    decode_workers: &'a [Arc<dyn Worker>],
+    now: Instant,
+    flags: AskFlags,
+    unread: bool,
+    stands: bool,
+    keys: [Option<&'a str>; 2],
+    raw_cx: &'a Constraints<'a>,
+    raw_sides: [Beside<'a>; 2],
+    original_demands: Demands,
+    local_overflow: Option<&'l super::request::LocalOverflow<'l>>,
+    loads: Option<&'a Arc<LoadSnapshot>>,
+}
+
+/// Asks the side shadows here: they must read the rows and facts of the generation that decided.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retries a pair decision coherently on a fresher load generation after snapshot retirement"
+)]
+fn retry_overflow_retired(
+    loaded: Loaded<'_, '_>,
+    lists: &PairLists<'_>,
+    ctx: &OverflowRetryContext<'_, '_>,
+    mut loads: Arc<LoadSnapshot>,
+    facts: &RequestFacts<'_>,
+    stamped_prefills: &[Candidate],
+    stamped_decodes: &[Candidate],
+    prefill_column: &[AffinityFacts],
+    decode_column: &[AffinityFacts],
+    said: Option<Room<'_, '_>>,
+    scratch: &mut Scratch,
+    room: &mut Decision,
+) {
+    let (spec, clock) = (&loaded.document.spec, &loaded.clock);
+    let engine = spec.engine();
+    let mut retry_rows = [KeptRows::default(), KeptRows::default()];
+    let [prefill_key, decode_key] = ctx.keys;
+    let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
+    let turns = engine.turns_a_set();
+
+    for attempt in 0..=MAX_OVERFLOW_RETIRE_RETRIES {
+        let loads_ref = Some(&loads);
+        let verdicts = (!ctx.flags.passed())
+            .then(|| {
+                loaded.worker_verdicts(facts, &[ctx.prefill, ctx.decode], loads_ref, ctx.now, true)
+            })
+            .flatten();
+        let mut live = Live::of_front(engine, clock, ctx.now, loads_ref, prefill_key)
+            .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()))
+            .unread(ctx.unread);
+        let view = live.decode_kv(engine, ctx.decode_records, facts.model);
+        let mut fresh_facts = RequestFacts {
+            decode_kv: view.as_ref(),
+            ..*facts
+        };
+        live.date(&mut fresh_facts);
+        let [prefill_kept, decode_kept] = &mut retry_rows;
+        let decode_prep = ctx
+            .decode_records
+            .prepare_kept((ctx.decode_workers, &live), (decode_kept, dk, false));
+        let prefill_prep = ctx
+            .prefill_records
+            .prepare_kept((ctx.prefill_workers, &live), (prefill_kept, pk, false));
+        stamp_with(
+            prefill_kept.stamp_rows(),
+            decode_kept.stamp_rows(),
+            lists.classes,
+            |at| stamped_prefills.get(at).is_some_and(|r| r.has_capacity),
+            |at| stamped_decodes.get(at).is_some_and(|r| r.has_room),
+        );
+        live = live.rested_where(ctx.stands, || {
+            ctx.prefill_records.both_stand(ctx.decode_records)
+        });
+        let named;
+        let d_live = if verdicts.is_some() || pk || dk {
+            named = live.for_side(Role::Decode, decode_key);
+            &named
+        } else {
+            &live
+        };
+        scratch.no_whole_sides();
+        let (prefills, prefill_reported) = ctx.prefill_records.finish_kept(
+            (ctx.prefill_workers, &live),
+            prefill_kept,
+            prefill_prep,
+        );
+        if turns {
+            ctx.prefill_records
+                .say_whole_side(PairSide::Prefill, prefills, scratch);
+        }
+        let (decodes, _) =
+            ctx.decode_records
+                .finish_kept((ctx.decode_workers, d_live), decode_kept, decode_prep);
+        if turns {
+            ctx.decode_records
+                .say_whole_side(PairSide::Decode, decodes, scratch);
+        }
+        let pool = ctx.prefill_records.facts(&live, prefill_reported);
+        let lent = loaded.document.signals.then(|| {
+            signals::sides(
+                [ctx.prefill, ctx.decode],
+                spec,
+                clock,
+                &live,
+                fresh_facts.model,
+                true,
+            )
+        });
+        let [prefill_signal_cells, decode_signal_cells] = match &lent {
+            Some(lent) => lent
+                .each_ref()
+                .map(|side| side.as_ref().and_then(HeldCells::cells)),
+            None => [None; 2],
+        };
+        let overflow_built = build_pair_overflow(
+            loaded.object,
+            loads_ref,
+            ctx.original_demands,
+            (
+                ctx.prefill_workers,
+                ctx.prefill_records,
+                (lists.prefill_stalled, lists.prefill_held),
+            ),
+            (
+                ctx.decode_workers,
+                ctx.decode_records,
+                (lists.decode_stalled, lists.decode_held),
+            ),
+            verdicts
+                .as_ref()
+                .map_or(PrefillVerdicts::None, WorkerVerdicts::prefill_verdicts),
+            ctx.local_overflow,
+            attempt < MAX_OVERFLOW_RETIRE_RETRIES,
+        );
+        let overflow_ctx = overflow_built.as_pair_overflow();
+        let decode_side =
+            ctx.raw_sides[1].written(engine, fresh_facts.model, Phase::Decode, decodes);
+        let prefill_side =
+            ctx.raw_sides[0].written(engine, fresh_facts.model, Phase::Prefill, prefills);
+        let (prefill_own, decode_own);
+        let stated = if prefill_side.states_nothing() && decode_side.states_nothing() {
+            None
+        } else {
+            prefill_own = prefill_side.of(ctx.raw_cx);
+            decode_own = decode_side.of(ctx.raw_cx);
+            Some([&prefill_own, &decode_own])
+        };
+        let unmet = [prefill_side.unmet, decode_side.unmet];
+        let pools = PairPools {
+            prefills,
+            decodes,
+            prefill_affinity: prefill_column,
+            decode_affinity: decode_column,
+            prefill_signal_cells,
+            decode_signal_cells,
+            table: lists.classes.table(),
+            first: lists.classes.first(),
+            prefill_places: ctx.prefill_records.places_by_id(),
+            decode_places: ctx.decode_records.places_by_id(),
+            classes: Some(lists.classes),
+            overflow: Some(&overflow_ctx),
+            ..PairPools::default()
+        };
+        let sides = stated.unwrap_or([ctx.raw_cx, ctx.raw_cx]);
+        decide_records(
+            engine,
+            &fresh_facts,
+            (ctx.raw_cx, sides),
+            unmet,
+            &pool,
+            pools,
+            scratch,
+            room,
+        );
+        if scratch.take_overflow_retired() {
+            let (prefill_records, decode_records) = (ctx.prefill_records, ctx.decode_records);
+            if let Some(next) =
+                next_overflow_loads(loaded, prefill_records, decode_records, loads_ref)
+            {
+                loads = next;
+                continue;
+            }
+            let last = PairOverflow {
+                retry_on_retired: false,
+                ..overflow_ctx
+            };
+            let pools = PairPools {
+                overflow: Some(&last),
+                ..pools
+            };
+            decide_records(
+                engine,
+                &fresh_facts,
+                (ctx.raw_cx, sides),
+                unmet,
+                &pool,
+                pools,
+                scratch,
+                room,
+            );
+        }
+        if let Some((said, lends)) = said.filter(|_| scratch.sides_shadowed()) {
+            let request = (&fresh_facts, lends);
+            let read = (&pool, &pools);
+            ask_sides(
+                loaded,
+                request,
+                (ctx.raw_cx, stated),
+                read,
+                None,
+                room,
+                scratch,
+                said,
+            );
+        }
+        break;
+    }
+    scratch.no_whole_sides();
 }
 
 /// Allowed places constrain the request under any spec, with no fallback to the full list on a
@@ -515,7 +887,7 @@ impl<'a> PairLists<'a> {
             counted,
             None,
             false,
-            AskFlags::NONE,
+            None,
             NoStep,
             room,
         );
@@ -559,7 +931,7 @@ impl<'a> PairLists<'a> {
             SessionCountedUnder::default,
             None,
             false,
-            AskFlags::NONE,
+            None,
             stepped,
             room,
         );
@@ -575,7 +947,73 @@ impl<'a> PairLists<'a> {
         clippy::too_many_arguments,
         reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word, its controller's word and its own room"
     )]
+    #[inline(always)]
     fn decide_sides<'p, 'h, const TREES: bool>(
+        &self,
+        engine: Loaded<'_, '_>,
+        sides: (&PoolMembers, &PoolMembers),
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+        request: &mut Request<'_>,
+        held: (Option<&Target>, Option<&HeldDecision<'_>>),
+        token_key: impl overlap::SideKeys<'p>,
+        hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+        sends_to: impl Fn(&Target) -> bool,
+        counted: impl FnOnce() -> SessionCountedUnder,
+        said: Option<Room<'_, '_>>,
+        unread: bool,
+        late: Option<&Made<'_, '_>>,
+        stepped: impl PairStep,
+        room: &mut Decision,
+    ) {
+        if engine.document.spec.has_pd_overflow() {
+            self.decide_sides_overflow::<TREES>(
+                engine, sides, loads, now, request, held, token_key, hashed, sends_to, counted,
+                said, unread, late, stepped, room,
+            );
+        } else {
+            self.decide_sides_in::<TREES, false>(
+                engine, sides, loads, now, request, held, token_key, hashed, sends_to, counted,
+                said, unread, late, stepped, room,
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold trampoline keeping overflow locals and retry logic off the non-overflow hot path"
+    )]
+    fn decide_sides_overflow<'p, 'h, const TREES: bool>(
+        &self,
+        engine: Loaded<'_, '_>,
+        sides: (&PoolMembers, &PoolMembers),
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+        request: &mut Request<'_>,
+        held: (Option<&Target>, Option<&HeldDecision<'_>>),
+        token_key: impl overlap::SideKeys<'p>,
+        hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+        sends_to: impl Fn(&Target) -> bool,
+        counted: impl FnOnce() -> SessionCountedUnder,
+        said: Option<Room<'_, '_>>,
+        unread: bool,
+        late: Option<&Made<'_, '_>>,
+        stepped: impl PairStep,
+        room: &mut Decision,
+    ) {
+        self.decide_sides_in::<TREES, true>(
+            engine, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
+            unread, late, stepped, room,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word, its controller's word and its own room"
+    )]
+    fn decide_sides_in<'p, 'h, const TREES: bool, const OVERFLOW: bool>(
         &self,
         engine: Loaded<'_, '_>,
         (prefill, decode): (&PoolMembers, &PoolMembers),
@@ -589,10 +1027,11 @@ impl<'a> PairLists<'a> {
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
         unread: bool,
-        flags: AskFlags,
+        late: Option<&Made<'_, '_>>,
         mut stepped: impl PairStep,
         room: &mut Decision,
     ) {
+        let flags = late.map_or(AskFlags::NONE, Made::flags);
         let (spec, clock) = (&engine.document.spec, &engine.clock);
         let loaded = engine;
         let mut names;
@@ -860,8 +1299,34 @@ impl<'a> PairLists<'a> {
                     .map(|side| side.as_ref().and_then(HeldCells::cells)),
                 None => [None; 2],
             };
+            let original_demands = cx.demands;
+            let overflow_built = (OVERFLOW && cx.allow_local_overflow).then(|| {
+                build_pair_overflow(
+                    loaded.object,
+                    loads,
+                    original_demands,
+                    (
+                        workers,
+                        prefill_records,
+                        (self.prefill_stalled, self.prefill_held),
+                    ),
+                    (
+                        decode_workers,
+                        decode_records,
+                        (self.decode_stalled, self.decode_held),
+                    ),
+                    verdicts
+                        .as_ref()
+                        .map_or(PrefillVerdicts::None, WorkerVerdicts::prefill_verdicts),
+                    late.and_then(Made::local_overflow),
+                    held.is_none(),
+                )
+            });
+            let overflow_ctx = overflow_built
+                .as_ref()
+                .map(BuiltPairOverflow::as_pair_overflow);
             let spent;
-            let (cx, prefill_side, decode_side) = match cut {
+            let (cx, prefill_side_raw, decode_side_raw) = match cut {
                 Some(([prefill_side, decode_side], counted)) => {
                     spent = Constraints {
                         demands: Demands::default(),
@@ -903,10 +1368,10 @@ impl<'a> PairLists<'a> {
                     }
                 }
             };
-            let decode_side = decode_side.written(engine, facts.model, Phase::Decode, decodes);
+            let decode_side = decode_side_raw.written(engine, facts.model, Phase::Decode, decodes);
             let prefill_side = match held {
-                None => prefill_side.written(engine, facts.model, Phase::Prefill, prefills),
-                Some(_) => prefill_side,
+                None => prefill_side_raw.written(engine, facts.model, Phase::Prefill, prefills),
+                Some(_) => prefill_side_raw,
             };
             let (prefill_own, decode_own);
             let stated = match held {
@@ -935,23 +1400,45 @@ impl<'a> PairLists<'a> {
                 },
                 decode_places: decode_records.places_by_id(),
                 classes: Some(self.classes),
+                overflow: overflow_ctx.as_ref(),
                 ..PairPools::default()
             };
             let p = stated
                 .map_or(cx.places, |s| s[0].places)
                 .filter(|_| stepped.sizes());
             let places = overlap::Eligible::from_places(p, prefill_records);
+            let said = Cell::new(said);
+            let retry_ctx = OVERFLOW.then(|| OverflowRetryContext {
+                prefill,
+                decode,
+                prefill_records,
+                decode_records,
+                prefill_workers: workers,
+                decode_workers,
+                now,
+                flags,
+                unread,
+                stands,
+                keys: [prefill_key, decode_key],
+                raw_cx: cx,
+                raw_sides: [prefill_side_raw, decode_side_raw],
+                original_demands,
+                local_overflow: late.and_then(Made::local_overflow),
+                loads,
+            });
             let over_columns = |scratch: &mut Scratch,
                                 prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
                                 room: &mut Decision| {
-                let pools = PairPools {
+                let pools_with = |overflow| PairPools {
                     prefill_affinity: prefill_column.rows(),
                     decode_affinity: decode_column,
                     table: self.classes.table(),
                     first: self.classes.first(),
+                    overflow,
                     ..lists
                 };
+                let pools = pools_with(lists.overflow);
                 match held {
                     None => {
                         let sides = stated.unwrap_or([cx, cx]);
@@ -961,6 +1448,40 @@ impl<'a> PairLists<'a> {
                         }
                         let (sides, pool) = ((cx, sides), &pool);
                         decide_records(engine, facts, sides, unmet, pool, pools, scratch, room);
+                        // Before the pick's prefix is recorded and its shadows are asked.
+                        if OVERFLOW && scratch.take_overflow_retired() {
+                            let next = retry_ctx.as_ref().and_then(|ctx| {
+                                let (prefills, decodes) = (ctx.prefill_records, ctx.decode_records);
+                                let next =
+                                    next_overflow_loads(loaded, prefills, decodes, ctx.loads);
+                                Some((ctx, next?))
+                            });
+                            if let Some((ctx, next)) = next {
+                                retry_overflow_retired(
+                                    loaded,
+                                    self,
+                                    ctx,
+                                    next,
+                                    facts,
+                                    lists.prefills,
+                                    lists.decodes,
+                                    prefill_column.rows(),
+                                    decode_column,
+                                    said.take(),
+                                    scratch,
+                                    room,
+                                );
+                            } else {
+                                let last = lists.overflow.map(|overflow| PairOverflow {
+                                    retry_on_retired: false,
+                                    ..*overflow
+                                });
+                                let pools = pools_with(last.as_ref());
+                                decide_records(
+                                    engine, facts, sides, unmet, pool, pools, scratch, room,
+                                );
+                            }
+                        }
                         if facts.seed != came {
                             match room {
                                 Decision::Pick(pick) => pick.trace.seed = came,
@@ -981,14 +1502,13 @@ impl<'a> PairLists<'a> {
             } else {
                 engine.prefill_holders(facts)
             };
-            let mut said = said;
             let turned = |scratch: &mut Scratch,
                           decision: &mut Decision,
                           prefill_column: &[AffinityFacts],
                           decode_column: &[AffinityFacts]| {
                 // Ask eligible shadows on the live inputs before changing scratch or recording sent
                 // prefixes.
-                if let Some((said, lends)) = said.as_mut() {
+                if let Some((said, lends)) = said.take() {
                     if scratch.sides_shadowed() {
                         let pools = PairPools {
                             prefill_affinity: prefill_column,
@@ -997,12 +1517,18 @@ impl<'a> PairLists<'a> {
                             first: self.classes.first(),
                             ..lists
                         };
-                        let (request, sides) = ((facts, *lends), (cx, stated));
+                        let (request, sides) = ((facts, lends), (cx, stated));
                         let read = (&pool, &pools);
                         ask_sides(loaded, request, sides, read, held, decision, scratch, said);
                     }
                 }
-                if holders == PrefillHolders::Stated {
+                if holders == PrefillHolders::Stated
+                    && (!OVERFLOW
+                        || !matches!(
+                            decision.pick().and_then(Pick::local_side),
+                            Some(PairSide::Decode)
+                        ))
+                {
                     let column = Feed::Column(prefill_column);
                     overlap::state(decision, column, facts, spec.block_size());
                 }
@@ -1029,22 +1555,22 @@ impl<'a> PairLists<'a> {
                     over_columns,
                     turned,
                 );
-                return;
+            } else {
+                overlap::decide_by_columns(
+                    &loaded.affinity,
+                    spec,
+                    facts,
+                    first,
+                    || listed(decode, decode_records),
+                    (&mut buffers.columns, places),
+                    scratch,
+                    token_key,
+                    &sends_to,
+                    over_columns,
+                    turned,
+                    room,
+                );
             }
-            overlap::decide_by_columns(
-                &loaded.affinity,
-                spec,
-                facts,
-                first,
-                || listed(decode, decode_records),
-                (&mut buffers.columns, places),
-                scratch,
-                token_key,
-                &sends_to,
-                over_columns,
-                turned,
-                room,
-            );
         };
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
@@ -1371,6 +1897,47 @@ fn decide_records(
         return;
     }
     engine.decide_pair_into(facts, pool, pools, prefill_cx, decode_cx, scratch, room);
+}
+
+#[cold]
+#[inline(never)]
+fn issued_locally(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    outcome: &mut DecideOutcome,
+    now: Instant,
+) -> bool {
+    let decision = &outcome.decision;
+    let local = decision.pick().filter(|pick| pick.local_side().is_some());
+    let Some((pick, first)) = local.and_then(|pick| Some((pick, pick.targets.first()?))) else {
+        return false;
+    };
+    let lease = Lease {
+        id: LeaseId(own.leases.0.fetch_add(1, Ordering::Relaxed) + 1),
+        kind: LeaseKind::Credit,
+        side: Side::Single,
+        target_index: 0,
+        booked: first.id,
+        generation: pick.trace.generation,
+        session: facts.session(),
+        session_verdict: pick.session_verdict,
+        issued_micros: facts.now_micros,
+        tokens: facts.prompt_tokens,
+        chars: facts.prompt_chars,
+        bytes: facts.prompt_bytes,
+    };
+    if lease_events::stages_hear(decision, Side::Single) {
+        let engine = own.document.spec.engine();
+        keeping_turns(engine, || {
+            own.word_caught(|| engine.on_decision_issued(&lease, decision))
+        });
+    }
+    outcome.lease = Some(Leased {
+        lease,
+        due: now + DISPATCH_TTL,
+    });
+    outcome.decode_session = Session::NONE;
+    true
 }
 
 #[inline(always)]
@@ -1728,10 +2295,9 @@ pub(super) fn decide<'p>(
     let held = (target, None);
     let mut decision = undecided();
     let room = &mut decision;
-    let flags = AskFlags::NONE;
     decide_with(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
-        flags, NoStep, room,
+        None, NoStep, room,
     );
     debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
     decision
@@ -1764,7 +2330,7 @@ pub(super) fn decide_with<'p, 'h>(
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
     unread: bool,
-    flags: AskFlags,
+    late: Option<&Made<'_, '_>>,
     stepped: impl PairStep,
     room: &mut Decision,
 ) {
@@ -1780,7 +2346,7 @@ pub(super) fn decide_with<'p, 'h>(
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
-            unread, flags, stepped, room,
+            unread, late, stepped, room,
         );
         return;
     }
@@ -1788,7 +2354,7 @@ pub(super) fn decide_with<'p, 'h>(
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
         own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said, unread,
-        flags, stepped, room,
+        late, stepped, room,
     );
 }
 
@@ -1899,10 +2465,9 @@ pub(super) fn decided<'p, 'h>(
             }
         }
     };
-    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decided_beside::<false>(
         own, lists, request, None, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        flags, shadowed, answer,
+        late, shadowed, answer,
     );
 }
 
@@ -1977,10 +2542,9 @@ pub(super) fn decided_again<'p, 'h, const DEFER: bool>(
     let shadowed = own.document.any_shadow;
     let mut answer = unanswered();
     let (held, into) = (Some(held), &mut answer);
-    let flags = AskFlags::NONE;
     decided_beside::<DEFER>(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        flags, shadowed, into,
+        None, shadowed, into,
     );
     answer
 }
@@ -2003,7 +2567,7 @@ fn decided_beside<'p, 'h, const DEFER: bool>(
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
     unread: bool,
-    flags: AskFlags,
+    late: Option<&Made<'_, '_>>,
     shadowed: bool,
     answer: &mut DecideOutcome,
 ) {
@@ -2015,7 +2579,7 @@ fn decided_beside<'p, 'h, const DEFER: bool>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        flags, NoStep, into,
+        late, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, held.is_some());
@@ -2069,10 +2633,9 @@ fn decided_holding<'p, 'h>(
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
-    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        flags, NoStep, into,
+        late, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -2141,10 +2704,9 @@ fn decided_sizing<'p, 'h>(
     );
     let first = (None, None);
     let into = &mut answer.decision;
-    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        flags, stepped, into,
+        late, stepped, into,
     );
     let facts = &request.facts;
     let step = taken.unwrap_or_else(|| {
@@ -2222,10 +2784,9 @@ fn decided_settling<'p, 'h>(
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
-    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        flags, NoStep, into,
+        late, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -2246,6 +2807,14 @@ pub(super) fn issued(
     owed: bool,
 ) {
     let (facts, later) = (&request.facts, request.constraints.decode_later);
+    // Apart from the pair's road below, whose lease would otherwise be copied once more.
+    if own.document.spec.has_pd_overflow()
+        && held.is_none()
+        && owed
+        && issued_locally(own, facts, outcome, now)
+    {
+        return;
+    }
     let decision = &outcome.decision;
     debug_assert!(written(decision), "{UNWRITTEN_ROOM}");
     let issued = match held {

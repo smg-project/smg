@@ -66,14 +66,17 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
     },
     time::Instant,
 };
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
+use smg_worker::{
+    identity::basic::Worker, load::state::LoadSnapshot, overflow::PoolOverflowIndex,
+    runtime::RoutingState,
+};
 
 pub use self::document::SpecHandle;
 #[cfg(test)]
@@ -240,6 +243,8 @@ pub struct InProcess {
     sheds: Box<sheds::Sheds>,
     found_seen: AtomicU64,
     found: Mutex<found_share::FoundShare>,
+    has_overflow_pools: AtomicBool,
+    overflow_pools: Mutex<Vec<Weak<PoolOverflowIndex>>>,
 }
 
 /// `repr(u8)` keeps the tag out of the niche of [`EncodeLists::prepared_input`], which every match
@@ -731,9 +736,60 @@ impl InProcess {
             sheds: sheds::Sheds::new(),
             found_seen: AtomicU64::new(task::UNSEEN),
             found: Mutex::default(),
+            has_overflow_pools: AtomicBool::new(false),
+            overflow_pools: Mutex::new(Vec::new()),
         };
         engine.keep_bookings(&engine.document.load());
         engine
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn register_overflow_pool(&self, index: &Arc<PoolOverflowIndex>) {
+        if self.loads.is_fed() {
+            index.mark_load_feed_attached();
+        }
+        if !index.mark_background_registered() {
+            return;
+        }
+        let mut pools = self.overflow_pools.lock();
+        pools.retain(|w| w.strong_count() > 0);
+        pools.push(Arc::downgrade(index));
+        self.has_overflow_pools.store(true, Ordering::Release);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_overflow_pools(&self, newest: &Arc<LoadSnapshot>) {
+        for index in self.live_overflow_pools() {
+            let _synced = self.held(|| index.sync_loads(newest));
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_overflow_refreshes(&self) {
+        for index in self.live_overflow_pools() {
+            let _drained = self.held(|| index.drain_deferred_refreshes());
+        }
+    }
+
+    fn live_overflow_pools(&self) -> Vec<Arc<PoolOverflowIndex>> {
+        let mut pools = self.overflow_pools.lock();
+        let mut out = Vec::with_capacity(pools.len());
+        let mut i = 0;
+        while i < pools.len() {
+            if let Some(index) = pools[i].upgrade() {
+                out.push(index);
+                i += 1;
+            } else {
+                pools.swap_remove(i);
+            }
+        }
+        if pools.is_empty() {
+            self.has_overflow_pools.store(false, Ordering::Release);
+        }
+        out
     }
 
     /// Keeps `document`'s booking table while it lives or still holds a booking; drops empty
@@ -1986,10 +2042,10 @@ impl Loaded<'_, '_> {
                             let (send, held) = (|t: &_| maker.sends_to(t), (None, None));
                             let tok = overlap::MakerKeys(maker);
                             let cnt = || maker.session_counted_under();
-                            let (none, step) = (made::AskFlags::NONE, pair::StepBy(f));
+                            let step = pair::StepBy(f);
                             pair::decide_with(
                                 o, &lists, r, held, loads, now, tok, no, send, cnt, room, false,
-                                none, step, &mut d,
+                                None, step, &mut d,
                             );
                             d
                         });
@@ -2883,6 +2939,9 @@ impl DecisionEngine for InProcess {
         self.affinity.sweep();
         let _deferred = self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
+        if self.has_overflow_pools.load(Ordering::Acquire) {
+            self.drain_overflow_refreshes();
+        }
         self.listings.swept();
         #[cfg(feature = "follower")]
         self.asked_swept(now);

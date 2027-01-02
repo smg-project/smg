@@ -52,6 +52,9 @@ impl InProcess {
             let now = tokio::time::Instant::now().into_std();
             let _restated = self.held(|| self.admitted_loads(newest, now));
         }
+        if self.has_overflow_pools.load(Ordering::Acquire) {
+            self.sync_overflow_pools(newest);
+        }
         let (keeps, counts) = (engine.keeps_loads(), document.counts_ended);
         if !keeps && !counts {
             return;

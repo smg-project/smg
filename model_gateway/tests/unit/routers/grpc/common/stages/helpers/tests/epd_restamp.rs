@@ -99,3 +99,106 @@ fn epd_restamp_remints_pd_room_and_keeps_encode_rooms() {
         "KV rendezvous names the newly selected prefill"
     );
 }
+
+#[test]
+fn pd_overflow_restamp_aligns_plan_and_clears_or_reinjects_pd_metadata() {
+    use smg_grpc_client::sglang_proto;
+
+    use crate::routers::grpc::proto_wrapper::ProtoRequest;
+
+    let stamp = AttemptStamp {
+        id: IdStamp::Exact,
+        sampling_mask: None,
+        sampling_baseline: None,
+        inject_pd_metadata: true,
+        tool_constraint: None,
+    };
+
+    // 1. SGLang: PD attempt with bootstrap metadata retried onto Single local overflow
+    //    converts to ExecutionPlan::Single and clears disaggregated_params; retrying back to
+    //    Disaggregated restores ExecutionPlan::PrefillDecode and injects fresh bootstrap params.
+    let sglang_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://sglang-prefill:30000")
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Sglang)
+            .build(),
+    );
+    let sglang_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://sglang-decode:30001")
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Sglang)
+            .build(),
+    );
+    let sglang_pd = WorkerSelection::Disaggregated {
+        encode_assignments: None,
+        prefill: Arc::clone(&sglang_prefill),
+        decode: Arc::clone(&sglang_decode).into(),
+        runtime_type: RuntimeType::Sglang,
+    };
+    let sglang_single = WorkerSelection::Single {
+        worker: sglang_decode.into(),
+    };
+
+    let mut sglang_req = ProtoGenerateRequest::Sglang(Box::new(sglang_proto::GenerateRequest {
+        disaggregated_params: Some(DisaggregatedParams {
+            bootstrap_host: "stale-prefill".to_string(),
+            bootstrap_port: 8998,
+            bootstrap_room: 99,
+        }),
+        ..Default::default()
+    }));
+    let mut plan = ExecutionPlan::generate(ExecutionPlanKind::PrefillDecode, sglang_req.clone());
+    restamp_plan_for_attempt(&mut plan, &stamp, &sglang_single).unwrap();
+    let ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::Sglang(req))) = &plan
+    else {
+        panic!("expected ExecutionPlan::Single for SGLang local overflow retry");
+    };
+    assert!(
+        req.disaggregated_params.is_none(),
+        "stale SGLang PD bootstrap metadata must be cleared on Single retry"
+    );
+
+    restamp_plan_for_attempt(&mut plan, &stamp, &sglang_pd).unwrap();
+    let ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Sglang(req)) = &plan else {
+        panic!("expected ExecutionPlan::PrefillDecode when retry falls back to PD pair");
+    };
+    assert!(
+        req.disaggregated_params.is_some(),
+        "SGLang PD bootstrap metadata must be injected when retry returns to PD pair"
+    );
+
+    // 2. TokenSpeed: PD rendezvous cleared on Single retry and re-injected on PD retry.
+    sglang_req.clear_pd_metadata();
+    let mut ts_req = ProtoGenerateRequest::TokenSpeed(Box::default());
+    ts_req.set_kv_bootstrap_info("attempt1-prefill".to_string(), 8998, 42);
+    let mut ts_plan = ExecutionPlan::generate(ExecutionPlanKind::PrefillDecode, ts_req);
+    let ts_single = WorkerSelection::Single {
+        worker: Arc::new(
+            BasicWorkerBuilder::new("grpc://ts-decode:30001")
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .build(),
+        )
+        .into(),
+    };
+    restamp_plan_for_attempt(&mut ts_plan, &stamp, &ts_single).unwrap();
+    let ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::TokenSpeed(req))) =
+        &ts_plan
+    else {
+        panic!("expected ExecutionPlan::Single for TokenSpeed local overflow retry");
+    };
+    assert!(
+        req.kv_bootstrap_info.is_none(),
+        "stale TokenSpeed KV bootstrap info must be cleared on Single retry"
+    );
+
+    let ts_pd = tokenspeed_pd_pair("grpc://ts-prefill:30000", "grpc://ts-decode:30001");
+    restamp_plan_for_attempt(&mut ts_plan, &stamp, &ts_pd).unwrap();
+    let ExecutionPlan::PrefillDecode(ProtoGenerateRequest::TokenSpeed(req)) = &ts_plan else {
+        panic!("expected ExecutionPlan::PrefillDecode when TokenSpeed retry returns to PD pair");
+    };
+    assert!(
+        req.kv_bootstrap_info.is_some(),
+        "TokenSpeed KV bootstrap info must be re-injected when retry returns to PD pair"
+    );
+}

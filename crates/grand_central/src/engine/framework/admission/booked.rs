@@ -1340,8 +1340,10 @@ impl Admitted {
         if pools & FIRST_POOL != 0 {
             booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
         }
-        if let Some(pair) = picked.pair.filter(|_| pools & DECODE_POOL != 0) {
-            let decode = (pair.decode_id, pair.decode_dp_rank);
+        if pools & DECODE_POOL != 0 {
+            let decode = picked.pair.map_or((picked.id, picked.dp_rank), |pair| {
+                (pair.decode_id, pair.decode_dp_rank)
+            });
             booking.put(&senders, load_limits, 1, decode);
         }
         booking
@@ -1363,8 +1365,14 @@ impl Admitted {
         } else {
             member(0, (picked.id, picked.dp_rank))
         };
-        let decode = picked.pair.filter(|_| pools & DECODE_POOL != 0);
-        let second = decode.and_then(|pair| member(1, (pair.decode_id, pair.decode_dp_rank)));
+        let second = if pools & DECODE_POOL == 0 {
+            None
+        } else {
+            let decode = picked.pair.map_or((picked.id, picked.dp_rank), |pair| {
+                (pair.decode_id, pair.decode_dp_rank)
+            });
+            member(1, decode)
+        };
         [first, second]
     }
 

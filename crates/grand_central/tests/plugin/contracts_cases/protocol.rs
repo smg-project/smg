@@ -76,6 +76,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "decode_slot",
                 "load_publication",
                 "running_window",
+                "local_overflow",
             ],
             wire_only: affinity_record(),
             wire: &[
@@ -168,6 +169,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "places",
                 "target_worker",
                 "counted",
+                "allow_local_overflow",
             ],
             wire_only: &[],
             wire: &[
