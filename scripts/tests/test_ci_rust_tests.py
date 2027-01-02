@@ -766,19 +766,19 @@ class ShardTableTests(unittest.TestCase):
                 )
             self.assertGreater(row["test_timeout"], 0)
 
-    def test_the_gateway_integration_shards_run_once_more_with_grand_central_on(self):
-        # The gateway's test harness turns Grand Central on for a whole run
+    def test_the_gateway_integration_shards_run_once_more_with_grand_central_off(self):
+        # The gateway's test harness turns Grand Central off for a whole run
         # where one value of the environment says so. The step sets that
         # value by the harness's own name and word, read from its source: a
-        # rename there fails here, where the step would otherwise run the
-        # classic policies a second time in silence.
+        # rename there fails here, where the step would otherwise run Grand
+        # Central, the default, a second time in silence.
         harness = (REPO / "model_gateway/test_harness/src/lib.rs").read_text()
         name = re.search(r'pub const GRAND_CENTRAL_ENV: &str = "(\w+)";', harness)
-        word = re.search(
-            r'std::env::var\(GRAND_CENTRAL_ENV\)\.is_ok_and\(\|value\| value == "(\w+)"\)', harness
-        )
+        word = re.search(r'Some\("(\w+)"\)\s*=>\s*Some\(false\)', harness)
+        on_word = re.search(r'Some\("on"\)\s*=>\s*Some\(true\)', harness)
         self.assertIsNotNone(name, "the harness names its value in GRAND_CENTRAL_ENV")
         self.assertIsNotNone(word, "the harness holds the value to one word")
+        self.assertIsNotNone(on_word, "the harness still accepts on to force Grand Central")
         value = f"{name.group(1)}={word.group(1)}"
         steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["rust-tests"]["steps"]
         names = [step.get("name") for step in steps]
@@ -786,7 +786,7 @@ class ShardTableTests(unittest.TestCase):
         plain, forced = steps[at], steps[at + 1]
         # Right behind the plain run, so nothing is built again: the plain
         # run's command with the value in front, under the plain run's bound.
-        self.assertEqual(forced["name"], "Run the gateway's tests with Grand Central on")
+        self.assertEqual(forced["name"], "Run the gateway's tests with Grand Central off")
         run = "bash scripts/ci_rust_tests.sh run ${{ matrix.shard }}"
         self.assertEqual(plain["run"].count(run), 1)
         self.assertEqual(forced["run"], plain["run"].replace(run, f"{value} {run}"))
@@ -1082,7 +1082,7 @@ class RunModeTests(unittest.TestCase):
                         )
                         self.assertEqual(done.returncode, 0, done.stderr)
                         expected = [f"{command} {targets}"]
-                        if mode != "on":
+                        if mode is None:
                             expected.append(f"test --no-fail-fast {docs}")
                         self.assertEqual(calls.read_text().splitlines(), expected)
 

@@ -1133,22 +1133,25 @@ fn merge_nameless_namespace(
 }
 
 fn resolve_inferred_re_store(
-    existing: &Arc<CachedNamespace>,
-    incoming: &Arc<CachedNamespace>,
-) -> Option<Arc<CachedNamespace>> {
+    existing: &CachedNamespace,
+    incoming_salt: Option<&str>,
+    incoming_alt: Option<&str>,
+) -> Option<Namespace> {
     if existing.salt_inferred {
         return None;
     }
-    if existing.cache_salt == incoming.cache_salt {
-        Some(Arc::new(CachedNamespace {
-            lora_name: incoming.lora_name.clone(),
-            cache_salt: incoming.cache_salt.clone(),
-            salt_inferred: false,
-            alt_salt: None,
-        }))
-    } else if existing.lora_name == incoming.cache_salt && existing.cache_salt == incoming.alt_salt
+    if existing.lora_name.is_none() && existing.cache_salt.as_deref() == incoming_salt {
+        Some(Namespace {
+            lora_name: None,
+            cache_salt: incoming_salt.map(str::to_owned),
+        })
+    } else if existing.lora_name.as_deref() == incoming_salt
+        && existing.cache_salt.as_deref() == incoming_alt
     {
-        Some(Arc::clone(existing))
+        Some(Namespace {
+            lora_name: existing.lora_name.clone(),
+            cache_salt: existing.cache_salt.clone(),
+        })
     } else {
         None
     }
@@ -1163,9 +1166,11 @@ struct TierState {
     namespaces: FxHashMap<i64, Arc<CachedNamespace>>,
     digests: FxHashMap<i64, Digest32>,
     kindless_copies: FxHashMap<i64, KindlessEntry>,
-    nameless_namespaces: BoundedCache<Arc<CachedNamespace>>,
+    /// `(namespace, resolved)` mirroring `gap_namespaces` for unresolved nameless entries.
+    nameless_namespaces: BoundedCache<(Arc<CachedNamespace>, bool)>,
     nameless_digests: BoundedCache<Digest32>,
-    gap_namespaces: BoundedCache<Arc<CachedNamespace>, GAP_PARENT_CAP>,
+    /// `(namespace, resolved)` where `resolved` records whether the pre-gap live copy was resolved.
+    gap_namespaces: BoundedCache<(Arc<CachedNamespace>, bool), GAP_PARENT_CAP>,
     gap_digests: BoundedCache<Digest32, GAP_PARENT_CAP>,
     /// `(source group, hash)` kind-less main copies `show_main` moved to the sole window-signal
     /// group, or `None` when several signals made the gateway drop them, with removals left.
@@ -1186,7 +1191,8 @@ impl TierState {
 
     fn clear_for_gap(&mut self) {
         for (hash, ns) in self.namespaces.drain() {
-            self.gap_namespaces.insert(hash, ns);
+            let resolved = !self.unresolved_copies.contains(&hash);
+            self.gap_namespaces.insert(hash, (ns, resolved));
         }
         for (hash, digest) in self.digests.drain() {
             self.gap_digests.insert(hash, digest);
@@ -1506,9 +1512,29 @@ impl RankState {
     fn has_parent_record(&self, hash: i64) -> bool {
         self.tiers.values().any(|state| {
             state.has_resolved_copy(hash)
-                || state.nameless_namespaces.get(hash).is_some()
-                || state.gap_namespaces.get(hash).is_some()
+                || state
+                    .nameless_namespaces
+                    .get(hash)
+                    .is_some_and(|&(_, resolved)| resolved)
+                || state
+                    .gap_namespaces
+                    .get(hash)
+                    .is_some_and(|&(_, resolved)| resolved)
         })
+    }
+
+    fn local_matching_lora(&self, tier: i32, hash: i64, parent: &CachedNamespace) -> Option<&str> {
+        let state = self.tiers.get(&tier)?;
+        let (local, resolved) = state
+            .namespaces
+            .get(&hash)
+            .map(|ns| (ns, !state.unresolved_copies.contains(&hash)))
+            .or_else(|| state.gap_namespaces.get(hash).map(|(ns, r)| (ns, *r)))
+            .or_else(|| state.nameless_namespaces.get(hash).map(|(ns, r)| (ns, *r)))?;
+        let salt_compatible = !resolved || local.cache_salt == parent.alt_salt;
+        (local.lora_name == parent.cache_salt && salt_compatible)
+            .then(|| local.lora_name.as_deref())
+            .flatten()
     }
 
     fn fallback_namespace(
@@ -1528,9 +1554,9 @@ impl RankState {
     }
 
     /// Resolves `hash`'s namespace by provenance: same-tier resolved live `copies` first
-    /// (authoritative), then other-tier resolved live `copies`, `gap_namespaces`,
-    /// `nameless_namespaces`, and unresolved live partial namespaces, preferring explicit salts
-    /// and ascending `KvCacheTier` order.
+    /// (authoritative), then other-tier resolved live `copies`, resolved `gap_namespaces`,
+    /// resolved `nameless_namespaces`, and unresolved live/gap/nameless partial namespaces,
+    /// preferring explicit salts and ascending `KvCacheTier` order.
     fn parent_namespace(&self, tier: i32, hash: i64) -> Option<&Arc<CachedNamespace>> {
         if let Some(state) = self.tiers.get(&tier).filter(|s| s.has_resolved_copy(hash)) {
             return state.namespaces.get(&hash);
@@ -1549,25 +1575,54 @@ impl RankState {
         {
             return state.namespaces.get(&hash);
         }
-        self.fallback_namespace(tier, |s| s.gap_namespaces.get(hash))
-            .or_else(|| self.fallback_namespace(tier, |s| s.nameless_namespaces.get(hash)))
-            .or_else(|| self.fallback_namespace(tier, |s| s.namespaces.get(&hash)))
+        self.fallback_namespace(tier, |s| {
+            s.gap_namespaces
+                .get(hash)
+                .filter(|&&(_, resolved)| resolved)
+                .map(|(ns, _)| ns)
+        })
+        .or_else(|| {
+            self.fallback_namespace(tier, |s| {
+                s.nameless_namespaces
+                    .get(hash)
+                    .filter(|&&(_, resolved)| resolved)
+                    .map(|(ns, _)| ns)
+            })
+        })
+        .or_else(|| self.fallback_namespace(tier, |s| s.namespaces.get(&hash)))
+        .or_else(|| self.fallback_namespace(tier, |s| s.gap_namespaces.get(hash).map(|(ns, _)| ns)))
+        .or_else(|| {
+            self.fallback_namespace(tier, |s| s.nameless_namespaces.get(hash).map(|(ns, _)| ns))
+        })
     }
 
-    /// Resolves `hash`'s parent digest taking the first available `Some` across live `digests`,
-    /// `gap_digests`, and `nameless_digests`, preferring hash-matching digests, then same-tier,
-    /// then ascending `KvCacheTier` order.
+    /// Resolves `hash`'s parent digest across live `digests`, `gap_digests`, and
+    /// `nameless_digests`, preferring hash-matching digests, then provenance (live < gap <
+    /// nameless), then same-tier, then ascending `KvCacheTier`.
     fn parent_digest(&self, check: EngineHash, tier: i32, hash: i64) -> Option<Digest32> {
-        let pick = |read: &dyn Fn(&TierState) -> Option<Digest32>| {
-            self.tiers
-                .iter()
-                .filter_map(|(&other, state)| read(state).map(|d| (other, d)))
-                .min_by_key(|&(other, d)| (event_int(check, &d) != hash, other != tier, other))
-                .map(|(_, d)| d)
-        };
-        pick(&|s| s.digests.get(&hash).copied())
-            .or_else(|| pick(&|s| s.gap_digests.get(hash).copied()))
-            .or_else(|| pick(&|s| s.nameless_digests.get(hash).copied()))
+        self.tiers
+            .iter()
+            .flat_map(|(&other, state)| {
+                [
+                    state.digests.get(&hash).copied().map(|d| (0u8, other, d)),
+                    state
+                        .gap_digests
+                        .get(hash)
+                        .copied()
+                        .map(|d| (1u8, other, d)),
+                    state
+                        .nameless_digests
+                        .get(hash)
+                        .copied()
+                        .map(|d| (2u8, other, d)),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .min_by_key(|&(prov, other, d)| {
+                (event_int(check, &d) != hash, prov, other != tier, other)
+            })
+            .map(|(_, _, d)| d)
     }
 }
 
@@ -2453,13 +2508,24 @@ impl Normalizer {
         // A chain stays in one namespace, so a child fills what it omits from its parent:
         // vLLM names the salt on block 0 only, while SGLang repeats it.
         if namespace.lora_name.is_none() || namespace.cache_salt.is_none() {
-            if let Some(parent) = stored
+            if let Some((parent_hash, parent)) = stored
                 .parent_block_hash
                 .filter(|_| rank_state.tiers.values().any(TierState::has_namespaces))
-                .and_then(|parent| rank_state.parent_namespace(tier_id, parent.0))
+                .and_then(|parent| {
+                    rank_state
+                        .parent_namespace(tier_id, parent.0)
+                        .map(|ns| (parent, ns))
+                })
             {
                 if namespace.lora_name.is_none() {
                     namespace.lora_name.clone_from(&parent.lora_name);
+                    if parent.salt_inferred {
+                        if let Some(lora) =
+                            rank_state.local_matching_lora(tier_id, parent_hash.0, parent)
+                        {
+                            namespace.lora_name = Some(lora.to_owned());
+                        }
+                    }
                 }
                 if salt_inferred && namespace.lora_name.is_some() {
                     if namespace.cache_salt == namespace.lora_name {
@@ -2505,6 +2571,39 @@ impl Normalizer {
             .zip(stored.parent_block_hash)
             .and_then(|(check, parent)| rank_state.parent_digest(check, tier_id, parent.0));
         let blocks_state = rank_state.tiers.entry(tier_id).or_default();
+        if !parent_unresolved && salt_inferred {
+            let resolved = stored.block_hashes.iter().try_fold(None, |acc, hash| {
+                let existing = if track_copies {
+                    blocks_state.namespaces.get(&hash.0)
+                } else if !blocks_state.copies.contains_key(&hash.0) {
+                    blocks_state
+                        .nameless_namespaces
+                        .get(hash.0)
+                        .map(|(ns, _)| ns)
+                } else {
+                    None
+                };
+                let Some(next) = existing.and_then(|existing| {
+                    resolve_inferred_re_store(
+                        existing,
+                        namespace.cache_salt.as_deref(),
+                        alt_salt.as_deref(),
+                    )
+                }) else {
+                    return Some(acc);
+                };
+                match acc {
+                    None => Some(Some(next)),
+                    Some(prev) if prev == next => Some(Some(prev)),
+                    Some(_) => None,
+                }
+            });
+            if let Some(Some(resolved)) = resolved {
+                namespace = resolved;
+                salt_inferred = false;
+                alt_salt = None;
+            }
+        }
         let stored_namespace = (!namespace.is_empty()).then(|| {
             Arc::new(CachedNamespace {
                 lora_name: namespace.lora_name.clone(),
@@ -2551,17 +2650,13 @@ impl Normalizer {
                                     .get(&hash.0)
                                     .map(|existing| merge_nameless_namespace(existing, ns))
                                     .unwrap_or_else(|| Arc::clone(ns))
-                            } else if ns.salt_inferred {
-                                blocks_state
-                                    .namespaces
-                                    .get(&hash.0)
-                                    .and_then(|existing| resolve_inferred_re_store(existing, ns))
-                                    .unwrap_or_else(|| Arc::clone(ns))
                             } else {
                                 Arc::clone(ns)
                             };
+                            let resolved = !parent_unresolved
+                                || (to_store.lora_name.is_some() && to_store.cache_salt.is_some());
                             blocks_state.namespaces.insert(hash.0, to_store);
-                            if !parent_unresolved {
+                            if resolved {
                                 blocks_state.unresolved_copies.remove(&hash.0);
                             }
                         } else if !parent_unresolved {
@@ -2602,22 +2697,22 @@ impl Normalizer {
                 }
                 match &stored_namespace {
                     Some(ns) => {
-                        let merged = if parent_unresolved {
+                        let (merged, was_resolved) = if parent_unresolved {
                             blocks_state
                                 .nameless_namespaces
                                 .get(hash.0)
-                                .map(|existing| merge_nameless_namespace(existing, ns))
-                                .unwrap_or_else(|| Arc::clone(ns))
-                        } else if ns.salt_inferred {
-                            blocks_state
-                                .nameless_namespaces
-                                .get(hash.0)
-                                .and_then(|existing| resolve_inferred_re_store(existing, ns))
-                                .unwrap_or_else(|| Arc::clone(ns))
+                                .map(|(existing, resolved)| {
+                                    (merge_nameless_namespace(existing, ns), *resolved)
+                                })
+                                .unwrap_or_else(|| (Arc::clone(ns), false))
                         } else {
-                            Arc::clone(ns)
+                            (Arc::clone(ns), true)
                         };
-                        blocks_state.nameless_namespaces.insert(hash.0, merged);
+                        let resolved = was_resolved
+                            || (merged.lora_name.is_some() && merged.cache_salt.is_some());
+                        blocks_state
+                            .nameless_namespaces
+                            .insert(hash.0, (merged, resolved));
                     }
                     None if !parent_unresolved => {
                         blocks_state.nameless_namespaces.remove(hash.0);

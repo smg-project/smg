@@ -52,11 +52,13 @@ pub(crate) struct DrivenBody {
     first_frame_out: bool,
     /// Yield once after the first frame so the connection writes it before the reading resumes.
     yield_once: bool,
+    relay_slot: Option<placement::RelaySlot>,
 }
 
 impl DrivenBody {
     pub(crate) fn new(reading: Reading, rx: SseReceiver) -> Self {
-        let reading = match placement::relay_slot() {
+        let relay_slot = placement::relay_slot();
+        let reading = match relay_slot.clone() {
             Some(slot) => Box::pin(placement::in_relay_slot(slot, reading)),
             None => reading,
         };
@@ -66,6 +68,7 @@ impl DrivenBody {
             failure: BodyFailure::default(),
             first_frame_out: false,
             yield_once: false,
+            relay_slot,
         }
     }
 
@@ -135,6 +138,9 @@ impl Drop for DrivenBody {
         };
         // Spawn rather than drop the reading, so it still settles usage and records metrics.
         self.rx.close();
+        if self.relay_slot.as_ref().is_some_and(|s| s.is_requeued()) {
+            return;
+        }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(reading);
         }
