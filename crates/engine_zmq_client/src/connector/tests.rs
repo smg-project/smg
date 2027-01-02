@@ -284,6 +284,105 @@ async fn last_output_at_follows_the_engines_batches_and_not_the_dispatches() {
 }
 
 #[tokio::test]
+async fn control_only_frames_do_not_advance_last_scheduler_output_at() {
+    let (client, mut engine, _ns) = connect().await;
+    let engine_id = engines_id(&client, 0);
+    assert_eq!(
+        client.last_scheduler_output_at(),
+        None,
+        "nothing received yet"
+    );
+
+    let (ok_reply, ()) = tokio::join!(
+        client.call_utility(&engine_id, "get_supported_tasks", Vec::new(), TIMEOUT),
+        async {
+            let EngineInbound::Utility(call) = engine.recv().await.unwrap() else {
+                panic!("expected a utility call");
+            };
+            engine
+                .send_utility_reply(
+                    0,
+                    call.call_id,
+                    Ok(OpaqueValue::Array(vec![OpaqueValue::from("embed")])),
+                )
+                .await
+                .unwrap();
+        }
+    );
+    assert!(ok_reply.is_ok());
+    assert!(
+        client.last_output_at().is_some(),
+        "last_output_at still tracks any decoded frame"
+    );
+    assert_eq!(
+        client.last_scheduler_output_at(),
+        None,
+        "a utility reply is not a scheduler output"
+    );
+
+    let (err_reply, ()) = tokio::join!(
+        client.call_utility(&engine_id, "get_supported_tasks", Vec::new(), TIMEOUT),
+        async {
+            let EngineInbound::Utility(call) = engine.recv().await.unwrap() else {
+                panic!("expected a utility call");
+            };
+            engine
+                .send_utility_reply(0, call.call_id, Err("runner wedged".to_string()))
+                .await
+                .unwrap();
+        }
+    );
+    assert!(err_reply.is_err());
+    assert_eq!(
+        client.last_scheduler_output_at(),
+        None,
+        "a failed utility reply is not a scheduler output"
+    );
+
+    engine
+        .send_output(wave_control(0, DpControlMessage::WaveComplete(1)))
+        .await
+        .unwrap();
+    // Follow the wave notice with a utility round-trip to flush the dispatcher's output queue.
+    let (flushed, ()) = tokio::join!(
+        client.call_utility(&engine_id, "is_sleeping", Vec::new(), TIMEOUT),
+        async {
+            let EngineInbound::Utility(call) = engine.recv().await.unwrap() else {
+                panic!("expected a utility call");
+            };
+            engine
+                .send_utility_reply(0, call.call_id, Ok(OpaqueValue::from(false)))
+                .await
+                .unwrap();
+        }
+    );
+    assert!(flushed.is_ok());
+    assert_eq!(
+        client.last_scheduler_output_at(),
+        None,
+        "a DP wave control notice is not a scheduler output"
+    );
+
+    let stats_only = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&stats_only).unwrap())])
+        .await
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while client.last_scheduler_output_at().is_none() {
+        assert!(Instant::now() < deadline, "scheduler step never arrived");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
 async fn an_outputs_less_batch_without_a_load_tail_is_an_output_and_no_step_report() {
     use crate::protocol::sglang::{output::BatchTokenIDSlimOutput, SglangProtocol};
     let (client, mut engine, _ns) = connect_wire::<SglangProtocol>().await;
@@ -1137,7 +1236,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
     assert_eq!((aborted.num_running, aborted.num_waiting), (0, 0));
     assert_eq!(
         (aborted.kv_cache_usage, aborted.active_kv_usage),
-        (0.45, None),
+        (0.45, Some(0.45)),
         "a local drop awaits engine cancellation and does not claim zero active KV"
     );
 
@@ -1162,7 +1261,8 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
     )
     .await;
     assert_eq!(
-        unacked.active_kv_usage, None,
+        unacked.active_kv_usage,
+        Some(0.55),
         "a nonterminal batch without finished ids must not zero active KV"
     );
 
@@ -1181,7 +1281,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
             .engine_load(0)
             .expect("post-commit nonzero running count")
             .active_kv_usage,
-        None,
+        Some(0.49),
         "vLLM post-commit running=1 must not reconcile an unacked local abort"
     );
 
@@ -1224,7 +1324,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
             .engine_load(0)
             .expect("nonterminal output for aborted id")
             .active_kv_usage,
-        None,
+        Some(0.47),
         "a nonterminal output for a pending abort must block idle reconciliation"
     );
 
@@ -1372,7 +1472,7 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
     assert_eq!((pinned.num_running, pinned.num_waiting), (0, 0));
     assert_eq!(
         (pinned.kv_cache_usage, pinned.active_kv_usage),
-        (0.72, None),
+        (0.72, Some(0.72)),
         "transfer-backed prefill preserves measured KV occupancy even after racing cancel and concurrent reservation"
     );
 
@@ -1382,6 +1482,14 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
         (0.0, Some(0.0)),
         "zero KV occupancy clears kv_pinned_by_transfer and restores idle active KV"
     );
+    {
+        let routing = client.inner.routing.lock();
+        let rank = &routing.ranks[&0];
+        assert!(
+            !rank.kv_pinned_by_transfer && rank.idle == Idle::Confirmed,
+            "zero KV occupancy clears kv_pinned_by_transfer and restores idle"
+        );
+    }
 
     for (id, dropped) in [("pd-live", false), ("pd-dropped", true)] {
         let stream = client.submit(pd_prefill_request(id, 0)).await.unwrap();
@@ -1449,13 +1557,16 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
     send_finish_with_kv(&mut engines[0], "older-b", 1, 0, 0.0).await;
     while b.next().await.is_some() {}
     client.inner.release_one(&engine_id, "pd-a", None);
+    assert!(
+        client.inner.routing.lock().ranks[&0].idle == Idle::Unknown,
+        "an older (0, 0) completion must not reconcile a newer abort or defer idle confirmation"
+    );
     assert_eq!(
         client
             .engine_load(0)
-            .expect("older (0, 0) must not confirm idle on rollback")
+            .expect("older (0, 0) snapshot stored")
             .active_kv_usage,
-        None,
-        "an older (0, 0) completion must not reconcile a newer abort or defer idle confirmation"
+        Some(0.0),
     );
     client.inner.select_engine(Some(0), "pd-a", PLAIN).unwrap();
 
@@ -1483,7 +1594,8 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
     )
     .await;
     assert_eq!(
-        a_done.active_kv_usage, None,
+        a_done.active_kv_usage,
+        Some(0.62),
         "an older completion must not erase a cancelled prefill's transfer marker"
     );
     assert!(client
@@ -1495,7 +1607,7 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
         .is_some_and(|r| r.inflight.contains_key("pd-a")));
     client.inner.release_one(&engine_id, "pd-a", None);
 
-    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, None);
+    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, Some(0.62));
 
     let _ = send_idle_kv(&mut engines[0], &client, 0.0).await;
     let cancelled = client
@@ -1568,7 +1680,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
             .engine_load(0)
             .expect("unhanded reservation pending")
             .active_kv_usage,
-        None,
+        Some(0.55),
         "idle confirmation must stay deferred while an unhanded reservation is still in flight"
     );
     client.inner.release_one(&engine_id, "req-b", None);
@@ -1624,7 +1736,8 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     let _ = engines[0].recv_request().await.unwrap();
     let still_unqueued = send_idle_kv(&mut engines[0], &client, 0.53).await;
     assert_eq!(
-        still_unqueued.active_kv_usage, None,
+        still_unqueued.active_kv_usage,
+        Some(0.53),
         "unrelated late abort must not stamp pending_aborts_overflow"
     );
 
@@ -1637,7 +1750,8 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         .mark_abort_admitted(&engine_id, "ovf-a", rec_a, now);
     let one_still_unqueued = send_idle_kv(&mut engines[0], &client, 0.525).await;
     assert_eq!(
-        one_still_unqueued.active_kv_usage, None,
+        one_still_unqueued.active_kv_usage,
+        Some(0.525),
         "first of two concurrent overflow aborts must not stamp overflow while second is unqueued"
     );
 
@@ -2063,7 +2177,7 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
         "retry must keep its registry entry"
     );
     send_finish_with_kv(&mut engines[0], "retry-fence", 88, 0, 0.32).await;
-    let delivered = tokio::time::timeout(TIMEOUT, retry_rx.recv())
+    let (delivered, _, _) = tokio::time::timeout(TIMEOUT, retry_rx.recv())
         .await
         .expect("retry output")
         .expect("retry stream open")
@@ -2164,14 +2278,15 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
     tokio::time::timeout(TIMEOUT, gate.wait()).await.unwrap();
     let pre_admit = send_idle_kv(&mut engines[0], &client, 0.45).await;
     assert_eq!(
-        pre_admit.active_kv_usage, None,
+        pre_admit.active_kv_usage,
+        Some(0.45),
         "stats-only (0, 0) must not reconcile an abort still blocked in the writer"
     );
     gate.wait().await;
     abort_fut.await.unwrap();
     assert_eq!(
         client.engine_load(0).unwrap().active_kv_usage,
-        None,
+        Some(0.45),
         "a snapshot received inside send_message predates admission"
     );
     match tokio::time::timeout(TIMEOUT, engines[0].recv())
@@ -2310,7 +2425,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     );
     let admitted_at = Instant::now();
     let racing_idle = send_idle_kv(&mut engines[0], &client, 0.22).await;
-    assert_eq!(racing_idle.active_kv_usage, None);
+    assert_eq!(racing_idle.active_kv_usage, Some(0.22));
     client.inner.release_finished(
         BatchAccounting {
             engine_index: 0,
@@ -2373,7 +2488,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
             "delayed finish of cancelled X must leave unadmitted retry X queued"
         );
     }
-    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, None);
+    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, Some(0.29));
 
     drop(hold_writer);
     let mut x2_stream = tokio::time::timeout(TIMEOUT, retry_x2)
@@ -2551,6 +2666,110 @@ async fn clear_confirmed_idle_ignores_a_request_that_already_finished() {
         "an in-flight request handed to the engine clears the confirmed-idle override"
     );
     client.inner.release_one(&engine_id, "live", None);
+}
+
+#[tokio::test]
+async fn leaving_confirmed_idle_does_not_resurrect_stale_active_kv_usage() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let engine_id = engines_id(&client, 0);
+
+    let mut fast = client.submit(request_for("fast", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    send_finish_with_kv(&mut engines[0], "fast", 7, 1, 0.65).await;
+    while fast.next().await.is_some() {}
+    let idle = client.engine_load(0).expect("confirmed idle snapshot");
+    assert_eq!(
+        (idle.kv_cache_usage, idle.active_kv_usage),
+        (0.65, Some(0.0))
+    );
+
+    let mut live = client.submit(request_for("live", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let after_admit = client.engine_load(0).expect("load after mark_admitted");
+    assert_eq!(
+        (after_admit.kv_cache_usage, after_admit.active_kv_usage),
+        (0.65, None),
+        "mark_admitted leaving Idle::Confirmed must not resurrect stale pre-idle active KV"
+    );
+
+    let post_step = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                kv_cache_usage: 0.22,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.22,
+    )
+    .await;
+    assert_eq!(post_step.active_kv_usage, Some(0.22));
+
+    send_finish_with_kv(&mut engines[0], "live", 8, 1, 0.65).await;
+    while live.next().await.is_some() {}
+    assert_eq!(
+        client
+            .engine_load(0)
+            .expect("re-confirmed idle")
+            .active_kv_usage,
+        Some(0.0)
+    );
+
+    {
+        let registry = client.inner.registry.lock();
+        client.inner.release_finished(
+            BatchAccounting {
+                engine_index: 0,
+                held: true,
+                raw_counts: None,
+                received_at: Instant::now(),
+            },
+            &registry,
+            [("handoff-oob", true, true)],
+            std::iter::empty(),
+        );
+    }
+    let after_handoff = client
+        .engine_load(0)
+        .expect("load after stats-less handoff");
+    assert_eq!(
+        (after_handoff.kv_cache_usage, after_handoff.active_kv_usage),
+        (0.65, None),
+        "stats-less handoff leaving Idle::Confirmed must not resurrect stale active KV"
+    );
+
+    let _ = send_idle_kv(&mut engines[0], &client, 0.0).await;
+    let mid_idle = send_idle_kv(&mut engines[0], &client, 0.65).await;
+    assert_eq!(mid_idle.active_kv_usage, Some(0.0));
+
+    client
+        .inner
+        .select_engine(Some(0), "queued-abort", PLAIN)
+        .unwrap();
+    client
+        .inner
+        .select_engine(Some(0), "queued-peer", PLAIN)
+        .unwrap();
+    assert_eq!(
+        client
+            .engine_load(0)
+            .expect("still confirmed idle")
+            .active_kv_usage,
+        Some(0.0)
+    );
+    client
+        .inner
+        .release_one(&engine_id, "queued-abort", Some(RequestProgress::default()));
+    let after_abort = client.engine_load(0).expect("load after pre-admit abort");
+    assert_eq!(
+        (after_abort.kv_cache_usage, after_abort.active_kv_usage),
+        (0.65, None),
+        "release_one abort leaving Idle::Confirmed must not resurrect stale active KV"
+    );
+    client.inner.release_one(&engine_id, "queued-peer", None);
 }
 
 #[tokio::test]
@@ -5793,7 +6012,7 @@ fn a_routed_output_keeps_its_request_id_and_frees_the_step_frame() {
         "decoded within the frame, the id is a view of it"
     );
     registry.route(output, Instant::now());
-    let routed = receiver.try_recv().expect("routed").expect("an output");
+    let (routed, _, _) = receiver.try_recv().expect("routed").expect("an output");
     assert_eq!(routed.request_id(), "req-1");
     assert!(
         !lies_within(&frames[0], routed.request_id().as_bytes()),
@@ -5888,6 +6107,297 @@ fn a_disagreeing_rank_in_the_middle_of_the_group_fails_the_agreement() {
         connection_layout::<SglangProtocol>(&[]),
         SglangLayout::default()
     );
+}
+
+#[test]
+fn tokenspeed_timing_only_layout_difference_preserves_agreed_columns() {
+    use std::collections::BTreeMap;
+
+    use crate::protocol::tokenspeed::{
+        output::{
+            SlimOutputLayout, BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES,
+            FINISHED_STATUS_CODES, INPUT_TOKEN_LOGPROBS_IDX, INPUT_TOKEN_LOGPROBS_VAL,
+            OUTPUT_TOP_LOGPROBS_IDX, OUTPUT_TOP_LOGPROBS_VAL, REQUEST_TIMING,
+        },
+        TokenSpeedProtocol,
+    };
+
+    let layout_for = |extra: &[&str]| {
+        let cols: Vec<String> = BASE_COLUMN_NAMES
+            .iter()
+            .chain(extra.iter())
+            .map(|s| (*s).to_owned())
+            .collect();
+        TokenSpeedProtocol::read_layout(&EngineCoreReadyResponse {
+            positional_layouts: BTreeMap::from([(BATCH_TOKEN_ID_OUT_SLIM_TAG.to_owned(), cols)]),
+            ..default_ready_response()
+        })
+    };
+    let shared_extra = [
+        FINISHED_STATUS_CODES,
+        FINISHED_MESSAGES,
+        INPUT_TOKEN_LOGPROBS_VAL,
+        INPUT_TOKEN_LOGPROBS_IDX,
+        OUTPUT_TOP_LOGPROBS_VAL,
+        OUTPUT_TOP_LOGPROBS_IDX,
+    ];
+    let with_timing_extra = [
+        FINISHED_STATUS_CODES,
+        FINISHED_MESSAGES,
+        INPUT_TOKEN_LOGPROBS_VAL,
+        INPUT_TOKEN_LOGPROBS_IDX,
+        OUTPUT_TOP_LOGPROBS_VAL,
+        OUTPUT_TOP_LOGPROBS_IDX,
+        REQUEST_TIMING,
+    ];
+    let negotiated = connection_layout::<TokenSpeedProtocol>(&[
+        layout_for(&with_timing_extra),
+        layout_for(&shared_extra),
+    ]);
+    assert_eq!(
+        negotiated,
+        SlimOutputLayout {
+            finish_status: Some(13),
+            finish_message: Some(14),
+            input_logprobs_val: Some(15),
+            input_logprobs_idx: Some(16),
+            output_top_logprobs_val: Some(17),
+            output_top_logprobs_idx: Some(18),
+            request_timing: None,
+            ..SlimOutputLayout::default()
+        }
+    );
+
+    let shifted = connection_layout::<TokenSpeedProtocol>(&[
+        layout_for(&[REQUEST_TIMING, FINISHED_STATUS_CODES]),
+        layout_for(&[FINISHED_STATUS_CODES]),
+    ]);
+    assert_eq!(shifted, SlimOutputLayout::default());
+}
+
+#[test]
+fn tokenspeed_unpaired_logprob_column_mismatch_drops_whole_pair() {
+    use std::collections::BTreeMap;
+
+    use crate::protocol::tokenspeed::{
+        output::{
+            SlimOutputLayout, BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG,
+            INPUT_TOKEN_LOGPROBS_IDX, INPUT_TOKEN_LOGPROBS_VAL, INPUT_TOP_LOGPROBS_IDX,
+            INPUT_TOP_LOGPROBS_VAL, OUTPUT_TOP_LOGPROBS_IDX, OUTPUT_TOP_LOGPROBS_VAL,
+        },
+        TokenSpeedProtocol,
+    };
+
+    let layout_for = |extra: &[&str]| {
+        let cols: Vec<String> = BASE_COLUMN_NAMES
+            .iter()
+            .chain(extra.iter())
+            .map(|s| (*s).to_owned())
+            .collect();
+        TokenSpeedProtocol::read_layout(&EngineCoreReadyResponse {
+            positional_layouts: BTreeMap::from([(BATCH_TOKEN_ID_OUT_SLIM_TAG.to_owned(), cols)]),
+            ..default_ready_response()
+        })
+    };
+    let rank0 = layout_for(&[
+        INPUT_TOKEN_LOGPROBS_VAL,
+        INPUT_TOKEN_LOGPROBS_IDX,
+        INPUT_TOP_LOGPROBS_VAL,
+        INPUT_TOP_LOGPROBS_IDX,
+        OUTPUT_TOP_LOGPROBS_VAL,
+        OUTPUT_TOP_LOGPROBS_IDX,
+    ]);
+    let rank1 = layout_for(&[
+        INPUT_TOKEN_LOGPROBS_VAL,
+        "extra_col",
+        INPUT_TOKEN_LOGPROBS_IDX,
+        INPUT_TOP_LOGPROBS_VAL,
+        OUTPUT_TOP_LOGPROBS_VAL,
+        INPUT_TOP_LOGPROBS_IDX,
+        OUTPUT_TOP_LOGPROBS_IDX,
+    ]);
+    let negotiated = connection_layout::<TokenSpeedProtocol>(&[rank0, rank1]);
+    assert_eq!(
+        negotiated,
+        SlimOutputLayout::default(),
+        "agreed logprob value column without matching id column must drop the whole pair"
+    );
+
+    let top_rank0 = layout_for(&[OUTPUT_TOP_LOGPROBS_VAL, OUTPUT_TOP_LOGPROBS_IDX]);
+    let top_rank1 = layout_for(&[
+        OUTPUT_TOP_LOGPROBS_VAL,
+        "extra_col",
+        OUTPUT_TOP_LOGPROBS_IDX,
+    ]);
+    assert_eq!(
+        connection_layout::<TokenSpeedProtocol>(&[top_rank0, top_rank1]),
+        SlimOutputLayout::default()
+    );
+
+    let prompt_top_rank0 = layout_for(&[INPUT_TOP_LOGPROBS_VAL, INPUT_TOP_LOGPROBS_IDX]);
+    let prompt_top_rank1 =
+        layout_for(&[INPUT_TOP_LOGPROBS_VAL, "extra_col", INPUT_TOP_LOGPROBS_IDX]);
+    assert_eq!(
+        connection_layout::<TokenSpeedProtocol>(&[prompt_top_rank0, prompt_top_rank1]),
+        SlimOutputLayout::default()
+    );
+}
+
+#[test]
+fn tokenspeed_identical_unpaired_logprob_layouts_drop_unpaired_columns() {
+    use std::collections::BTreeMap;
+
+    use crate::protocol::tokenspeed::{
+        output::{
+            decode_slim_batch, SlimOutputLayout, BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG,
+            INPUT_TOKEN_LOGPROBS_IDX, INPUT_TOKEN_LOGPROBS_VAL, INPUT_TOP_LOGPROBS_VAL,
+            OUTPUT_TOP_LOGPROBS_IDX, OUTPUT_TOP_LOGPROBS_VAL, REQUEST_TIMING,
+        },
+        TokenSpeedProtocol,
+    };
+
+    let layout_for = |extra: &[&str]| {
+        let cols: Vec<String> = BASE_COLUMN_NAMES
+            .iter()
+            .chain(extra.iter())
+            .map(|s| (*s).to_owned())
+            .collect();
+        TokenSpeedProtocol::read_layout(&EngineCoreReadyResponse {
+            positional_layouts: BTreeMap::from([(BATCH_TOKEN_ID_OUT_SLIM_TAG.to_owned(), cols)]),
+            ..default_ready_response()
+        })
+    };
+
+    let single = layout_for(&[INPUT_TOKEN_LOGPROBS_VAL, REQUEST_TIMING]);
+    let negotiated = connection_layout::<TokenSpeedProtocol>(&[single]);
+    assert_eq!(
+        negotiated,
+        SlimOutputLayout {
+            request_timing: Some(14),
+            ..SlimOutputLayout::default()
+        },
+        "single engine declaring unpaired input_token_logprobs_val must drop it"
+    );
+
+    let frame = serde_json::json!([
+        BATCH_TOKEN_ID_OUT_SLIM_TAG,
+        ["r1"],
+        [[7]],
+        ["stop"],
+        [4],
+        [1],
+        [0],
+        [[0.0]],
+        [[7]],
+        0,
+        0,
+        0,
+        0,
+        4,
+        [[-0.25, -0.5]],
+        [null],
+    ]);
+    let bytes = rmp_serde::to_vec(&frame).unwrap();
+    let outputs = decode_slim_batch(&bytes, &negotiated)
+        .unwrap()
+        .into_outputs()
+        .unwrap();
+    assert!(outputs[0].input_logprobs_val.is_empty());
+
+    let identical_vals = layout_for(&[
+        INPUT_TOKEN_LOGPROBS_VAL,
+        INPUT_TOP_LOGPROBS_VAL,
+        OUTPUT_TOP_LOGPROBS_VAL,
+        REQUEST_TIMING,
+    ]);
+    assert_eq!(
+        connection_layout::<TokenSpeedProtocol>(&[identical_vals.clone(), identical_vals]),
+        SlimOutputLayout {
+            request_timing: Some(16),
+            ..SlimOutputLayout::default()
+        }
+    );
+
+    let idx_only = layout_for(&[INPUT_TOKEN_LOGPROBS_IDX, OUTPUT_TOP_LOGPROBS_IDX]);
+    assert_eq!(
+        connection_layout::<TokenSpeedProtocol>(&[idx_only]),
+        SlimOutputLayout::default()
+    );
+}
+
+#[tokio::test]
+async fn output_window_admitted_at_excludes_input_credit_wait() {
+    let (client, mut engine, _ns) = connect().await;
+    client.set_input_queue_limit(1, usize::MAX);
+    let held = client.inner.reserve_input(1).await;
+
+    let before_submit = Instant::now();
+    let submit = client.submit(request_for("stalled-admit", 0));
+    tokio::pin!(submit);
+    assert!(submit.as_mut().now_or_never().is_none());
+    tokio::select! {
+        res = &mut submit => panic!(
+            "submit must stall while input credit is held: {:?}",
+            res.map(|_| "Ok(stream)")
+        ),
+        () = tokio::time::sleep(Duration::from_millis(80)) => {}
+    }
+    let before_release = Instant::now();
+    drop(held);
+
+    let mut stream = tokio::time::timeout(TIMEOUT, submit)
+        .await
+        .expect("submit completes after credit release")
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, engine.recv())
+        .await
+        .expect("engine receives stalled-admit")
+        .unwrap();
+
+    engine
+        .send_output(batch(
+            0,
+            EngineCoreOutput {
+                request_id: "stalled-admit".into(),
+                new_token_ids: vec![10],
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, stream.next())
+        .await
+        .expect("chunk output")
+        .unwrap()
+        .unwrap();
+    let (admitted_chunk, received_chunk) = stream.output_window().expect("chunk window");
+    assert!(
+        admitted_chunk >= before_release,
+        "admitted_at must come after reserve_input releases credit"
+    );
+    assert!(admitted_chunk <= received_chunk);
+    assert!(admitted_chunk.duration_since(before_submit) >= Duration::from_millis(75));
+
+    engine
+        .send_output(batch(
+            0,
+            EngineCoreOutput {
+                request_id: "stalled-admit".into(),
+                new_token_ids: vec![11],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, stream.next())
+        .await
+        .expect("terminal output")
+        .unwrap()
+        .unwrap();
+    let (admitted_done, received_done) = stream.output_window().expect("terminal window");
+    assert_eq!(admitted_done, admitted_chunk);
+    assert!(received_done >= received_chunk);
 }
 
 #[tokio::test]
@@ -6649,6 +7159,99 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
         "reader must validate the intermediate writer generation before writer finishes"
     );
     assert!(validated > 0);
+}
+
+#[tokio::test]
+async fn deferred_waiting_excluded_from_exposed_waiting_but_blocks_false_idle_and_guides_dp() {
+    let (client, mut engines, _ns) = connect_ranks(2, false).await;
+
+    let initial_idle = send_idle_kv(&mut engines[0], &client, 0.25).await;
+    assert_eq!(initial_idle.active_kv_usage, Some(0.0));
+
+    let load = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                num_skipped_waiting_reqs: 2,
+                kv_cache_usage: 0.625,
+            }),
+            ..Default::default()
+        },
+        0.625,
+    )
+    .await;
+    assert_eq!(load.num_waiting, 0);
+    assert_eq!(load.num_skipped_waiting, 2);
+    assert!(
+        client.inner.routing.lock().ranks[&0].idle == Idle::Unknown,
+        "deferred waiting requests must clear confirmed idle"
+    );
+    assert_eq!(
+        load.active_kv_usage,
+        Some(0.625),
+        "deferred waiting requests must clear confirmed idle and preserve measured active KV"
+    );
+
+    // Rank 0 scores 2 + 2*6*(0.625 - 0.5) = 3.5; rank 1 scores 3.0, so score (not scan order) picks rank 1.
+    send_batch_and_wait_kv(
+        &mut engines[1],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 1,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 3,
+                num_waiting_reqs: 0,
+                num_skipped_waiting_reqs: 0,
+                kv_cache_usage: 0.625,
+            }),
+            ..Default::default()
+        },
+        0.625,
+    )
+    .await;
+    let mut stream = unpinned_request_lands_on(&client, &mut engines[1], "unpinned").await;
+
+    let finish_outputs = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 1,
+        outputs: vec![EngineCoreOutput {
+            request_id: "unpinned".into(),
+            new_token_ids: vec![7],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            num_waiting_reqs: 0,
+            num_skipped_waiting_reqs: 4,
+            kv_cache_usage: 0.42,
+        }),
+        finished_requests: Some(std::collections::BTreeSet::from(["unpinned".to_string()])),
+        ..Default::default()
+    });
+    engines[1]
+        .send_output(vec![Bytes::from(encode_msgpack(&finish_outputs).unwrap())])
+        .await
+        .unwrap();
+    while stream.next().await.is_some() {}
+    let finished = client.engine_load(1).expect("rank 1 load stored");
+    assert_eq!(
+        (
+            finished.num_running,
+            finished.num_waiting,
+            finished.num_skipped_waiting,
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(finished.active_kv_usage, Some(0.0));
+
+    let drained = send_idle_kv(&mut engines[0], &client, 0.31).await;
+    assert_eq!(drained.num_waiting, 0);
+    assert_eq!(drained.num_skipped_waiting, 0);
+    assert_eq!(drained.active_kv_usage, Some(0.0));
 }
 
 #[tokio::test]

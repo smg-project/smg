@@ -219,6 +219,7 @@ fn write_batch(
     expected_pool_tls_digest: Option<[u8; 32]>,
     symphony_table: Option<&'static str>,
     registered_ids: Option<&Arc<Mutex<Vec<WorkerId>>>>,
+    notify_admission: Option<u64>,
 ) -> WorkflowResult<()> {
     let _writes = WRITES.lock();
     let registry = &app_context.worker_registry;
@@ -235,6 +236,11 @@ fn write_batch(
             let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
             if let Some(ids) = registered_ids {
                 ids.lock().push(worker_id.clone());
+            }
+            if let (Some(admission), Some(engines)) =
+                (notify_admission, app_context.workflow_engines.get())
+            {
+                engines.note_acquired(&worker_id, admission);
             }
             #[cfg(test)]
             registration_hold::after_register(worker.url());
@@ -300,6 +306,12 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
 
         let record_ids = matches!(registration_mode, WorkerRegistrationMode::CreateOnly)
             && context.data.asker() == WorkerJobAsker::Api;
+        let notify_admission = (!matches!(
+            registration_mode,
+            WorkerRegistrationMode::ReplaceById { .. }
+        ))
+        .then(|| context.data.registration_admission())
+        .flatten();
         write_batch(
             &app_context,
             workers,
@@ -307,6 +319,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             context.data.expected_pool_tls_digest(),
             context.data.symphony_table(),
             record_ids.then(|| context.data.registered_ids()).flatten(),
+            notify_admission,
         )?;
 
         let_go_unserved(&app_context, left_models);

@@ -349,6 +349,7 @@ fn dispatch_context(
         load_guards: None,
         multimodal_inflight: None,
         pd_prefill_guard: Some(ahead),
+        requeue_hold: None,
         response: Default::default(),
     }
 }

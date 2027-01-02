@@ -8,6 +8,7 @@ use axum::{
 };
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde_json::{json, Value};
+use serial_test::serial;
 use smg_grand_central::document::PolicySpec;
 use smg_test_harness::{
     grpc_harness::{
@@ -168,49 +169,39 @@ async fn read(answer: Response) -> (StatusCode, Option<String>, Option<String>, 
     clippy::disallowed_methods,
     reason = "test: the two requests run beside each other"
 )]
-fn a_tool_loop_put_out_ahead_of_its_first_tool_runs_no_tool() {
+fn a_tool_loop_put_out_ahead_of_its_first_tool_requeues_and_completes() {
     let rendered = render_after(|| async {
         let gateway = gateway().await;
         let victim = tokio::spawn(gateway.app.clone().oneshot(tool_loop(Some("bulk"))));
         let placed = || gateway.worker.load() == 1;
         wait_until("the loop's first model call is in flight", BOUND, placed).await;
-        let arrival = tokio::spawn(gateway.app.clone().oneshot(tool_loop(None)));
-
-        let (status, preempted, retry, body) = read(victim.await.unwrap().unwrap()).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert_eq!(body["error"]["code"], "policy_preempted", "{body}");
-        assert_eq!(preempted.as_deref(), Some("true"));
-        assert_eq!(retry.as_deref(), Some("1"));
+        let arrival = tokio::spawn(gateway.app.clone().oneshot(completion()));
 
         let (status, _, _, body) = read(arrival.await.unwrap().unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let calls = gateway.tool.call_count();
-        assert_eq!(calls, 1, "the arrival's loop alone ran a tool");
+        assert_eq!(
+            gateway.tool.call_count(),
+            0,
+            "evicted victim must run no tool ahead of the higher-priority arrival"
+        );
+
+        let (status, preempted, _, body) = read(victim.await.unwrap().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(preempted, None);
+        assert_eq!(
+            gateway.tool.call_count(),
+            1,
+            "requeued victim completes its tool loop once capacity returns"
+        );
     });
 
-    let rows: Vec<&str> = rendered
-        .lines()
-        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
-        .collect();
-    assert_eq!(rows.len(), 1, "{rows:?}\n{rendered}");
-    let model_label = format!(r#"model="{MODEL}""#);
-    for expected in [
-        r#"router_type="grpc""#,
-        r#"backend_type="regular""#,
-        r#"connection_mode="grpc""#,
-        model_label.as_str(),
-        r#"endpoint="responses""#,
-        r#"error_type="unavailable""#,
-        r#"reason="overload_shed""#,
-    ] {
-        assert!(
-            rows[0].contains(expected),
-            "missing {expected} in {}",
-            rows[0]
-        );
-    }
-    assert!(rows[0].ends_with(" 1"), "{}", rows[0]);
-
+    assert!(
+        !rendered.lines().any(|line| {
+            line.starts_with("smg_router_request_errors_total{")
+                && line.contains(r#"endpoint="responses""#)
+        }),
+        "requeued victim must record no responses error:\n{rendered}"
+    );
     let requests: Vec<&str> = rendered
         .lines()
         .filter(|line| {
@@ -219,7 +210,7 @@ fn a_tool_loop_put_out_ahead_of_its_first_tool_runs_no_tool() {
         })
         .collect();
     assert_eq!(requests.len(), 1, "{requests:?}\n{rendered}");
-    assert!(requests[0].ends_with(" 2"), "{}", requests[0]);
+    assert!(requests[0].ends_with(" 1"), "{}", requests[0]);
 
     assert_eq!(
         sample(
@@ -291,6 +282,7 @@ fn a_non_preemption_responses_error_records_router_error_and_no_duration() {
 }
 
 #[tokio::test]
+#[serial(chat_response_row)]
 #[expect(
     clippy::disallowed_methods,
     reason = "test: the two requests run beside each other"

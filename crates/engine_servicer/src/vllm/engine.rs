@@ -52,11 +52,18 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
             // Noted now, so an engine frozen before its first batch is judged as a step reporter.
             if state.model.log_stats == Some(true) {
                 client.note_reports_steps();
+            } else if state.model.log_stats == Some(false) {
+                tracing::warn!(
+                    "vLLM servicer started with log_stats=false: engine scheduler load reports \
+                     (running/waiting/KV) and step-reporting wedge detection are off; \
+                     prefill_throughput falls back to servicer-side PrefillProbe"
+                );
             }
             // The stats tick logs the connector's KV-transfer figures
-            // (`info::log_engine_stats`): keep the samples from the first
-            // batch on.
-            client.keep_kv_transfer();
+            // (`info::log_engine_stats`): keep them only while that task drains them.
+            if state.model.log_stats != Some(false) {
+                client.keep_kv_transfer();
+            }
             // Only a metrics scrape takes them (`Shared::take_cache_hits`).
             if state.shared.metrics.enabled() {
                 client.keep_cache_hits();

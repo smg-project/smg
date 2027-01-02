@@ -250,7 +250,9 @@ message Hello {
   // lists a side of a pair, or the Hello says it, each dispatched side of
   // the gateway's pairs that no page lists is released so too, the side
   // alone: a gateway that says it lists each pair it holds. Where neither
-  // is so, a pair's lease stays. A Hello with no page that says it on
+  // is so, a pair's lease stays. Where the Hello says it behind pages, the
+  // controller also drops each ticket of the gateway ahead of releasing
+  // unlisted sides. A Hello with no page that says it on
   // protocol 3, and counts neither a lease nor a pin, restores nothing
   // and lets go what the controller holds of the gateway. It drops each
   // ticket of the gateway, and then releases each dispatched side of the
@@ -330,14 +332,18 @@ message Locality {
 // sides than a Hello counts leases, and none on the Hello behind one whose
 // pages a controller refused by name, ahead of its Welcome or behind it:
 // UNIMPLEMENTED or INVALID_ARGUMENT in words that begin `HelloPage`. It
-// lists no encode's lease.
+// lists no encode's lease. A copy's (`DecideRequest.mirror`) lease is
+// listed as a `chosen` single with `session_key` 0 while held or while its
+// unread end awaits replay, so the same leader reconciles it and a new
+// leader restores it as a copy.
 //
 // It lists its sessions' pins on pages of their own behind the leases,
 // 1,024 a page at most: for each session key, the worker and rank its last
 // request, or its last side of a pair, was dispatched to, and the time
 // since. It keeps at least the 32,768 keys it sent last, and 65,536 at the
 // most, and lists a key however long the session idled. It lists no pin
-// where it lists no lease for holding too many. Pages that list a pin and
+// where it lists no lease for holding too many, and no copy's dispatch
+// moves a listed pin. Pages that list a pin and
 // no lease have the controller release every dispatched single of the
 // gateway it has on file: the gateway holds none.
 message HelloPage {
@@ -353,13 +359,17 @@ message HelloPage {
 //
 // A controller of this build restores a single's lease and a pair's prefill
 // and decode sides under a controller's id, each on a worker it lists at
-// `dp_rank`. An encode's lease, a single's lease stated `chosen`, and a
-// lease under a local id are read and not restored. The
+// `dp_rank`. An encode's lease and a lease under a local id are read and
+// not restored. The
 // restored side keeps `lease.id`, `lease.kind`, `lease.session_key`,
 // `lease.tokens` and `request_id`. Its pick is the one target `worker_id`
 // and `dp_rank` name, held as the pick's first: `lease.target_index` is not
 // read. It stands under the spec in force at the restore:
 // `lease.generation` and `lease.dispatch_ttl_ms` are not read.
+// A single stated `chosen` is a copy's lease (`DecideRequest.mirror`): it is
+// restored as a copy and keeps no session key. A lease the controller holds
+// or remembers as the other kind, copy or live, is released as expired where
+// it was dispatched, and otherwise is not restored.
 //
 // The worker a message names is the one the controller lists under
 // `worker_id`. Where it lists none under that id, it is the worker whose
@@ -402,8 +412,9 @@ message HelloPage {
 // this version does not know, a `lease.id` or a `worker_id` of 0, a
 // `dp_rank` past sixteen bits, a `request_id` over 256 bytes, and a
 // `lease.term` that is not the term the id was minted under. So does, at
-// the last page, an id listed as a single's lease and as a pair's side, and
-// a pair whose two sides state two kinds.
+// the last page, an id listed as a single's lease and as a pair's side, an
+// id stated both chosen and not as a single, and a pair whose two sides
+// state two kinds.
 message LeaseAssertion {
   Lease lease = 1;
   bytes request_id = 2;
@@ -431,8 +442,12 @@ message LeaseAssertion {
   // `dp_rank` are the decode that decision named. Read of a decode side,
   // where `dispatched` is false: the side is restored chosen, and its own
   // Dispatched frame books it. Of a prefill side it is not read: that side
-  // stands as `dispatched` says. A controller of this build reads it, and
-  // a gateway of this build states it until the side's call or dispatch.
+  // stands as `dispatched` says. Of a single it marks a copy's lease
+  // (`DecideRequest.mirror`), reconciled with copy leases and restored as a
+  // copy with no session key (ignored by protocol 3 controllers). A
+  // controller of this build reads it, and a gateway of this build states
+  // it of a decode side until the side's call or dispatch, and of a copy's
+  // lease while it holds it.
   bool chosen = 7;
   // The fingerprint of the registration key of the worker `worker_id`
   // names (WorkerRow.registration_key; a key's fingerprint is defined in
