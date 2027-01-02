@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio::sync::Notify;
 
 #[cfg(feature = "controller")]
-use crate::engine::in_process::HeldFaults;
+use crate::engine::in_process::{HeldFaults, CATCHUP_PASSES};
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
 #[cfg(feature = "controller")]
@@ -290,18 +290,14 @@ impl Applied {
         keeps: Option<bool>,
         mut after: impl FnMut(bool),
     ) {
-        let mut staged = [Some(self), self.copies.as_deref()].map(|a| {
+        let mut s = [Some(self), self.copies.as_deref()].map(|a| {
             a.filter(|a| keeps != Some(!a.spec.engine().keeps_loads()))
                 .map(|a| (a, a.engine.stage_preconvert(loads, now)))
         });
-        for (a, s) in staged.iter_mut().flatten() {
-            a.engine.finish_staged(s);
-        }
-        for (i, item) in staged.into_iter().enumerate() {
-            if let Some((a, s)) = item {
-                a.engine.publish_staged(s);
-                after(i == 1);
-            }
+        let step = |m, (a, x): &mut (&Self, _)| m | a.engine.finish_staged_pass(x);
+        let _ = (0..CATCHUP_PASSES).all(|_| s.iter_mut().flatten().fold(false, step));
+        for (i, x) in s.into_iter().enumerate() {
+            let _ = x.map(|(a, x)| (a.engine.publish_staged(x), after(i == 1)));
         }
     }
 

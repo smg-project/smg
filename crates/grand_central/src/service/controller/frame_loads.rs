@@ -126,12 +126,18 @@ pub(crate) async fn tell_engine(
                 let mut pending = Vec::new();
                 let (full, changed) = told.apply_event(ev, &objects, &mut pending);
                 if full || changed || !pending.is_empty() {
+                    let fresh = channel.has_changed().unwrap_or(false);
+                    if fresh {
+                        newest = Arc::clone(&channel.borrow_and_update());
+                        store.deciding(|w| tell(w, &objects, &newest, Instant::now()));
+                    }
                     retry = !told.tell_keepers(
                         (&store, &objects, &gens),
                         &newest,
                         pending,
                         full || retry,
                     );
+                    let _ = fresh.then(|| send(&newest));
                 } else {
                     told.maybe_shrink();
                 }

@@ -1468,114 +1468,168 @@ async fn catchup_bounds_registrations_and_later_warmers_prepare_incoming_snapsho
     mon.stop().await;
     assert!(snap_b.cursor().is_after(snap_a.cursor()));
 
-    let list_0 = Arc::new(PublishedList::new(Arc::clone(&workers)));
-    let mid_warmed = Arc::new(PublishedList::new(Arc::clone(&workers)));
-    let late_warmed = Arc::new(PublishedList::new(Arc::clone(&workers)));
-    let stage_mask = Arc::new(AtomicU8::new(0));
-    let churn_mask = Arc::new(AtomicU8::new(0));
-    let catchup_passes = Arc::new(AtomicUsize::new(0));
-    let list0_stayed_a = Arc::new(AtomicBool::new(false));
-    let kept_lists: Arc<Mutex<Vec<PublishedList>>> = Arc::new(Mutex::new(Vec::new()));
-    type Workers = Arc<[Arc<dyn Worker>]>;
-    let churn_pool_cell: Arc<OnceLock<Workers>> = Arc::new(OnceLock::new());
+    let (weak_churn, weak_eng) = {
+        let list_0 = Arc::new(PublishedList::new(Arc::clone(&workers)));
+        let mid_warmed = Arc::new(PublishedList::new(Arc::clone(&workers)));
+        let late_warmed = Arc::new(PublishedList::new(Arc::clone(&workers)));
+        let stage_mask = Arc::new(AtomicU8::new(0));
+        let churn_mask = Arc::new(AtomicU8::new(0));
+        let catchup_passes = Arc::new(AtomicUsize::new(0));
+        let list0_stayed_a = Arc::new(AtomicBool::new(false));
+        let late_stayed_a = Arc::new(AtomicBool::new(false));
+        let late_a_work = Arc::new(Mutex::new(None));
+        let kept_lists: Arc<Mutex<Vec<PublishedList>>> = Arc::new(Mutex::new(Vec::new()));
+        type Workers = Arc<[Arc<dyn Worker>]>;
+        let churn_pool_cell: Arc<OnceLock<Workers>> = Arc::new(OnceLock::new());
 
-    let (c_eng, c_mask, c_passes, c_kept, c_pool, c_late, c_l0, c_stayed, c_snap_a) = (
-        Arc::clone(&engine),
-        Arc::clone(&churn_mask),
-        Arc::clone(&catchup_passes),
-        Arc::clone(&kept_lists),
-        Arc::clone(&churn_pool_cell),
-        Arc::clone(&late_warmed),
-        Arc::clone(&list_0),
-        Arc::clone(&list0_stayed_a),
-        Arc::clone(&snap_a),
-    );
-    let churn_worker = panicking_reads_with(
-        ready_worker("http://churn-0:8000", MODEL),
-        Arc::clone(&churn_mask),
-        Arc::new(move || {
-            let pass = c_passes.fetch_add(1, Ordering::AcqRel) + 1;
-            if pass == 1 {
-                let _ = c_eng.under(&c_eng.in_force()).warm_members(c_late.lent());
-                let _ = c_eng.under(&c_eng.in_force()).warm_members(c_l0.lent());
-                c_stayed.store(
-                    c_eng.members_of(c_l0.lent()).reported_is(&c_snap_a),
-                    Ordering::Release,
-                );
-            }
-            if pass < 8 {
-                let next = PublishedList::new(Arc::clone(c_pool.get().expect("churn pool")));
-                c_mask.store(0, Ordering::Release);
-                let _ = c_eng.members_of(next.lent());
-                c_mask.store(PANIC_URL, Ordering::Release);
-                c_kept.lock().push(next);
-            }
-        }),
-    );
-    let churn_pool: Arc<[Arc<dyn Worker>]> = vec![churn_worker].into();
-    let _ = churn_pool_cell.set(Arc::clone(&churn_pool));
-
-    let (s_eng, s_mask, s_cmask, s_mid, s_kept, s_cpool) = (
-        Arc::clone(&engine),
-        Arc::clone(&stage_mask),
-        Arc::clone(&churn_mask),
-        Arc::clone(&mid_warmed),
-        Arc::clone(&kept_lists),
-        Arc::clone(&churn_pool),
-    );
-    let stage_probe = PublishedList::new(
-        vec![panicking_reads_with(
-            ready_worker("http://stage-probe:8000", MODEL),
-            Arc::clone(&stage_mask),
+        let (
+            c_eng,
+            c_mask,
+            c_passes,
+            c_kept,
+            c_pool,
+            c_late,
+            c_l0,
+            c_stayed,
+            c_late_stayed,
+            c_late_work,
+            c_snap_a,
+        ) = (
+            Arc::clone(&engine),
+            Arc::clone(&churn_mask),
+            Arc::clone(&catchup_passes),
+            Arc::downgrade(&kept_lists),
+            Arc::downgrade(&churn_pool_cell),
+            Arc::clone(&late_warmed),
+            Arc::clone(&list_0),
+            Arc::clone(&list0_stayed_a),
+            Arc::clone(&late_stayed_a),
+            Arc::clone(&late_a_work),
+            Arc::clone(&snap_a),
+        );
+        let churn_worker = panicking_reads_with(
+            ready_worker("http://churn-0:8000", MODEL),
+            Arc::clone(&churn_mask),
             Arc::new(move || {
-                s_mask.store(0, Ordering::Release);
-                let _ = s_eng.under(&s_eng.in_force()).warm_members(s_mid.lent());
-                let first_churn = PublishedList::new(Arc::clone(&s_cpool));
-                let _ = s_eng.members_of(first_churn.lent());
-                s_cmask.store(PANIC_URL, Ordering::Release);
-                s_kept.lock().push(first_churn);
+                let pass = c_passes.fetch_add(1, Ordering::AcqRel) + 1;
+                if pass == 1 {
+                    let _ = c_eng.under(&c_eng.in_force()).warm_members(c_late.lent());
+                    c_late_stayed.store(
+                        c_eng.members_of(c_late.lent()).reported_is(&c_snap_a),
+                        Ordering::Release,
+                    );
+                    let saved = ON_PATH_WORK.replace((0, 0));
+                    let who = picked(&c_eng, &asks(8, &c_late, Some(Arc::clone(&c_snap_a))));
+                    let work = ON_PATH_WORK.replace(saved);
+                    *c_late_work.lock() = Some((who, work));
+                    let _ = c_eng.under(&c_eng.in_force()).warm_members(c_l0.lent());
+                    c_stayed.store(
+                        c_eng.members_of(c_l0.lent()).reported_is(&c_snap_a),
+                        Ordering::Release,
+                    );
+                }
+                if pass < 8 {
+                    if let (Some(pool_cell), Some(kept)) = (c_pool.upgrade(), c_kept.upgrade()) {
+                        let next =
+                            PublishedList::new(Arc::clone(pool_cell.get().expect("churn pool")));
+                        c_mask.store(0, Ordering::Release);
+                        let _ = c_eng.members_of(next.lent());
+                        c_mask.store(PANIC_URL, Ordering::Release);
+                        kept.lock().push(next);
+                    }
+                }
             }),
-        )]
-        .into(),
-    );
+        );
+        let weak_churn = Arc::downgrade(&churn_worker);
+        let weak_eng = Arc::downgrade(&engine);
+        let churn_pool: Arc<[Arc<dyn Worker>]> = vec![churn_worker].into();
+        let _ = churn_pool_cell.set(Arc::clone(&churn_pool));
 
-    engine.preconvert_loads(&snap_a, t0);
-    let _ = engine.under(&engine.in_force()).warm_members(list_0.lent());
-    let _ = engine.members_of(stage_probe.lent());
-    assert!(engine.members_of(list_0.lent()).reported_is(&snap_a));
+        let (s_eng, s_mask, s_cmask, s_mid, s_kept, s_cpool) = (
+            Arc::clone(&engine),
+            Arc::clone(&stage_mask),
+            Arc::clone(&churn_mask),
+            Arc::clone(&mid_warmed),
+            Arc::downgrade(&kept_lists),
+            Arc::clone(&churn_pool),
+        );
+        let stage_probe = PublishedList::new(
+            vec![panicking_reads_with(
+                ready_worker("http://stage-probe:8000", MODEL),
+                Arc::clone(&stage_mask),
+                Arc::new(move || {
+                    s_mask.store(0, Ordering::Release);
+                    let _ = s_eng.under(&s_eng.in_force()).warm_members(s_mid.lent());
+                    let first_churn = PublishedList::new(Arc::clone(&s_cpool));
+                    let _ = s_eng.members_of(first_churn.lent());
+                    s_cmask.store(PANIC_URL, Ordering::Release);
+                    if let Some(kept) = s_kept.upgrade() {
+                        kept.lock().push(first_churn);
+                    }
+                }),
+            )]
+            .into(),
+        );
 
-    stage_mask.store(PANIC_URL, Ordering::Release);
-    engine.preconvert_loads(&snap_b, t0 + Duration::from_millis(10));
+        engine.preconvert_loads(&snap_a, t0);
+        let _ = engine.under(&engine.in_force()).warm_members(list_0.lent());
+        let _ = engine.members_of(stage_probe.lent());
+        assert!(engine.members_of(list_0.lent()).reported_is(&snap_a));
 
-    assert_eq!(
-        catchup_passes.load(Ordering::Acquire),
-        1,
-        "catch-up must bound to one pass past the registration cutoff"
-    );
-    assert!(
-        list0_stayed_a.load(Ordering::Acquire),
-        "re-warming a pre-cutoff list during catch-up must keep prior snapshot A"
-    );
-    for (name, list) in [
-        ("list_0", &list_0),
-        ("mid_warmed", &mid_warmed),
-        ("late_warmed", &late_warmed),
-    ] {
+        stage_mask.store(PANIC_URL, Ordering::Release);
+        engine.preconvert_loads(&snap_b, t0 + Duration::from_millis(10));
+
+        assert_eq!(
+            catchup_passes.load(Ordering::Acquire),
+            super::super::CATCHUP_PASSES,
+            "catch-up must stop at the bounded pass limit under continuous registration"
+        );
         assert!(
-            engine.members_of(list.lent()).reported_is(&snap_b),
-            "{name} must hold incoming snapshot B rows after publication"
+            list0_stayed_a.load(Ordering::Acquire),
+            "re-warming a pre-cutoff list during catch-up must keep prior snapshot A"
         );
-        let _ = ON_PATH_WORK.replace((0, 0));
+        assert!(
+            late_stayed_a.load(Ordering::Acquire),
+            "warming a post-cutoff list during catch-up must keep prior snapshot A until publish"
+        );
         assert_eq!(
-            picked(&engine, &asks(10, list, Some(Arc::clone(&snap_b)))),
-            3
+            *late_a_work.lock(),
+            Some((1, (0, 0))),
+            "decision on A over a late-warmed list during catch-up must incur zero on-path work"
         );
-        assert_eq!(
-            ON_PATH_WORK.replace((0, 0)),
-            (0, 0),
-            "{name} must incur zero on-path work on B"
-        );
-    }
+        for (name, list) in [
+            ("list_0", &list_0),
+            ("mid_warmed", &mid_warmed),
+            ("late_warmed", &late_warmed),
+        ] {
+            assert!(
+                engine.members_of(list.lent()).reported_is(&snap_b),
+                "{name} must hold incoming snapshot B rows after publication"
+            );
+            let _ = ON_PATH_WORK.replace((0, 0));
+            assert_eq!(
+                picked(&engine, &asks(10, list, Some(Arc::clone(&snap_b)))),
+                3
+            );
+            assert_eq!(
+                ON_PATH_WORK.replace((0, 0)),
+                (0, 0),
+                "{name} must incur zero on-path work on B"
+            );
+        }
+        drop(engine);
+        (weak_churn, weak_eng)
+    };
+    assert_eq!(
+        weak_churn.strong_count(),
+        0,
+        "churn worker must not leak through callback reference cycles"
+    );
+    assert_eq!(
+        weak_eng.strong_count(),
+        0,
+        "engine must not leak through callback reference cycles"
+    );
 
     let reload_engine = preset("least_load");
     reload_engine.preconvert_loads(&snap_a, t0);

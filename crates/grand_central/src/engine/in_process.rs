@@ -321,7 +321,6 @@ pub(crate) struct PoolMembers {
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
     listed: AtomicU64,
-    tracked_seq: AtomicU64,
 }
 
 const LABELLED_UNSAID: u8 = 0;
@@ -1430,15 +1429,14 @@ impl InProcess {
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
             listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
-            tracked_seq: AtomicU64::new(0),
         }
     }
 }
 
+pub(crate) const CATCHUP_PASSES: usize = 4;
 type List = Arc<lists::Made>;
-type Cut = Option<(Weak<LoadSnapshot>, u64)>;
-type Tracked = (Vec<(Weak<lists::Made>, u64)>, Weak<LoadSnapshot>, u64, Cut);
-type Step<'a> = Option<(Option<u64>, &'a Arc<LoadSnapshot>)>;
+type Tracked = (Vec<(Weak<lists::Made>, u64)>, Weak<LoadSnapshot>, u64);
+type Step<'a> = Option<(u64, Option<&'a Arc<LoadSnapshot>>)>;
 type Staged = (List, StagedRows);
 pub(crate) struct StagedLoads(Option<(Arc<LoadSnapshot>, u64, u64)>, Vec<Staged>);
 
@@ -1452,7 +1450,6 @@ impl InProcess {
                 }
                 t.2 += 1;
                 let s = t.2;
-                made.members.tracked_seq.store(s, Ordering::Release);
                 t.0.push((Arc::downgrade(made), s));
             }
         }
@@ -1460,11 +1457,7 @@ impl InProcess {
 
     pub(super) fn preconvert_member(&self, members: &PoolMembers) {
         if let (false, Some(r)) = (members.workers().is_empty(), members.records.get()) {
-            let s = members.tracked_seq.load(Ordering::Acquire);
-            let last = match &*self.tracked.lock() {
-                (_, c, _, Some((i, k))) if s > *k => i.upgrade().or_else(|| c.upgrade()),
-                t => t.1.upgrade(),
-            };
+            let last = self.tracked.lock().1.upgrade();
             if let Some(loads) = last {
                 let at = (&self.clock, self.clock.micros(Instant::now()));
                 let _ = self.held(|| r.preconvert((members.workers(), &loads), at));
@@ -1477,7 +1470,7 @@ impl InProcess {
         let (mut t, doc) = (self.tracked.lock(), self.document.load());
         let (app, seen) = (doc.wants_preconvert().then_some(doc.applied), t.2);
         if let Some(at) = app {
-            let from = step.map_or(0, |(s, _)| s.unwrap_or(u64::MAX));
+            let from = step.map_or(0, |(s, _)| s);
             if step.is_none() || seen > from {
                 t.0.retain(|(w, s)| {
                     if *s <= from {
@@ -1490,23 +1483,20 @@ impl InProcess {
                     })
                 });
             }
-            prev = step.map(|(s, l)| match s {
-                Some(_) => (Weak::new(), t.3.replace((Arc::downgrade(l), seen))),
-                None => (mem::replace(&mut t.1, Arc::downgrade(l)), t.3.take()),
-            });
+            prev = step.and_then(|(_, l)| Some(mem::replace(&mut t.1, Arc::downgrade(l?))));
         } else {
-            stale = Some((mem::take(&mut t.0), mem::take(&mut t.1), t.3.take()));
+            stale = Some((mem::take(&mut t.0), mem::take(&mut t.1)));
         }
         drop(t);
         drop((stale, prev));
         (app, [live, retired], seen)
     }
 
-    fn stage(&self, live: Vec<List>, loads: &Arc<LoadSnapshot>, at: u64) -> Vec<Staged> {
+    fn stage(&self, live: Vec<List>, l: &Arc<LoadSnapshot>, at: u64) -> Vec<Staged> {
         let at = (&self.clock, at);
         let pair = |m: List| {
             let r = m.members.records.get()?;
-            let b = self.held(|| r.build_preconvert((m.members.workers(), loads), at))??;
+            let b = self.held(|| r.build_preconvert((m.members.workers(), l), at))??;
             Some((m, b))
         };
         live.into_iter().filter_map(pair).collect()
@@ -1519,26 +1509,35 @@ impl InProcess {
         StagedLoads(head, self.stage(live, loads, at))
     }
 
-    pub(crate) fn finish_staged(&self, StagedLoads(head, entries): &mut StagedLoads) {
-        if let Some((loads, seen, at)) = head.as_ref() {
-            if let (Some(app), [extra, _], _) = self.collect_tracked(Some((Some(*seen), loads))) {
-                entries.retain(|(m, _)| m.under >= app);
-                entries.extend(self.stage(extra, loads, *at));
-            } else {
+    pub(crate) fn finish_staged_pass(&self, StagedLoads(head, entries): &mut StagedLoads) -> bool {
+        if let Some((loads, seen, at)) = head.as_mut() {
+            let (Some(app), [extra, _], now) = self.collect_tracked(Some((*seen, None))) else {
                 (*head, *entries) = (None, Vec::new());
+                return false;
+            };
+            *seen = now;
+            entries.retain(|(m, _)| m.under >= app);
+            if !extra.is_empty() {
+                entries.extend(self.stage(extra, loads, *at));
+                return true;
             }
         }
+        false
+    }
+
+    pub(crate) fn finish_staged(&self, staged: &mut StagedLoads) {
+        let _ = (0..CATCHUP_PASSES).all(|_| self.finish_staged_pass(staged));
     }
 
     pub(crate) fn publish_staged(&self, StagedLoads(head, entries): StagedLoads) {
         if let Some((loads, _, _)) = head {
-            let app = self.document.load().applied;
-            for (m, b) in entries {
-                if let (true, Some(r)) = (m.under >= app, m.members.records.get()) {
+            let doc = self.document.load();
+            for (m, b) in entries.into_iter().filter(|_| doc.wants_preconvert()) {
+                if let (true, Some(r)) = (m.under >= doc.applied, m.members.records.get()) {
                     r.publish_preconvert(&loads, b);
                 }
             }
-            let _ = self.collect_tracked(Some((None, &loads)));
+            let _ = self.collect_tracked(Some((u64::MAX, Some(&loads))));
         }
     }
 

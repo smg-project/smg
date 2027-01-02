@@ -2051,9 +2051,9 @@ impl PoolRecords {
     }
 
     pub(crate) fn preconvert(&self, p: ListLoads<'_>, at: ClockAt<'_>) {
-        if let Some(b) = self.build_preconvert(p, at) {
-            self.publish_preconvert(p.1, b);
-        }
+        let _ = self
+            .build_preconvert(p, at)
+            .map(|b| self.publish_preconvert(p.1, b));
     }
 }
 
