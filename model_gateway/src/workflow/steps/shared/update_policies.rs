@@ -33,9 +33,9 @@ use crate::{
 /// events; direct ZMQ streams load records only. A worker that streams nothing still tells
 /// the monitor, which ends the stream a former object has under the URL (nothing else on the
 /// replace path stops it). A registration and an update that rebuilt the worker both come
-/// here, so they cannot choose differently. The monitor reads the registry and desired kind
-/// under its slot lock on every turn, so a delayed add never opens a stream for a removed
-/// worker or reinstalls one retired by a newer spec.
+/// here, so they cannot choose differently. The monitor reads the registry under its slot
+/// lock on each turn with the desired stream kind, so a delayed add never opens a stream for
+/// a removed worker or reinstalls one retired by a newer spec.
 pub(crate) async fn start_kv_stream(
     app_context: &AppContext,
     worker: &Arc<dyn Worker>,
@@ -101,7 +101,7 @@ struct RunnerGuard(Option<Arc<PolicyRegistry>>);
 impl Drop for RunnerGuard {
     fn drop(&mut self) {
         if let Some(s) = self.0.take().as_ref().and_then(|p| p.pd_sync(false)) {
-            s.finish(Err("PD stream reconciliation task aborted".into()));
+            s.finish(None, Some("PD stream reconciliation task aborted".into()));
         }
     }
 }
@@ -118,16 +118,16 @@ fn ensure_pd_sync(app: &AppContext, refresh: bool) -> Option<(u64, u64, Receiver
             if let Some(s) = p.pd_sync(false) {
                 let mut g = target;
                 while let Some(next) = {
-                    let out = AssertUnwindSafe(follow_spec(&e, &l, &p, &w))
+                    let err = AssertUnwindSafe(follow_spec(&e, &l, &p, &w))
                         .catch_unwind()
                         .await
-                        .map(|()| g)
-                        .map_err(|err| {
+                        .err()
+                        .map(|err| {
                             let s = err.downcast_ref::<String>().map(String::as_str);
                             let m = err.downcast_ref::<&str>().copied().or(s).unwrap_or("panic");
                             format!("PD stream reconciliation panicked: {m}")
                         });
-                    s.finish(out)
+                    s.finish(Some(g), err)
                 } {
                     g = next;
                 }
@@ -139,16 +139,15 @@ fn ensure_pd_sync(app: &AppContext, refresh: bool) -> Option<(u64, u64, Receiver
 }
 
 pub(crate) async fn sync_pd_runtime(app: &AppContext) -> WorkflowResult<()> {
-    let Some((target, base_seq, mut rx)) = ensure_pd_sync(app, true) else {
+    let Some((t, b, mut rx)) = ensure_pd_sync(app, true) else {
         return Ok(());
     };
-    let done = rx
-        .wait_for(|(r, p)| *r >= target || p.as_ref().is_some_and(|(s, _)| *s > base_seq))
-        .await;
+    let hit = |(r, p): &SyncSnap| *r >= t || p.as_ref().is_some_and(|(s, g, _)| *s > b && *g >= t);
+    let done = rx.wait_for(hit).await;
     match done.as_deref() {
-        Ok((r, Some((_, message)))) if *r < target => Err(WorkflowError::StepFailed {
+        Ok((r, Some((_, g, m)))) if *r < t && *g >= t => Err(WorkflowError::StepFailed {
             step_id: wfaas::StepId::new("pd_stream_sync"),
-            message: message.clone(),
+            message: m.clone(),
         }),
         _ => Ok(()),
     }
@@ -352,7 +351,6 @@ impl UpdatePoliciesStep {
         }
         let synced = sync_pd_runtime(app_context).await;
         unstarted.2 = false;
-        synced?;
 
         // A label that does not place its model is logged here, behind the step's last wait, so a
         // retried step writes no second line; its free-text value is not written.
@@ -391,7 +389,7 @@ impl UpdatePoliciesStep {
             workers.len(),
             updated_models.len()
         );
-        Ok(())
+        synced
     }
 }
 

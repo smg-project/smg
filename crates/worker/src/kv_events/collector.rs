@@ -664,9 +664,16 @@ impl<H: KvEventHost> KvEventCollector<H> {
     pub async fn reconcile_worker_retrying(
         &self,
         worker: &Arc<dyn Worker>,
-        desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+        mut desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
     ) {
-        self.apply_worker_stream(worker, true, false, desired).await;
+        let none = desired(worker).is_none_or(|k| !Self::supports_kind(worker, k));
+        let mut guard = self.arm_retire(worker, none);
+        (guard.detached, guard.load_seq) = (none, none.then(|| worker_load_seq(worker)));
+        self.apply_worker_stream(worker, true, false, |w| {
+            guard.worker = None;
+            desired(w)
+        })
+        .await;
     }
 
     /// Restarts an active or ended `kind` subscription held by `worker`, or reconciles `worker` to
@@ -744,7 +751,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let model_id = Self::normalize_model_id(worker.model_id());
         let mut retired = None::<Arc<AtomicBool>>;
 
+        let mut init_detach = reconcile_kind && retire_on_drop;
         let mut retire_on_drop = self.arm_retire(worker, retire_on_drop);
+        retire_on_drop.detached = init_detach;
+        retire_on_drop.load_seq = init_detach.then(|| worker_load_seq(worker));
         loop {
             let mut handles = self.worker_handles.lock().await;
             // Under the slot lock, on every turn: a stopped collector starts
@@ -778,6 +788,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 .as_deref()
                 .and_then(|k| handles.member_kind(k, worker));
             let desired_kind = desired(worker).filter(|&k| Self::supports_kind(worker, k));
+            if init_detach && desired_kind.is_some() {
+                init_detach = false;
+                (retire_on_drop.detached, retire_on_drop.load_seq) = (false, None);
+            }
             let (slot_key, rank) = (Self::slot_key(worker), worker.dp_rank());
             let again = same_kind.is_some()
                 && desired_kind.is_some_and(|kind| {
@@ -5460,6 +5474,185 @@ mod tests {
             "a superseded add's deferred cleanup must not retire its successor's stall"
         );
         assert!(rt.engine_stalled());
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canceling_streamless_reconcile_during_initial_slot_lock_retires_pushed_loads() {
+        use std::{future::Future as _, task::Poll, time::Instant};
+
+        use crate::{
+            common_proto::EngineLoad, health::liveness, identity::basic::StallReason,
+            load::monitor::WorkerMonitor, test_support::LoadReaders, worker::WorkerStatus,
+        };
+
+        let url = "grpc://cancel-reconcile-initial-lock.invalid:9000";
+        let host = Arc::new(RecordingHost::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let stalled_load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+
+        let first = unconnected_grpc_worker_at(url);
+        first.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&first)).expect("registered");
+        collector
+            .on_worker_added(&first, SubscriptionKind::Events)
+            .await;
+        monitor.apply_pushed_load(&first, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt = first.runtime_state().expect("runtime");
+        assert!(rt.pushes_load_records() && rt.engine_stalled());
+        assert_eq!(first.stall_reason(), Some(StallReason::Wedged));
+        assert!(monitor.load_snapshot().get(url).is_some());
+
+        let mut done = collector.deferred_retires.subscribe();
+
+        // 1. reconcile_worker(None) canceled on the initial lock retires pushed loads and wedge.
+        let second = unconnected_grpc_worker_at(url);
+        second.set_status(WorkerStatus::Ready);
+        registry.register_or_replace(Arc::clone(&second));
+        let before = *done.borrow();
+        let slot_guard = collector.worker_handles.lock().await;
+        let mut fut = Box::pin(collector.reconcile_worker(&second, |_| None));
+        std::future::poll_fn(|cx| {
+            assert!(fut.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(fut);
+        drop(slot_guard);
+        tokio::time::timeout(Duration::from_secs(2), done.wait_for(|&c| c > before))
+            .await
+            .expect("reconcile_worker(None) deferred cleanup ran")
+            .expect("channel open");
+        assert!(
+            !rt.pushes_load_records(),
+            "canceled reconcile_worker(None) must clear inherited pushes_load_records"
+        );
+        assert!(!rt.engine_stalled() && second.stall_reason().is_none());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        liveness::sweep_with(
+            &second,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_nanos(1),
+        );
+        assert_eq!(
+            second.stall_reason(),
+            None,
+            "idle worker after canceled reconcile_worker(None) must not become Unreachable"
+        );
+
+        // 2. reconcile_worker_retrying(None) canceled on the initial lock also retires them.
+        collector
+            .on_worker_added(&second, SubscriptionKind::Events)
+            .await;
+        monitor.apply_pushed_load(&second, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let third = unconnected_grpc_worker_at(url);
+        third.set_status(WorkerStatus::Ready);
+        registry.register_or_replace(Arc::clone(&third));
+        let before = *done.borrow();
+        let slot_guard = collector.worker_handles.lock().await;
+        let mut fut = Box::pin(collector.reconcile_worker_retrying(&third, |_| None));
+        std::future::poll_fn(|cx| {
+            assert!(fut.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(fut);
+        drop(slot_guard);
+        tokio::time::timeout(Duration::from_secs(2), done.wait_for(|&c| c > before))
+            .await
+            .expect("reconcile_worker_retrying(None) deferred cleanup ran")
+            .expect("channel open");
+        assert!(
+            !rt.pushes_load_records(),
+            "canceled reconcile_worker_retrying(None) must clear inherited pushes_load_records"
+        );
+        assert!(!rt.engine_stalled() && third.stall_reason().is_none());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        liveness::sweep_with(
+            &third,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_nanos(1),
+        );
+        assert_eq!(
+            third.stall_reason(),
+            None,
+            "idle worker after canceled reconcile_worker_retrying(None) must not become Unreachable"
+        );
+
+        // 3. A newer load record arriving before deferred cleanup runs is kept (sequence check).
+        collector
+            .on_worker_added(&third, SubscriptionKind::Events)
+            .await;
+        monitor.apply_pushed_load(&third, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let fourth = unconnected_grpc_worker_at(url);
+        fourth.set_status(WorkerStatus::Ready);
+        registry.register_or_replace(Arc::clone(&fourth));
+        let before = *done.borrow();
+        let slot_guard = collector.worker_handles.lock().await;
+        let mut fut = Box::pin(collector.reconcile_worker_retrying(&fourth, |_| None));
+        std::future::poll_fn(|cx| {
+            assert!(fut.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(fut);
+        monitor.apply_pushed_load(&fourth, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        drop(slot_guard);
+        tokio::time::timeout(Duration::from_secs(2), done.wait_for(|&c| c > before))
+            .await
+            .expect("sequence-checked deferred cleanup ran")
+            .expect("channel open");
+        assert!(
+            rt.pushes_load_records() && rt.engine_stalled(),
+            "sequence-checked cleanup must keep a newer load record"
+        );
+
+        // 4. Streamed reconcile_worker_retrying canceled at initial lock keeps inherited wedge.
+        let fifth = unconnected_grpc_worker_at(url);
+        fifth.set_status(WorkerStatus::Ready);
+        registry.register_or_replace(Arc::clone(&fifth));
+        let slot_guard = collector.worker_handles.lock().await;
+        let mut fut = Box::pin(
+            collector.reconcile_worker_retrying(&fifth, |_| Some(SubscriptionKind::Loads)),
+        );
+        std::future::poll_fn(|cx| {
+            assert!(fut.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(fut);
+        drop(slot_guard);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            fifth.stall_reason(),
+            Some(StallReason::Wedged),
+            "streamed reconcile_worker_retrying must keep inherited wedge before retry"
+        );
+        assert!(rt.engine_stalled());
+
         collector.stop().await;
     }
 

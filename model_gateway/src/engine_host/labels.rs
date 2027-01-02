@@ -20,7 +20,7 @@ use crate::{policies::LentTrees, routers::common::snapshot::WorkerRegistry};
 
 type Pd = Option<&'static str>;
 type RespecOut = Result<(PolicySpec, AppliedSpec, Option<String>), String>;
-pub(crate) type SyncSnap = (u64, Option<(u64, String)>);
+pub(crate) type SyncSnap = (u64, Option<(u64, u64, String)>);
 /// `labels` maps exact model IDs to policy preset names; the last argument is the generation.
 pub(crate) type Respec = Box<dyn Fn(&BTreeMap<String, String>, Pd, u64) -> RespecOut + Send + Sync>;
 
@@ -43,6 +43,9 @@ struct SyncState {
     panic_seq: u64,
 }
 
+/// Coalesces PD stream sync into one runner. `claim` and `finish` share `state`, so each claim
+/// spawns or joins a runner covering its target (now or chained). A panic fails waiters up to the
+/// attempted generation and chains if newer work is pending; an abort stops and fails all.
 pub(crate) struct StreamSync {
     state: Mutex<SyncState>,
     tx: watch::Sender<SyncSnap>,
@@ -57,23 +60,21 @@ impl StreamSync {
         })
     }
 
-    pub(crate) fn finish(&self, out: Result<u64, String>) -> Option<u64> {
+    pub(crate) fn finish(&self, attempted: Option<u64>, err: Option<String>) -> Option<u64> {
         let mut st = self.state.lock();
-        let panic = match out {
-            Ok(g) => {
-                st.reconciled = st.reconciled.max(g);
-                None
-            }
-            Err(msg) => {
-                error!(panic = %msg, "PD stream reconciliation failed");
-                st.panic_seq = st.panic_seq.saturating_add(1);
-                Some((st.panic_seq, msg))
-            }
-        };
-        let next = (panic.is_none() && st.applied > st.reconciled).then_some(st.applied);
-        st.running = next.is_some();
+        let failed = attempted.unwrap_or(st.applied);
+        let panic = err.map(|msg| {
+            error!(generation = failed, panic = %msg, "PD stream reconciliation failed");
+            st.panic_seq = st.panic_seq.saturating_add(1);
+            (st.panic_seq, failed, msg)
+        });
+        if let (None, Some(g)) = (&panic, attempted) {
+            st.reconciled = st.reconciled.max(g);
+        }
+        let next = attempted.is_some_and(|g| st.applied > g);
+        st.running = next;
         let _ = self.tx.send((st.reconciled, panic));
-        next
+        next.then_some(st.applied)
     }
 }
 
@@ -153,9 +154,8 @@ impl PolicyLabelHost for Host {
         let refused = match (maker.respec)(labels, pd, generation) {
             Ok((doc, spec, warn)) => {
                 let mut st = maker.pd.lock();
-                st.built = pd;
-                st.built_limited = spec.overload_switch() != OverloadSwitch::Off;
-                st.warning = warn.filter(|_| !st.built_limited);
+                let limited = spec.overload_switch() != OverloadSwitch::Off;
+                (st.built, st.built_limited, st.warning) = (pd, limited, warn.filter(|_| !limited));
                 return Some((doc, spec));
             }
             Err(refused) => refused,
@@ -186,8 +186,7 @@ impl PolicyLabelHost for Host {
     fn unchanged(&self) {
         if let Some(m) = self.0.get() {
             let mut st = m.pd.lock();
-            st.applied = st.built;
-            st.warning = None;
+            (st.applied, st.warning) = (st.built, None);
         }
     }
 

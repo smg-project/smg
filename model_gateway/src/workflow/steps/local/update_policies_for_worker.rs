@@ -35,7 +35,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
         if let Some(source) = &context.data.expanded_zmq_source {
             let mut unstarted = RetireUnstartedStalls(app_context, updated_workers, false);
             RemoveFromPolicyRegistryStep::forget(app_context, std::slice::from_ref(source), &[])
-                .await?;
+                .await;
             unstarted.1 = &[];
             let hint = source
                 .metadata()
@@ -43,7 +43,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
                 .labels
                 .get("policy")
                 .map(String::as_str);
-            UpdatePoliciesStep::register(app_context, updated_workers, hint, true).await?;
+            let reg = UpdatePoliciesStep::register(app_context, updated_workers, hint, true).await;
             let connected = app_context.worker_registry.connect_signal_sender();
             for rank in updated_workers {
                 pd_admission::announce_decode_window(&app_context.worker_registry, rank);
@@ -55,6 +55,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
                     .into(),
                 );
             }
+            reg?;
             return Ok(StepResult::Success);
         }
 
