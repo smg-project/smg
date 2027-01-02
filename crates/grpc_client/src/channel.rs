@@ -38,7 +38,7 @@ use std::{
     net::SocketAddr,
     pin::{pin, Pin},
     sync::{
-        atomic::{fence, AtomicU64, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
@@ -182,6 +182,33 @@ impl GrpcFraming {
     }
 }
 
+tokio::task_local! {
+    static SEND_COMPLETE: Arc<AtomicBool>;
+}
+
+/// Records acceptance of the entire request by h2, including its end-of-stream frame.
+/// Scope a fresh receipt to one RPC, including the wait for response headers.
+#[derive(Default)]
+pub struct SendReceipt(Arc<AtomicBool>);
+
+impl SendReceipt {
+    pub async fn track<F: Future>(&self, call: F) -> F::Output {
+        SEND_COMPLETE.scope(Arc::clone(&self.0), call).await
+    }
+
+    fn complete() {
+        let _ = SEND_COMPLETE.try_with(|sent| sent.store(true, Ordering::Relaxed));
+    }
+
+    fn tracked() -> bool {
+        SEND_COMPLETE.try_with(|_| ()).is_ok()
+    }
+
+    pub fn sent(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 impl Service<Request<tonic::body::Body>> for Channel {
     type Response = Response<RecvBody>;
     type Error = BoxError;
@@ -239,6 +266,12 @@ impl Service<Request<tonic::body::Body>> for Channel {
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
+            if ended && SendReceipt::tracked() {
+                poll_fn(|cx| connection.requests.poll_ready(cx))
+                    .await
+                    .map_err(|e| connection.end.failure(e))?;
+                SendReceipt::complete();
+            }
             exchange(
                 response,
                 stream,
@@ -1094,7 +1127,11 @@ async fn exchange(
         if let Some(pending) = &mut write {
             let written = Pin::new(pending).poll(cx);
             match written {
-                Poll::Ready(Ok(()) | Err(Unwritten::Stream)) => write = None,
+                Poll::Ready(Ok(())) => {
+                    SendReceipt::complete();
+                    write = None;
+                }
+                Poll::Ready(Err(Unwritten::Stream)) => write = None,
                 Poll::Ready(Err(Unwritten::Body(e))) => return Poll::Ready(Err(e)),
                 Poll::Pending => {}
             }
@@ -1103,7 +1140,7 @@ async fn exchange(
     })
     .await?
     .map_err(|e| end.failure(e))?;
-    let (mut parts, stream) = head.into_parts();
+    let (mut parts, mut stream) = head.into_parts();
     let confirm = confirm.filter(|_| {
         !end.confirmed.load(Ordering::Acquire)
             && parts.status == 200
@@ -1122,6 +1159,21 @@ async fn exchange(
             .is_some_and(|v| v != "identity");
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
+    } else if SendReceipt::tracked() || (!detach_write && parts.status != StatusCode::OK) {
+        // Even an untracked prefill can be refused before it finishes uploading.
+        if let Some(mut pending) = write.take() {
+            if parts.status == StatusCode::OK {
+                finish_tracked_upload(pending, &mut stream, &end).await?;
+            } else {
+                // A refusing proxy may drain the request before ending its response.
+                // Close our half without sending the remaining prompt or recording a receipt.
+                pending.stream.reserve_capacity(0);
+                if let Err(error) = pending.stream.send_data(Bytes::new(), true) {
+                    // A reset after a complete response can close the send half first.
+                    debug!(%error, "the refused upload was already closed");
+                }
+            }
+        }
     }
     let write = write.map(|mut pending| {
         if detach_write {
@@ -1155,6 +1207,36 @@ async fn exchange(
     Ok(Response::from_parts(parts, body))
 }
 
+async fn finish_tracked_upload(
+    mut write: BodyWrite,
+    stream: &mut RecvStream,
+    end: &End,
+) -> Result<(), BoxError> {
+    loop {
+        tokio::select! {
+            biased;
+            // An early refusal can end the response without granting more upload
+            // credit. Leave its trailers on the stream for tonic.
+            data = stream.data() => match data {
+                None => return Ok(()),
+                Some(Err(error)) => return Err(end.failure(error)),
+                Some(Ok(chunk)) if chunk.is_empty() => continue,
+                Some(Ok(_)) => return Err(Box::new(tonic::Status::data_loss(
+                    "decode returned response data before the complete unary request",
+                ))),
+            },
+            result = &mut write => {
+                match result {
+                    Ok(()) => SendReceipt::complete(),
+                    Err(Unwritten::Stream) => {}
+                    Err(Unwritten::Body(error)) => return Err(error),
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
 enum Unwritten {
     Body(BoxError),
     Stream,
@@ -1176,7 +1258,7 @@ struct BodyWrite {
     /// `Some(None)` means the frame being written is the body's last.
     next: Option<Option<Result<Frame<Bytes>, tonic::Status>>>,
     pending: Option<(Bytes, bool)>,
-    started: bool,
+    needs_credit: bool,
     /// Set for detached writers so body errors are published before `RST_STREAM(CANCEL)`.
     body_error: Option<oneshot::Sender<BoxError>>,
 }
@@ -1188,7 +1270,9 @@ impl BodyWrite {
             body,
             next: None,
             pending: None,
-            started: false,
+            // h2 can buffer FIRST_DATA behind a peer's stream limit. A tracked
+            // upload must receive credit on an open stream before its first write.
+            needs_credit: SendReceipt::tracked(),
             body_error: None,
         }
     }
@@ -1216,7 +1300,7 @@ impl Future for BodyWrite {
                         .send_data(Bytes::new(), *end)
                         .map_err(stream_ended)?;
                 } else {
-                    let granted = if this.started {
+                    let granted = if this.needs_credit {
                         this.stream.reserve_capacity(data.len());
                         match ready!(this.stream.poll_capacity(cx)) {
                             Some(granted) => granted.map_err(stream_ended)?,
@@ -1230,7 +1314,7 @@ impl Future for BodyWrite {
                             }
                         }
                     } else {
-                        this.started = true;
+                        this.needs_credit = true;
                         FIRST_DATA
                     };
                     let piece = data.split_to(granted.min(data.len()));
