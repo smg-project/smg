@@ -1539,7 +1539,7 @@ struct ServingArgs {
     cors_allowed_origins: Vec<String>,
 
     /// Standing concurrent requests; permits last through streaming responses.
-    /// -1 (default) bounds single-model fleets to 90% of healthy
+    /// Negative values (default -1) bound single-model fleets to 90% of healthy
     /// servers' max_running_requests per gateway (unstated peers take the
     /// reporting mean; fallback 1024/core, min 4096, when none reports,
     /// multi-model, or labeled pools; disabled process-wide while any bound scheduler holds); 0 = off.
@@ -1548,7 +1548,7 @@ struct ServingArgs {
 
     /// Queue size for pending requests when the concurrency bound is reached
     /// (0 = no queue, return 429 immediately). Defaults to 10 when
-    /// --max-concurrent-requests is -1 without --priority-scheduler-enabled
+    /// --max-concurrent-requests is negative (default -1) without --priority-scheduler-enabled
     /// (multi-model, labeled-pool, and holding-policy fleets included), and 100 otherwise.
     #[arg(long, help_heading = "Rate Limiting")]
     queue_size: Option<usize>,
@@ -4866,6 +4866,18 @@ mod tests {
                 "on",
                 "--grand-central-address",
                 "127.0.0.1:9000",
+            ]),
+            (None, 10)
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(
+            resolve(&[
+                "--grand-central",
+                "on",
+                "--grand-central-address",
+                "127.0.0.1:9000",
+                "--max-concurrent-requests",
+                "-2",
             ]),
             (None, 10)
         );

@@ -1170,32 +1170,34 @@ def test_a_termination_grace_that_is_not_whole_seconds_is_refused_by_the_schema(
 
 
 @needs_helm
-@pytest.mark.parametrize("value", [-1, 0, 4096])
+@pytest.mark.parametrize("value", [-2, -1, 0, 4096])
 def test_the_concurrency_bound_value_reaches_the_launcher_as_given(value):
     """``router.maxConcurrentRequests`` is passed through as the launcher's
-    ``--max-concurrent-requests``, sentinels included: the gateway reads -1 as
-    the automatic bound and 0 as no bound."""
+    ``--max-concurrent-requests``, sentinels included: the gateway reads any
+    negative value (default -1) as the automatic bound and 0 as no bound."""
     _, documents = render(f"router.maxConcurrentRequests={value}")
     assert launcher_args(router_container(documents)["args"]).max_concurrent_requests == value
 
 
 @needs_chart
 def test_the_schema_says_what_the_concurrency_sentinels_do():
-    """The schema describes the key with the gateway's rule for -1 and 0,
-    where the values comment used to say -1 meant unlimited."""
+    """The schema describes the key with the gateway's rule for negative values
+    (default -1) and 0, where the values comment used to say -1 meant unlimited."""
     schema = json.loads(SCHEMA.read_text())
     router = schema["properties"]["router"]["properties"]
     description = router["maxConcurrentRequests"]["description"]
-    assert "-1 automatically bounds" in description, description
+    assert "Negative values (default -1) automatically bound" in description, description
     assert "0 lifts the bound" in description, description
+    queue_desc = router["queueSize"]["description"]
+    assert "negative (default -1)" in queue_desc, queue_desc
 
 
 @needs_helm
 def test_queue_size_is_omitted_by_default_and_reaches_the_launcher_when_set():
     """``router.queueSize`` defaults to null so the gateway picks 10 when
-    ``maxConcurrentRequests`` is -1 and the priority scheduler is not set
-    (100 otherwise); explicit integers, including 0 and 100, are forwarded
-    verbatim."""
+    ``maxConcurrentRequests`` is negative (default -1) and the priority
+    scheduler is not set (100 otherwise); explicit integers, including 0 and
+    100, are forwarded verbatim."""
     _, default_docs = render()
     default_args = router_container(default_docs)["args"]
     assert "--queue-size" not in default_args

@@ -515,11 +515,11 @@ pub struct RouterConfig {
     pub storage_context_headers: HashMap<String, String>,
     #[serde(default)]
     pub tenant_resolution: TenantResolutionConfig,
-    /// Standing-concurrency cap; permits last through streaming responses. -1
-    /// bounds single-model fleets to 90% of healthy servers'
-    /// `max_running_requests` per gateway (unstated peers take the reporting
-    /// mean; fallback 1024/core, min 4096, when none reports, multi-model,
-    /// or labeled pools; disabled process-wide while any bound scheduler holds); 0 = off.
+    /// Standing-concurrency cap; permits last through streaming responses.
+    /// Negative values (default -1) bound single-model fleets to 90% of healthy
+    /// servers' `max_running_requests` per gateway (unstated peers take the
+    /// reporting mean; fallback 1024/core, min 4096, when none reports,
+    /// multi-model, or labeled pools; disabled process-wide while any bound scheduler holds); 0 = off.
     pub max_concurrent_requests: i32,
     /// Pending-request queue depth when the concurrency bound is full (`0` = no queue).
     /// `None` defaults to `10` when `uses_auto_admission_bound()` holds and `100` otherwise.
@@ -3202,6 +3202,14 @@ mod tests {
         };
         assert!(under_controller.uses_auto_admission_bound());
         assert_eq!(under_controller.effective_queue_size(), 10);
+
+        let under_controller_neg = RouterConfig {
+            grand_central_address: Some("127.0.0.1:9000".to_owned()),
+            max_concurrent_requests: -2,
+            ..RouterConfig::default()
+        };
+        assert!(under_controller_neg.uses_auto_admission_bound());
+        assert_eq!(under_controller_neg.effective_queue_size(), 10);
 
         let priority = RouterConfig {
             priority_scheduler_enabled: true,

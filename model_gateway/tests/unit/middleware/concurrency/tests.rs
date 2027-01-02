@@ -894,6 +894,17 @@ fn stated_max_concurrent_requests_stays_fixed_and_zero_disables() {
                 .expect("remote controller context");
             assert!(ctx.auto_bound.is_some());
 
+            let remote_neg = RouterConfig {
+                grand_central: true,
+                grand_central_address: Some("127.0.0.1:9".to_owned()),
+                max_concurrent_requests: -2,
+                ..RouterConfig::default()
+            };
+            let ctx = AppContext::from_config(remote_neg, 30, None, None)
+                .await
+                .expect("remote negative controller context");
+            assert!(ctx.auto_bound.is_some());
+
             let remote_fixed = RouterConfig {
                 grand_central: true,
                 grand_central_address: Some("127.0.0.1:9".to_owned()),
@@ -1863,6 +1874,15 @@ async fn auto_bound_default_queue_sheds_past_ten_waiters() {
     let q_controller =
         AdmissionQueue::for_config(&under_controller, true).expect("controller auto-bound queue");
     assert_eq!(q_controller.slots.available_permits(), 10);
+
+    let under_controller_neg = RouterConfig {
+        grand_central_address: Some("127.0.0.1:9000".to_owned()),
+        max_concurrent_requests: -2,
+        ..RouterConfig::default()
+    };
+    let q_controller_neg = AdmissionQueue::for_config(&under_controller_neg, true)
+        .expect("controller negative auto-bound queue");
+    assert_eq!(q_controller_neg.slots.available_permits(), 10);
 
     let disabled = RouterConfig {
         max_concurrent_requests: 0,

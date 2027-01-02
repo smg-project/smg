@@ -58,12 +58,12 @@
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "maxConcurrentRequests": {
           "type": "integer",
-          "description": "In-flight requests the gateway admits before shedding with 429 or 503 (--max-concurrent-requests), each permit held for the whole response. -1 automatically bounds single-model fleets to 90% of healthy servers' reported max_running_requests shared across gateways (estimating servers that state no window from the reporting mean, falling back to 1024 per available core, at least 4096, when no healthy server reports a window, multiple models are served, or bindings select labeled pools, and disabling the bound process-wide while any bound policy spec scheduler holds requests); 0 lifts the bound; a positive value is the bound."
+          "description": "In-flight requests the gateway admits before shedding with 429 or 503 (--max-concurrent-requests), each permit held for the whole response. Negative values (default -1) automatically bound single-model fleets to 90% of healthy servers' reported max_running_requests shared across gateways (estimating servers that state no window from the reporting mean, falling back to 1024 per available core, at least 4096, when no healthy server reports a window, multiple models are served, or bindings select labeled pools, and disabling the bound process-wide while any bound policy spec scheduler holds requests); 0 lifts the bound; a positive value is the bound."
         },
         "queueSize": {
           "type": ["integer", "null"],
           "minimum": 0,
-          "description": "Pending requests held in the admission queue when the concurrency bound is full (--queue-size). null leaves the flag unset so the gateway defaults to 10 when maxConcurrentRequests is -1 and the priority scheduler is not set (multi-model, labeled-pool, and holding-policy fleets included), and 100 otherwise; 0 disables queuing."
+          "description": "Pending requests held in the admission queue when the concurrency bound is full (--queue-size). null leaves the flag unset so the gateway defaults to 10 when maxConcurrentRequests is negative (default -1) and the priority scheduler is not set (multi-model, labeled-pool, and holding-policy fleets included), and 100 otherwise; 0 disables queuing."
         },
         "replicas": { "type": "integer", "minimum": 1 },
         "progressDeadlineSeconds": { "type": "integer", "minimum": 1 },

@@ -2680,7 +2680,7 @@ class RouterArgs:
             default=RouterArgs.max_concurrent_requests,
             help=(
                 "Standing concurrent requests; permits last through streaming"
-                " responses. -1 (default) bounds single-model fleets"
+                " responses. Negative values (default -1) bound single-model fleets"
                 " to 90%% of healthy servers' max_running_requests per gateway"
                 " (unstated peers take the reporting mean; fallback 1024/core,"
                 " min 4096, when none reports, multi-model, or labeled pools;"
@@ -2695,7 +2695,7 @@ class RouterArgs:
             help=(
                 "Queue size for pending requests when max concurrent limit reached"
                 " (0 = no queue, return 429 immediately; defaults to 10 when"
-                " --max-concurrent-requests is -1 without"
+                " --max-concurrent-requests is negative (default -1) without"
                 " --priority-scheduler-enabled"
                 " (multi-model, labeled-pool, and holding-policy fleets included),"
                 " 100 otherwise)"
