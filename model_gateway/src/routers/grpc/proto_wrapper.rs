@@ -1710,9 +1710,10 @@ impl ProtoStream {
     }
 
     pub(crate) fn take_untracked(&mut self) -> Self {
-        let mut stream = std::mem::replace(self, Self::Fanout(FanoutStream::new(Vec::new())));
-        while let Self::Tracked(tracked) = stream {
-            stream = tracked.inner;
+        let empty = || Self::Fanout(FanoutStream::new(Vec::new()));
+        let mut stream = std::mem::replace(self, empty());
+        while let Self::Tracked(mut tracked) = stream {
+            stream = std::mem::replace(&mut tracked.inner, empty());
         }
         stream
     }

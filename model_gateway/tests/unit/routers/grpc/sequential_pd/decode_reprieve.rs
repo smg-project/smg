@@ -877,6 +877,9 @@ async fn late_and_out_of_order_load_records_respect_age_and_monotonic_step_stamp
     let decode = Arc::clone(workers.decode_worker().unwrap());
     let monitor = monitor_for(&decode);
     let bound = Duration::from_secs(3);
+    let dispatched = tokio::time::Instant::now().into_std();
+    tokio::time::advance(bound).await;
+    let now = tokio::time::Instant::now().into_std();
 
     let fresh = common::EngineLoad {
         running_requests: 160,
@@ -887,9 +890,9 @@ async fn late_and_out_of_order_load_records_respect_age_and_monotonic_step_stamp
         engine_reports_steps: Some(true),
         ..Default::default()
     };
-    monitor.apply_pushed_load(&decode, 0, &fresh, tokio::time::Instant::now().into_std());
+    monitor.apply_pushed_load(&decode, 0, &fresh, now);
     assert!(matches!(
-        liveness::decode_side_reprieve(&decode, bound, bound),
+        liveness::decode_side_reprieve_at(&decode, bound, dispatched, now),
         liveness::DecodeSideReprieve::WithinBound(_)
     ));
 
@@ -898,10 +901,10 @@ async fn late_and_out_of_order_load_records_respect_age_and_monotonic_step_stamp
         engine_silence_ms: Some(2_980),
         ..fresh.clone()
     };
-    monitor.apply_pushed_load(&decode, 0, &older, tokio::time::Instant::now().into_std());
+    monitor.apply_pushed_load(&decode, 0, &older, now);
     assert!(
         matches!(
-            liveness::decode_side_reprieve(&decode, bound, bound),
+            liveness::decode_side_reprieve_at(&decode, bound, dispatched, now),
             liveness::DecodeSideReprieve::WithinBound(left) if left > Duration::from_secs(2)
         ),
         "older late-processed record must not move step stamp backwards"
@@ -919,14 +922,9 @@ async fn late_and_out_of_order_load_records_respect_age_and_monotonic_step_stamp
         engine_reports_steps: Some(true),
         ..Default::default()
     };
-    stale_monitor.apply_pushed_load(
-        &stale_decode,
-        0,
-        &aged,
-        tokio::time::Instant::now().into_std(),
-    );
+    stale_monitor.apply_pushed_load(&stale_decode, 0, &aged, now);
     assert_eq!(
-        liveness::decode_side_reprieve(&stale_decode, bound, bound),
+        liveness::decode_side_reprieve_at(&stale_decode, bound, dispatched, now),
         liveness::DecodeSideReprieve::Silent,
         "late record age plus one-way margin past window must yield Silent"
     );
@@ -1286,11 +1284,14 @@ async fn engine_stalled_flag_alone_blocks_reprieve_even_with_fresh_progress() {
     let decode = Arc::clone(workers.decode_worker().unwrap());
     let act = decode.engine_activity().unwrap();
     let rt = decode.runtime_state().unwrap();
+    let dispatched = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let now = tokio::time::Instant::now().into_std();
     act.note_decode_output_at(liveness::now_ms());
     assert_eq!(decode.stall_reason(), None);
     assert!(
         matches!(
-            liveness::decode_side_reprieve(&decode, Duration::from_secs(3), Duration::from_secs(3)),
+            liveness::decode_side_reprieve_at(&decode, Duration::from_secs(3), dispatched, now),
             liveness::DecodeSideReprieve::WithinBound(_)
         ),
         "fresh output without engine_stalled must grant a reprieve"
@@ -1298,7 +1299,7 @@ async fn engine_stalled_flag_alone_blocks_reprieve_even_with_fresh_progress() {
     rt.note_engine_stall(true);
     assert_eq!(decode.stall_reason(), None);
     assert_eq!(
-        liveness::decode_side_reprieve(&decode, Duration::from_secs(3), Duration::from_secs(3)),
+        liveness::decode_side_reprieve_at(&decode, Duration::from_secs(3), dispatched, now),
         liveness::DecodeSideReprieve::Silent,
         "engine_stalled alone must veto reprieve at the same instant"
     );
@@ -2300,6 +2301,58 @@ async fn late_cap_poll_mixed_signals_preserve_pre_cap_qualification() {
         CircuitState::Open,
         "mixed-signal timeout with both signals stale must open the decode breaker"
     );
+
+    let fresh_after_workers = vllm_pd_pair(1);
+    let fresh_after_decode = Arc::clone(fresh_after_workers.decode_worker().unwrap());
+    let fresh_after_monitor = monitor_for(&fresh_after_decode);
+    let fresh_after_dispatched = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_secs(26)).await;
+    push_step(&fresh_after_monitor, &fresh_after_decode, Some(0), true);
+    tokio::time::advance(Duration::from_secs(8)).await;
+    fresh_after_decode
+        .engine_activity()
+        .unwrap()
+        .note_decode_output_at(liveness::now_ms());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let mut fresh_after_bound = DecodeBound {
+        dispatched: fresh_after_dispatched,
+        deadline: fresh_after_dispatched + Duration::from_secs(30),
+        bound: bound_dur,
+        capped: false,
+    };
+    let mut fresh_after_voided = Duration::ZERO;
+    assert_eq!(
+        fresh_after_bound.next(
+            &mut fresh_after_voided,
+            &fresh_after_decode,
+            "chatcmpl-mixed-stale-step-fresh-token"
+        ),
+        None
+    );
+    assert!(
+        fresh_after_bound.capped,
+        "fresh post-cap token (34 s, 1 s old at 35 s) must stay Capped alongside a stale pre-cap step (26 s)"
+    );
+    let status = decode_side_silent(
+        &fresh_after_decode,
+        metrics_labels::CONNECTION_GRPC,
+        "chatcmpl-mixed-stale-step-fresh-token",
+        256,
+        fresh_after_bound,
+        "first_response",
+    );
+    let response = sequential_decode_failure(
+        &status,
+        &fresh_after_workers,
+        &AttemptLedger::default(),
+        metrics_labels::CONNECTION_GRPC,
+    );
+    assert_decode_silent_504(&response);
+    assert_eq!(
+        fresh_after_decode.circuit_breaker_state(),
+        CircuitState::Closed,
+        "fresh post-cap token alongside a stale pre-cap step must not charge the decode breaker"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2361,52 +2414,61 @@ async fn late_cap_poll_exact_cap_observation_survives_fractional_millisecond_del
         "two 5000.5 ms advances must cover the submillisecond phase with 5000 ms whole-ms age"
     );
 
-    let post_workers = vllm_pd_pair(1);
-    let post_decode = Arc::clone(post_workers.decode_worker().unwrap());
-    let post_dispatched = tokio::time::Instant::now().into_std();
-    tokio::time::advance(Duration::from_millis(30_001)).await;
-    post_decode
-        .engine_activity()
-        .unwrap()
-        .note_decode_output_at(liveness::now_ms());
-    tokio::time::advance(Duration::from_micros(4_999_500)).await;
-    let mut post_bound = DecodeBound {
-        dispatched: post_dispatched,
-        deadline: post_dispatched + Duration::from_secs(30),
-        bound: bound_dur,
-        capped: false,
-    };
-    let mut post_voided = Duration::ZERO;
-    assert_eq!(
-        post_bound.next(
-            &mut post_voided,
+    let mut post_hit_5000ms_age = false;
+    for phase in 0..2 {
+        let post_workers = vllm_pd_pair(1);
+        let post_decode = Arc::clone(post_workers.decode_worker().unwrap());
+        let post_dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_millis(30_001)).await;
+        let post_stamp = liveness::now_ms();
+        post_decode
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(post_stamp);
+        tokio::time::advance(Duration::from_micros(4_999_500)).await;
+        post_hit_5000ms_age |= liveness::now_ms() - post_stamp == 5_000;
+        let mut post_bound = DecodeBound {
+            dispatched: post_dispatched,
+            deadline: post_dispatched + Duration::from_secs(30),
+            bound: bound_dur,
+            capped: false,
+        };
+        let mut post_voided = Duration::ZERO;
+        assert_eq!(
+            post_bound.next(
+                &mut post_voided,
+                &post_decode,
+                "chatcmpl-fractional-post-cap"
+            ),
+            None
+        );
+        assert!(
+            !post_bound.capped,
+            "phase {phase}: strictly post-cap observation (+1 ms) polled 5000.5 ms late must stay Silent"
+        );
+        let status = decode_side_silent(
             &post_decode,
-            "chatcmpl-fractional-post-cap"
-        ),
-        None
-    );
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-fractional-post-cap",
+            256,
+            post_bound,
+            "first_response",
+        );
+        let response = sequential_decode_failure(
+            &status,
+            &post_workers,
+            &AttemptLedger::default(),
+            metrics_labels::CONNECTION_GRPC,
+        );
+        assert_decode_silent_504(&response);
+        assert_eq!(
+            post_decode.circuit_breaker_state(),
+            CircuitState::Open,
+            "phase {phase}: strictly post-cap observation polled 5000.5 ms late must still open the decode breaker"
+        );
+    }
     assert!(
-        !post_bound.capped,
-        "strictly post-cap observation (+1 ms) polled 5000.5 ms late must stay Silent"
-    );
-    let status = decode_side_silent(
-        &post_decode,
-        metrics_labels::CONNECTION_GRPC,
-        "chatcmpl-fractional-post-cap",
-        256,
-        post_bound,
-        "first_response",
-    );
-    let response = sequential_decode_failure(
-        &status,
-        &post_workers,
-        &AttemptLedger::default(),
-        metrics_labels::CONNECTION_GRPC,
-    );
-    assert_decode_silent_504(&response);
-    assert_eq!(
-        post_decode.circuit_breaker_state(),
-        CircuitState::Open,
-        "strictly post-cap observation polled 5000.5 ms late must still open the decode breaker"
+        post_hit_5000ms_age,
+        "two +1 ms post-cap iterations must cover the submillisecond phase with 5000 ms whole-ms age"
     );
 }
