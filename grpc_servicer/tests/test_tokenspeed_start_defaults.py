@@ -2353,13 +2353,20 @@ def test_min_decoding_multinode_skips_local_gpu_probe_for_rank_agreement(monkeyp
             2,
             32,
         ),
-        # Explicit --prefill-decode-min-interval stays unconditional (threshold would gate it).
+        # Nonzero --prefill-decode-min-interval stays unconditional; explicit 0 still gets companions.
         (
             ["--model", "org/m", "--prefill-decode-min-interval", "1"],
             {"prefill_decode_min_interval": 1},
             2,
             0,
             0,
+        ),
+        (
+            ["--model", "org/m", "--prefill-decode-min-interval", "0"],
+            {"prefill_decode_min_interval": 0},
+            2,
+            4,
+            64,
         ),
         # Explicit --max-consecutive-prefill-rounds 0 keeps both companion flags at 0 so
         # TokenSpeed never receives min-decoding > 0 without max-consecutive-prefill-rounds > 0.
@@ -2424,6 +2431,17 @@ def test_min_decoding_preserves_existing_positive_max_consecutive_and_nonzero_de
     assert applied == {"prefill_decode_interval": 2, "prefill_interval_min_decoding": 64}
     assert args.max_consecutive_prefill_rounds == 8
     assert args.prefill_interval_min_decoding == 64
+
+    # Existing positive cap and min_decoding are both preserved while interval defaults to 2.
+    custom_min = _ServerArgs(
+        prefill_decode_interval=None,
+        max_consecutive_prefill_rounds=2,
+        prefill_interval_min_decoding=32,
+    )
+    assert start_defaults.apply_start_defaults(custom_min) == {"prefill_decode_interval": 2}
+    assert custom_min.prefill_decode_interval == 2
+    assert custom_min.max_consecutive_prefill_rounds == 2
+    assert custom_min.prefill_interval_min_decoding == 32
 
     # Non-zero dataclass default explicitly set to 0 is preserved.
     @dataclasses.dataclass
@@ -2574,6 +2592,7 @@ def test_broken_scheduler_import_propagates_with_module_name_and_allows_retry(
 
     monkeypatch.setattr(start_defaults.importlib, "import_module", fake_import)
     monkeypatch.setattr(start_defaults, "detect_compute_capability", lambda: (10, 0))
+    assert rust._import_optional_module is start_defaults._import_optional_module
 
     args = _ServerArgs()
     start_defaults.remember_cli_argv(args, ["--model", "org/m"])
@@ -2624,6 +2643,157 @@ def test_interrupted_min_decoding_write_rolls_back_all_fields_and_retries():
     assert args.prefill_decode_interval == 2
     assert args.max_consecutive_prefill_rounds == 4
     assert args.prefill_interval_min_decoding == 48
+
+
+def test_failing_min_decoding_setter_skips_unchanged_rollback_and_restores_others():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _FailingUnchangedMinSetter:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+        max_consecutive_prefill_rounds = 0
+
+        def __init__(self) -> None:
+            self._min = 0
+            self.fail = True
+            self.min_writes = 0
+            self.validated = 0
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            self.min_writes += 1
+            if self.fail:
+                raise RuntimeError("min setter failed")
+            self._min = value
+
+        def validate_prefill_delay(self) -> None:
+            self.validated += 1
+
+    args = _FailingUnchangedMinSetter()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with pytest.raises(RuntimeError, match="min setter failed"):
+        start_defaults.apply_start_defaults(args)
+    assert args.min_writes == 1
+    assert args.prefill_decode_interval == 0
+    assert args.max_consecutive_prefill_rounds == 0
+    assert args.prefill_interval_min_decoding == 0
+    assert args.validated == 0
+
+    args.fail = False
+    assert start_defaults.apply_start_defaults(args) == _DEFAULT_APPLIED
+    assert args.prefill_decode_interval == 2
+    assert args.max_consecutive_prefill_rounds == 4
+    assert args.prefill_interval_min_decoding == 48
+    assert args.validated == 1
+
+    class _MutatingFailingRestoreSetter:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+        max_consecutive_prefill_rounds = 0
+
+        def __init__(self) -> None:
+            self._min = 0
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: int) -> None:
+            if value == 0:
+                raise RuntimeError("restore failed")
+            self._min = value
+            raise RuntimeError("write failed")
+
+    dirty = _MutatingFailingRestoreSetter()
+    start_defaults.remember_cli_argv(dirty, ["--model", "org/m"])
+    with pytest.raises(RuntimeError, match="restore failed") as exc:
+        start_defaults.apply_start_defaults(dirty)
+    assert isinstance(exc.value.__cause__, RuntimeError)
+    assert str(exc.value.__cause__) == "write failed"
+    assert dirty.prefill_decode_interval == 0
+    assert dirty.max_consecutive_prefill_rounds == 0
+    assert dirty.prefill_interval_min_decoding == 48
+
+
+def test_validation_rollback_error_restores_others_propagates_and_does_not_cache(caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    class _IntOnlyInitiallyNoneMin:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+        max_consecutive_prefill_rounds = 0
+
+        def __init__(self) -> None:
+            self._min: int | None = None
+            self.reject_none = True
+            self.reject_validation = True
+
+        @property
+        def prefill_interval_min_decoding(self) -> int | None:
+            return self._min
+
+        @prefill_interval_min_decoding.setter
+        def prefill_interval_min_decoding(self, value: object) -> None:
+            if self.reject_none and not isinstance(value, int):
+                raise TypeError("int required")
+            self._min = value  # type: ignore[assignment]
+
+        def validate_prefill_delay(self) -> None:
+            if self.reject_validation:
+                raise ValueError("rejected")
+
+    args = _IntOnlyInitiallyNoneMin()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(TypeError, match="int required") as exc:
+            start_defaults.apply_start_defaults(args)
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert args.prefill_decode_interval == 0
+    assert args.max_consecutive_prefill_rounds == 0
+    assert args.prefill_interval_min_decoding == 48
+    assert not any("Skipping start default" in r.message for r in caplog.records)
+
+    args.reject_none = False
+    args.prefill_interval_min_decoding = None
+    args.reject_validation = False
+    assert start_defaults.apply_start_defaults(args) == _DEFAULT_APPLIED
+    assert args.prefill_decode_interval == 2
+    assert args.max_consecutive_prefill_rounds == 4
+    assert args.prefill_interval_min_decoding == 48
+
+    # Companion read-only rollback that fails to restore an earlier field also rolls back interval.
+    class _IntOnlyNoneCapReadOnlyMin:
+        disaggregation_mode = "null"
+        prefill_decode_interval = 0
+
+        def __init__(self) -> None:
+            self._cap: int | None = None
+
+        @property
+        def max_consecutive_prefill_rounds(self) -> int | None:
+            return self._cap
+
+        @max_consecutive_prefill_rounds.setter
+        def max_consecutive_prefill_rounds(self, value: object) -> None:
+            if not isinstance(value, int):
+                raise TypeError("cap int required")
+            self._cap = value
+
+        @property
+        def prefill_interval_min_decoding(self) -> int:
+            return 0
+
+    ro_args = _IntOnlyNoneCapReadOnlyMin()
+    start_defaults.remember_cli_argv(ro_args, ["--model", "org/m"])
+    with pytest.raises(TypeError, match="cap int required"):
+        start_defaults.apply_start_defaults(ro_args)
+    assert ro_args.prefill_decode_interval == 0
+    assert ro_args.max_consecutive_prefill_rounds == 4
 
 
 def test_min_decoding_without_max_consecutive_attr_and_readonly_rollback(monkeypatch, caplog):

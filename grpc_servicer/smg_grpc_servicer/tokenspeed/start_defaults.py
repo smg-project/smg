@@ -25,6 +25,7 @@ _MIN_FLAG, _CONSEC_FLAG = "--prefill-interval-min-decoding", "--max-consecutive-
 _MIN_ATTR, _CONSEC_ATTR = "prefill_interval_min_decoding", "max_consecutive_prefill_rounds"
 _SKIP_FLAGS = ("encoder_only", "is_embedding", "prefill_single_round")
 _GATE_FIELDS = ("prefill_attempt_interval", "prefill_any_attempt_interval")
+_SCHED_MODS = ("tokenspeed_engine.scheduler", "tokenspeed_scheduler.tokenspeed_scheduler_ext")
 _WHY = "two decode steps per prefill chunk shorten pauses (may raise TTFT for long prompts)"
 
 
@@ -244,6 +245,33 @@ def default_prefill_interval_min_decoding(args: Any = None) -> int:
     return high if (cap := detect_compute_capability()) and cap[0] == 10 else low
 
 
+def _import_optional_module(module_name: str) -> Any | None:
+    """Import ``module_name``, returning ``None`` only when it or a parent is absent."""
+    try:
+        return importlib.import_module(module_name)
+    except ImportError as error:
+        parts = module_name.split(".")
+        parents = {".".join(parts[: i + 1]) for i in range(len(parts))}
+        if isinstance(error, ModuleNotFoundError) and error.name in parents:
+            return None
+        raise ImportError(f"failed to import {module_name}: {error}", name=error.name) from error
+
+
+def _restore_written(args: Any, entries: Sequence[Any], cause: BaseException) -> None:
+    first_err: BaseException | None = None
+    for attr, old_v, _ in reversed(entries):
+        try:
+            cur_v = getattr(args, attr)
+            if cur_v is old_v or (type(cur_v) is type(old_v) and cur_v == old_v):
+                continue
+            setattr(args, attr, old_v)
+        except BaseException as err:
+            if first_err is None:
+                first_err = err
+    if first_err is not None:
+        raise first_err from cause
+
+
 def _apply_min_decoding(args: Any, stated: Any, written: list[Any], log: Any) -> None:
     cur_min = getattr(args, _MIN_ATTR, False)
     # The threshold also gates --prefill-decode-min-interval; keep an explicit one unconditional.
@@ -256,31 +284,19 @@ def _apply_min_decoding(args: Any, stated: Any, written: list[Any], log: Any) ->
     if need_max and not _field_defaultable(args, _CONSEC_ATTR, cur_max, _CONSEC_FLAG, stated):
         return
     plan = [(_CONSEC_ATTR, cur_max, DEFAULT_MAX_CONSECUTIVE_PREFILL_ROUNDS)] if need_max else []
-    for m in ("tokenspeed_engine.scheduler", "tokenspeed_scheduler.tokenspeed_scheduler_ext"):
-        try:
-            if (cfg := getattr(importlib.import_module(m), "SchedulerConfig", None)) is not None:
-                if not all(hasattr(cfg, f) for f in (_MIN_ATTR, *(k for k, _, _ in plan))):
-                    return
-                break
-        except ImportError as err:
-            parts = m.split(".")
-            if isinstance(err, ModuleNotFoundError) and err.name in {
-                ".".join(parts[: i + 1]) for i in range(len(parts))
-            }:
-                continue
-            raise ImportError(f"failed to import {m}: {err}", name=err.name) from err
+    for m in _SCHED_MODS:
+        if (cfg := getattr(_import_optional_module(m), "SchedulerConfig", None)) is not None:
+            if not all(hasattr(cfg, f) for f in (_MIN_ATTR, *(k for k, _, _ in plan))):
+                return
+            break
     plan.append((_MIN_ATTR, cur_min, default_prefill_interval_min_decoding(args)))
     for attr, old_v, new_v in plan:
         written.append((attr, old_v, new_v))
         try:
             setattr(args, attr, new_v)
-        except (AttributeError, TypeError):
-            written.pop()
-            if getattr(args, attr, old_v) != old_v:
-                with suppress(AttributeError, TypeError):
-                    setattr(args, attr, old_v)
-            while len(written) > 1:
-                setattr(args, *written.pop()[:2])
+        except (AttributeError, TypeError) as error:
+            rollback, written[1:] = written[1:], []
+            _restore_written(args, rollback, error)
             msg = "Start default --%s %s cannot be set on %s; keeping %r"
             log.warning(msg, attr.replace("_", "-"), new_v, type(args).__name__, old_v)
             return
@@ -372,10 +388,8 @@ def apply_start_defaults(
                 written: list[tuple[str, Any, Any]] = [("prefill_decode_interval", cur, val)]
                 try:
                     args.prefill_decode_interval = val
-                except (AttributeError, TypeError):
-                    if getattr(args, "prefill_decode_interval", cur) != cur:
-                        with suppress(AttributeError, TypeError):
-                            args.prefill_decode_interval = cur
+                except (AttributeError, TypeError) as error:
+                    _restore_written(args, written, error)
                     cls = type(args).__name__
                     log.warning(
                         "Start default %s %s cannot be set on %s; keeping %r",
@@ -384,10 +398,8 @@ def apply_start_defaults(
                         cls,
                         cur,
                     )
-                except BaseException:
-                    if getattr(args, "prefill_decode_interval", cur) != cur:
-                        with suppress(AttributeError, TypeError):
-                            args.prefill_decode_interval = cur
+                except BaseException as error:
+                    _restore_written(args, written, error)
                     raise
                 else:
                     try:
@@ -395,9 +407,7 @@ def apply_start_defaults(
                         if callable(validate := getattr(args, "validate_prefill_delay", None)):
                             validate()
                     except BaseException as error:
-                        for attr, old_v, _ in reversed(written):
-                            with suppress(AttributeError, TypeError):
-                                setattr(args, attr, old_v)
+                        _restore_written(args, written, error)
                         if not isinstance(error, ValueError):
                             raise
                         log.info("Skipping start default %s %s: %s", _FLAG, val, error)
