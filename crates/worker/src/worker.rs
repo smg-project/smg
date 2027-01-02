@@ -282,53 +282,6 @@ impl RuntimeType {
     pub fn is_specified(self) -> bool {
         !matches!(self, RuntimeType::Unspecified)
     }
-
-    /// Static string form, identical to `Display`. For hot-path metric labels
-    /// that must avoid per-call allocation/interning.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RuntimeType::Unspecified => "unspecified",
-            RuntimeType::Sglang => "sglang",
-            RuntimeType::Vllm => "vllm",
-            RuntimeType::Trtllm => "trtllm",
-            RuntimeType::Mlx => "mlx",
-            RuntimeType::TokenSpeed => "tokenspeed",
-            RuntimeType::Generic => "generic",
-            RuntimeType::External => "external",
-        }
-    }
-}
-
-impl std::fmt::Display for RuntimeType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for RuntimeType {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.eq_ignore_ascii_case("unspecified") {
-            Ok(RuntimeType::Unspecified)
-        } else if s.eq_ignore_ascii_case("sglang") {
-            Ok(RuntimeType::Sglang)
-        } else if s.eq_ignore_ascii_case("vllm") {
-            Ok(RuntimeType::Vllm)
-        } else if s.eq_ignore_ascii_case("trtllm") || s.eq_ignore_ascii_case("tensorrt-llm") {
-            Ok(RuntimeType::Trtllm)
-        } else if s.eq_ignore_ascii_case("mlx") {
-            Ok(RuntimeType::Mlx)
-        } else if s.eq_ignore_ascii_case("tokenspeed") {
-            Ok(RuntimeType::TokenSpeed)
-        } else if s.eq_ignore_ascii_case("generic") {
-            Ok(RuntimeType::Generic)
-        } else if s.eq_ignore_ascii_case("external") {
-            Ok(RuntimeType::External)
-        } else {
-            Err(format!("Unknown runtime type: {s}"))
-        }
-    }
 }
 
 /// Provider type for external API transformations.
