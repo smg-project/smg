@@ -65,7 +65,10 @@ use crate::{
         body_timeout::{
             request_body_stalled_response, REQUEST_BODY_STALLED, REQUEST_BODY_TOO_LARGE,
         },
-        concurrency::{tag_outer_model, try_tag_outer_model},
+        concurrency::{
+            admit_selected_model, release_wildcard_admission, try_tag_outer_model, SelectStep,
+            SelectedAdmission,
+        },
         scheduler::PreemptionGuard,
         sse_keepalive::names_event_stream,
         AuthenticatedTenantId, TenantRequestMeta,
@@ -850,6 +853,7 @@ impl Router {
             },
             |res, _attempt| is_retryable_response(res),
             |delay, attempt| {
+                release_wildcard_admission();
                 Metrics::record_worker_retry(metrics_labels::WORKER_REGULAR, endpoint);
                 Metrics::record_worker_retry_backoff(attempt, delay);
             },
@@ -904,8 +908,59 @@ impl Router {
         &self,
         attempt: &TypedAttempt<'_, T>,
     ) -> Response {
+        let mut pinned_model: Option<String> = None;
+        let (placed, served, mut decision_adapter) = loop {
+            match self
+                .select_and_admit_typed_attempt(attempt, pinned_model.take())
+                .await
+            {
+                SelectStep::Ready(admitted) => break admitted,
+                SelectStep::RetryUnpinned => continue,
+                SelectStep::Wait(chosen, wait) => {
+                    if let Err(response) = wait.await {
+                        return response;
+                    }
+                    pinned_model = Some(chosen);
+                }
+                SelectStep::Respond(response) => return response,
+            }
+        };
+
+        // The guard drops behind the breaker's charge: the place it gives back wakes a held request.
+        let mut g = None;
+        let response = self
+            .dispatch_attempt(attempt, &served, &placed, &mut decision_adapter, &mut g)
+            .await;
+
+        let head_success_recorded = head_success_recorded(&response);
+
+        let response = if let Some(adapter) = decision_adapter {
+            adapter
+                .convert_response(response, self.max_payload_size)
+                .await
+        } else {
+            response
+        };
+
+        events::RequestReceivedEvent {}.emit();
+
+        self.account_attempt_outcome(attempt, &placed, response, head_success_recorded)
+    }
+
+    async fn select_and_admit_typed_attempt<'a, T: TenantCharge + serde::Serialize>(
+        &self,
+        attempt: &TypedAttempt<'a, T>,
+        pinned: Option<String>,
+    ) -> SelectStep<(
+        placement::Placed,
+        Cow<'a, str>,
+        Option<SglangDecisionAdapter>,
+    )> {
         let own = placement::OwnPlacer(self.policy_registry.engine());
-        let route_id = attempt.model_id;
+        let pinned_route = pinned
+            .as_deref()
+            .filter(|m| self.has_selection_candidates(m, attempt.scope));
+        let route_id = pinned_route.unwrap_or(attempt.model_id);
         let mut served = route_id;
         let named_by;
         let mut carried_placed = None;
@@ -918,7 +973,7 @@ impl Router {
                 served = named.map_or(route_id, |worker| worker.model_id());
             }
             match self.carried_handback(attempt, served) {
-                Some(Carried::Answer(answer)) => return answer,
+                Some(Carried::Answer(answer)) => return SelectStep::Respond(answer),
                 Some(Carried::Placed(placed)) => carried_placed = Some(placed),
                 Some(Carried::Reselect) => reselect = true,
                 Some(Carried::Paid(paid)) => paid_admission = Some(paid),
@@ -956,7 +1011,7 @@ impl Router {
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
-                    Err(refusal) => return refusal,
+                    Err(refusal) => return SelectStep::Respond(refusal),
                 };
             }
         };
@@ -964,7 +1019,8 @@ impl Router {
         let placed = match self.selected_or_refusal(site, route_id, served, attempt.scope, selected)
         {
             Ok(placed) => placed,
-            Err(refusal) => return refusal,
+            Err(_) if pinned_route.is_some() => return SelectStep::RetryUnpinned,
+            Err(refusal) => return SelectStep::Respond(refusal),
         };
         let worker = placed.worker();
 
@@ -975,36 +1031,26 @@ impl Router {
             attempt.model_id,
             self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
-            return self.report_refusal(site, route_id, shed);
+            return SelectStep::Respond(self.report_refusal(site, route_id, shed));
         }
 
-        let mut decision_adapter =
-            match Self::decision_adapter_for_attempt(attempt, worker.as_ref()) {
-                Ok(adapter) => adapter,
-                Err(response) => return response,
-            };
-
-        tag_outer_model(worker.model_id());
-
-        // The guard drops behind the breaker's charge: the place it gives back wakes a held request.
-        let mut g = None;
-        let response = self
-            .dispatch_attempt(attempt, served, &placed, &mut decision_adapter, &mut g)
-            .await;
-
-        let head_success_recorded = head_success_recorded(&response);
-
-        let response = if let Some(adapter) = decision_adapter {
-            adapter
-                .convert_response(response, self.max_payload_size)
-                .await
-        } else {
-            response
+        let decision_adapter = match Self::decision_adapter_for_attempt(attempt, worker.as_ref()) {
+            Ok(adapter) => adapter,
+            Err(response) => return SelectStep::Respond(response),
         };
 
-        events::RequestReceivedEvent {}.emit();
-
-        self.account_attempt_outcome(attempt, &placed, response, head_success_recorded)
+        match admit_selected_model(worker.model_id(), attempt.caller) {
+            SelectedAdmission::Ready => {
+                let served = if served == attempt.model_id {
+                    Cow::Borrowed(attempt.model_id)
+                } else {
+                    Cow::Owned(served.to_owned())
+                };
+                SelectStep::Ready((placed, served, decision_adapter))
+            }
+            SelectedAdmission::Shed(response) => SelectStep::Respond(response),
+            SelectedAdmission::Wait(wait) => SelectStep::Wait(worker.model_id().to_owned(), wait),
+        }
     }
 
     fn select_worker_for_attempt<T: TenantCharge>(
@@ -1774,6 +1820,7 @@ impl Router {
             |index: u32| self.transcription_attempt(&attempt, &audio, true, index < last),
             |res, _| is_retryable_response(res),
             |delay, index| {
+                release_wildcard_admission();
                 Metrics::record_worker_retry(metrics_labels::WORKER_REGULAR, endpoint);
                 Metrics::record_worker_retry_backoff(index, delay);
             },
@@ -1784,13 +1831,10 @@ impl Router {
         .await
     }
 
-    async fn transcription_attempt<A: Borrow<AudioFile>>(
+    async fn select_and_admit_transcription(
         &self,
         attempt: &TranscriptionAttempt<'_>,
-        audio: A,
-        resend: bool,
-        moves: bool,
-    ) -> Response {
+    ) -> SelectStep<placement::Placed> {
         let outcome = attempt.outcome;
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let selected = if own.0.is_none() {
@@ -1822,7 +1866,7 @@ impl Router {
             Ok(placed) => placed,
             Err(refusal) => {
                 outcome.pre_send_error(&refusal);
-                return refusal;
+                return SelectStep::Respond(refusal);
             }
         };
         let worker = placed.worker();
@@ -1838,8 +1882,41 @@ impl Router {
                 resp,
             );
             outcome.pre_send_error(&resp);
-            return resp;
+            return SelectStep::Respond(resp);
         }
+
+        match admit_selected_model(worker.model_id(), attempt.caller) {
+            SelectedAdmission::Ready => SelectStep::Ready(placed),
+            SelectedAdmission::Shed(resp) => {
+                outcome.pre_send_error(&resp);
+                SelectStep::Respond(resp)
+            }
+            SelectedAdmission::Wait(wait) => SelectStep::Wait(worker.model_id().to_owned(), wait),
+        }
+    }
+
+    async fn transcription_attempt<A: Borrow<AudioFile>>(
+        &self,
+        attempt: &TranscriptionAttempt<'_>,
+        audio: A,
+        resend: bool,
+        moves: bool,
+    ) -> Response {
+        let outcome = attempt.outcome;
+        let placed = loop {
+            match self.select_and_admit_transcription(attempt).await {
+                SelectStep::Ready(placed) => break placed,
+                SelectStep::RetryUnpinned => continue,
+                SelectStep::Respond(resp) => return resp,
+                SelectStep::Wait(_, wait) => {
+                    if let Err(resp) = wait.await {
+                        outcome.pre_send_error(&resp);
+                        return resp;
+                    }
+                }
+            }
+        };
+        let worker = placed.worker();
 
         let load_guard =
             placed.guard_keeping_end(self.policy_registry.sticky_header_key(attempt.headers));

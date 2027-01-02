@@ -19,7 +19,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::{
     body::Body,
     extract::Request,
-    http::{header::RETRY_AFTER, HeaderValue, StatusCode},
+    http::{header::RETRY_AFTER, HeaderValue, Method, StatusCode},
     response::Response,
 };
 use futures_util::future::BoxFuture;
@@ -47,7 +47,7 @@ use crate::{
     app_context::AppContext,
     observability::metrics::{metrics_labels, Metrics},
     routers::{
-        common::{lora, placement, snapshot::WorkerRegistry},
+        common::{lora, placement, retry::mark_non_retryable, snapshot::WorkerRegistry},
         error::create_error,
         gateway::effective_generate_model,
         inference_pool::{scope_of_meta, InferencePoolScope},
@@ -55,26 +55,36 @@ use crate::{
     server::AppState,
 };
 
-struct OuterPermit(
-    Option<TokenPermit>,
-    bool,
-    Option<Duration>,
-    Option<Arc<AutoAdmissionBound>>,
-);
+struct OuterPermit {
+    permit: Option<TokenPermit>,
+    wildcard: bool,
+    counted: bool,
+    wait_budget: Option<Duration>,
+    bound: Option<Arc<AutoAdmissionBound>>,
+    queue: Option<Arc<AdmissionQueue>>,
+}
 
 impl OuterPermit {
     fn scope(
-        p: TokenPermit,
+        permit: TokenPermit,
         defer: bool,
-        budget: Option<Duration>,
+        wait_budget: Option<Duration>,
         bound: Option<Arc<AutoAdmissionBound>>,
+        queue: Option<Arc<AdmissionQueue>>,
     ) -> Cell<Option<Self>> {
-        let o = Self(Some(p), false, budget, bound);
+        let o = Self {
+            permit: Some(permit),
+            wildcard: false,
+            counted: false,
+            wait_budget,
+            bound,
+            queue,
+        };
         Cell::new(Some(if defer { o } else { o.counted() }))
     }
 
     fn counted(mut self) -> Self {
-        if !std::mem::replace(&mut self.1, true) {
+        if !std::mem::replace(&mut self.counted, true) {
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
         }
         self
@@ -83,7 +93,7 @@ impl OuterPermit {
 
 impl Drop for OuterPermit {
     fn drop(&mut self) {
-        if self.0.is_some() && !self.1 {
+        if self.permit.is_some() && !self.counted {
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
         }
     }
@@ -142,40 +152,6 @@ impl OuterSlot {
     fn acquire_ungated_locked(&self) {
         let prev = self.state.fetch_add(1, Ordering::AcqRel);
         debug_assert_eq!(prev & (EVICTED_BIT | CARRIED_BIT | SYNC_BIT), 0);
-    }
-
-    fn acquire_always(&self) -> bool {
-        let mut cur = self.state.load(Ordering::Acquire);
-        loop {
-            if cur & EVICTED_BIT != 0 {
-                return false;
-            }
-            if cur & (CARRIED_BIT | SYNC_BIT) != 0 {
-                let guard = self.gate.lock();
-                let now = self.state.load(Ordering::Acquire);
-                if now & EVICTED_BIT != 0 {
-                    return false;
-                }
-                if now & CARRIED_BIT != 0 {
-                    self.state.fetch_add(1, Ordering::AcqRel);
-                    if let Some(g) = guard.as_ref() {
-                        g.adjust_carried(1.0);
-                    }
-                    return true;
-                }
-                cur = now;
-                continue;
-            }
-            match self.state.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(next) => cur = next,
-            }
-        }
     }
 
     fn release(&self) {
@@ -266,15 +242,186 @@ impl OuterSlot {
     }
 }
 
-pub(crate) fn tag_outer_model(model: &str) {
-    if model.is_empty() || model == UNKNOWN_MODEL_ID {
-        return;
-    }
+pub(crate) type SelectedWait = BoxFuture<'static, Result<(), Response>>;
+
+pub(crate) enum SelectedAdmission {
+    Ready,
+    Wait(SelectedWait),
+    Shed(Response),
+}
+
+pub(crate) enum SelectStep<T> {
+    Ready(T),
+    RetryUnpinned,
+    Wait(String, SelectedWait),
+    Respond(Response),
+}
+
+pub(crate) fn admit_selected_model(
+    model: &str,
+    caller: Option<&super::RouteRequestMeta>,
+) -> SelectedAdmission {
+    let mut out = SelectedAdmission::Ready;
+    let _ = OUTER.try_with(|c| {
+        let Some(mut o) = c.take() else {
+            return;
+        };
+        if !o.wildcard {
+            c.set(Some(o));
+            return;
+        }
+        let Some(bound) = o.bound.as_ref().map(Arc::clone) else {
+            c.set(Some(o));
+            return;
+        };
+        let named = !model.is_empty() && model != UNKNOWN_MODEL_ID;
+        let target = bound.active_bucket_for_selected(model);
+        let gate = if Arc::ptr_eq(&target, &bound.bucket) {
+            if let Some(p) = o
+                .permit
+                .as_mut()
+                .filter(|p| Arc::ptr_eq(&p.token_bucket, &bound.bucket))
+            {
+                if named {
+                    let same = p.outer_tag.as_ref().is_some_and(|cur| {
+                        bound
+                            .outer_slots
+                            .load()
+                            .get(model)
+                            .is_some_and(|s| Arc::ptr_eq(cur, s))
+                    });
+                    if same {
+                        c.set(Some(o.counted()));
+                        return;
+                    }
+                    if let Some(slot) = p.outer_tag.take() {
+                        slot.release();
+                    }
+                    match bound.try_tag_outer_ungated(p, model) {
+                        Ok(()) => {
+                            c.set(Some(o.counted()));
+                            return;
+                        }
+                        Err(new_gate) => {
+                            o.permit = None;
+                            new_gate
+                        }
+                    }
+                } else {
+                    if let Some(slot) = p.outer_tag.take() {
+                        slot.release();
+                    }
+                    c.set(Some(o.counted()));
+                    return;
+                }
+            } else {
+                o.permit = None;
+                target
+            }
+        } else if o
+            .permit
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(&p.token_bucket, &target))
+        {
+            c.set(Some(o.counted()));
+            return;
+        } else {
+            o.permit = None;
+            target
+        };
+
+        match try_acquire_bucket(
+            &bound,
+            gate,
+            true,
+            || bound.active_bucket_for_selected(model),
+            |p| {
+                if named {
+                    bound.try_tag_outer_ungated(p, model)
+                } else {
+                    Ok(())
+                }
+            },
+        ) {
+            Ok(p) => {
+                o.permit = Some(p);
+                c.set(Some(o.counted()));
+            }
+            Err(gate) => {
+                let counted = o.counted;
+                let (slot, deadline) = match prepare_queue_wait(o.queue.as_ref(), o.wait_budget) {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        c.set(Some(o));
+                        out = SelectedAdmission::Shed(shed_m_if(!counted, reason));
+                        return;
+                    }
+                };
+                c.set(Some(o));
+                let model = model.to_owned();
+                let acc = caller.and_then(|m| m.extension::<AcceptedAt>().cloned());
+                out = SelectedAdmission::Wait(Box::pin(async move {
+                    let _q = QueueDepthGuard::enter();
+                    let res = wait_for_bucket(
+                        &bound,
+                        gate,
+                        true,
+                        deadline,
+                        || bound.active_bucket_for_selected(&model),
+                        |p| {
+                            if named {
+                                bound.try_tag_outer_ungated(p, &model)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                    .await;
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    drop((_q, slot));
+                    match res {
+                        Ok(permit) => {
+                            acc.iter().for_each(AcceptedAt::restamp);
+                            let _ = OUTER.try_with(|c| {
+                                if let Some(mut o) = c.take() {
+                                    o.permit = Some(permit);
+                                    o.wait_budget = Some(rem);
+                                    c.set(Some(o.counted()));
+                                }
+                            });
+                            Ok(())
+                        }
+                        Err(reason) => {
+                            let _ = OUTER.try_with(|c| {
+                                if let Some(mut o) = c.take() {
+                                    o.wait_budget = Some(Duration::ZERO);
+                                    c.set(Some(o));
+                                }
+                            });
+                            Err(shed_m_if(!counted, reason))
+                        }
+                    }
+                }));
+            }
+        }
+    });
+    out
+}
+
+pub(crate) fn release_wildcard_admission() {
     let _ = OUTER.try_with(|c| {
         if let Some(mut o) = c.take() {
-            if let (Some(p), Some(bound)) = (o.0.as_mut(), o.3.as_ref()) {
-                if p.outer_tag.is_none() {
-                    bound.tag_outer_permit_always(p, model);
+            if o.wildcard {
+                if let Some(bound) = o.bound.as_ref() {
+                    if let Some(p) = o.permit.as_mut() {
+                        if Arc::ptr_eq(&p.token_bucket, &bound.bucket) {
+                            if let Some(slot) = p.outer_tag.take() {
+                                slot.release();
+                            }
+                        } else {
+                            o.permit = None;
+                        }
+                    }
                 }
             }
             c.set(Some(o));
@@ -283,16 +430,18 @@ pub(crate) fn tag_outer_model(model: &str) {
 }
 
 pub(crate) fn try_tag_outer_model(model: &str) -> bool {
-    if model.is_empty() || model == UNKNOWN_MODEL_ID {
-        return true;
-    }
     let mut ok = true;
     let _ = OUTER.try_with(|c| {
         if let Some(mut o) = c.take() {
-            if let (Some(p), Some(bound)) = (o.0.as_mut(), o.3.as_ref()) {
-                if p.outer_tag.is_none() && bound.try_tag_outer_ungated(p, model).is_err() {
-                    ok = false;
+            if !model.is_empty() && model != UNKNOWN_MODEL_ID {
+                if let (Some(p), Some(bound)) = (o.permit.as_mut(), o.bound.as_ref()) {
+                    if p.outer_tag.is_none() && bound.try_tag_outer_ungated(p, model).is_err() {
+                        ok = false;
+                    }
                 }
+            }
+            if ok {
+                o = o.counted();
             }
             c.set(Some(o));
         }
@@ -333,6 +482,11 @@ pub(crate) struct AutoAdmissionBound {
     capacity: OnceLock<Arc<WorkerCapacity>>,
     #[cfg(test)]
     before_tag_ungated: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+enum UngatedTag {
+    Resolved,
+    Wildcard,
 }
 
 impl AutoAdmissionBound {
@@ -392,16 +546,21 @@ impl AutoAdmissionBound {
         });
     }
 
-    fn has_per_model(&self) -> bool {
-        self.per_model.load().is_some()
-    }
-
     fn per_model_gate(&self, model: &str) -> Option<ModelGate> {
         self.per_model
             .load()
             .as_deref()
             .and_then(|m| m.get(model))
             .cloned()
+    }
+
+    fn active_bucket_for_selected(&self, model: &str) -> Arc<TokenBucket> {
+        if !model.is_empty() && model != UNKNOWN_MODEL_ID {
+            if let Some(gate) = self.per_model_gate(model) {
+                return gate;
+            }
+        }
+        Arc::clone(&self.bucket)
     }
 
     fn ensure_slot_locked(&self, s: &mut BoundInputs, model: &str) -> Arc<OuterSlot> {
@@ -412,26 +571,6 @@ impl AutoAdmissionBound {
         s.outer_slots.insert(Arc::from(model), Arc::clone(&slot));
         self.outer_slots.store(Arc::new(s.outer_slots.clone()));
         slot
-    }
-
-    fn tag_outer_permit_always(&self, permit: &mut TokenPermit, model: &str) {
-        if permit.outer_tag.is_some() {
-            return;
-        }
-        if let Some(slot) = self.outer_slots.load().get(model) {
-            if slot.acquire_always() {
-                permit.outer_tag = Some(Arc::clone(slot));
-                return;
-            }
-        }
-        let mut s = self.state.lock();
-        let slot = self.ensure_slot_locked(&mut s, model);
-        if let Some(gate) = self.per_model_gate(model) {
-            slot.attach_gate(&gate);
-        }
-        let ok = slot.acquire_always();
-        debug_assert!(ok);
-        permit.outer_tag = Some(slot);
     }
 
     fn try_tag_outer_ungated(
@@ -473,16 +612,22 @@ impl AutoAdmissionBound {
         pool: Option<&InferencePoolKey>,
         model: &str,
         kind: AdmitModel,
-    ) -> Result<(), ModelGate> {
+    ) -> Result<UngatedTag, ModelGate> {
         if permit.outer_tag.is_some() {
-            return Ok(());
+            return Ok(UngatedTag::Resolved);
         }
-        let Some(target) = resolve_model(ctx, pool, model, kind)
-            .filter(|t| ctx.worker_registry.contains_canonical_model(t))
-        else {
-            return Ok(());
+        let Some(target) = resolve_model(ctx, pool, model, kind) else {
+            return Ok(if model.is_empty() || model == UNKNOWN_MODEL_ID {
+                UngatedTag::Wildcard
+            } else {
+                UngatedTag::Resolved
+            });
         };
+        if !ctx.worker_registry.contains_canonical_model(&target) {
+            return Ok(UngatedTag::Resolved);
+        }
         self.try_tag_outer_ungated(permit, &target)
+            .map(|()| UngatedTag::Resolved)
     }
 
     fn update(&self, mutate: impl FnOnce(&mut BoundInputs)) {
@@ -496,9 +641,12 @@ impl AutoAdmissionBound {
                 Some(sum) if !s.labeled_pools && sum > 0 => scale_bound(sum, s.gateways),
                 _ => self.fallback,
             };
-            let single_sole = (!off && s.window_sum.is_some())
+            let single_bounded = !off && s.window_sum.is_some_and(|sum| sum > 0);
+            let single_sole = single_bounded
                 .then(|| s.model_sums.first().map(|(m, _)| Arc::clone(m)))
                 .flatten();
+            let carries_to_outer =
+                |m: &Arc<str>| !single_bounded || single_sole.as_deref() == Some(m.as_ref());
             let multi = !off && s.window_sum.is_none() && !s.model_sums.is_empty();
             let prev = self.per_model.load();
             let (mut logs, mut wakes, mut reactivated) = (Vec::new(), Vec::new(), Vec::new());
@@ -581,7 +729,7 @@ impl AutoAdmissionBound {
                 }
             }
             for (m, g) in &s.retired {
-                if single_sole.as_ref().is_none_or(|sole| sole == m) {
+                if carries_to_outer(m) {
                     g.carry_inflight_to(&self.bucket);
                 }
             }
@@ -602,9 +750,9 @@ impl AutoAdmissionBound {
             for g in reactivated {
                 g.uncarry_inflight();
             }
-            if let Some(sole) = single_sole.as_ref() {
+            if single_bounded {
                 for (m, g) in &s.retired {
-                    if m != sole {
+                    if !carries_to_outer(m) {
                         g.uncarry_inflight();
                     }
                 }
@@ -747,9 +895,11 @@ pub(crate) fn lora_ok(model: &str, path: Option<&str>) -> bool {
     path.is_none_or(|p| model.rsplit_once(':').is_some_and(|(_, a)| a == p))
 }
 
-fn shed_m(reason: Option<&'static str>) -> Response {
+fn shed_m_if(record_rate_limit: bool, reason: Option<&'static str>) -> Response {
     use metrics_labels::{ADMISSION_REJECTED_TIMEOUT as T, RATE_LIMIT_REJECTED as R};
-    Metrics::record_http_rate_limit(R);
+    if record_rate_limit {
+        Metrics::record_http_rate_limit(R);
+    }
     reason
         .into_iter()
         .for_each(Metrics::record_admission_rejected);
@@ -766,14 +916,123 @@ fn shed_m(reason: Option<&'static str>) -> Response {
     let mut r = create_error(st, code, msg);
     r.headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from(SHED_RETRY_AFTER_SECS));
+    mark_non_retryable(&mut r);
     r
+}
+
+fn try_acquire_bucket(
+    bound: &AutoAdmissionBound,
+    mut gate: Arc<TokenBucket>,
+    paid_rate: bool,
+    active: impl Fn() -> Arc<TokenBucket>,
+    tag_ungated: impl Fn(&mut TokenPermit) -> Result<(), ModelGate>,
+) -> Result<TokenPermit, Arc<TokenBucket>> {
+    loop {
+        let charge_rate = !(paid_rate && Arc::ptr_eq(&gate, &bound.bucket));
+        match TokenPermit::try_acquire_with_rate(Arc::clone(&gate), 1.0, charge_rate) {
+            Ok(mut p) => {
+                let current = active();
+                if Arc::ptr_eq(&gate, &current) {
+                    if Arc::ptr_eq(&gate, &bound.bucket) {
+                        if let Err(new_gate) = tag_ungated(&mut p) {
+                            drop(p);
+                            gate = new_gate;
+                            continue;
+                        }
+                    }
+                    return Ok(p);
+                }
+                drop(p);
+                gate = current;
+            }
+            Err(Fail::Retired) => {
+                let next = active();
+                if Arc::ptr_eq(&gate, &next) {
+                    drop(bound.state.lock());
+                    gate = active();
+                } else {
+                    gate = next;
+                }
+            }
+            Err(Fail::Busy) => return Err(gate),
+        }
+    }
+}
+
+fn prepare_queue_wait(
+    queue: Option<&Arc<AdmissionQueue>>,
+    wait_budget: Option<Duration>,
+) -> Result<(OwnedSemaphorePermit, tokio::time::Instant), Option<&'static str>> {
+    let Some(queue) = queue else {
+        return Err(None);
+    };
+    let budget = wait_budget.unwrap_or(queue.queue_timeout);
+    if budget.is_zero() {
+        return Err(Some(metrics_labels::ADMISSION_REJECTED_TIMEOUT));
+    }
+    let Ok(slot) = Arc::clone(&queue.slots).try_acquire_owned() else {
+        return Err(Some(metrics_labels::ADMISSION_REJECTED_FULL));
+    };
+    Ok((slot, tokio::time::Instant::now() + budget))
+}
+
+async fn wait_for_bucket(
+    bound: &AutoAdmissionBound,
+    mut gate: Arc<TokenBucket>,
+    paid_rate: bool,
+    deadline: tokio::time::Instant,
+    active: impl Fn() -> Arc<TokenBucket>,
+    tag_ungated: impl Fn(&mut TokenPermit) -> Result<(), ModelGate>,
+) -> Result<TokenPermit, Option<&'static str>> {
+    loop {
+        let charge_rate = !(paid_rate && Arc::ptr_eq(&gate, &bound.bucket));
+        let res = match TokenPermit::try_acquire_with_rate(Arc::clone(&gate), 1.0, charge_rate) {
+            Err(Fail::Busy) => {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    Err(Fail::Busy)
+                } else {
+                    TokenPermit::acquire_timeout_with_rate(Arc::clone(&gate), 1.0, rem, charge_rate)
+                        .await
+                }
+            }
+            other => other,
+        };
+        match res {
+            Ok(mut p) => {
+                let current = active();
+                if Arc::ptr_eq(&gate, &current) {
+                    if Arc::ptr_eq(&gate, &bound.bucket) {
+                        if let Err(new_gate) = tag_ungated(&mut p) {
+                            drop(p);
+                            gate = new_gate;
+                            continue;
+                        }
+                    }
+                    return Ok(p);
+                }
+                drop(p);
+                gate = current;
+            }
+            Err(Fail::Retired) => {
+                let next = active();
+                if Arc::ptr_eq(&gate, &next) {
+                    tokio::task::yield_now().await;
+                    gate = active();
+                } else {
+                    gate = next;
+                }
+            }
+            Err(Fail::Busy) => return Err(Some(metrics_labels::ADMISSION_REJECTED_TIMEOUT)),
+        }
+    }
 }
 
 enum ModelWait {
     Done,
     Permit(TokenPermit),
-    Shed(Option<&'static str>),
-    Wait(BoxFuture<'static, Result<TokenPermit, Option<&'static str>>>),
+    Shed(bool, Option<&'static str>),
+    Wait(BoxFuture<'static, Result<TokenPermit, (bool, Option<&'static str>)>>),
 }
 
 pin_project! {
@@ -788,12 +1047,12 @@ impl<F: Future<Output = Response>> Future for AdmitFuture<F> {
         if let ModelWait::Wait(w) = this.state {
             *this.state = match ready!(w.as_mut().poll(cx)) {
                 Ok(p) => ModelWait::Permit(p),
-                Err(r) => ModelWait::Shed(r),
+                Err((rec, r)) => ModelWait::Shed(rec, r),
             };
         }
-        if let ModelWait::Shed(r) = *this.state {
+        if let ModelWait::Shed(rec, r) = *this.state {
             *this.state = ModelWait::Done;
-            return Poll::Ready(shed_m(r));
+            return Poll::Ready(shed_m_if(rec, r));
         }
         let mut resp = ready!(this.work.poll(cx));
         if let ModelWait::Permit(p) = std::mem::replace(this.state, ModelWait::Done) {
@@ -822,9 +1081,13 @@ pub(crate) fn admit_watched<F: Future<Output = Response>>(
             let mut retry_gate = None;
             let _ = OUTER.try_with(|c| {
                 if let Some(mut o) = c.take() {
-                    if let Some(p) = o.0.as_mut() {
+                    if let Some(p) = o.permit.as_mut() {
                         match bound.try_tag_resolved_ungated(p, ctx, pool, model, kind) {
-                            Ok(()) => c.set(Some(o.counted())),
+                            Ok(UngatedTag::Resolved) => c.set(Some(o.counted())),
+                            Ok(UngatedTag::Wildcard) => {
+                                o.wildcard = true;
+                                c.set(Some(o));
+                            }
                             Err(gate) => {
                                 c.set(Some(o));
                                 retry_gate = Some(gate);
@@ -838,57 +1101,34 @@ pub(crate) fn admit_watched<F: Future<Output = Response>>(
             initial_gate = retry_gate;
         }
     }
-    let state = if let Some((bound, mut gate)) = b.zip(initial_gate) {
+    let state = if let Some((bound, gate)) = b.zip(initial_gate) {
         let outer = OUTER.try_with(Cell::take).ok().flatten();
-        let (paid_rate, counted, wait_budget) = outer
-            .as_ref()
-            .map_or((false, false, None), |o| (o.0.is_some(), o.1, o.2));
+        let (paid_rate, counted, wait_budget) = outer.as_ref().map_or((false, false, None), |o| {
+            (o.permit.is_some(), o.counted, o.wait_budget)
+        });
         if let Some(mut o) = outer {
-            o.0 = None;
+            o.permit = None;
         }
-        loop {
-            let charge_rate = !(paid_rate && Arc::ptr_eq(&gate, &bound.bucket));
-            match TokenPermit::try_acquire_with_rate(Arc::clone(&gate), 1.0, charge_rate) {
-                Ok(mut p) => {
-                    let current = bound.active_bucket(ctx, pool, model, kind);
-                    if Arc::ptr_eq(&gate, &current) {
-                        if Arc::ptr_eq(&gate, &bound.bucket) {
-                            if let Err(new_gate) =
-                                bound.try_tag_resolved_ungated(&mut p, ctx, pool, model, kind)
-                            {
-                                drop(p);
-                                gate = new_gate;
-                                continue;
-                            }
-                        }
-                        if !counted {
-                            Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
-                        }
-                        break ModelWait::Permit(p);
-                    }
-                    drop(p);
-                    gate = current;
+        match try_acquire_bucket(
+            bound,
+            gate,
+            paid_rate,
+            || bound.active_bucket(ctx, pool, model, kind),
+            |p| {
+                bound
+                    .try_tag_resolved_ungated(p, ctx, pool, model, kind)
+                    .map(|_| ())
+            },
+        ) {
+            Ok(p) => {
+                if !counted {
+                    Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
                 }
-                Err(Fail::Retired) => {
-                    let next = bound.active_bucket(ctx, pool, model, kind);
-                    if Arc::ptr_eq(&gate, &next) {
-                        drop(bound.state.lock());
-                        gate = bound.active_bucket(ctx, pool, model, kind);
-                    } else {
-                        gate = next;
-                    }
-                }
-                Err(Fail::Busy) => {
-                    let Some(queue) = &state.admission_queue else {
-                        break ModelWait::Shed(None);
-                    };
-                    let budget = wait_budget.unwrap_or(queue.queue_timeout);
-                    if budget.is_zero() {
-                        break ModelWait::Shed(Some(metrics_labels::ADMISSION_REJECTED_TIMEOUT));
-                    }
-                    let Ok(slot) = Arc::clone(&queue.slots).try_acquire_owned() else {
-                        break ModelWait::Shed(Some(metrics_labels::ADMISSION_REJECTED_FULL));
-                    };
+                ModelWait::Permit(p)
+            }
+            Err(gate) => match prepare_queue_wait(state.admission_queue.as_ref(), wait_budget) {
+                Err(reason) => ModelWait::Shed(!counted, reason),
+                Ok((slot, deadline)) => {
                     let (ctx, bound, pool, model, acc) = (
                         Arc::clone(ctx),
                         Arc::clone(bound),
@@ -896,80 +1136,37 @@ pub(crate) fn admit_watched<F: Future<Output = Response>>(
                         model.to_owned(),
                         meta.extension::<AcceptedAt>().cloned(),
                     );
-                    let deadline = tokio::time::Instant::now() + budget;
-                    break ModelWait::Wait(Box::pin(async move {
+                    ModelWait::Wait(Box::pin(async move {
                         let _q = QueueDepthGuard::enter();
-                        let active = || bound.active_bucket(&ctx, pool.as_ref(), &model, kind);
-                        let permit = loop {
-                            let charge_rate = !(paid_rate && Arc::ptr_eq(&gate, &bound.bucket));
-                            let res = match TokenPermit::try_acquire_with_rate(
-                                Arc::clone(&gate),
-                                1.0,
-                                charge_rate,
-                            ) {
-                                Err(Fail::Busy) => {
-                                    let rem = deadline
-                                        .saturating_duration_since(tokio::time::Instant::now());
-                                    if rem.is_zero() {
-                                        Err(Fail::Busy)
-                                    } else {
-                                        TokenPermit::acquire_timeout_with_rate(
-                                            Arc::clone(&gate),
-                                            1.0,
-                                            rem,
-                                            charge_rate,
-                                        )
-                                        .await
-                                    }
-                                }
-                                other => other,
-                            };
-                            match res {
-                                Ok(mut p) => {
-                                    let current = active();
-                                    if Arc::ptr_eq(&gate, &current) {
-                                        if Arc::ptr_eq(&gate, &bound.bucket) {
-                                            if let Err(new_gate) = bound.try_tag_resolved_ungated(
-                                                &mut p,
-                                                &ctx,
-                                                pool.as_ref(),
-                                                &model,
-                                                kind,
-                                            ) {
-                                                drop(p);
-                                                gate = new_gate;
-                                                continue;
-                                            }
-                                        }
-                                        break p;
-                                    }
-                                    drop(p);
-                                    gate = current;
-                                }
-                                Err(Fail::Retired) => {
-                                    let next = active();
-                                    if Arc::ptr_eq(&gate, &next) {
-                                        tokio::task::yield_now().await;
-                                        gate = active();
-                                    } else {
-                                        gate = next;
-                                    }
-                                }
-                                Err(Fail::Busy) => {
-                                    drop((_q, slot));
-                                    return Err(Some(metrics_labels::ADMISSION_REJECTED_TIMEOUT));
-                                }
-                            }
-                        };
+                        let res = wait_for_bucket(
+                            &bound,
+                            gate,
+                            paid_rate,
+                            deadline,
+                            || bound.active_bucket(&ctx, pool.as_ref(), &model, kind),
+                            |p| {
+                                bound
+                                    .try_tag_resolved_ungated(p, &ctx, pool.as_ref(), &model, kind)
+                                    .map(|_| ())
+                            },
+                        )
+                        .await;
                         drop((_q, slot));
-                        acc.iter().for_each(AcceptedAt::restamp);
-                        if !counted {
-                            Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
+                        match res {
+                            Ok(permit) => {
+                                acc.iter().for_each(AcceptedAt::restamp);
+                                if !counted {
+                                    Metrics::record_http_rate_limit(
+                                        metrics_labels::RATE_LIMIT_ALLOWED,
+                                    );
+                                }
+                                Ok(permit)
+                            }
+                            Err(reason) => Err((!counted, reason)),
                         }
-                        Ok(permit)
-                    }));
+                    }))
                 }
-            }
+            },
         }
     } else {
         ModelWait::Done
@@ -979,11 +1176,32 @@ pub(crate) fn admit_watched<F: Future<Output = Response>>(
 
 fn finish_outer(outer: Option<Cell<Option<OuterPermit>>>, resp: &mut Response) {
     if let Some(mut o) = outer.and_then(Cell::into_inner) {
-        if let Some(p) = o.0.take() {
+        if let Some(p) = o.permit.take() {
             hand_permit(resp, p);
             let _ = o.counted();
         }
     }
+}
+
+fn can_retry_model_gate(request: &Request<Body>) -> bool {
+    request.method() == Method::POST
+        && matches!(
+            request.uri().path(),
+            "/generate"
+                | "/v1/chat/completions"
+                | "/v1/completions"
+                | "/rerank"
+                | "/v1/rerank"
+                | "/v1/responses"
+                | "/v1/interactions"
+                | "/v1/decisions"
+                | "/v1/systemone"
+                | "/v1/embeddings"
+                | "/v1/messages"
+                | "/v1/messages/count_tokens"
+                | "/v1/classify"
+                | "/v1/audio/transcriptions"
+        )
 }
 
 async fn shed(
@@ -1150,15 +1368,16 @@ where
             };
         }
         let auto_bound = self.app_state.context.auto_bound.clone();
-        let defer = auto_bound
-            .as_deref()
-            .is_some_and(AutoAdmissionBound::has_per_model);
+        let defer = auto_bound.is_some() && can_retry_model_gate(&request);
         if let Ok(permit) = TokenPermit::try_acquire_with_rate(Arc::clone(token_bucket), 1.0, true)
         {
             debug!("Acquired token immediately");
+            let outer_queue = defer
+                .then(|| self.app_state.admission_queue.clone())
+                .flatten();
             return ConcurrencyLimitFuture::Admitted {
                 inner: OUTER.scope(
-                    OuterPermit::scope(permit, defer, None, auto_bound),
+                    OuterPermit::scope(permit, defer, None, auto_bound, outer_queue),
                     self.inner.call(request),
                 ),
             };
@@ -1200,7 +1419,7 @@ where
                 request,
                 slot,
                 Arc::clone(token_bucket),
-                queue.queue_timeout,
+                Arc::clone(queue),
                 timeouts,
                 auto_bound,
             )),
@@ -1214,7 +1433,7 @@ async fn admit_from_queue<S>(
     mut request: Request<Body>,
     slot: OwnedSemaphorePermit,
     token_bucket: Arc<TokenBucket>,
-    queue_timeout: Duration,
+    queue: Arc<AdmissionQueue>,
     timeouts: RequestBodyTimeouts,
     auto_bound: Option<Arc<AutoAdmissionBound>>,
 ) -> Result<Response, Infallible>
@@ -1222,6 +1441,7 @@ where
     S: Service<Request<Body>, Response = Response, Error = Infallible>,
 {
     debug!("No tokens available, waiting in admission queue");
+    let queue_timeout = queue.queue_timeout;
     let started = tokio::time::Instant::now();
     let permit_result = {
         let _queued = QueueDepthGuard::enter();
@@ -1233,13 +1453,12 @@ where
         Ok(permit) => {
             debug!("Acquired token from queue");
             let rem = queue_timeout.saturating_sub(started.elapsed());
-            let defer = auto_bound
-                .as_deref()
-                .is_some_and(AutoAdmissionBound::has_per_model);
+            let defer = auto_bound.is_some() && can_retry_model_gate(&request);
+            let outer_queue = defer.then_some(queue);
             // The limit on waiting before worker selection starts here, excluding queue time.
             restamp_accepted_at(request.extensions_mut());
             let mut s = std::pin::pin!(OUTER.scope(
-                OuterPermit::scope(permit, defer, Some(rem), auto_bound),
+                OuterPermit::scope(permit, defer, Some(rem), auto_bound, outer_queue),
                 route.call(request),
             ));
             let Ok(mut response) = s.as_mut().await;

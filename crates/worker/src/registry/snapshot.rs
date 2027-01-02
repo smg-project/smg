@@ -193,26 +193,75 @@ fn build_grpc_decode_windows(
     out
 }
 
-fn build_http_pd_paired(
+fn build_http_pd_summary(
     prefills: &[Arc<dyn Worker>],
     decodes: &[Arc<dyn Worker>],
-) -> [bool; PdPairingMode::COUNT] {
+) -> (
+    [bool; PdPairingMode::COUNT],
+    [Option<Arc<str>>; PdPairingMode::COUNT],
+) {
+    let no_models: [Option<Arc<str>>; PdPairingMode::COUNT] = Default::default();
     if prefills.is_empty() || decodes.is_empty() {
-        return [false; PdPairingMode::COUNT];
+        return ([false; PdPairingMode::COUNT], no_models);
     }
     let p_descs: FxHashSet<&PdPairing> = prefills.iter().map(|w| w.pd_pairing()).collect();
-    let d_descs: FxHashSet<&PdPairing> = decodes.iter().map(|w| w.pd_pairing()).collect();
+    let mut d_descs: Vec<&PdPairing> = Vec::new();
+    let mut d_idx: FxHashMap<&PdPairing, usize> = FxHashMap::default();
+    let d_groups: Vec<usize> = decodes
+        .iter()
+        .map(|w| {
+            let desc = w.pd_pairing();
+            *d_idx.entry(desc).or_insert_with(|| {
+                let i = d_descs.len();
+                d_descs.push(desc);
+                i
+            })
+        })
+        .collect();
     let mut paired = [false; PdPairingMode::COUNT];
+    let mut sole_models: [Option<Arc<str>>; PdPairingMode::COUNT] = Default::default();
     for mode in [
         PdPairingMode::Off,
         PdPairingMode::Lenient,
         PdPairingMode::Strict,
     ] {
-        paired[mode.index()] = p_descs
+        let compat: Vec<bool> = d_descs
             .iter()
-            .any(|&p| d_descs.iter().any(|&d| p.mismatch(d, mode).is_none()));
+            .map(|&d| p_descs.iter().any(|&p| p.mismatch(d, mode).is_none()))
+            .collect();
+        if !compat.iter().any(|&ok| ok) {
+            continue;
+        }
+        paired[mode.index()] = true;
+        let mut sole: Option<Arc<str>> = None;
+        let mut ambiguous = false;
+        for (decode, &group) in decodes.iter().zip(&d_groups) {
+            if !compat[group] {
+                continue;
+            }
+            let mut check = |id: &str| {
+                if id.is_empty() || id == UNKNOWN_MODEL_ID {
+                    ambiguous = true;
+                    return true;
+                }
+                if sole.as_deref() != Some(id) {
+                    if sole.is_some() {
+                        ambiguous = true;
+                        return true;
+                    }
+                    sole = Some(Arc::from(id));
+                }
+                false
+            };
+            if any_model_shown(decode.as_ref(), &mut check) {
+                break;
+            }
+        }
+        if !ambiguous {
+            sole_models[mode.index()] = sole;
+        }
     }
-    paired
+    (paired, sole_models)
 }
 
 /// A request that names no model is placed under the primary model even where its cards leave that
@@ -487,6 +536,7 @@ pub struct RoutingSnapshot {
     pool_member_indexes: [Option<Arc<PoolMemberIndex>>; RoutingPool::COUNT],
     grpc_decode_windows: [Arc<GrpcDecodeWindows>; PdPairingMode::COUNT],
     http_pd_paired: [bool; PdPairingMode::COUNT],
+    http_pd_sole_decode_model: [Option<Arc<str>>; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
     http_places: FxHashMap<Box<str>, u32>,
@@ -591,7 +641,7 @@ impl Generation for RoutingSnapshot {
             &pools[RoutingPool::GrpcPrefill.index()],
             &pools[RoutingPool::GrpcDecode.index()],
         );
-        let http_pd_paired = build_http_pd_paired(
+        let (http_pd_paired, http_pd_sole_decode_model) = build_http_pd_summary(
             &pools[RoutingPool::HttpPrefill.index()],
             &pools[RoutingPool::HttpDecode.index()],
         );
@@ -637,6 +687,7 @@ impl Generation for RoutingSnapshot {
             pool_member_indexes,
             grpc_decode_windows,
             http_pd_paired,
+            http_pd_sole_decode_model,
             on_wire,
             ranks,
             http_places,
@@ -716,6 +767,11 @@ impl RoutingSnapshot {
     /// Whether any HTTP prefill and HTTP decode worker can pair under `mode`.
     pub fn has_http_pd_pairs(&self, mode: PdPairingMode) -> bool {
         self.http_pd_paired[mode.index()]
+    }
+
+    /// Sole named model served by HTTP decode workers that can pair under `mode`, if unambiguous.
+    pub fn http_pd_sole_decode_model(&self, mode: PdPairingMode) -> Option<&Arc<str>> {
+        self.http_pd_sole_decode_model[mode.index()].as_ref()
     }
 
     /// Running-window bound across paired gRPC decodes on `(runtime, connection)` under `mode`.
@@ -2523,6 +2579,99 @@ mod tests {
         let match_snap = RoutingSnapshot::of(Arc::from(distinct_members));
         assert!(match_snap.has_http_pd_pairs(PdPairingMode::Lenient));
         assert!(match_snap.has_http_pd_pairs(PdPairingMode::Strict));
+    }
+
+    #[test]
+    fn http_pd_sole_decode_model_matches_pairing_modes() {
+        let mk = |url: &str, wt: WorkerType, models: &[&str], proto: &str| -> Arc<dyn Worker> {
+            let mut b = BasicWorkerBuilder::new(url)
+                .worker_type(wt)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Sglang)
+                .label("pairing_protocol", proto);
+            if models.len() == 1 {
+                b = b.model(ModelCard::new(models[0]));
+            } else {
+                b = b.models(
+                    models
+                        .iter()
+                        .map(|m| ModelCard::new(*m))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Arc::new(b.build())
+        };
+        let pa = mk("http://pa:8000", WorkerType::Prefill, &["model-a"], "x");
+        let da = mk("http://da:8000", WorkerType::Decode, &["model-a"], "x");
+        let du_incompat = mk(
+            "http://du1:8000",
+            WorkerType::Decode,
+            &[UNKNOWN_MODEL_ID],
+            "y",
+        );
+        let du_compat = mk(
+            "http://du2:8000",
+            WorkerType::Decode,
+            &[UNKNOWN_MODEL_ID],
+            "x",
+        );
+        let db_compat = mk("http://db:8000", WorkerType::Decode, &["model-b"], "x");
+        let d_multi = mk(
+            "http://dm:8000",
+            WorkerType::Decode,
+            &["model-a", "model-b"],
+            "x",
+        );
+
+        let only_decode = RoutingSnapshot::of(Arc::from([Arc::clone(&da)]));
+        assert_eq!(
+            only_decode.http_pd_sole_decode_model(PdPairingMode::Strict),
+            None
+        );
+
+        let incompat_untagged = RoutingSnapshot::of(Arc::from([
+            Arc::clone(&pa),
+            Arc::clone(&da),
+            Arc::clone(&du_incompat),
+        ]));
+        assert_eq!(
+            incompat_untagged
+                .http_pd_sole_decode_model(PdPairingMode::Off)
+                .map(Arc::as_ref),
+            None
+        );
+        assert_eq!(
+            incompat_untagged
+                .http_pd_sole_decode_model(PdPairingMode::Lenient)
+                .map(Arc::as_ref),
+            Some("model-a")
+        );
+        assert_eq!(
+            incompat_untagged
+                .http_pd_sole_decode_model(PdPairingMode::Strict)
+                .map(Arc::as_ref),
+            Some("model-a")
+        );
+
+        let compat_untagged =
+            RoutingSnapshot::of(Arc::from([Arc::clone(&pa), Arc::clone(&da), du_compat]));
+        assert_eq!(
+            compat_untagged.http_pd_sole_decode_model(PdPairingMode::Strict),
+            None
+        );
+
+        let two_named =
+            RoutingSnapshot::of(Arc::from([Arc::clone(&pa), Arc::clone(&da), db_compat]));
+        assert_eq!(
+            two_named.http_pd_sole_decode_model(PdPairingMode::Strict),
+            None
+        );
+
+        let shared_decode = RoutingSnapshot::of(Arc::from([pa, d_multi]));
+        assert_eq!(
+            shared_decode.http_pd_sole_decode_model(PdPairingMode::Strict),
+            None
+        );
     }
 
     #[test]

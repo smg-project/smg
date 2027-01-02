@@ -1,6 +1,5 @@
 use std::sync::{Arc, OnceLock};
 
-use openai_protocol::UNKNOWN_MODEL_ID;
 use smg_grand_central::engine::{LentList, PairSide, PartnerClasses, PublishedList};
 use smg_worker::{
     identity::basic::Worker,
@@ -9,11 +8,7 @@ use smg_worker::{
     runtime::PoolRoutingSummary,
 };
 
-use crate::routers::common::{
-    pair_classes,
-    place_request::stated_facts,
-    snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
-};
+use crate::routers::common::{pair_classes, place_request::stated_facts, snapshot::RoutingPool};
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
@@ -84,7 +79,6 @@ pub(crate) struct PdPairIndex {
     pub partners: Vec<Arc<[Arc<dyn Worker>]>>,
     /// Set when both pools have workers and no pair is compatible.
     pub refusal: Option<PairingRefusal>,
-    sole_decode_model: Option<Arc<str>>,
     generation: Arc<RoutingSnapshot>,
     published: OnceLock<Published>,
 }
@@ -150,30 +144,6 @@ impl PdPairIndex {
                 partners.push(list);
             }
         }
-        let mut sole_decode_model: Option<Arc<str>> = None;
-        let mut ambiguous_decode = false;
-        'scan: for (_, list) in &by_descriptor {
-            for decode in list.iter() {
-                let mut check = |id: &str| {
-                    if id.is_empty() || id == UNKNOWN_MODEL_ID {
-                        ambiguous_decode = true;
-                        return true;
-                    }
-                    if sole_decode_model.as_deref() != Some(id) {
-                        if sole_decode_model.is_some() {
-                            ambiguous_decode = true;
-                            return true;
-                        }
-                        sole_decode_model = Some(Arc::from(id));
-                    }
-                    false
-                };
-                if decode.any_model(&mut |card| check(&card.id)) || check(decode.model_id()) {
-                    break 'scan;
-                }
-            }
-        }
-        let sole_decode_model = (!ambiguous_decode).then_some(sole_decode_model).flatten();
         let refusal = (prefill.is_empty() && !prefill_pool.is_empty() && !decode_pool.is_empty())
             .then(|| PairingRefusal {
                 prefill: pairing_keys(&prefill_pool),
@@ -191,7 +161,6 @@ impl PdPairIndex {
             },
             partners,
             refusal,
-            sole_decode_model,
             generation,
             published: OnceLock::new(),
         }
@@ -246,10 +215,6 @@ impl PdPairIndex {
         !self.prefill.is_empty()
     }
 
-    pub(crate) fn sole_decode_model(&self) -> Option<&Arc<str>> {
-        self.sole_decode_model.as_ref()
-    }
-
     pub(crate) fn empty(wire: PdWire) -> Self {
         use smg_worker::registry::Generation;
 
@@ -260,28 +225,9 @@ impl PdPairIndex {
             prefill: Arc::from([]),
             partners: Vec::new(),
             refusal: None,
-            sole_decode_model: None,
             generation: Arc::new(RoutingSnapshot::of(Arc::from([]))),
             published: OnceLock::new(),
         }
-    }
-}
-
-pub(crate) fn resolve_http_pd_pairs(
-    registry: &WorkerRegistry,
-    mode: PdPairingMode,
-    model_id: &str,
-) -> Arc<PdPairIndex> {
-    let is_unknown_model = model_id == UNKNOWN_MODEL_ID;
-    let by_model = registry
-        .model_routing_snapshot(model_id)
-        .map(|snapshot| snapshot.pd_pairs(PdWire::Http, mode));
-    match by_model {
-        Some(index) if !is_unknown_model || index.can_pair() => index,
-        _ if is_unknown_model => registry
-            .get_routing_snapshot(UNKNOWN_MODEL_ID)
-            .pd_pairs(PdWire::Http, mode),
-        _ => Arc::new(PdPairIndex::empty(PdWire::Http)),
     }
 }
 

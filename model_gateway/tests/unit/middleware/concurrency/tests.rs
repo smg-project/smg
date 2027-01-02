@@ -4353,3 +4353,933 @@ async fn single_model_outer_tagging_does_not_lock_bound_state_or_evict_served_mo
     );
     assert_eq!(slot_after.state.load(Ordering::Acquire), 0);
 }
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test drives real HTTP buffered wildcard /v1/rerank against a saturated model gate FIFO"
+)]
+async fn per_model_auto_bound_buffered_wildcard_rerank_respects_model_gate_fifo_and_capacity() {
+    use openai_protocol::{model_card::ModelCard, worker::WorkerType};
+    use smg_worker::worker::ConnectionMode;
+
+    use crate::routers::{
+        grpc::backend_client::BasicWorkerBuilder, http::router::Router as HttpRouter, RouterTrait,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (chat_tx, mut chat_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+    let (rerank_tx, mut rerank_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+    let backend = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post({
+                let chat_tx = chat_tx.clone();
+                move || {
+                    let chat_tx = chat_tx.clone();
+                    async move {
+                        let (rel_tx, rel_rx) = oneshot::channel();
+                        let _ = chat_tx.send(rel_tx);
+                        let _ = rel_rx.await;
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"id":"ok","choices":[]}"#))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/rerank",
+            post(move || {
+                let rerank_tx = rerank_tx.clone();
+                async move {
+                    let (rel_tx, rel_rx) = oneshot::channel();
+                    let _ = rerank_tx.send(rel_tx);
+                    let _ = rel_rx.await;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"results":[{"index":0,"relevance_score":0.9}]}"#,
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, backend).await;
+    });
+
+    let mut config = RouterConfig {
+        queue_size: 2,
+        queue_timeout_secs: 30,
+        disable_retries: true,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+
+    ctx.worker_registry
+        .register(named_window_worker(
+            &format!("http://{addr}"),
+            "model-a",
+            Some(2),
+        ))
+        .expect("register a1");
+    let b_grpc: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://b1:8000")
+            .status(WorkerStatus::Ready)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("model-b"))
+            .label("max_running_requests", "2")
+            .build(),
+    );
+    ctx.worker_registry.register(b_grpc).expect("register b1");
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+    wait_for_model_gate(bound, "model-b", Some(1.0)).await;
+    let gate_a = gate_bucket(bound, "model-a");
+
+    let router: Arc<dyn RouterTrait> = Arc::new(HttpRouter::new(&ctx).await.expect("http router"));
+    let queue = Arc::new(AdmissionQueue::new(2, Duration::from_secs(30)));
+    let state = Arc::new(AppState {
+        secret_sources: Default::default(),
+        secrets: None,
+        router,
+        probe_state: ProbeState::new(ctx.inflight_tracker.clone()),
+        context: Arc::clone(&ctx),
+        admission_queue: Some(queue),
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+    });
+    let app = crate::server::build_app(
+        state,
+        crate::middleware::AuthConfig::new(None),
+        crate::middleware::AuthConfig::new(None),
+        None,
+        1024 * 64,
+        vec![],
+        vec![],
+    )
+    .expect("build app");
+
+    let a1 = tokio::spawn(app.clone().oneshot(chat_request("model-a")));
+    let rel_a1 = tokio::time::timeout(Duration::from_secs(5), chat_rx.recv())
+        .await
+        .expect("a1 hits mock backend")
+        .expect("chat channel open");
+
+    let a2 = tokio::spawn(app.clone().oneshot(chat_request("model-a")));
+    wait_for_bucket_waiters(&gate_a, 1).await;
+
+    let rerank_req = Request::builder()
+        .method("POST")
+        .uri("/v1/rerank")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"query":"q","documents":["d1"]}"#))
+        .unwrap();
+    let rerank = tokio::spawn(app.clone().oneshot(rerank_req));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gate_a.waiter_count() != 2 {
+            if let Ok(rel) = rerank_rx.try_recv() {
+                let _ = rel.send(());
+                panic!("buffered wildcard /v1/rerank jumped model-a's saturated gate FIFO");
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wildcard rerank waits behind named waiter in model-a FIFO");
+    assert!(
+        rerank_rx.try_recv().is_err(),
+        "wildcard rerank must not dispatch before its FIFO turn"
+    );
+
+    let _ = rel_a1.send(());
+    assert_eq!(a1.await.unwrap().unwrap().status(), StatusCode::OK);
+    let rel_a2 = tokio::time::timeout(Duration::from_secs(5), chat_rx.recv())
+        .await
+        .expect("named a2 waiter enters ahead of wildcard rerank")
+        .expect("chat channel open");
+    assert!(
+        rerank_rx.try_recv().is_err(),
+        "wildcard rerank must stay behind named a2 in FIFO order"
+    );
+
+    let _ = rel_a2.send(());
+    assert_eq!(a2.await.unwrap().unwrap().status(), StatusCode::OK);
+    let rel_rerank = tokio::time::timeout(Duration::from_secs(5), rerank_rx.recv())
+        .await
+        .expect("wildcard rerank dispatches once a2 finishes")
+        .expect("rerank channel open");
+    let _ = rel_rerank.send(());
+    let rerank_resp = rerank.await.unwrap().unwrap();
+    assert_eq!(rerank_resp.status(), StatusCode::OK);
+    drop(rerank_resp);
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+
+    server.abort();
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test drives real HTTP PD buffered wildcard /generate against a saturated model gate FIFO"
+)]
+async fn per_model_auto_bound_http_pd_buffered_wildcard_generate_respects_model_gate_fifo() {
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{RuntimeType, WorkerType},
+    };
+    use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, worker::ConnectionMode};
+
+    use crate::{
+        config::{PolicyConfig, RoutingMode},
+        routers::{
+            grpc::backend_client::BasicWorkerBuilder, http::pd_router::PDRouter, RouterTrait,
+        },
+    };
+
+    let prefill_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let prefill_addr = prefill_listener.local_addr().unwrap();
+    let prefill_srv = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/generate",
+            post(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"prefill-ok"}"#))
+                    .unwrap()
+            }),
+        );
+        let _ = axum::serve(prefill_listener, app).await;
+    });
+
+    let decode_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decode_addr = decode_listener.local_addr().unwrap();
+    let (decode_tx, mut decode_rx) = mpsc::unbounded_channel::<(String, oneshot::Sender<()>)>();
+    let decode_srv = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/generate",
+            post(move |body: String| {
+                let decode_tx = decode_tx.clone();
+                async move {
+                    let (rel_tx, rel_rx) = oneshot::channel();
+                    let _ = decode_tx.send((body, rel_tx));
+                    let _ = rel_rx.await;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"text":"decode-ok"}"#))
+                        .unwrap()
+                }
+            }),
+        );
+        let _ = axum::serve(decode_listener, app).await;
+    });
+
+    let mut config = RouterConfig {
+        enable_igw: false,
+        connection_mode: ConnectionMode::Http,
+        mode: RoutingMode::PrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+        },
+        policy: PolicyConfig::RoundRobin,
+        queue_size: 2,
+        queue_timeout_secs: 30,
+        disable_retries: true,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+
+    let mk_pd = |url: &str,
+                 wt: WorkerType,
+                 model: &str,
+                 proto: &str,
+                 window: Option<u16>,
+                 trip: bool|
+     -> Arc<dyn Worker> {
+        let mut b = BasicWorkerBuilder::new(url)
+            .status(WorkerStatus::Ready)
+            .worker_type(wt)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new(model))
+            .label("pairing_protocol", proto);
+        if let Some(n) = window {
+            b = b.label("max_running_requests", n.to_string());
+        }
+        if trip {
+            b = b.circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            });
+        }
+        let w: Arc<dyn Worker> = Arc::new(b.build());
+        if trip {
+            w.record_outcome(503);
+        }
+        w
+    };
+    ctx.worker_registry
+        .register(mk_pd(
+            &format!("http://{prefill_addr}"),
+            WorkerType::Prefill,
+            "model-a",
+            "proto-a",
+            None,
+            false,
+        ))
+        .expect("register pa");
+    ctx.worker_registry
+        .register(mk_pd(
+            &format!("http://{decode_addr}"),
+            WorkerType::Decode,
+            "model-a",
+            "proto-a",
+            Some(2),
+            false,
+        ))
+        .expect("register da");
+    ctx.worker_registry
+        .register(mk_pd(
+            "http://pb:8000",
+            WorkerType::Prefill,
+            "model-b",
+            "proto-b",
+            None,
+            true,
+        ))
+        .expect("register pb");
+    ctx.worker_registry
+        .register(mk_pd(
+            "http://db:8000",
+            WorkerType::Decode,
+            "model-b",
+            "proto-b",
+            Some(2),
+            false,
+        ))
+        .expect("register db");
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+    wait_for_model_gate(bound, "model-b", Some(1.0)).await;
+    assert!(
+        effective_generate_model(&ctx, None, UNKNOWN_MODEL_ID).is_none(),
+        "multi-model HTTP PD fleet must leave model-less /generate as a wildcard"
+    );
+    let gate_a = gate_bucket(bound, "model-a");
+
+    let router: Arc<dyn RouterTrait> = Arc::new(PDRouter::new(&ctx).await.expect("pd router"));
+    let queue = Arc::new(AdmissionQueue::new(2, Duration::from_secs(30)));
+    let state = Arc::new(AppState {
+        secret_sources: Default::default(),
+        secrets: None,
+        router,
+        probe_state: ProbeState::new(ctx.inflight_tracker.clone()),
+        context: Arc::clone(&ctx),
+        admission_queue: Some(queue),
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+    });
+    let app = crate::server::build_app(
+        state,
+        crate::middleware::AuthConfig::new(None),
+        crate::middleware::AuthConfig::new(None),
+        None,
+        1024 * 64,
+        vec![],
+        vec![],
+    )
+    .expect("build app");
+
+    let named_gen = |tag: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/generate")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"model":"model-a","text":"{tag}"}}"#
+            )))
+            .unwrap()
+    };
+    let a1 = tokio::spawn(app.clone().oneshot(named_gen("a1")));
+    let (body_a1, rel_a1) = tokio::time::timeout(Duration::from_secs(5), decode_rx.recv())
+        .await
+        .expect("a1 hits decode")
+        .expect("decode channel open");
+    assert!(body_a1.contains("a1"));
+
+    let a2 = tokio::spawn(app.clone().oneshot(named_gen("a2")));
+    wait_for_bucket_waiters(&gate_a, 1).await;
+
+    let wild_req = Request::builder()
+        .method("POST")
+        .uri("/generate")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"text":"wild"}"#))
+        .unwrap();
+    let wild = tokio::spawn(app.clone().oneshot(wild_req));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gate_a.waiter_count() != 2 {
+            if let Ok((body, rel)) = decode_rx.try_recv() {
+                let _ = rel.send(());
+                panic!(
+                    "buffered HTTP PD wildcard /generate jumped model-a's saturated gate FIFO: {body}"
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wildcard PD /generate waits behind named waiter in model-a FIFO");
+    assert!(decode_rx.try_recv().is_err());
+
+    let _ = rel_a1.send(());
+    assert_eq!(a1.await.unwrap().unwrap().status(), StatusCode::OK);
+    let (body_a2, rel_a2) = tokio::time::timeout(Duration::from_secs(5), decode_rx.recv())
+        .await
+        .expect("named a2 enters ahead of wildcard PD /generate")
+        .expect("decode channel open");
+    assert!(body_a2.contains("a2"));
+    assert!(decode_rx.try_recv().is_err());
+
+    let _ = rel_a2.send(());
+    assert_eq!(a2.await.unwrap().unwrap().status(), StatusCode::OK);
+    let (body_wild, rel_wild) = tokio::time::timeout(Duration::from_secs(5), decode_rx.recv())
+        .await
+        .expect("wildcard PD /generate enters once a2 finishes")
+        .expect("decode channel open");
+    assert!(body_wild.contains("wild"));
+    let _ = rel_wild.send(());
+    let wild_resp = wild.await.unwrap().unwrap();
+    assert_eq!(wild_resp.status(), StatusCode::OK);
+    drop(wild_resp);
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+
+    prefill_srv.abort();
+    decode_srv.abort();
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test drives real HTTP wildcard retry across two models on separate mock backends"
+)]
+async fn per_model_auto_bound_wildcard_retry_releases_first_model_and_charges_retry_model() {
+    use crate::{
+        config::{PolicyConfig, RetryConfig},
+        routers::{http::router::Router as HttpRouter, RouterTrait},
+    };
+
+    let failed_first = Arc::new(AtomicBool::new(false));
+    let first_model = Arc::new(Mutex::new(None::<&'static str>));
+    let second_model = Arc::new(Mutex::new(None::<&'static str>));
+    let (second_hit_tx, second_hit_rx) = oneshot::channel::<()>();
+    let (second_rel_tx, second_rel_rx) = oneshot::channel::<()>();
+    let second_hit_tx = Arc::new(Mutex::new(Some(second_hit_tx)));
+    let second_rel_rx = Arc::new(tokio::sync::Mutex::new(Some(second_rel_rx)));
+
+    let spawn_backend = |name: &'static str| {
+        let failed_first = Arc::clone(&failed_first);
+        let first_model = Arc::clone(&first_model);
+        let second_model = Arc::clone(&second_model);
+        let second_hit_tx = Arc::clone(&second_hit_tx);
+        let second_rel_rx = Arc::clone(&second_rel_rx);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let app = Router::new()
+                    .route(
+                        "/v1/rerank",
+                        post(move || {
+                            let failed_first = Arc::clone(&failed_first);
+                            let first_model = Arc::clone(&first_model);
+                            let second_model = Arc::clone(&second_model);
+                            let second_hit_tx = Arc::clone(&second_hit_tx);
+                            let second_rel_rx = Arc::clone(&second_rel_rx);
+                            async move {
+                                if !failed_first.swap(true, Ordering::SeqCst) {
+                                    *first_model.lock() = Some(name);
+                                    return Response::builder()
+                                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                                        .body(Body::from("retry"))
+                                        .unwrap();
+                                }
+                                *second_model.lock() = Some(name);
+                                if let Some(tx) = second_hit_tx.lock().take() {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = second_rel_rx.lock().await.take() {
+                                    let _ = rx.await;
+                                }
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(
+                                        r#"{"results":[{"index":0,"relevance_score":0.9}]}"#,
+                                    ))
+                                    .unwrap()
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/chat/completions",
+                        post(move || async move {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Body::from(format!(r#"{{"id":"{name}","choices":[]}}"#)))
+                                .unwrap()
+                        }),
+                    );
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, server)
+        }
+    };
+    let (addr_a, server_a) = spawn_backend("model-a").await;
+    let (addr_b, server_b) = spawn_backend("model-b").await;
+
+    let mut config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        queue_size: 0,
+        disable_retries: false,
+        retry: RetryConfig {
+            max_retries: 2,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 5,
+            backoff_multiplier: 1.0,
+            jitter_factor: 0.0,
+        },
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+
+    ctx.worker_registry
+        .register(named_window_worker(
+            &format!("http://{addr_a}"),
+            "model-a",
+            Some(2),
+        ))
+        .expect("register a1");
+    ctx.worker_registry
+        .register(named_window_worker(
+            &format!("http://{addr_b}"),
+            "model-b",
+            Some(2),
+        ))
+        .expect("register b1");
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+    wait_for_model_gate(bound, "model-b", Some(1.0)).await;
+
+    let router: Arc<dyn RouterTrait> = Arc::new(HttpRouter::new(&ctx).await.expect("http router"));
+    let state = Arc::new(AppState {
+        secret_sources: Default::default(),
+        secrets: None,
+        router,
+        probe_state: ProbeState::new(ctx.inflight_tracker.clone()),
+        context: Arc::clone(&ctx),
+        admission_queue: None,
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+    });
+    let app = crate::server::build_app(
+        state,
+        crate::middleware::AuthConfig::new(None),
+        crate::middleware::AuthConfig::new(None),
+        None,
+        1024 * 64,
+        vec![],
+        vec![],
+    )
+    .expect("build app");
+
+    let rerank_req = Request::builder()
+        .method("POST")
+        .uri("/v1/rerank")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"query":"q","documents":["d1"]}"#))
+        .unwrap();
+    let rerank = tokio::spawn(app.clone().oneshot(rerank_req));
+    tokio::time::timeout(Duration::from_secs(5), second_hit_rx)
+        .await
+        .expect("wildcard retry reaches second model after first returns 503")
+        .expect("channel open");
+    let first = first_model.lock().expect("first model recorded");
+    let second = second_model.lock().expect("second model recorded");
+    assert_ne!(first, second, "retry must move to the other model");
+    let gate_first = gate_bucket(bound, first);
+    let gate_second = gate_bucket(bound, second);
+
+    assert_eq!(
+        gate_first.available_tokens(),
+        1.0,
+        "first model must be released once retry moves to second model"
+    );
+    assert_eq!(
+        gate_second.available_tokens(),
+        0.0,
+        "second model must be charged while serving the wildcard retry"
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(chat_request(first))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(chat_request(second))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let _ = second_rel_tx.send(());
+    let rerank_resp = rerank.await.unwrap().unwrap();
+    assert_eq!(rerank_resp.status(), StatusCode::OK);
+    drop(rerank_resp);
+    wait_for_model_gate(bound, second, Some(1.0)).await;
+    assert_eq!(
+        app.clone()
+            .oneshot(chat_request(second))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    server_a.abort();
+    server_b.abort();
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test spawns an untagged request while a removed named model stream is open"
+)]
+async fn per_model_auto_bound_removing_named_model_does_not_charge_untagged_singleton() {
+    let mut config = RouterConfig {
+        queue_size: 0,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+    let outer = ctx.rate_limiter.as_ref().expect("rate limiter");
+
+    let id_a = ctx
+        .worker_registry
+        .register(named_window_worker("http://a1:8000", "model-a", Some(2)))
+        .expect("register a1");
+    ctx.worker_registry
+        .register(named_window_worker(
+            "http://u1:8000",
+            UNKNOWN_MODEL_ID,
+            Some(2),
+        ))
+        .expect("register untagged u1");
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+
+    let (app, mut entered) = gated_app(Arc::clone(&ctx), None);
+    let (tx_a1, body_a1) = open_streaming_chat(&app, &mut entered, "model-a").await;
+
+    ctx.worker_registry.remove(&id_a);
+    wait_for_model_gate(bound, "model-a", None).await;
+    assert_eq!(
+        outer.available_tokens(),
+        1.0,
+        "removing model-a must not charge its live stream against the untagged singleton's slot"
+    );
+
+    let untagged_req = tokio::spawn(app.clone().oneshot(model_less_generate_request()));
+    let (_, _, reply_u) = tokio::time::timeout(Duration::from_secs(5), entered.recv())
+        .await
+        .expect("untagged singleton admits while removed model-a stream is still open")
+        .expect("channel open");
+    let _ = reply_u.send(Response::new(Body::from("ok")));
+    assert_eq!(
+        untagged_req.await.unwrap().unwrap().status(),
+        StatusCode::OK
+    );
+
+    close_stream(tx_a1, body_a1).await;
+    assert_eq!(outer.available_tokens(), 1.0);
+
+    // A previously carried retired gate (from a holding spec) must also be uncarried when the
+    // hold lifts onto a bounded untagged singleton.
+    let id_a2 = ctx
+        .worker_registry
+        .register(named_window_worker("http://a2:8000", "model-a", Some(2)))
+        .expect("register a2");
+    wait_for_model_gate(bound, "model-a", Some(1.0)).await;
+    let (tx_a2, body_a2) = open_streaming_chat(&app, &mut entered, "model-a").await;
+    bound.set_spec(true, false);
+    ctx.worker_registry.remove(&id_a2);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while bound.state.lock().window_sum != Some(2) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("capacity tracker observes untagged singleton after model-a removal");
+    bound.set_spec(false, false);
+    assert_eq!(
+        outer.available_tokens(),
+        1.0,
+        "lifting a hold onto a bounded untagged singleton must uncarry unrelated retired streams"
+    );
+    close_stream(tx_a2, body_a2).await;
+    assert_eq!(outer.available_tokens(), 1.0);
+}
+
+#[tokio::test]
+async fn per_model_auto_bound_http_pd_effective_generate_model_reads_zero_workers() {
+    use std::sync::atomic::AtomicUsize;
+
+    use openai_protocol::{model_card::ModelCard, worker::WorkerType};
+    use smg_worker::{test_support::counting_url_and_metadata_reads, worker::ConnectionMode};
+
+    use crate::{config::RoutingMode, routers::grpc::backend_client::BasicWorkerBuilder};
+
+    let mut config = RouterConfig {
+        enable_igw: false,
+        connection_mode: ConnectionMode::Http,
+        mode: RoutingMode::PrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+        },
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let metadata_reads = Arc::new(AtomicUsize::new(0));
+    let mk_pd = |url: &str, wt: WorkerType, model: &str, proto: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .status(WorkerStatus::Ready)
+                .worker_type(wt)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new(model))
+                .label("pairing_protocol", proto)
+                .build(),
+        );
+        counting_url_and_metadata_reads(w, Arc::clone(&url_reads), Arc::clone(&metadata_reads))
+    };
+    ctx.worker_registry
+        .register(mk_pd(
+            "http://pa:8000",
+            WorkerType::Prefill,
+            "model-a",
+            "proto-x",
+        ))
+        .expect("register pa");
+    ctx.worker_registry
+        .register(mk_pd(
+            "http://da:8000",
+            WorkerType::Decode,
+            "model-a",
+            "proto-x",
+        ))
+        .expect("register da");
+    ctx.worker_registry
+        .register(mk_pd(
+            "http://du:8000",
+            WorkerType::Decode,
+            UNKNOWN_MODEL_ID,
+            "proto-y",
+        ))
+        .expect("register du");
+
+    url_reads.store(0, Ordering::SeqCst);
+    metadata_reads.store(0, Ordering::SeqCst);
+    assert_eq!(
+        effective_generate_model(&ctx, None, UNKNOWN_MODEL_ID).as_deref(),
+        Some("model-a")
+    );
+    assert_eq!(
+        metadata_reads.load(Ordering::SeqCst),
+        0,
+        "effective_generate_model must read a published O(1) summary without touching worker metadata"
+    );
+    assert_eq!(
+        url_reads.load(Ordering::SeqCst),
+        0,
+        "effective_generate_model must read a published O(1) summary without touching worker urls"
+    );
+}
+
+#[test]
+fn per_model_auto_bound_no_gate_race_shed_records_only_rejected_not_allowed() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut config = RouterConfig {
+                queue_size: 0,
+                ..RouterConfig::default()
+            };
+            config.health_check.disable_health_check = true;
+            let ctx = Arc::new(
+                AppContext::from_config(config, 30, None, None)
+                    .await
+                    .expect("app context"),
+            );
+            let bound = Arc::clone(ctx.auto_bound.as_ref().expect("auto bound"));
+            let outer = ctx.rate_limiter.as_ref().expect("rate limiter");
+
+            ctx.worker_registry
+                .register(named_window_worker("http://a1:8000", "model-a", Some(2)))
+                .expect("register a1");
+            wait_for_tokens(outer, 1.0).await;
+
+            let (app, mut entered) = gated_app(Arc::clone(&ctx), None);
+            let held_permit = Arc::new(Mutex::new(None::<TokenPermit>));
+            bound.set_before_tag_ungated({
+                let bound = Arc::clone(&bound);
+                let held_permit = Arc::clone(&held_permit);
+                move || {
+                    bound.update(|s| {
+                        s.window_sum = None;
+                        s.model_sums = vec![(Arc::from("model-a"), 2), (Arc::from("model-b"), 2)];
+                    });
+                    let gate_a = gate_bucket(&bound, "model-a");
+                    *held_permit.lock() = Some(
+                        TokenPermit::try_acquire(gate_a, 1.0).expect("a2 takes model-a sole slot"),
+                    );
+                }
+            });
+
+            let resp = app.clone().oneshot(chat_request("model-a")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(entered.try_recv().is_err());
+
+            let rendered = handle.render();
+            assert_metric_line(
+                &rendered,
+                "smg_http_rate_limit_total{result=\"rejected\"}",
+                "1",
+            );
+            assert!(
+                !rendered.contains("smg_http_rate_limit_total{result=\"allowed\"}"),
+                "shed gate-publication retry must not also count as allowed:\n{rendered}"
+            );
+
+            drop(held_permit.lock().take());
+        });
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn per_model_auto_bound_wildcard_selected_wait_honors_remaining_timeout_and_is_non_retryable()
+{
+    use smg_external_router::retry::is_retryable_response;
+
+    let mut config = RouterConfig {
+        queue_size: 1,
+        queue_timeout_secs: 30,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = Arc::new(
+        AppContext::from_config(config, 30, None, None)
+            .await
+            .expect("app context"),
+    );
+    let bound = Arc::clone(ctx.auto_bound.as_ref().expect("auto bound"));
+    let outer = Arc::clone(ctx.rate_limiter.as_ref().expect("rate limiter"));
+    let queue = Arc::new(AdmissionQueue::new(1, Duration::from_secs(30)));
+
+    bound.update(|s| {
+        s.window_sum = None;
+        s.model_sums = vec![(Arc::from("model-a"), 2), (Arc::from("model-b"), 2)];
+    });
+    let gate_a = gate_bucket(&bound, "model-a");
+    let _hold_a = TokenPermit::try_acquire(Arc::clone(&gate_a), 1.0).expect("saturate model-a");
+
+    let outer_p = TokenPermit::try_acquire(Arc::clone(&outer), 1.0).expect("outer permit");
+    let cell = OuterPermit::scope(
+        outer_p,
+        true,
+        Some(Duration::from_secs(10)),
+        Some(Arc::clone(&bound)),
+        Some(Arc::clone(&queue)),
+    );
+    if let Some(mut o) = cell.take() {
+        o.wildcard = true;
+        cell.set(Some(o));
+    }
+
+    let resp = OUTER
+        .scope(cell, async {
+            match admit_selected_model("model-a", None) {
+                SelectedAdmission::Wait(mut wait) => {
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    assert!(wait.as_mut().poll(&mut cx).is_pending());
+                    assert_eq!(gate_a.waiter_count(), 1);
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                    wait.await.expect_err("must time out at remaining 10s")
+                }
+                SelectedAdmission::Ready => panic!("saturated gate must not admit immediately"),
+                SelectedAdmission::Shed(r) => panic!("expected wait, got shed {}", r.status()),
+            }
+        })
+        .await;
+    assert_eq!(resp.status(), ADMISSION_QUEUE_TIMEOUT_STATUS);
+    assert!(
+        !is_retryable_response(&resp),
+        "selected-model admission shed must be marked non-retryable"
+    );
+}

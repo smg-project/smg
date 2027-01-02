@@ -57,7 +57,7 @@ use crate::{
             body_policy::REASON_MODEL_SELECTION,
             header_utils::ROUTING_KEY_HINT_MAX_BYTES,
             lora,
-            pair_index::{resolve_http_pd_pairs, PdWire},
+            pair_index::PdWire,
             placement,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
@@ -173,8 +173,16 @@ pub(crate) fn effective_generate_model(
     }
     if matches!(ctx.router_config.mode, RoutingMode::PrefillDecode { .. }) {
         let mode = ctx.policy_registry.pd_pairing_mode();
-        return resolve_http_pd_pairs(reg, mode, UNKNOWN_MODEL_ID)
-            .sole_decode_model()
+        if reg
+            .model_generation(UNKNOWN_MODEL_ID)
+            .is_some_and(|s| s.routing().has_http_pd_pairs(mode))
+        {
+            return None;
+        }
+        return reg
+            .global_generation()
+            .routing()
+            .http_pd_sole_decode_model(mode)
             .cloned();
     }
     (!reg.global_generation().routing().several_models())

@@ -56,7 +56,11 @@ use crate::{
     app_context::AppContext,
     config::{policy_document::extend_refusal_headers, types::RetryConfig},
     middleware::{
-        concurrency::tag_outer_model, sse_keepalive::names_event_stream, TenantRequestMeta,
+        concurrency::{
+            admit_selected_model, release_wildcard_admission, SelectStep, SelectedAdmission,
+        },
+        sse_keepalive::names_event_stream,
+        TenantRequestMeta,
     },
     observability::{
         events::{self, Event},
@@ -83,7 +87,7 @@ use crate::{
                 NIXL_PREFILL_KV_PARAMS,
             },
             overload,
-            pair_index::{resolve_http_pd_pairs, PdPairIndex},
+            pair_index::{PdPairIndex, PdWire},
             pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{
                 self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
@@ -873,6 +877,7 @@ impl PDRouter {
                 },
                 |res, _attempt| Self::should_retry_pd_response(res),
                 |delay, attempt| {
+                    release_wildcard_admission();
                     Metrics::record_worker_retry(metrics_labels::WORKER_PREFILL, endpoint);
                     Metrics::record_worker_retry(metrics_labels::WORKER_DECODE, endpoint);
                     Metrics::record_worker_retry_backoff(attempt, delay);
@@ -921,6 +926,64 @@ impl PDRouter {
 
     #[expect(
         clippy::too_many_arguments,
+        reason = "internal helper pairs PD selection with wildcard model-gate admission"
+    )]
+    async fn select_and_admit_pd_attempt(
+        &self,
+        select_model: &str,
+        pinned: bool,
+        inputs: PlacementInputs<'_>,
+        sticky_key: Option<&str>,
+        attempt: u32,
+        context: &PDRequestContext<'_>,
+        stated: impl Fn() -> placement::Stated + Send + Sync,
+        own_id: impl FnOnce() -> Option<String> + Send,
+    ) -> SelectStep<(PdPair, PdLoadGuards)> {
+        let selected = self
+            .select_pd_pair_with_admission(select_model, inputs, sticky_key, stated, own_id)
+            .await;
+        let ((prefill, decode), guards) = match selected {
+            Ok(admitted) => admitted,
+            Err(_) if pinned => return SelectStep::RetryUnpinned,
+            Err(e) => {
+                return SelectStep::Respond(self.report_refusal(
+                    "PDRouter::execute_dual_dispatch_attempt",
+                    context.model_id,
+                    Self::handle_server_selection_error(*e),
+                ));
+            }
+        };
+
+        debug!(
+            "PD retry attempt {} using prefill={} decode={}",
+            attempt,
+            prefill.redacted_url(),
+            decode.redacted_url()
+        );
+
+        let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
+        if let Some(shed) =
+            overload::shed_if_worker_overloaded(prefill.as_ref(), context.model_id, shedding)
+                .or_else(|| {
+                    overload::shed_if_worker_overloaded(decode.as_ref(), context.model_id, shedding)
+                })
+        {
+            return SelectStep::Respond(self.report_refusal(
+                "PDRouter::execute_dual_dispatch_attempt",
+                context.model_id,
+                shed,
+            ));
+        }
+
+        match admit_selected_model(decode.model_id(), context.caller) {
+            SelectedAdmission::Ready => SelectStep::Ready(((prefill, decode), guards)),
+            SelectedAdmission::Shed(resp) => SelectStep::Respond(resp),
+            SelectedAdmission::Wait(wait) => SelectStep::Wait(decode.model_id().to_owned(), wait),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
         reason = "an attempt carries the state its request's attempts share"
     )]
     async fn execute_dual_dispatch_attempt<T: Serialize + TenantCharge>(
@@ -957,46 +1020,70 @@ impl PDRouter {
             .paid_admission
             .as_ref()
             .filter(|_| tried_before.is_empty());
-        let selected = self
-            .select_pd_pair_with_admission(
-                model_id,
-                PlacementInputs {
-                    text: text.as_deref(),
-                    tokens: tokens.as_deref(),
-                    headers: context.headers.as_ref(),
-                    rid_key: rid_key.as_deref(),
-                    // These inputs state the key the route derived of the body's id, not the id;
-                    // where an engine stands the selection states the body's own id in its place.
-                    rid: rid_key.as_deref(),
-                    cache_namespace,
-                    prefill_image_prefix: None,
-                    candidate_filter,
-                    tried: &tried_before,
-                    attempt: Some(attempt),
-                    hold: None,
-                    asked_again: false,
-                    missed: None,
-                    paid_admission,
-                    paid_admission_kept: None,
-                    one_decode_room: placement::OneDecodeRoom::Never,
-                },
-                sticky_key,
-                move || {
-                    lease.with_view(|view| {
-                        stated_of_body(policies.callers(), view.request, sized, caller)
+        let mut pinned_model: Option<String> = None;
+        let ((prefill, decode), guards) = loop {
+            let pinned = pinned_model.take();
+            let select_model = pinned
+                .as_deref()
+                .filter(|m| self.pd_pairs(m).can_pair())
+                .unwrap_or(model_id);
+            let pinned_admits = |worker: &dyn Worker| {
+                ledger.admits(worker)
+                    && pinned.as_deref().is_none_or(|m| {
+                        *worker.worker_type() != WorkerType::Decode || worker.model_id() == m
                     })
-                },
-                move || lease.with_view(|view| view.request.rid().map(str::to_owned)),
-            )
-            .await;
-        let ((prefill, decode), guards) = match selected {
-            Ok(admitted) => admitted,
-            Err(e) => {
-                return self.report_refusal(
-                    "PDRouter::execute_dual_dispatch_attempt",
-                    context.model_id,
-                    Self::handle_server_selection_error(*e),
-                );
+            };
+            let attempt_filter: Option<CandidateFilter<'_>> = if attempt == 0 && pinned.is_none() {
+                None
+            } else {
+                Some(&pinned_admits)
+            };
+            let inputs = PlacementInputs {
+                text: text.as_deref(),
+                tokens: tokens.as_deref(),
+                headers: context.headers.as_ref(),
+                rid_key: rid_key.as_deref(),
+                // These inputs state the key the route derived of the body's id, not the id;
+                // where an engine stands the selection states the body's own id in its place.
+                rid: rid_key.as_deref(),
+                cache_namespace,
+                prefill_image_prefix: None,
+                candidate_filter: attempt_filter,
+                tried: &tried_before,
+                attempt: Some(attempt),
+                hold: None,
+                asked_again: false,
+                missed: None,
+                paid_admission,
+                paid_admission_kept: None,
+                one_decode_room: placement::OneDecodeRoom::Never,
+            };
+            match self
+                .select_and_admit_pd_attempt(
+                    select_model,
+                    pinned.is_some(),
+                    inputs,
+                    sticky_key,
+                    attempt,
+                    &context,
+                    move || {
+                        lease.with_view(|view| {
+                            stated_of_body(policies.callers(), view.request, sized, caller)
+                        })
+                    },
+                    move || lease.with_view(|view| view.request.rid().map(str::to_owned)),
+                )
+                .await
+            {
+                SelectStep::Ready(admitted) => break admitted,
+                SelectStep::RetryUnpinned => continue,
+                SelectStep::Wait(chosen, wait) => {
+                    if let Err(resp) = wait.await {
+                        return resp;
+                    }
+                    pinned_model = Some(chosen);
+                }
+                SelectStep::Respond(resp) => return resp,
             }
         };
         let issued = placement::issued_session_header(&guards.decode.answer);
@@ -1006,29 +1093,6 @@ impl PDRouter {
             }
             response
         };
-
-        debug!(
-            "PD retry attempt {} using prefill={} decode={}",
-            attempt,
-            prefill.redacted_url(),
-            decode.redacted_url()
-        );
-
-        let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
-        if let Some(shed) =
-            overload::shed_if_worker_overloaded(prefill.as_ref(), context.model_id, shedding)
-                .or_else(|| {
-                    overload::shed_if_worker_overloaded(decode.as_ref(), context.model_id, shedding)
-                })
-        {
-            return self.report_refusal(
-                "PDRouter::execute_dual_dispatch_attempt",
-                context.model_id,
-                shed,
-            );
-        }
-
-        tag_outer_model(decode.model_id());
 
         let raw_body_len = header_utils::content_length(headers);
         let callers = self.policy_registry.callers();
@@ -2804,11 +2868,20 @@ impl PDRouter {
     /// Both pools derive from one snapshot's pair index; separate lookups could pair workers that
     /// never coexisted. A gRPC or ZMQ worker must never be selectable.
     fn pd_pairs(&self, model_id: &str) -> Arc<PdPairIndex> {
-        resolve_http_pd_pairs(
-            &self.worker_registry,
-            self.policy_registry.pd_pairing_mode(),
-            model_id,
-        )
+        let is_unknown_model = model_id == UNKNOWN_MODEL_ID;
+        let mode = self.policy_registry.pd_pairing_mode();
+        let by_model = self
+            .worker_registry
+            .model_routing_snapshot(model_id)
+            .map(|snapshot| snapshot.pd_pairs(PdWire::Http, mode));
+        match by_model {
+            Some(index) if !is_unknown_model || index.can_pair() => index,
+            _ if is_unknown_model => self
+                .worker_registry
+                .get_routing_snapshot(UNKNOWN_MODEL_ID)
+                .pd_pairs(PdWire::Http, mode),
+            _ => Arc::new(PdPairIndex::empty(PdWire::Http)),
+        }
     }
 
     #[cold]
