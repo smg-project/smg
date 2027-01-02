@@ -1311,8 +1311,6 @@ async fn cross_model_handback_preserves_paid_admission_after_buffering_preemptio
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::middleware::HEADER_X_SMG_PREEMPTED;
-
     for preempt_target in [false, true] {
         let (url_m, taken_m, let_go_m) = holding_worker().await;
         let (url_other, taken_other, let_go_other) = holding_worker().await;
@@ -1444,15 +1442,6 @@ async fn cross_model_handback_preserves_paid_admission_after_buffering_preemptio
                 }
             });
 
-            let low_ans = tokio::time::timeout(Duration::from_secs(5), low)
-                .await
-                .expect("low preempted on other")
-                .expect("low task");
-            assert_eq!(low_ans.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                low_ans.headers().get(HEADER_X_SMG_PREEMPTED),
-                Some(&HeaderValue::from_static("true"))
-            );
             until("high-other reaches other worker", || {
                 taken_other.load(Ordering::SeqCst) == 2
             })
@@ -1464,6 +1453,17 @@ async fn cross_model_handback_preserves_paid_admission_after_buffering_preemptio
                 .expect("high-other finishes")
                 .expect("high-other task");
             assert_eq!(high_other_ans.status(), StatusCode::OK);
+            until("requeued low reaches other worker", || {
+                taken_other.load(Ordering::SeqCst) == 3
+            })
+            .await;
+            let_go_other.notify_waiters();
+            let_go_other.notify_one();
+            let low_ans = tokio::time::timeout(Duration::from_secs(5), low)
+                .await
+                .expect("requeued low completes on other")
+                .expect("low task");
+            assert_eq!(low_ans.status(), StatusCode::OK);
         } else {
             let mut low = low;
             let low_ans = tokio::select! {
@@ -2040,16 +2040,6 @@ async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispat
             }
             assert_eq!(taken.load(Ordering::SeqCst), 1);
         } else {
-            let low_answer = tokio::time::timeout(Duration::from_secs(3), low)
-                .await
-                .expect("low request must be preempted during typed dispatch")
-                .expect("low task");
-            assert_eq!(low_answer.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                low_answer.headers().get(HEADER_X_SMG_PREEMPTED),
-                Some(&HeaderValue::from_static("true"))
-            );
-
             until("high request reaches worker", || {
                 taken.load(Ordering::SeqCst) == 2
             })
@@ -2062,6 +2052,19 @@ async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispat
                 .expect("high request completes")
                 .expect("high task");
             assert_eq!(high_answer.status(), StatusCode::OK);
+
+            until("requeued low request reaches worker", || {
+                taken.load(Ordering::SeqCst) == 3
+            })
+            .await;
+            let_go.notify_waiters();
+            let_go.notify_one();
+
+            let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+                .await
+                .expect("requeued low request completes after high")
+                .expect("low task");
+            assert_eq!(low_answer.status(), StatusCode::OK);
         }
     }
 }
@@ -3991,3 +3994,6 @@ async fn select_transcription_worker_arms_single_pool_hold_while_ticket_waits() 
     drop((hold, full));
     assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
 }
+
+#[path = "holds/requeue.rs"]
+mod requeue;

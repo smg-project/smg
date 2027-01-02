@@ -1049,3 +1049,903 @@ fn an_answer_that_ended_well_has_its_times_recorded_and_no_other() {
         assert_eq!(times_recorded(status, chunks, ends), expected, "case {at}");
     }
 }
+
+#[test]
+fn evicted_stream_relay_drops_without_charging_breaker_or_errors_or_interrupted_usage() {
+    use smg_grand_central::document::PolicySpec;
+
+    use crate::{
+        observability::metrics::{metrics_labels, Metrics},
+        routers::common::{
+            placement::{
+                self,
+                hold::{engine_under, until},
+                PlacementInputs,
+            },
+            snapshot::{RoutingPool, WorkerRegistry},
+        },
+    };
+
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [
+                        { "priority": 0, "size": 4, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+                        { "size": 4, "timeout_ms": 30_000, "can_preempt": true }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("valid preemption spec");
+
+    let rendered = rendered_by(async move {
+        use openai_protocol::model_card::ModelCard;
+        use smg_worker::test_support::no_health_check;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:9")
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new("m")])
+                .build(),
+        );
+        registry.register(Arc::clone(&worker)).expect("register");
+        let relay_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:10")
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new("m")])
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 2,
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        relay_worker.record_circuit_breaker_outcome(false);
+        assert_eq!(relay_worker.circuit_breaker_state(), CircuitState::Closed);
+
+        let policies = engine_registry();
+        policies.set_engine(engine_under(&registry, &spec));
+        tokio::task::yield_now().await;
+
+        let route = "/v1/chat/completions";
+        let (tx, rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(4);
+        let relay_worker_inner = Arc::clone(&relay_worker);
+        let policies_inner = policies.clone();
+        let registry_inner = Arc::clone(&registry);
+
+        let _ = placement::watched(&policies, async move {
+            Metrics::record_router_request(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                "m",
+                "chat",
+                "true",
+            );
+            let hold = placement::RequestHold::default();
+            let inputs = PlacementInputs {
+                hold: Some(&hold),
+                ..PlacementInputs::default()
+            };
+            let placed = placement::select_single(
+                &registry_inner,
+                &policies_inner,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                || placement::Stated::nothing().of_caller(0, 0),
+            )
+            .expect("victim placed");
+            let wait = placement::take_preemptible();
+            let guard = placed.guard_keeping_end(None);
+            let end = RequestEnd::of(&guard);
+            let target = TenantUsageTarget::new(Arc::from("team-evict"), "m", route, "chat");
+            let usage = StreamUsageObserver::for_readers(
+                Some(target),
+                route,
+                &end,
+                policies_inner.callers(),
+                CachedPart::Stated,
+            );
+            let response = relay_streaming_body(
+                ReceiverStream::new(rx),
+                Relay {
+                    status: StatusCode::OK,
+                    upstream_sse: true,
+                    source: RelaySource::new("m", route, Arc::clone(&relay_worker_inner)),
+                    guard,
+                    end,
+                    headers: HeaderMap::new(),
+                    mode: ChunkMode::Plain,
+                    usage,
+                },
+            );
+            let high_hold = placement::RequestHold::default();
+            let high_inputs = PlacementInputs {
+                hold: Some(&high_hold),
+                ..PlacementInputs::default()
+            };
+            let _ = placement::select_single(
+                &registry_inner,
+                &policies_inner,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                high_inputs,
+                || placement::Stated::nothing().of_caller(0, 100),
+            );
+            let _high_turn = placement::turn(high_hold, &policies_inner);
+            let work = std::pin::pin!(async move { Ok(Some(response)) });
+            let turning = placement::watch_attempt(
+                &policies_inner,
+                "m",
+                RoutingPool::HttpRegular,
+                wait,
+                work,
+            )
+            .await
+            .expect_err("evicted before first byte");
+            drop((turning, placed));
+            Response::new(Body::empty())
+        })
+        .await;
+
+        let _ = tx.send(Err(upstream_error().await)).await;
+        drop(tx);
+        until("relay task exits after eviction", || {
+            Arc::strong_count(&relay_worker) == 1
+        })
+        .await;
+        assert_eq!(relay_worker.circuit_breaker_state(), CircuitState::Closed);
+        relay_worker.record_circuit_breaker_outcome(false);
+        assert_eq!(
+            relay_worker.circuit_breaker_state(),
+            CircuitState::Open,
+            "evicted relay must neither trip the breaker nor reset an existing failure streak"
+        );
+    });
+
+    assert!(
+        !rendered.contains("smg_worker_errors_total{"),
+        "evicted stream relay must not charge worker errors:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains(r#"outcome="interrupted""#),
+        "evicted stream relay must not record interrupted tenant usage:\n{rendered}"
+    );
+}
+
+#[test]
+fn relay_finishing_before_watcher_polls_discards_usage_on_eviction_and_publishes_on_commit() {
+    use std::task::{Context, Poll, Waker};
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use openai_protocol::model_card::ModelCard;
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::test_support::no_health_check;
+
+    use crate::{
+        observability::metrics::{metrics_labels, Metrics},
+        routers::common::{
+            placement::{
+                self,
+                hold::{engine_under, until},
+                PlacementInputs,
+            },
+            snapshot::{RoutingPool, WorkerRegistry},
+        },
+    };
+
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [
+                        { "priority": 0, "size": 4, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+                        { "size": 4, "timeout_ms": 30_000, "can_preempt": true }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("valid preemption spec");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    for (evict_victim, tenant) in [(true, "team-evict-first"), (false, "team-commit-first")] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        ::metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let registry = Arc::new(WorkerRegistry::new());
+                let worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("http://127.0.0.1:19")
+                        .health_config(no_health_check())
+                        .models(vec![ModelCard::new("m")])
+                        .build(),
+                );
+                registry.register(Arc::clone(&worker)).expect("register");
+                let relay_worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("http://127.0.0.1:20")
+                        .health_config(no_health_check())
+                        .models(vec![ModelCard::new("m")])
+                        .circuit_breaker_config(CircuitBreakerConfig {
+                            failure_threshold: 2,
+                            ..CircuitBreakerConfig::DEFAULT
+                        })
+                        .build(),
+                );
+                relay_worker.record_circuit_breaker_outcome(false);
+                assert_eq!(relay_worker.circuit_breaker_state(), CircuitState::Closed);
+
+                let policies = engine_registry();
+                policies.set_engine(engine_under(&registry, &spec));
+                tokio::task::yield_now().await;
+
+                let route = "/v1/chat/completions";
+                let (tx, rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(8);
+                let (done_tx, done_rx) = oneshot::channel::<()>();
+                let upstream = ReceiverStream::new(rx).chain(stream::once(async move {
+                    let _ = done_tx.send(());
+                    Ok(Bytes::new())
+                }));
+                let relay_worker_inner = Arc::clone(&relay_worker);
+                let policies_inner = policies.clone();
+                let registry_inner = Arc::clone(&registry);
+                let handle_inner = handle.clone();
+
+                let _ = placement::watched(&policies, async move {
+                    Metrics::record_router_request(
+                        metrics_labels::ROUTER_HTTP,
+                        metrics_labels::BACKEND_REGULAR,
+                        metrics_labels::CONNECTION_HTTP,
+                        "m",
+                        "chat",
+                        "true",
+                    );
+                    let hold = placement::RequestHold::default();
+                    let inputs = PlacementInputs {
+                        hold: Some(&hold),
+                        ..PlacementInputs::default()
+                    };
+                    let placed = placement::select_single(
+                        &registry_inner,
+                        &policies_inner,
+                        "m",
+                        RoutingPool::HttpRegular,
+                        None,
+                        inputs,
+                        || placement::Stated::nothing().of_caller(0, 0),
+                    )
+                    .expect("victim placed");
+                    let wait = placement::take_preemptible();
+                    let guard = placed.guard_keeping_end(None);
+                    let end = RequestEnd::of(&guard);
+                    let target = TenantUsageTarget::new(Arc::from(tenant), "m", route, "chat");
+                    let usage = StreamUsageObserver::for_readers(
+                        Some(target),
+                        route,
+                        &end,
+                        policies_inner.callers(),
+                        CachedPart::Stated,
+                    );
+                    let response = relay_streaming_body(
+                        upstream,
+                        Relay {
+                            status: StatusCode::OK,
+                            upstream_sse: true,
+                            source: RelaySource::new("m", route, Arc::clone(&relay_worker_inner)),
+                            guard,
+                            end,
+                            headers: HeaderMap::new(),
+                            mode: ChunkMode::Plain,
+                            usage,
+                        },
+                    );
+                    let work = std::pin::pin!(async move { Ok(Some(response)) });
+                    let mut watched_attempt = std::pin::pin!(placement::watch_attempt(
+                        &policies_inner,
+                        "m",
+                        RoutingPool::HttpRegular,
+                        wait,
+                        work,
+                    ));
+                    let mut noop = Context::from_waker(Waker::noop());
+                    assert!(
+                        watched_attempt.as_mut().poll(&mut noop).is_pending(),
+                        "watcher must park in PendingFirstFrame before any frame arrives"
+                    );
+
+                    let _high_turn = if evict_victim {
+                        let high_hold = placement::RequestHold::default();
+                        let high_inputs = PlacementInputs {
+                            hold: Some(&high_hold),
+                            ..PlacementInputs::default()
+                        };
+                        let _ = placement::select_single(
+                            &registry_inner,
+                            &policies_inner,
+                            "m",
+                            RoutingPool::HttpRegular,
+                            None,
+                            high_inputs,
+                            || placement::Stated::nothing().of_caller(0, 100),
+                        );
+                        placement::turn(high_hold, &policies_inner)
+                    } else {
+                        None
+                    };
+
+                    // Let the relay consume the entire short stream and exit before the watcher polls again.
+                    for chunk in USAGE_STREAM {
+                        tx.send(Ok(Bytes::from_static(chunk)))
+                            .await
+                            .expect("send chunk");
+                    }
+                    drop(tx);
+                    let _ = done_rx.await;
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+
+                    let before_poll = handle_inner.render();
+                    assert!(
+                        !before_poll.contains("smg_tenant_token_usage_outcomes_total{"),
+                        "tenant usage must stay deferred while watcher has not polled (evict={evict_victim}):\n{before_poll}"
+                    );
+
+                    let polled = watched_attempt.as_mut().poll(&mut noop);
+                    if evict_victim {
+                        let Poll::Ready(Err(turning)) = polled else {
+                            panic!("eviction must win when PendingFirstFrame polls after notification");
+                        };
+                        drop((turning, placed));
+                    } else {
+                        let Poll::Ready(Ok(Ok(Some(committed)))) = polled else {
+                            panic!("watcher must commit when not evicted");
+                        };
+                        drop((committed, placed));
+                    }
+                    Response::new(Body::empty())
+                })
+                .await;
+
+                until("relay drops worker reference", || {
+                    Arc::strong_count(&relay_worker) == 1
+                })
+                .await;
+
+                let page = handle.render();
+                if evict_victim {
+                    assert!(
+                        !page.contains("smg_tenant_token_usage_outcomes_total{"),
+                        "evicted relay must discard deferred tenant usage:\n{page}"
+                    );
+                    assert!(
+                        !page.contains("smg_tenant_tokens_total{"),
+                        "evicted relay must discard deferred tenant tokens:\n{page}"
+                    );
+                    relay_worker.record_circuit_breaker_outcome(false);
+                    assert_eq!(
+                        relay_worker.circuit_breaker_state(),
+                        CircuitState::Open,
+                        "evicted clean relay must not reset worker failure streak"
+                    );
+                } else {
+                    assert_has_line(
+                        &page,
+                        "smg_tenant_tokens_total{tenant=\"team-commit-first\",model=\"m\",endpoint=\"chat\",token_type=\"input\"} 7",
+                    );
+                    assert_has_line(
+                        &page,
+                        "smg_tenant_tokens_total{tenant=\"team-commit-first\",model=\"m\",endpoint=\"chat\",token_type=\"output\"} 9",
+                    );
+                    assert_has_line(
+                        &page,
+                        "smg_tenant_token_usage_outcomes_total{tenant=\"team-commit-first\",model=\"m\",endpoint=\"chat\",outcome=\"reported\"} 1",
+                    );
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn discarded_retry_relay_finishing_late_does_not_overwrite_winning_relay_commit_callback() {
+    use std::sync::atomic::AtomicBool;
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use openai_protocol::model_card::ModelCard;
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::test_support::no_health_check;
+
+    use crate::{
+        observability::metrics::{metrics_labels, Metrics},
+        routers::common::{
+            placement::{
+                self,
+                hold::{engine_under, until},
+                PlacementInputs,
+            },
+            snapshot::{RoutingPool, WorkerRegistry},
+        },
+    };
+
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [
+                        { "priority": 0, "size": 4, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+                        { "size": 4, "timeout_ms": 30_000, "can_preempt": true }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("valid preemption spec");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    ::metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let registry = Arc::new(WorkerRegistry::new());
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://127.0.0.1:21")
+                    .health_config(no_health_check())
+                    .models(vec![ModelCard::new("m")])
+                    .build(),
+            );
+            registry.register(Arc::clone(&worker)).expect("register");
+            let winning_worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://127.0.0.1:22")
+                    .health_config(no_health_check())
+                    .models(vec![ModelCard::new("m")])
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: 2,
+                        ..CircuitBreakerConfig::DEFAULT
+                    })
+                    .build(),
+            );
+            winning_worker.record_circuit_breaker_outcome(false);
+            let failing_worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://127.0.0.1:23")
+                    .health_config(no_health_check())
+                    .models(vec![ModelCard::new("m")])
+                    .build(),
+            );
+
+            let policies = engine_registry();
+            policies.set_engine(engine_under(&registry, &spec));
+            tokio::task::yield_now().await;
+
+            let route = "/v1/chat/completions";
+            let (tx1, rx1) = mpsc::channel::<Result<Bytes, reqwest::Error>>(4);
+            let (done1_tx, done1_rx) = oneshot::channel::<()>();
+            let stream1 = ReceiverStream::new(rx1).chain(stream::once(async move {
+                let _ = done1_tx.send(());
+                Ok(Bytes::new())
+            }));
+            let (tx2, rx2) = mpsc::channel::<Result<Bytes, reqwest::Error>>(8);
+            let (done2_tx, done2_rx) = oneshot::channel::<()>();
+            let stream2 = ReceiverStream::new(rx2).chain(stream::once(async move {
+                let _ = done2_tx.send(());
+                Ok(Bytes::new())
+            }));
+
+            let winning_inner = Arc::clone(&winning_worker);
+            let policies_inner = policies.clone();
+            let registry_inner = Arc::clone(&registry);
+
+            let response = placement::watched(&policies, async move {
+                Metrics::record_router_request(
+                    metrics_labels::ROUTER_HTTP,
+                    metrics_labels::BACKEND_REGULAR,
+                    metrics_labels::CONNECTION_HTTP,
+                    "m",
+                    "chat",
+                    "true",
+                );
+                let hold = placement::RequestHold::default();
+                let placed = placement::select_single(
+                    &registry_inner,
+                    &policies_inner,
+                    "m",
+                    RoutingPool::HttpRegular,
+                    None,
+                    PlacementInputs {
+                        hold: Some(&hold),
+                        ..PlacementInputs::default()
+                    },
+                    || placement::Stated::nothing().of_caller(0, 0),
+                )
+                .expect("placed");
+
+                // Attempt 1: 503 stream relay whose response stays open until attempt 2 finishes.
+                let resp_503 = relay_streaming_body(
+                    stream1,
+                    Relay {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        upstream_sse: false,
+                        source: RelaySource::new("m", route, Arc::clone(&failing_worker)),
+                        guard: WorkerLoadGuard::with_key(Arc::clone(&failing_worker), None),
+                        end: RequestEnd::default(),
+                        headers: HeaderMap::new(),
+                        mode: ChunkMode::Plain,
+                        usage: None,
+                    },
+                );
+
+                // Attempt 2: 200 stream relay that completes before attempt 1's relay exits.
+                let guard = placed.guard_keeping_end(None);
+                let end = RequestEnd::of(&guard);
+                let target = TenantUsageTarget::new(Arc::from("team-retry"), "m", route, "chat");
+                let usage = StreamUsageObserver::for_readers(
+                    Some(target),
+                    route,
+                    &end,
+                    policies_inner.callers(),
+                    CachedPart::Stated,
+                );
+                let resp_200 = relay_streaming_body(
+                    stream2,
+                    Relay {
+                        status: StatusCode::OK,
+                        upstream_sse: true,
+                        source: RelaySource::new("m", route, Arc::clone(&winning_inner)),
+                        guard,
+                        end,
+                        headers: HeaderMap::new(),
+                        mode: ChunkMode::Plain,
+                        usage,
+                    },
+                );
+
+                for chunk in USAGE_STREAM {
+                    tx2.send(Ok(Bytes::from_static(chunk)))
+                        .await
+                        .expect("send 200 chunk");
+                }
+                drop(tx2);
+                let _ = done2_rx.await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+
+                // Now let the discarded 503 relay exit after the 200 relay registered its callback.
+                drop((resp_503, tx1));
+                let _ = done1_rx.await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                resp_200
+            })
+            .await;
+            drop(response);
+
+            until("winning relay drops worker reference", || {
+                Arc::strong_count(&winning_worker) == 1
+            })
+            .await;
+
+            let page = handle.render();
+            assert_has_line(
+                &page,
+                "smg_tenant_token_usage_outcomes_total{tenant=\"team-retry\",model=\"m\",endpoint=\"chat\",outcome=\"reported\"} 1",
+            );
+            assert_has_line(
+                &page,
+                "smg_tenant_tokens_total{tenant=\"team-retry\",model=\"m\",endpoint=\"chat\",token_type=\"input\"} 7",
+            );
+            assert_has_line(
+                &page,
+                "smg_tenant_tokens_total{tenant=\"team-retry\",model=\"m\",endpoint=\"chat\",token_type=\"output\"} 9",
+            );
+            winning_worker.record_circuit_breaker_outcome(false);
+            assert_eq!(
+                winning_worker.circuit_breaker_state(),
+                CircuitState::Closed,
+                "late discarded 503 relay must not erase winning 200 relay's breaker credit"
+            );
+
+            // Also verify scope_relay_outcome itself isolates callbacks across sequential attempts.
+            tokio::task::yield_now().await;
+            let old_ran = Arc::new(AtomicBool::new(false));
+            let new_ran = Arc::new(AtomicBool::new(false));
+            let (go_old_tx, go_old_rx) = oneshot::channel::<()>();
+            let (done_old_tx, done_old_rx) = oneshot::channel::<()>();
+            let old_flag = Arc::clone(&old_ran);
+            let new_flag = Arc::clone(&new_ran);
+            let policies_iso = policies.clone();
+            let registry_iso = Arc::clone(&registry);
+            let _ = placement::watched(&policies, async move {
+                Metrics::record_router_request(
+                    metrics_labels::ROUTER_HTTP,
+                    metrics_labels::BACKEND_REGULAR,
+                    metrics_labels::CONNECTION_HTTP,
+                    "m",
+                    "chat",
+                    "true",
+                );
+                let hold = placement::RequestHold::default();
+                let placed = placement::select_single(
+                    &registry_iso,
+                    &policies_iso,
+                    "m",
+                    RoutingPool::HttpRegular,
+                    None,
+                    PlacementInputs {
+                        hold: Some(&hold),
+                        ..PlacementInputs::default()
+                    },
+                    || placement::Stated::nothing().of_caller(0, 0),
+                )
+                .expect("placed");
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test spawns isolated scoped relay"
+                )]
+                tokio::spawn(placement::scope_relay_outcome(async move {
+                    let _ = go_old_rx.await;
+                    placement::on_relay_commit(move || {
+                        old_flag.store(true, Ordering::SeqCst);
+                    });
+                    let _ = done_old_tx.send(());
+                }));
+                let (done_new_tx, done_new_rx) = oneshot::channel::<()>();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test spawns isolated scoped relay"
+                )]
+                tokio::spawn(placement::scope_relay_outcome(async move {
+                    placement::on_relay_commit(move || {
+                        new_flag.store(true, Ordering::SeqCst);
+                    });
+                    let _ = done_new_tx.send(());
+                }));
+                let _ = done_new_rx.await;
+                let _ = go_old_tx.send(());
+                let _ = done_old_rx.await;
+                let _guard = placed.guard(None);
+                Response::new(Body::from("ok"))
+            })
+            .await;
+            assert!(
+                new_ran.load(Ordering::SeqCst),
+                "winning attempt's on_relay_commit callback must run on commit"
+            );
+            assert!(
+                !old_ran.load(Ordering::SeqCst),
+                "discarded attempt's on_relay_commit callback must not run on commit"
+            );
+        });
+    });
+}
+
+#[test]
+fn deferred_stream_timing_excludes_watcher_commit_delay() {
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        task::{Context, Poll, Waker},
+        time::Instant,
+    };
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use openai_protocol::model_card::ModelCard;
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::test_support::no_health_check;
+
+    use crate::{
+        observability::metrics::{metrics_labels, Metrics},
+        routers::common::{
+            placement::{self, hold::engine_under, PlacementInputs},
+            snapshot::{RoutingPool, WorkerRegistry},
+        },
+    };
+
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [
+                        { "priority": 0, "size": 4, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+                        { "size": 4, "timeout_ms": 30_000, "can_preempt": true }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("valid preemption spec");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    ::metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let registry = Arc::new(WorkerRegistry::new());
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://127.0.0.1:24")
+                    .health_config(no_health_check())
+                    .models(vec![ModelCard::new("m")])
+                    .build(),
+            );
+            registry.register(Arc::clone(&worker)).expect("register");
+
+            let policies = engine_registry();
+            policies.set_engine(engine_under(&registry, &spec));
+            tokio::task::yield_now().await;
+
+            let route = "/v1/chat/completions";
+            let (tx, rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(8);
+            let (done_tx, done_rx) = oneshot::channel::<()>();
+            let upstream = ReceiverStream::new(rx).chain(stream::once(async move {
+                let _ = done_tx.send(());
+                Ok(Bytes::new())
+            }));
+
+            let policies_inner = policies.clone();
+            let registry_inner = Arc::clone(&registry);
+            let handle_inner = handle.clone();
+            let before_sleep = Rc::new(Cell::new(Duration::ZERO));
+            let before_sleep_inner = Rc::clone(&before_sleep);
+
+            let _ = placement::watched(&policies, async move {
+                Metrics::record_router_request(
+                    metrics_labels::ROUTER_HTTP,
+                    metrics_labels::BACKEND_REGULAR,
+                    metrics_labels::CONNECTION_HTTP,
+                    "m",
+                    "chat",
+                    "true",
+                );
+                let hold = placement::RequestHold::default();
+                let placed = placement::select_single(
+                    &registry_inner,
+                    &policies_inner,
+                    "m",
+                    RoutingPool::HttpRegular,
+                    None,
+                    PlacementInputs {
+                        hold: Some(&hold),
+                        ..PlacementInputs::default()
+                    },
+                    || placement::Stated::nothing().of_caller(0, 0),
+                )
+                .expect("placed");
+                let wait = placement::take_preemptible();
+                let guard = placed.guard_keeping_end(None);
+                let end = RequestEnd::of(&guard);
+                let mut source = RelaySource::new("m", route, Arc::clone(placed.worker()));
+                let started = Instant::now();
+                source.times = AnswerTimes::sent_now(route, false);
+                let target = TenantUsageTarget::new(Arc::from("team-timing"), "m", route, "chat");
+                let usage = StreamUsageObserver::for_readers(
+                    Some(target),
+                    route,
+                    &end,
+                    policies_inner.callers(),
+                    CachedPart::Stated,
+                );
+                let response = relay_streaming_body(
+                    upstream,
+                    Relay {
+                        status: StatusCode::OK,
+                        upstream_sse: true,
+                        source,
+                        guard,
+                        end,
+                        headers: HeaderMap::new(),
+                        mode: ChunkMode::Plain,
+                        usage,
+                    },
+                );
+                let work = std::pin::pin!(async move { Ok(Some(response)) });
+                let mut watched_attempt = std::pin::pin!(placement::watch_attempt(
+                    &policies_inner,
+                    "m",
+                    RoutingPool::HttpRegular,
+                    wait,
+                    work,
+                ));
+                let mut noop = Context::from_waker(Waker::noop());
+                assert!(watched_attempt.as_mut().poll(&mut noop).is_pending());
+
+                for chunk in USAGE_STREAM {
+                    tx.send(Ok(Bytes::from_static(chunk)))
+                        .await
+                        .expect("send chunk");
+                }
+                drop(tx);
+                let _ = done_rx.await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    !handle_inner
+                        .render()
+                        .contains("smg_router_generation_duration_seconds_count{"),
+                    "generation duration must remain deferred until commit"
+                );
+
+                // Hold the watcher past relay completion before committing.
+                before_sleep_inner.set(started.elapsed());
+                tokio::time::sleep(Duration::from_millis(120)).await;
+
+                let Poll::Ready(Ok(Ok(Some(committed)))) = watched_attempt.as_mut().poll(&mut noop)
+                else {
+                    panic!("watcher must commit short stream");
+                };
+                drop((committed, placed));
+                Response::new(Body::empty())
+            })
+            .await;
+
+            let page = handle.render();
+            let labels = r#"{router_type="http",backend_type="regular",model="m",endpoint="chat"} "#;
+            let sum_prefix = format!("smg_router_generation_duration_seconds_sum{labels}");
+            let gen_secs: f64 = page
+                .lines()
+                .find_map(|line| line.strip_prefix(&sum_prefix))
+                .unwrap_or_else(|| panic!("missing generation_duration sum in:\n{page}"))
+                .parse()
+                .expect("generation duration float");
+            let max_secs = before_sleep.get().as_secs_f64();
+            assert!(
+                gen_secs <= max_secs,
+                "generation duration ({gen_secs:.4}s) must capture relay end (<= {max_secs:.4}s), not 120ms watcher delay"
+            );
+        });
+    });
+}

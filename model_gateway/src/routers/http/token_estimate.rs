@@ -48,6 +48,12 @@ pub(crate) trait TenantCharge: GenerationRequest {
     fn samples_per_prompt(&self) -> u32 {
         1
     }
+    fn has_forwarded_rid(&self) -> bool {
+        self.rid().is_some()
+    }
+}
+fn has_other_rid(other: &serde_json::Map<String, Value>) -> bool {
+    other.get("rid").is_some_and(|v| !v.is_null())
 }
 
 impl TenantCharge for ChatCompletionRequest {
@@ -238,6 +244,9 @@ impl TenantCharge for ResponsesRequest {
             })
             .sum()
     }
+    fn has_forwarded_rid(&self) -> bool {
+        self.request_id.is_some()
+    }
 }
 
 impl TenantCharge for EmbeddingRequest {
@@ -288,13 +297,23 @@ impl TenantCharge for CountMessageTokensRequest {
             messages_routed_words(self.system.as_ref(), &self.messages) + self.unrouted_words(),
         )
     }
+    fn has_forwarded_rid(&self) -> bool {
+        has_other_rid(&self.other)
+    }
 }
 impl TenantCharge for DecisionsRequest {
     fn estimated_input_tokens(&self, _routing_text: Option<&str>) -> u32 {
         tokens_for_words(decisions_routed_words(&self.input) + self.unrouted_words())
     }
+    fn has_forwarded_rid(&self) -> bool {
+        has_other_rid(&self.other)
+    }
 }
-impl TenantCharge for SystemOneRequest {}
+impl TenantCharge for SystemOneRequest {
+    fn has_forwarded_rid(&self) -> bool {
+        has_other_rid(&self.other)
+    }
+}
 impl TenantCharge for RerankRequest {}
 
 #[cfg(test)]

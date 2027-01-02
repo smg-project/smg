@@ -2294,3 +2294,99 @@ fn a_driven_grpc_stream_preempted_during_failure_probe_records_only_overload_she
     assert_eq!(durations.len(), 1, "{durations:?}\n{page}");
     assert!(durations[0].ends_with(" 1"), "{durations:?}");
 }
+
+#[test]
+fn cancelled_pending_watch_suppresses_late_router_error_and_runs_cleanup() {
+    use std::{
+        rc::Rc,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::observability::metrics::{metrics_labels, Metrics};
+
+    type RelayTask = Pin<Box<dyn Future<Output = ()>>>;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    for report_before_cancel in [true, false] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let cleanup_ran = Arc::new(AtomicBool::new(false));
+        ::metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let (registry, policies) = with_the_right();
+                let relay_task: Rc<RefCell<Option<RelayTask>>> = Rc::new(RefCell::new(None));
+                let worker = RefCell::new(None);
+                let cleanup = Arc::clone(&cleanup_ran);
+                let work = {
+                    let registry = Arc::clone(&registry);
+                    let policies = policies.clone();
+                    let relay_task = Rc::clone(&relay_task);
+                    let worker = &worker;
+                    async move {
+                        Metrics::record_router_request(
+                            metrics_labels::ROUTER_HTTP,
+                            metrics_labels::BACKEND_REGULAR,
+                            metrics_labels::CONNECTION_HTTP,
+                            "m",
+                            metrics_labels::ENDPOINT_CHAT,
+                            "true",
+                        );
+                        let hold = RequestHold::default();
+                        let placed = ask_as(&registry, &policies, ("", UNDER), &hold)
+                            .expect("the load limit has room");
+                        *relay_task.borrow_mut() =
+                            Some(Box::pin(scope_relay_outcome(async move {
+                                Metrics::record_router_error(
+                                    metrics_labels::ROUTER_HTTP,
+                                    metrics_labels::BACKEND_REGULAR,
+                                    metrics_labels::CONNECTION_HTTP,
+                                    "m",
+                                    metrics_labels::ENDPOINT_CHAT,
+                                    "upstream_reset",
+                                    "stream_error",
+                                );
+                                on_relay_commit(move || {
+                                    cleanup.store(true, Ordering::SeqCst);
+                                });
+                            })));
+                        let (frames, response) = stream_over(placed);
+                        *worker.borrow_mut() = Some(frames);
+                        response
+                    }
+                };
+                let mut watch = Box::pin(watched(&policies, work));
+                let (parked, _) = poll_noting(watch.as_mut());
+                assert!(parked.is_pending());
+
+                let relay = relay_task.borrow_mut().take().expect("relay task captured");
+                if report_before_cancel {
+                    relay.await;
+                    assert!(
+                        !cleanup_ran.load(Ordering::SeqCst),
+                        "cleanup must stay deferred while watch is still pending"
+                    );
+                    drop(watch);
+                } else {
+                    drop(watch);
+                    relay.await;
+                }
+            });
+        });
+        assert!(
+            cleanup_ran.load(Ordering::SeqCst),
+            "disconnect cleanup must run on cancel (report_before_cancel={report_before_cancel})"
+        );
+        let page = handle.render();
+        assert!(
+            !page.contains("smg_router_request_errors_total{"),
+            "cancelled pending watch must suppress router error regardless of relay scheduling \
+             (report_before_cancel={report_before_cancel}):\n{page}"
+        );
+    }
+}

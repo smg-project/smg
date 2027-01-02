@@ -321,8 +321,8 @@ Each refusal that prints "is not in this build" has an item here.
 - A request that is put back, in an SMG gateway and under a controller: a queue's `preemptible`.
   A program that links the crate puts a request back in its own process: one put out ahead of its first byte waits again.
   It stands first among the waiting requests of its queue.
-  On a `single` binding, over gRPC, a standalone SMG gateway re-queues on that ticket unless the request names its own `rid`.
-  HTTP, `pd-pair`, `epd`, client-`rid`, refused put-back, and controller paths answer 503, and the gateway reads `always` as `before_first_byte`.
+  On a `single` binding, a standalone SMG gateway re-queues over gRPC and buffered HTTP unless the request names its own `rid`.
+  Streamed HTTP bodies, `pd-pair`, `epd`, client-`rid`, refused put-back, and controllers answer 503, and `always` reads as `before_first_byte`.
   Under a controller a request that the controller's answer placed is put out ahead of its first byte alone, and ends.
 
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profile.encode`): the validator refuses it by its path.
