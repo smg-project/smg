@@ -1562,17 +1562,37 @@ def test_plugin_standalone_headless_preserves_pooling_handoff_while_unconfirmed_
     assert len(calls) == 1
     assert any(
         "CUDA-graph capture cap:" in r.getMessage()
-        and "runner type unresolved (RuntimeError: hf-offline); treated as generate"
+        and "(multi-node default); runner type unresolved (RuntimeError: hf-offline); "
+        "treated as generate"
         in r.getMessage()
         for r in caplog.records
     )
+
+    # Standalone headless workers keep the multi-node GPU default (512) on SM 9.0 without knob.
+    monkeypatch.delenv(capture_cap.CAPTURE_CAP_ENV, raising=False)
+    mock_vllm_runner_resolver(lambda _args: "generate")
+    headless_gen = _serve_parser(parser_class).parse_args(
+        [
+            "Qwen/Qwen3-8B",
+            "--headless",
+            "--data-parallel-size",
+            "1",
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            "127.0.0.1",
+            "--max-num-seqs",
+            "64",
+        ]
+    )
+    assert headless_gen.max_cudagraph_capture_size == 512
 
 
 def test_plugin_multiline_runner_exception_flattens_capture_cap_line_and_logs_debug_traceback(
     parser_class, monkeypatch, caplog, mock_vllm_runner_resolver
 ):
     _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
-    mock_vllm_runner_resolver(lambda _args: ValueError("bad config\ncheck model"))
+    mock_vllm_runner_resolver(lambda _args: ValueError("bad config\r\ncheck\tmodel"))
 
     with caplog.at_level(logging.DEBUG, logger="smg_grpc_servicer"):
         parsed = _serve_parser(parser_class).parse_args(["--grpc", "Qwen/Qwen3-8B"])
@@ -1585,7 +1605,7 @@ def test_plugin_multiline_runner_exception_flattens_capture_cap_line_and_logs_de
         if r.levelno == logging.INFO and r.getMessage().startswith("CUDA-graph capture cap:")
     ]
     assert len(info_lines) == 1
-    assert "\n" not in info_lines[0] and "\r" not in info_lines[0]
+    assert "\n" not in info_lines[0] and "\r" not in info_lines[0] and "\t" not in info_lines[0]
     assert (
         "runner type unresolved (ValueError: bad config check model); treated as generate"
         in info_lines[0]
@@ -1600,4 +1620,48 @@ def test_plugin_multiline_runner_exception_flattens_capture_cap_line_and_logs_de
     ]
     assert len(debug_tb) == 1
     assert isinstance(debug_tb[0].exc_info[1], ValueError)
-    assert "bad config\ncheck model" in str(debug_tb[0].exc_info[1])
+    assert "bad config\r\ncheck\tmodel" in str(debug_tb[0].exc_info[1])
+
+
+def test_plugin_standalone_headless_capture_cap_runner_probe_failure_warns_stderr(
+    parser_class, monkeypatch, capsys, mock_vllm_runner_resolver
+):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    calls: list[str | None] = []
+
+    def _fail(args):
+        calls.append(args.model)
+        raise OSError("hub 429")
+
+    mock_vllm_runner_resolver(_fail)
+    pkg_logger = logging.getLogger("smg_grpc_servicer")
+    note = "runner type unresolved (OSError: hub 429); treated as generate"
+
+    # Default auto mode: start_defaults skips headless, capture_cap probes and warns to stderr.
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        parsed = _serve_parser(parser_class).parse_args(
+            ["--headless", "m", "--data-parallel-address", "127.0.0.1", "--max-num-seqs", "32"]
+        )
+        err = capsys.readouterr().err
+        handlers = list(pkg_logger.handlers)
+    assert parsed.max_cudagraph_capture_size == 512
+    assert "CUDA-graph capture cap:" in err and note in err
+    assert handlers == [] and calls == ["m"]
+
+    # Explicit start_defaults=on: failed handoff still warns about applied capture cap on stderr.
+    calls.clear()
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    monkeypatch.setenv(capture_cap.CAPTURE_CAP_ENV, "1024")
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        handed = _serve_parser(parser_class, seq_default=None).parse_args(
+            ["--headless", "m", "--data-parallel-address", "127.0.0.1"]
+        )
+        handed_err = capsys.readouterr().err
+        handed_handlers = list(pkg_logger.handlers)
+    assert (handed.max_num_seqs, handed.max_cudagraph_capture_size) == (None, 1024)
+    assert calls == ["m"]
+    assert "Start default probe failed (hub 429)" in handed_err
+    assert "CUDA-graph capture cap: 1024," in handed_err and note in handed_err
+    assert handed_handlers == []

@@ -24,8 +24,7 @@ operator's cap or size list (``--max-cudagraph-capture-size``,
 is kept as given, and the engine's default stays where it is the better one:
 ``--enforce-eager`` (no graphs), a ``cudagraph_mode`` of NONE, speculative
 decoding (the engine's default adds the uniform-decode sizes an explicit cap
-drops), non-generate/pooling runners (explicit or single-node auto-resolved),
-or no ``--max-num-seqs`` (the engine's own window defaults reach the
+drops), non-generate runners, or no ``--max-num-seqs`` (the engine's own window defaults reach the
 512 ceiling already; 1024+ from the knob or single-node SM 9.0+ default still
 applies where it raises the engine's default, keeping SM 10.x split 8192).
 
@@ -54,6 +53,7 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
+from smg_grpc_servicer.vllm import has_handlers
 from smg_grpc_servicer.vllm import start_defaults as _sd
 from smg_grpc_servicer.vllm.start_defaults import RunnerLookup
 
@@ -327,8 +327,7 @@ def _is_none_mode(mode: Any) -> bool:
 
 def _positive_int_from_text(value: Any, zero: bool = False) -> int | None:
     """``value`` (text or a number, as argparse hands it over) as a count above
-    zero (at or above zero with ``zero``), else ``None``; unlike
-    :func:`config_view.positive_int`, text is read."""
+    zero (at or above zero with ``zero``), else ``None``; unlike :func:`config_view.positive_int`, text is read."""
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         return None
     try:
@@ -338,10 +337,9 @@ def _positive_int_from_text(value: Any, zero: bool = False) -> int | None:
     return number if number >= (0 if zero else 1) else None
 
 
-def _non_generate_runner(parsed: Any, runner_type: RunnerLookup | None = None) -> str | None:
-    ok_gen = ("", "auto", "generate")
-    for f, ok in (("runner", ok_gen), ("task", ok_gen), ("convert", ("", "auto", "none"))):
-        if (val := _sd._attr(parsed, f)) not in ok:
+def _other_runner(parsed: Any, runner_type: RunnerLookup | None = None) -> str | None:
+    for f, ok in (("runner", "generate"), ("task", "generate"), ("convert", "none")):
+        if (val := _sd._attr(parsed, f)) not in ("", "auto", ok):
             return f"--{f} {val}"
     rt = _sd._attr(parsed, "runner_type") or (runner_type if isinstance(runner_type, str) else "")
     return rt if (rt := rt.strip().lower()) and rt != "generate" else None
@@ -352,9 +350,12 @@ def detect_runner_type(parsed: Any) -> RunnerLookup:
     try:
         return _sd.resolve_runner_type(parsed)
     except Exception as err:
-        _sd.attach_vllm_logging()
+        failed, headless = _sd.RunnerProbeFailed(err), bool(getattr(parsed, "headless", False))
+        (_sd.settle_logging if headless else _sd.attach_vllm_logging)()
         logger.debug("Runner type probe failed (%s: %s)", type(err).__name__, err, exc_info=True)
-        return _sd.RunnerProbeFailed(err)
+        if headless and not has_handlers():
+            logger.warning("CUDA-graph capture cap: %s", failed.note)
+        return failed
 
 
 def _compilation_config(parsed: Any) -> Any:
@@ -379,15 +380,14 @@ def _field(config: Any, name: str) -> Any:
 
 def _is_multinode(p: Any, standalone_headless_ok: bool = False) -> bool:
     pos, g = _positive_int_from_text, getattr
-    dp = pos(g(p, "data_parallel_size", None))
-    loc = pos(g(p, "data_parallel_size_local", None), True)
+    dp, d = pos(g(p, "data_parallel_size", None)), pos(g(p, "data_parallel_size_local", None), True)
     flags = _MN_FLAGS[1:] if standalone_headless_ok and _sd._headless_is_local(p) else _MN_FLAGS
     if any(g(p, a, False) for a in flags) or any(pos(g(p, a, None)) for a in _MN_RANKS):
         return True
     if (pos(g(p, "nnodes", None)) or 1) > 1 or g(p, "data_parallel_rank", None) is not None:
         return True
     be = str(g(p, "distributed_executor_backend", None) or "").strip().lower()
-    return (loc is not None and loc < (dp or 1)) or be == "external_launcher"
+    return (d is not None and d < (dp or 1)) or be == "external_launcher"
 
 
 def _split_target(parsed: Any, config: Any) -> Any:
@@ -424,7 +424,6 @@ def launch_settings(
         if _is_multinode(parsed)
         else detect_compute_capability()
     )
-    rt = None if _is_multinode(parsed, True) else runner_type
     return {
         "max_num_seqs": _positive_int_from_text(getattr(parsed, "max_num_seqs", None)),
         "max_num_batched_tokens": _positive_int_from_text(
@@ -436,7 +435,7 @@ def launch_settings(
         "enforce_eager": bool(getattr(parsed, "enforce_eager", False)),
         "cudagraph_mode": _field(config, "cudagraph_mode"),
         "speculative": bool(getattr(parsed, "speculative_config", None)),
-        "runner": _non_generate_runner(parsed, rt),
+        "runner": _other_runner(parsed, None if _is_multinode(parsed, True) else runner_type),
         "setting": environ.get(CAPTURE_CAP_ENV),
         "compute_capability": probe.capability,
         "capability_note": probe.note,
@@ -466,6 +465,10 @@ def apply_capture_cap(
             probed = detect_runner_type(parsed)
         if isinstance(probed, _sd.RunnerProbeFailed):
             cap = dataclasses.replace(cap, detail=f"{cap.detail}; {probed.note}")
+            if getattr(parsed, "headless", False) and not (_sd.settle_logging() or has_handlers()):
+                _logged.add(cap.detail)
+                if probed is runner_type:
+                    logger.warning("CUDA-graph capture cap: %s", cap.detail)
         elif probed and probed.lower() != "generate":
             return derive_capture_cap(**{**settings, "runner": probed})
     if (target := _split_target(parsed, _compilation_config(parsed))) is not None:

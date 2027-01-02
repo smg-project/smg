@@ -470,6 +470,20 @@ def python_servicer(monkeypatch, request):
         monkeypatch.setattr(
             capture_cap, "detect_runner_type", lambda _parsed: "generate", raising=False
         )
+    monkeypatch.setattr(capture_cap, "_logged", set())
+    loggers = (logging.getLogger("vllm"), logging.getLogger("smg_grpc_servicer"))
+    saved = [(lg, list(lg.handlers), lg.level, lg.propagate) for lg in loggers]
+    for lg in loggers:
+        lg.handlers = []
+        lg.setLevel(logging.NOTSET)
+        lg.propagate = True
+    try:
+        yield
+    finally:
+        for lg, handlers, level, propagate in saved:
+            lg.handlers = handlers
+            lg.setLevel(level)
+            lg.propagate = propagate
 
 
 @pytest.fixture
@@ -514,6 +528,7 @@ def _serve_parser(
     parser.add_argument("--data-parallel-size", type=int, default=None)
     parser.add_argument("--data-parallel-size-local", type=int, default=None)
     parser.add_argument("--data-parallel-start-rank", type=int, default=None)
+    parser.add_argument("--data-parallel-address", default=None)
     parser.add_argument("--distributed-executor-backend", default=None)
     parser.add_argument("--runner", default="auto")
     parser.add_argument("--task", default="auto")
@@ -2056,7 +2071,7 @@ def test_multiline_runner_probe_exception_flattens_info_line_and_keeps_debug_tra
     monkeypatch.setattr(
         capture_cap, "detect_compute_capability", lambda: Probe((9, 0)), raising=False
     )
-    mock_vllm_runner_resolver(lambda _args: ValueError("bad config\ncheck model"))
+    mock_vllm_runner_resolver(lambda _args: ValueError("bad config\r\ncheck\tmodel"))
 
     with caplog.at_level(logging.DEBUG, logger="smg_grpc_servicer.vllm.capture_cap"):
         ns = _namespace(
@@ -2072,7 +2087,7 @@ def test_multiline_runner_probe_exception_flattens_info_line_and_keeps_debug_tra
         if r.levelno == logging.INFO and r.getMessage().startswith("CUDA-graph capture cap:")
     ]
     assert len(info_lines) == 1
-    assert "\n" not in info_lines[0] and "\r" not in info_lines[0]
+    assert "\n" not in info_lines[0] and "\r" not in info_lines[0] and "\t" not in info_lines[0]
     assert (
         "runner type unresolved (ValueError: bad config check model); treated as generate"
         in info_lines[0]
@@ -2081,11 +2096,78 @@ def test_multiline_runner_probe_exception_flattens_info_line_and_keeps_debug_tra
     debug_tb = [r for r in caplog.records if r.levelno == logging.DEBUG and r.exc_info is not None]
     assert len(debug_tb) == 1
     assert isinstance(debug_tb[0].exc_info[1], ValueError)
-    assert "bad config\ncheck model" in str(debug_tb[0].exc_info[1])
+    assert "bad config\r\ncheck\tmodel" in str(debug_tb[0].exc_info[1])
     assert (
         start_defaults.RunnerProbeFailed(RuntimeError("  \n\t ")).note
         == "runner type unresolved (RuntimeError); treated as generate"
     )
-    assert start_defaults.RunnerLookup == str | start_defaults.RunnerProbeFailed
-    assert start_defaults.RunnerProbeFailed.__doc__
-    assert capture_cap.detect_runner_type.__doc__ != start_defaults.resolve_runner_type.__doc__
+
+
+def test_standalone_headless_runner_probe_failure_warns_to_stderr_without_handlers(
+    parser_class, monkeypatch, capsys, mock_vllm_runner_resolver
+):
+    from smg_grpc_servicer.vllm import start_defaults
+
+    mock_vllm_runner_resolver(lambda _args: OSError("hub 429"))
+    argv = ["--headless", "m", "--data-parallel-address", "127.0.0.1", "--max-num-seqs", "32"]
+    pkg_logger = logging.getLogger("smg_grpc_servicer")
+    note = "runner type unresolved (OSError: hub 429); treated as generate"
+
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        parsed = _serve_parser(parser_class).parse_args(argv)
+        err = capsys.readouterr().err
+        pkg_handlers = list(pkg_logger.handlers)
+    assert parsed.max_cudagraph_capture_size == 512
+    assert "CUDA-graph capture cap:" in err and note in err
+    assert pkg_handlers == []
+
+    ns = _namespace(
+        model="m",
+        headless=True,
+        data_parallel_address="127.0.0.1",
+        runner="auto",
+        max_num_seqs=32,
+        max_num_batched_tokens=None,
+    )
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        dec = apply_capture_cap(ns, environ={})
+        direct_err = capsys.readouterr().err
+        direct_handlers = list(pkg_logger.handlers)
+    assert dec.cap == 512 and note in direct_err and direct_handlers == []
+
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        res = capture_cap.detect_runner_type(ns)
+        detect_err = capsys.readouterr().err
+        detect_handlers = list(pkg_logger.handlers)
+    assert isinstance(res, start_defaults.RunnerProbeFailed)
+    assert note in detect_err and detect_handlers == []
+
+    capture_cap._logged.clear()
+    stream = io.StringIO()
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        _vllm_configures_logging(stream)
+        parsed_vllm = _serve_parser(parser_class).parse_args(argv)
+        vllm_err = capsys.readouterr().err
+    vllm_lines = stream.getvalue().splitlines()
+    assert parsed_vllm.max_cudagraph_capture_size == 512
+    assert len(vllm_lines) == 1
+    assert "CUDA-graph capture cap: 512," in vllm_lines[0] and note in vllm_lines[0]
+    assert vllm_err == ""
+
+    capture_cap._logged.clear()
+    stream_grpc = io.StringIO()
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        parsed_grpc = _serve_parser(parser_class).parse_args(
+            ["--grpc", "m", "--max-num-seqs", "32"]
+        )
+        grpc_err = capsys.readouterr().err
+        _vllm_configures_logging(stream_grpc)
+        _the_launcher_runs_serve_grpc(parsed_grpc, monkeypatch)
+    assert parsed_grpc.max_cudagraph_capture_size == 512
+    assert grpc_err == ""
+    assert any(note in line for line in stream_grpc.getvalue().splitlines())

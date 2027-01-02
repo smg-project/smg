@@ -500,12 +500,11 @@ def register() -> None:
         # process (so a flag stays `source=flag`), and the set values go into
         # the environment too; on every gRPC parse, the flags' origin aside.
         handoff_mm_flags(self, parsed)
-        runner: list[RunnerLookup] = []
-        exp = prev is not None or wrote
-        handoff_start_defaults(self, parsed, args, explicit=exp, runner_out=runner)
+        r: list[RunnerLookup] = []
+        handoff_start_defaults(self, parsed, args, explicit=prev is not None or wrote, runner_out=r)
         # A launch that builds an engine for gRPC: the capture cap the
         # engine would default below the admission step is derived here.
-        handoff_capture_cap(self, parsed, runner_type=runner[0] if runner else None)
+        handoff_capture_cap(self, parsed, runner_type=r[0] if r else None)
         return parsed, extras
 
     FlexibleArgumentParser.parse_known_args = parse_known_args  # type: ignore[method-assign]

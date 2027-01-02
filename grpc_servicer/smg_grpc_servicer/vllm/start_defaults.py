@@ -25,8 +25,7 @@ class RunnerProbeFailed:
     """A runner lookup that ran and failed; ``None`` in the handoff means none ran."""
 
     def __init__(self, err: BaseException) -> None:
-        msg = " ".join(str(err).split())
-        why = f"{type(err).__name__}: {msg}" if msg else type(err).__name__
+        why = ": ".join(filter(None, (type(err).__name__, " ".join(str(err).split()))))
         self.note = f"runner type unresolved ({why}); treated as generate"
 
 
@@ -89,14 +88,13 @@ def _probe_platform(res: int | None) -> int | None:
 
 def resolve_runner_type(parsed: Any) -> str:
     """Resolve vLLM's ``runner_type`` for ``--runner auto`` launches."""
-    tag, raw = getattr(parsed, "model_tag", None), getattr(parsed, "model", None)
-    m = tag if isinstance(tag, str) and tag.strip() else raw
-    m = None if isinstance(m, str) and not m.strip() else m
-    ns = argparse.Namespace(**{**vars(parsed), "model": m})
+    p = vars(parsed)
+    m = t if isinstance(t := p.get("model_tag"), str) and t.strip() else p.get("model")
+    ns = argparse.Namespace(**{**p, "model": None if isinstance(m, str) and not m.strip() else m})
     cfg = importlib.import_module("vllm.engine.arg_utils").AsyncEngineArgs.from_cli_args(ns)
-    if not (rt := _attr(cfg.create_model_config(), "runner_type")):
-        raise ValueError("unusable runner_type")
-    return rt
+    if rt := _attr(cfg.create_model_config(), "runner_type"):
+        return rt
+    raise ValueError("unusable runner_type")
 
 
 def _headless_is_local(parsed: Any) -> bool:
