@@ -5200,7 +5200,7 @@ async fn an_embedding_request_of_another_runtime_is_refused_by_the_dispatch_by_n
 #[cfg(target_os = "linux")]
 mod shm_retry_ownership {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         path::PathBuf,
         sync::{Arc, Mutex},
         time::Duration,
@@ -5224,39 +5224,62 @@ mod shm_retry_ownership {
             self as vllm,
             vllm_engine_server::{VllmEngine, VllmEngineServer},
         },
+        TokenSpeedSchedulerClient,
     };
-    use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
+    use smg_worker::{
+        health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+    };
     use tokio::sync::{mpsc, oneshot};
     use tokio_stream::wrappers::ReceiverStream;
     use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
 
     use super::{
-        generate_frames, one_pixel_image_chat, placing_by, shared_components, spawn_stub,
-        GatedScheduler, GenStream, KvEventStream, TokenizerStream, MODEL,
+        generate_frames, grpc_preempt_spec, interactive_headers, one_pixel_image_chat, placing_by,
+        shared_components, spawn_stub, GatedScheduler, GenStream, KvEventStream, TokenizerStream,
+        MODEL,
     };
     use crate::{
         config::RetryConfig,
+        middleware::TenantRequestMeta,
         routers::{
             common::{
+                attempt_ledger::AttemptLedger,
                 pd_admission::{self, try_admit_decode, Tried},
+                placement::{
+                    self, hold::engine_under, tests::engine_registry, PipelinePin, Placed, Stated,
+                    WireConstraint,
+                },
+                prefill_load::hold_unbounded,
                 snapshot::WorkerRegistry,
                 test_support::fast_retry_config,
             },
             grpc::{
-                backend_client::BasicWorkerBuilder,
-                common::stages::request_execution::PlanShm,
-                context::{ExecutionPlan, SharedComponents},
+                backend_client::{BackendClient, BasicWorkerBuilder},
+                client::GrpcClient,
+                common::stages::{
+                    cache_partition::CachePartitionDemand,
+                    request_execution::execute_plan,
+                    worker_selection::{WorkerSelectionMode, WorkerSelectionStage},
+                    ContextRequirements,
+                },
+                context::{
+                    ClientSelection, DispatchContext, DispatchMetadata, ExecutionPlan,
+                    RoutingSnapshot, SharedComponents, WorkerSelection,
+                },
                 multimodal::MultimodalModelConfig,
-                pipeline::{Endpoint, Mode, PipelineDeps, RequestPipeline},
+                pipeline::{Endpoint, GroupedDpSticky, Mode, PipelineDeps, RequestPipeline},
                 proto_wrapper::{
                     cleanup_mm_shm_handles, collect_tokenspeed_generate_request_shm_handles,
                     collect_vllm_generate_request_shm_handles, mm_shm_dev_writable,
-                    ProtoGenerateRequest, TokenSpeedModality, TokenSpeedMultimodalData,
-                    TokenSpeedMultimodalItem, TokenSpeedTensor,
+                    restage_plan_shm, ProtoGenerateRequest, ShmGuard, TensorBytes,
+                    TokenSpeedModality, TokenSpeedMultimodalData, TokenSpeedMultimodalItem,
+                    TokenSpeedTensor,
                 },
                 test_engine::serve_on_loopback,
             },
         },
+        tenant::TenantKey,
     };
 
     static SHM_SCAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -5827,6 +5850,7 @@ mod shm_retry_ownership {
         polled_tx: Mutex<Option<oneshot::Sender<()>>>,
         fail_rx: Mutex<Option<oneshot::Receiver<()>>>,
         aborted_tx: Mutex<Option<oneshot::Sender<()>>>,
+        abort_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
     }
 
     #[tonic::async_trait]
@@ -5867,6 +5891,10 @@ mod shm_retry_ownership {
         ) -> Result<TonicResponse<vllm::AbortResponse>, Status> {
             if let Some(tx) = self.aborted_tx.lock().expect("aborted").take() {
                 let _ = tx.send(());
+            }
+            let release = self.abort_release_rx.lock().expect("abort_release").take();
+            if let Some(rx) = release {
+                let _ = rx.await;
             }
             Ok(TonicResponse::new(vllm::AbortResponse::default()))
         }
@@ -6080,12 +6108,14 @@ mod shm_retry_ownership {
         let (polled_tx, polled_rx) = oneshot::channel();
         let (fail_tx, fail_rx) = oneshot::channel();
         let (aborted_tx, aborted_rx) = oneshot::channel();
+        let (abort_release_tx, abort_release_rx) = oneshot::channel();
         let p1_router =
             Server::builder().add_service(VllmEngineServer::new(FailAfterHeadersVllmPrefill {
                 seen_tx: Mutex::new(Some(seen_tx)),
                 polled_tx: Mutex::new(Some(polled_tx)),
                 fail_rx: Mutex::new(Some(fail_rx)),
                 aborted_tx: Mutex::new(Some(aborted_tx)),
+                abort_release_rx: Mutex::new(Some(abort_release_rx)),
             }));
         let (p1_addr, p1_srv) = serve_on_loopback(p1_router).await;
         let p2_router =
@@ -6136,11 +6166,6 @@ mod shm_retry_ownership {
             _ = &mut chat => panic!("chat must wait for p1 stream item after headers"),
             res = polled_rx => res.expect("p1 stream polled after headers"),
         };
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            first_path.exists(),
-            "attempt 0 SHM must remain intact while stream is open"
-        );
 
         let _p2 = register_vllm_shm_worker(&registry, p2_addr.port(), WorkerType::Prefill);
         assert!(registry.remove_by_url(p1.url()).is_some());
@@ -6156,6 +6181,10 @@ mod shm_retry_ownership {
             .await
             .expect("AbortOnDropStream must abort p1 after headers+UNAVAILABLE")
             .expect("abort channel");
+        let bytes = std::fs::read(&first_path)
+            .expect("attempt 0 SHM must remain readable while abort is pending");
+        assert!(!bytes.is_empty(), "attempt 0 SHM must hold payload bytes");
+        let _ = abort_release_tx.send(());
         let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
         while first_path.exists() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -6184,7 +6213,7 @@ mod shm_retry_ownership {
                     Vec::new(),
                     "bfloat16".to_owned(),
                 ),
-                model_specific_tensors: std::collections::HashMap::new(),
+                model_specific_tensors: HashMap::new(),
                 placeholder_token_id: Some(32000),
                 mm_placeholders: vec![(0, 1)],
                 content_hash: vec![1; 32],
@@ -6195,18 +6224,17 @@ mod shm_retry_ownership {
         .into_proto(false);
 
         let mut cleanup = ShmPathCleanup(Vec::new());
-        let retained = PlanShm::new(ExecutionPlan::EncodePrefillDecode {
+        let mut attempt1_plan = ExecutionPlan::EncodePrefillDecode {
             request: ProtoGenerateRequest::TokenSpeed(Box::new(ts::GenerateRequest {
                 request_id: "ts-epd-zero-min".to_owned(),
                 mm_inputs: Some(mm),
                 ..Default::default()
             })),
-        });
-        let attempt0 = retained
-            .clone_for_attempt()
-            .expect("clone_for_attempt for retry");
-        let mut attempt0_plan = attempt0.into_inner();
-        let mut attempt1_plan = retained.into_inner();
+        };
+        let mut retained_shm = ShmGuard::for_plan(&mut attempt1_plan);
+        let mut attempt0_plan = attempt1_plan.clone();
+        restage_plan_shm(&mut attempt0_plan).expect("restage for retry");
+        retained_shm.disarm();
 
         let mut staged_paths = Vec::new();
         for plan in [&mut attempt0_plan, &mut attempt1_plan] {
@@ -6227,6 +6255,947 @@ mod shm_retry_ownership {
             staged_paths.is_empty() && leaked.is_empty(),
             "zero-byte TokenSpeed EPD placeholder must stay inline and never leak SHM (staged={staged_paths:?}, leaked={leaked:?})"
         );
+    }
+
+    struct HoldFirstShmVllmStub {
+        first_seen_tx: Mutex<Option<oneshot::Sender<common::ShmHandle>>>,
+        first_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        second_seen_tx: Mutex<Option<oneshot::Sender<common::ShmHandle>>>,
+    }
+
+    #[tonic::async_trait]
+    impl VllmEngine for HoldFirstShmVllmStub {
+        type GenerateStream = VllmGenStream;
+        type GetTokenizerStream = TokenizerStream;
+        type SubscribeKvEventsStream = KvEventStream;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<vllm::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let req = request.into_inner();
+            let handles = collect_vllm_generate_request_shm_handles(&req);
+            if !handles.is_empty() {
+                let first_tx = self.first_seen_tx.lock().expect("first_seen").take();
+                if let Some(tx) = first_tx {
+                    let _ = tx.send(handles[0].clone());
+                    let rx = self.first_release_rx.lock().expect("first_release").take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    return Err(Status::cancelled("preempted before headers"));
+                }
+                for h in &handles {
+                    let path = PathBuf::from("/dev/shm").join(&h.name);
+                    std::fs::read(&path)
+                        .map_err(|e| Status::internal(format!("read {}: {e}", path.display())))?;
+                }
+                cleanup_mm_shm_handles(&handles);
+                if let Some(tx) = self.second_seen_tx.lock().expect("second_seen").take() {
+                    let _ = tx.send(handles[0].clone());
+                }
+            }
+            let complete = vllm::GenerateResponse {
+                response: Some(vllm::generate_response::Response::Complete(
+                    vllm::GenerateComplete {
+                        output_ids: vec![42],
+                        finish_reason: "stop".to_owned(),
+                        prompt_tokens: 4,
+                        completion_tokens: 1,
+                        ..Default::default()
+                    },
+                )),
+            };
+            Ok(TonicResponse::new(Box::pin(futures::stream::iter([Ok(
+                complete,
+            )]))))
+        }
+
+        async fn abort(
+            &self,
+            _: TonicRequest<vllm::AbortRequest>,
+        ) -> Result<TonicResponse<vllm::AbortResponse>, Status> {
+            Ok(TonicResponse::new(vllm::AbortResponse::default()))
+        }
+
+        async fn embed(
+            &self,
+            _: TonicRequest<vllm::EmbedRequest>,
+        ) -> Result<TonicResponse<vllm::EmbedResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn health_check(
+            &self,
+            _: TonicRequest<vllm::HealthCheckRequest>,
+        ) -> Result<TonicResponse<vllm::HealthCheckResponse>, Status> {
+            Ok(TonicResponse::new(vllm::HealthCheckResponse {
+                healthy: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<vllm::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<vllm::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<vllm::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<vllm::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: TonicRequest<vllm::GetLoadsRequest>,
+        ) -> Result<TonicResponse<vllm::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    struct HoldFirstShmTokenSpeedStub {
+        first_seen_tx: Mutex<Option<oneshot::Sender<common::ShmHandle>>>,
+        first_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        second_seen_tx: Mutex<Option<oneshot::Sender<common::ShmHandle>>>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for HoldFirstShmTokenSpeedStub {
+        type GenerateStream = GenStream;
+        type SubscribeKvEventsStream = KvEventStream;
+        type GetTokenizerStream = TokenizerStream;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<ts::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let req = request.into_inner();
+            let handles = collect_tokenspeed_generate_request_shm_handles(&req);
+            if !handles.is_empty() {
+                let first_tx = self.first_seen_tx.lock().expect("first_seen").take();
+                if let Some(tx) = first_tx {
+                    let _ = tx.send(handles[0].clone());
+                    let rx = self.first_release_rx.lock().expect("first_release").take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    return Err(Status::cancelled("preempted before headers"));
+                }
+                for h in &handles {
+                    let path = PathBuf::from("/dev/shm").join(&h.name);
+                    std::fs::read(&path)
+                        .map_err(|e| Status::internal(format!("read {}: {e}", path.display())))?;
+                }
+                cleanup_mm_shm_handles(&handles);
+                if let Some(tx) = self.second_seen_tx.lock().expect("second_seen").take() {
+                    let _ = tx.send(handles[0].clone());
+                }
+            }
+            let (tx, rx) = mpsc::channel(4);
+            for frame in generate_frames(&req.request_id, 4, 0) {
+                let _ = tx.send(frame).await;
+            }
+            Ok(TonicResponse::new(Box::pin(ReceiverStream::new(rx))))
+        }
+
+        async fn health_check(
+            &self,
+            _: TonicRequest<ts::HealthCheckRequest>,
+        ) -> Result<TonicResponse<ts::HealthCheckResponse>, Status> {
+            Ok(TonicResponse::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: TonicRequest<ts::AbortRequest>,
+        ) -> Result<TonicResponse<ts::AbortResponse>, Status> {
+            Ok(TonicResponse::new(ts::AbortResponse {
+                success: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<ts::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<ts::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: TonicRequest<ts::GetLoadsRequest>,
+        ) -> Result<TonicResponse<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn preempted_regular_multimodal_before_headers_unlinks_abandoned_shm() {
+        if !mm_shm_dev_writable() {
+            return;
+        }
+        let _scan_guard = SHM_SCAN_LOCK.lock().await;
+        let spec = grpc_preempt_spec(30_000);
+        let mut failures = Vec::new();
+
+        for runtime in [RuntimeType::Vllm, RuntimeType::TokenSpeed] {
+            let (first_seen_tx, first_seen_rx) = oneshot::channel();
+            let (first_release_tx, first_release_rx) = oneshot::channel();
+            let (second_seen_tx, second_seen_rx) = oneshot::channel();
+            let (addr, srv) = match runtime {
+                RuntimeType::Vllm => {
+                    let router = Server::builder().add_service(VllmEngineServer::new(
+                        HoldFirstShmVllmStub {
+                            first_seen_tx: Mutex::new(Some(first_seen_tx)),
+                            first_release_rx: Mutex::new(Some(first_release_rx)),
+                            second_seen_tx: Mutex::new(Some(second_seen_tx)),
+                        },
+                    ));
+                    serve_on_loopback(router).await
+                }
+                _ => {
+                    let router = Server::builder().add_service(TokenSpeedSchedulerServer::new(
+                        HoldFirstShmTokenSpeedStub {
+                            first_seen_tx: Mutex::new(Some(first_seen_tx)),
+                            first_release_rx: Mutex::new(Some(first_release_rx)),
+                            second_seen_tx: Mutex::new(Some(second_seen_tx)),
+                        },
+                    ));
+                    serve_on_loopback(router).await
+                }
+            };
+
+            let registry = Arc::new(WorkerRegistry::new());
+            match runtime {
+                RuntimeType::Vllm => {
+                    register_vllm_shm_worker(&registry, addr.port(), WorkerType::Regular);
+                }
+                _ => {
+                    register_shm_worker(&registry, addr.port(), WorkerType::Regular, None);
+                }
+            }
+            let policies = Arc::new(engine_registry());
+            let engine = engine_under(&registry, &spec);
+            policies.set_engine(engine);
+            tokio::task::yield_now().await;
+
+            let deps = PipelineDeps::new(
+                Arc::clone(&registry),
+                Arc::clone(&policies),
+                None,
+                None,
+                Duration::from_secs(60),
+            );
+            let pipeline = Arc::new(
+                RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).expect("regular chat"),
+            );
+            let components = shm_chat_components(Arc::clone(&registry)).await;
+            let image_req: Arc<ChatCompletionRequest> =
+                Arc::new(serde_json::from_value(one_pixel_image_chat()).expect("image chat"));
+            let text_req: Arc<ChatCompletionRequest> = Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "model": MODEL,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_completion_tokens": 8,
+                }))
+                .expect("text chat"),
+            );
+            let provider = ProviderProfile::for_model(MODEL);
+
+            let low_pipeline = Arc::clone(&pipeline);
+            let low_policies = Arc::clone(&policies);
+            let low_components = Arc::clone(&components);
+            let low_provider = provider;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "concurrent victim request driven by this test"
+            )]
+            let victim = tokio::spawn(async move {
+                let tenant = TenantRequestMeta::new(TenantKey::new("low"));
+                let retry = fast_retry_config(1);
+                placement::watched(
+                    &low_policies,
+                    low_pipeline.execute_chat(
+                        image_req,
+                        None,
+                        None,
+                        MODEL.to_owned(),
+                        low_provider,
+                        low_components,
+                        Some(tenant),
+                        None,
+                        Some(&retry),
+                    ),
+                )
+                .await
+            });
+
+            let first_handle = tokio::time::timeout(Duration::from_secs(5), first_seen_rx)
+                .await
+                .expect("victim reached worker")
+                .expect("first handle");
+            let first_path = PathBuf::from("/dev/shm").join(&first_handle.name);
+            let mut cleanup = ShmPathCleanup(vec![first_path.clone()]);
+
+            let high_tenant = TenantRequestMeta::new(TenantKey::new("high"));
+            let high_resp = tokio::time::timeout(
+                Duration::from_secs(5),
+                placement::watched(
+                    &policies,
+                    pipeline.execute_chat(
+                        text_req,
+                        None,
+                        Some(interactive_headers()),
+                        MODEL.to_owned(),
+                        provider,
+                        components,
+                        Some(high_tenant),
+                        None,
+                        Some(&fast_retry_config(1)),
+                    ),
+                ),
+            )
+            .await
+            .expect("high-priority request completes after preempting victim");
+            assert_eq!(high_resp.status(), http::StatusCode::OK, "{runtime}");
+
+            let victim_resp = tokio::time::timeout(Duration::from_secs(5), victim)
+                .await
+                .expect("requeued victim completes")
+                .expect("victim task");
+            assert_eq!(victim_resp.status(), http::StatusCode::OK, "{runtime}");
+
+            let second_handle = tokio::time::timeout(Duration::from_secs(5), second_seen_rx)
+                .await
+                .expect("requeued victim reached worker")
+                .expect("second handle");
+            let second_path = PathBuf::from("/dev/shm").join(&second_handle.name);
+            cleanup.0.push(second_path.clone());
+
+            if first_handle.name == second_handle.name {
+                failures.push(format!(
+                    "{runtime}: requeue reused pathname {}",
+                    first_handle.name
+                ));
+            }
+            if first_path.exists() {
+                failures.push(format!(
+                    "{runtime}: abandoned pre-headers attempt leaked SHM {}",
+                    first_path.display()
+                ));
+            }
+            if second_path.exists() {
+                failures.push(format!(
+                    "{runtime}: completed requeue left SHM {}",
+                    second_path.display()
+                ));
+            }
+
+            let _ = first_release_tx.send(());
+            srv.abort();
+        }
+        assert!(
+            failures.is_empty(),
+            "preempted regular multimodal SHM cleanup failed:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    struct FailAfterHeadersTokenSpeedPrefill {
+        seen_tx: Mutex<Option<oneshot::Sender<Vec<common::ShmHandle>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for FailAfterHeadersTokenSpeedPrefill {
+        type GenerateStream = GenStream;
+        type SubscribeKvEventsStream = KvEventStream;
+        type GetTokenizerStream = TokenizerStream;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<ts::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let handles = collect_tokenspeed_generate_request_shm_handles(&request.into_inner());
+            if let Some(tx) = self.seen_tx.lock().expect("seen").take() {
+                let _ = tx.send(handles);
+            }
+            let stream = futures::stream::once(async {
+                Err(Status::unavailable("prefill failed after headers"))
+            });
+            Ok(TonicResponse::new(Box::pin(stream)))
+        }
+
+        async fn health_check(
+            &self,
+            _: TonicRequest<ts::HealthCheckRequest>,
+        ) -> Result<TonicResponse<ts::HealthCheckResponse>, Status> {
+            Ok(TonicResponse::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: TonicRequest<ts::AbortRequest>,
+        ) -> Result<TonicResponse<ts::AbortResponse>, Status> {
+            Ok(TonicResponse::new(ts::AbortResponse {
+                success: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<ts::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<ts::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: TonicRequest<ts::GetLoadsRequest>,
+        ) -> Result<TonicResponse<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    type DecodeGridReport = (Vec<common::ShmHandle>, Result<Vec<u8>, String>);
+
+    struct GatedTokenSpeedDecode {
+        seen_tx: Mutex<Option<oneshot::Sender<()>>>,
+        read_gate_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        report_tx: Mutex<Option<oneshot::Sender<DecodeGridReport>>>,
+        aborted_tx: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for GatedTokenSpeedDecode {
+        type GenerateStream = GenStream;
+        type SubscribeKvEventsStream = KvEventStream;
+        type GetTokenizerStream = TokenizerStream;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<ts::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let req = request.into_inner();
+            let shm_handles = collect_tokenspeed_generate_request_shm_handles(&req);
+            if let Some(tx) = self.seen_tx.lock().expect("seen").take() {
+                let _ = tx.send(());
+            }
+            let gate = self.read_gate_rx.lock().expect("gate").take();
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
+            let read_res = match req
+                .mm_inputs
+                .as_ref()
+                .and_then(|mm| mm.items.first())
+                .and_then(|item| item.model_specific_tensors.get("image_grid_thw"))
+                .and_then(|t| t.payload.as_ref())
+            {
+                Some(ts::tensor_data::Payload::Inline(bytes)) => Ok(bytes.to_vec()),
+                Some(ts::tensor_data::Payload::Shm(h)) => {
+                    let path = PathBuf::from("/dev/shm").join(&h.name);
+                    std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))
+                }
+                other => Err(format!("unexpected image_grid_thw payload: {other:?}")),
+            };
+            let outcome = read_res.clone();
+            if let Some(tx) = self.report_tx.lock().expect("report").take() {
+                let _ = tx.send((shm_handles, read_res));
+            }
+            match outcome {
+                Ok(_) => {
+                    let (tx, rx) = mpsc::channel(4);
+                    for frame in generate_frames(&req.request_id, 4, 0) {
+                        let _ = tx.send(frame).await;
+                    }
+                    Ok(TonicResponse::new(Box::pin(ReceiverStream::new(rx))))
+                }
+                Err(msg) => Err(Status::internal(msg)),
+            }
+        }
+
+        async fn health_check(
+            &self,
+            _: TonicRequest<ts::HealthCheckRequest>,
+        ) -> Result<TonicResponse<ts::HealthCheckResponse>, Status> {
+            Ok(TonicResponse::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: TonicRequest<ts::AbortRequest>,
+        ) -> Result<TonicResponse<ts::AbortResponse>, Status> {
+            if let Some(tx) = self.aborted_tx.lock().expect("aborted").take() {
+                let _ = tx.send(());
+            }
+            Ok(TonicResponse::new(ts::AbortResponse {
+                success: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<ts::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<ts::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: TonicRequest<ts::GetLoadsRequest>,
+        ) -> Result<TonicResponse<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_parallel_pd_prefill_failure_preserves_decode_metadata() {
+        if !mm_shm_dev_writable() {
+            return;
+        }
+        let _scan_guard = SHM_SCAN_LOCK.lock().await;
+        let _on = pd_admission::disable_for_thread(false);
+        let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+
+        let expected_grid = vec![1u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+        let mut model_specific_tensors = HashMap::new();
+        model_specific_tensors.insert(
+            "image_grid_thw".to_owned(),
+            TensorBytes {
+                data: expected_grid.clone(),
+                shape: vec![1, 3],
+                dtype: "uint32".to_owned(),
+            },
+        );
+        let mm = TokenSpeedMultimodalData {
+            items: vec![TokenSpeedMultimodalItem {
+                modality: TokenSpeedModality::Image,
+                encoder_input: TokenSpeedTensor::inline(
+                    vec![0x5a; 16],
+                    vec![1, 4],
+                    "float32".to_owned(),
+                ),
+                model_specific_tensors,
+                placeholder_token_id: Some(32000),
+                mm_placeholders: vec![(0, 1)],
+                content_hash: vec![3; 32],
+            }],
+            shm_enabled: true,
+            shm_min_bytes: 0,
+        }
+        .into_proto(false);
+
+        let initial_handles =
+            collect_tokenspeed_generate_request_shm_handles(&ts::GenerateRequest {
+                mm_inputs: Some(mm.clone()),
+                ..Default::default()
+            });
+        assert!(
+            !initial_handles.is_empty(),
+            "encoder_input must still stage to SHM when shm_min_bytes=0"
+        );
+        let _cleanup = ShmPathCleanup(
+            initial_handles
+                .iter()
+                .map(|h| PathBuf::from("/dev/shm").join(&h.name))
+                .collect(),
+        );
+
+        let (p_seen_tx, p_seen_rx) = oneshot::channel();
+        let p_router = Server::builder().add_service(TokenSpeedSchedulerServer::new(
+            FailAfterHeadersTokenSpeedPrefill {
+                seen_tx: Mutex::new(Some(p_seen_tx)),
+            },
+        ));
+        let (p_addr, p_srv) = serve_on_loopback(p_router).await;
+
+        let (d_seen_tx, d_seen_rx) = oneshot::channel();
+        let (d_gate_tx, d_gate_rx) = oneshot::channel();
+        let (d_report_tx, d_report_rx) = oneshot::channel();
+        let (d_aborted_tx, d_aborted_rx) = oneshot::channel();
+        let d_router =
+            Server::builder().add_service(TokenSpeedSchedulerServer::new(GatedTokenSpeedDecode {
+                seen_tx: Mutex::new(Some(d_seen_tx)),
+                read_gate_rx: Mutex::new(Some(d_gate_rx)),
+                report_tx: Mutex::new(Some(d_report_tx)),
+                aborted_tx: Mutex::new(Some(d_aborted_tx)),
+            }));
+        let (d_addr, d_srv) = serve_on_loopback(d_router).await;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = register_shm_worker(&registry, p_addr.port(), WorkerType::Prefill, None);
+        let decode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", d_addr.port()))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(MODEL))
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                })
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry
+            .register(Arc::clone(&decode))
+            .expect("register decode");
+
+        let p_client = BackendClient::Grpc(GrpcClient::TokenSpeed(
+            TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{}", p_addr.port()))
+                .await
+                .expect("connect prefill"),
+        ));
+        let d_client = BackendClient::Grpc(GrpcClient::TokenSpeed(
+            TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{}", d_addr.port()))
+                .await
+                .expect("connect decode"),
+        ));
+        let ((prefill_worker, decode_placed), ahead) = hold_unbounded(
+            (
+                Placed::from(Arc::clone(&prefill)),
+                Placed::from(Arc::clone(&decode)),
+            ),
+            None,
+            |(p, _)| p,
+            |(p, d)| {
+                let (worker, unsent, count) = p.unsent();
+                ((worker, d), unsent, count)
+            },
+        );
+        let mut ctx = DispatchContext {
+            root_request_id: None,
+            request_id: None,
+            cache_trace: None,
+            attempt: 0,
+            ledger: AttemptLedger::default(),
+            tried: Vec::new(),
+            model_id: MODEL.to_owned(),
+            dispatch_model: MODEL.to_owned(),
+            streaming: true,
+            created: 0,
+            headers: None,
+            caller: None,
+            rate_limit_cell: None,
+            routing: RoutingSnapshot {
+                context_requirements: ContextRequirements::default(),
+                routing_text: None,
+                prefill_image_prefix: None,
+                rid: None,
+                cache_namespace: None,
+                needs_vision: true,
+                decode_needs_vision: false,
+                language_model_reads_grids: true,
+                cache_partition: CachePartitionDemand::default(),
+                runtime_pin: None,
+                compiled_reading: false,
+            },
+            wire: WireConstraint {
+                runtime: RuntimeType::TokenSpeed,
+                connection: ConnectionMode::Grpc,
+                requires_media_refs: false,
+                pipeline: PipelinePin::Any,
+                hints: false,
+                detail: false,
+            },
+            constraint_decided_on: None,
+            tokenizer: None,
+            workers: Some(WorkerSelection::Disaggregated {
+                encode_assignments: None,
+                prefill: prefill_worker,
+                decode: decode_placed,
+                runtime_type: RuntimeType::TokenSpeed,
+            }),
+            pd_stated: Stated::nothing(),
+            sticky_key: None,
+            clients: Some(ClientSelection::Disaggregated {
+                prefill: p_client,
+                decode: d_client,
+            }),
+            encode_outputs: None,
+            encode_watch: None,
+            dispatch: Some(DispatchMetadata {
+                request_id: "ts-pd-shared-grid".to_owned(),
+                model: MODEL.to_owned(),
+                created: 0,
+                weight_version: None,
+                selection: None,
+            }),
+            load_guards: None,
+            multimodal_inflight: None,
+            pd_prefill_guard: Some(ahead),
+            requeue_hold: None,
+            response: Default::default(),
+        };
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            placing_by("round_robin"),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::TokenSpeed(Box::new(
+            ts::GenerateRequest {
+                request_id: "ts-pd-shared-grid".to_owned(),
+                tokenized: Some(ts::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![1, 32000, 2],
+                }),
+                sampling_params: Some(ts::SamplingParams {
+                    max_new_tokens: Some(4),
+                    ..Default::default()
+                }),
+                mm_inputs: Some(mm),
+                ..Default::default()
+            },
+        )));
+
+        let err = execute_plan(
+            &mut ctx,
+            plan,
+            true,
+            None,
+            GroupedDpSticky::default(),
+            &stage,
+        )
+        .await
+        .expect_err("prefill failure after headers must fail attempt");
+        assert_eq!(err.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+
+        let prefill_handles = tokio::time::timeout(Duration::from_secs(5), p_seen_rx)
+            .await
+            .expect("prefill received request")
+            .expect("prefill handles");
+        tokio::time::timeout(Duration::from_secs(5), d_seen_rx)
+            .await
+            .expect("decode received request before retirement")
+            .expect("decode seen");
+        let prefill_paths: Vec<_> = prefill_handles
+            .iter()
+            .map(|h| PathBuf::from("/dev/shm").join(&h.name))
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while prefill_paths.iter().any(|p| p.exists()) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            prefill_paths.iter().all(|p| !p.exists()),
+            "prefill stream guard must unlink prefill SHM handles: {prefill_paths:?}"
+        );
+
+        let _ = d_gate_tx.send(());
+        let (decode_shm_handles, read_res) =
+            tokio::time::timeout(Duration::from_secs(5), d_report_rx)
+                .await
+                .expect("decode finished reading metadata")
+                .expect("decode report");
+        if read_res.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), d_aborted_rx).await;
+        } else {
+            let wait = tokio::time::Instant::now() + Duration::from_millis(500);
+            while decode.circuit_breaker_state() == CircuitState::Closed
+                && tokio::time::Instant::now() < wait
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert!(
+            decode_shm_handles.is_empty(),
+            "decode clone must carry no SHM handles for model_specific_tensors: {decode_shm_handles:?}"
+        );
+        assert_eq!(
+            read_res,
+            Ok(expected_grid),
+            "decode must still read image_grid_thw after prefill SHM cleanup"
+        );
+        assert_eq!(
+            decode.circuit_breaker_state(),
+            CircuitState::Closed,
+            "healthy decode partner must not be charged when prefill fails"
+        );
+
+        for h in [p_srv, d_srv] {
+            h.abort();
+        }
     }
 }
 

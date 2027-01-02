@@ -681,6 +681,15 @@ impl PreparedInputPlan {
         counts
     }
 
+    pub(crate) fn remaining(&self) -> Result<Duration, tonic::Status> {
+        let left = self.deadline.checked_duration_since(Instant::now());
+        left.filter(|d| d.as_millis() > 0)
+            .ok_or_else(|| match self.request_deadline {
+                Some(limit) => limit.status(),
+                None => tonic::Status::deadline_exceeded("prepared request expired"),
+            })
+    }
+
     pub(crate) fn active_encoders<'a>(&self, w: &'a WorkerSelection) -> Vec<&'a Arc<dyn Worker>> {
         let mut seen = HashSet::new();
         let it = w.encode_assignments().unwrap_or_default().iter();
@@ -738,14 +747,7 @@ impl PreparedInputPlan {
             encoder_receive_endpoints.push(e.receive_endpoint.clone());
             encoders.push(Arc::clone(&assignment.worker));
         }
-        let remaining = self
-            .deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| left.as_millis() > 0)
-            .ok_or_else(|| match self.request_deadline {
-                Some(limit) => limit.status(),
-                None => tonic::Status::deadline_exceeded("prepared request expired"),
-            })?;
+        let remaining = self.remaining()?;
         let attempt = Uuid::now_v7().to_string();
         let rendezvous = generation
             .disaggregated_params

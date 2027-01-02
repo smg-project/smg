@@ -68,7 +68,10 @@ use crate::{
             client::GrpcClient,
             common::stages::{
                 cache_partition::CachePartitionDemand,
-                encode::{self, tests::test_rendezvous_dispatch},
+                encode::{
+                    self,
+                    tests::{expire_prepared_plan, test_rendezvous_dispatch},
+                },
                 worker_selection::WorkerSelectionMode,
                 ContextRequirements,
             },
@@ -79,7 +82,7 @@ use crate::{
             multimodal::ec_push::PushEncodePlan,
             proto_wrapper::{
                 cleanup_mm_shm_handles, collect_vllm_generate_request_shm_handles,
-                mm_shm_dev_writable, write_tokenspeed_shm_with,
+                mm_shm_dev_writable, restage_plan_shm, write_tokenspeed_shm_with,
             },
             test_engine::serve_on_loopback,
             utils::error_reason_for_response,
@@ -573,9 +576,9 @@ async fn a_tokenspeed_epd_retry_with_pending_encode_jobs_revalidates_encoders_wi
     }
 }
 
-struct ShmGuard(Option<common_proto::ShmHandle>);
+struct TestShmCleanup(Option<common_proto::ShmHandle>);
 
-impl Drop for ShmGuard {
+impl Drop for TestShmCleanup {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
             cleanup_mm_shm_handles(&[handle]);
@@ -750,20 +753,19 @@ async fn a_vllm_push_request_unlinks_staged_shm_on_pre_dispatch_returns() {
         })
         .expect("stage shm");
         let shm_path = Path::new("/dev/shm").join(&handle.name);
-        let _cleanup = ShmGuard(Some(handle.clone()));
+        let _cleanup = TestShmCleanup(Some(handle.clone()));
         assert!(shm_path.exists(), "{case:?}: shm must exist before run");
 
         let Tried::Claimed(room) = try_admit_decode(&decode, 1) else {
             panic!("decode has one room");
         };
         let last_attempt = case != Case::PrefillRemovedRetryable;
-        let plan = vllm_shm_plan("vllm-shm", handle, is_push);
-        let retained = (!last_attempt).then(|| PlanShm::new(plan.clone()));
-        let attempt_plan = if let Some(ref retained) = retained {
-            retained
-                .clone_for_attempt()
-                .expect("restage attempt shm")
-                .into_inner()
+        let mut plan = vllm_shm_plan("vllm-shm", handle, is_push);
+        let retained = (!last_attempt).then(|| ShmGuard::for_plan(&mut plan));
+        let attempt_plan = if retained.is_some() {
+            let mut cloned = plan.clone();
+            restage_plan_shm(&mut cloned).expect("restage attempt shm");
+            cloned
         } else {
             plan
         };
@@ -835,12 +837,12 @@ async fn a_vllm_push_request_unlinks_staged_shm_on_pre_dispatch_returns() {
             }
             assert!(
                 shm_path.exists(),
-                "{case:?}: retained PlanShm must keep original SHM for the next attempt"
+                "{case:?}: retained ShmGuard must keep original SHM for the next attempt"
             );
             drop(retained);
             assert!(
                 !shm_path.exists(),
-                "{case:?}: dropping retained PlanShm must unlink original SHM"
+                "{case:?}: dropping retained ShmGuard must unlink original SHM"
             );
         } else {
             assert!(
@@ -908,7 +910,7 @@ async fn pool_unavailable_on_non_last_attempt_unlinks_staged_shm() {
     })
     .expect("stage shm");
     let shm_path = Path::new("/dev/shm").join(&handle.name);
-    let _cleanup = ShmGuard(Some(handle.clone()));
+    let _cleanup = TestShmCleanup(Some(handle.clone()));
     let plan = vllm_shm_plan("vllm-pool-unavail", handle, false);
     let response = execute_plan(
         &mut ctx,
@@ -1861,4 +1863,182 @@ async fn pending_prepared_encoder_check_acquires_no_load_guards() {
     for h in [p_srv, d_srv] {
         h.abort();
     }
+}
+
+#[tokio::test]
+async fn an_expired_prepared_plan_rejects_with_terminal_504_before_encoder_or_dispatch_accounting()
+{
+    #[derive(Debug, Default)]
+    struct CountingSink(AtomicUsize);
+
+    impl RequestCompletionSink for CountingSink {
+        fn request_completed(&self, _worker: &dyn Worker) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let _on = pd_admission::disable_for_thread(false);
+    let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+
+    let mut failures = Vec::new();
+    for (n, drop_encoder) in [(1u32, true), (1, false), (2, false)] {
+        let label = format!("n={n} drop_encoder={drop_encoder}");
+        let (enc_a, a_hits, _a_seen, a_srv) = spawn_sglang_encoder("10.0.0.9:5000", None).await;
+        let (enc_b, b_hits, _b_seen, b_srv) = spawn_sglang_encoder("10.0.0.10:5000", None).await;
+        let (enc_c, c_hits, _c_seen, c_srv) = spawn_sglang_encoder("10.0.0.11:5000", None).await;
+        let (p_url, p_client, p_srv) = spawn_sglang_side(Role::Prefill).await;
+        let (d_url, d_client, d_srv) = spawn_sglang_side(Role::Decode).await;
+
+        let spy = Arc::new(CountingSink::default());
+        let sink: Arc<dyn RequestCompletionSink> =
+            Arc::clone(&spy) as Arc<dyn RequestCompletionSink>;
+        for enc in [&enc_a, &enc_b, &enc_c] {
+            enc.set_completion_sink(Some(Arc::clone(&sink)));
+        }
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = sglang_prepared_worker(&p_url, WorkerType::Prefill, "10.0.0.9:5000", None);
+        let decode = sglang_prepared_worker(&d_url, WorkerType::Decode, "10.0.0.9:5000", Some("2"));
+        for w in [&enc_a, &enc_b, &enc_c, &prefill, &decode] {
+            registry.register(Arc::clone(w)).expect("register");
+        }
+        let policies = Arc::new(engine_registry());
+        let heard = hearing_pairs_on(&policies, false);
+        let said = || heard.lock().expect("heard").clone();
+        let pairs = pairs_of(&registry, &policies);
+        let pair = placement::select_pair(
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+            None,
+        )
+        .expect("engine places leased pair");
+        assert_eq!(said(), ["issued", "issued"], "{label}");
+        let ((leased_prefill, leased_decode), ahead) = hold_unbounded(
+            pair,
+            None,
+            |pair: &PlacedPair| &pair.prefill,
+            |pair: PlacedPair| {
+                let (prefill, unsent, count) = pair.prefill.unsent();
+                ((prefill, pair.decode), unsent, count)
+            },
+        );
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            policies,
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let clients = ClientSelection::Disaggregated {
+            prefill: p_client,
+            decode: d_client,
+        };
+        let encoders = [Arc::clone(&enc_a), Arc::clone(&enc_b), Arc::clone(&enc_c)];
+        let mut ctx = epd_context(&encoders, &prefill, &decode, clients, 0);
+        ctx.wire.runtime = RuntimeType::Sglang;
+        ctx.wire.requires_media_refs = true;
+        ctx.pd_prefill_guard = Some(ahead);
+        ctx.workers = Some(WorkerSelection::Disaggregated {
+            encode_assignments: Some(
+                encoders
+                    .iter()
+                    .enumerate()
+                    .map(|(item_index, worker)| EncodeWorkerAssignment {
+                        item_index,
+                        worker: Arc::clone(worker),
+                    })
+                    .collect(),
+            ),
+            prefill: leased_prefill,
+            decode: leased_decode,
+            runtime_type: RuntimeType::Sglang,
+        });
+        let mut prepared = prepared_image_and_two_videos_plan(n);
+        expire_prepared_plan(&mut prepared);
+        ctx.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(prepared)));
+
+        let Tried::Claimed(rooms) = try_admit_decode(&decode, 2) else {
+            panic!("decode has two rooms");
+        };
+        let plan = sglang_epd_plan("sg-expired", n);
+        let run = execute_plan(
+            &mut ctx,
+            plan,
+            n > 1,
+            None,
+            GroupedDpSticky::default(),
+            &stage,
+        );
+        let meanwhile = async {
+            while decode.pd_waiting_rooms() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if drop_encoder {
+                assert!(registry.remove_by_url(enc_a.url()).is_some());
+            }
+            drop(rooms);
+        };
+        let (outcome, ()) = run_beside(run, meanwhile).await;
+
+        let response = outcome.expect_err("expired prepared plan must fail");
+        let had_guards = ctx.load_guards.is_some();
+        let hits = (
+            a_hits.load(Ordering::SeqCst),
+            b_hits.load(Ordering::SeqCst),
+            c_hits.load(Ordering::SeqCst),
+        );
+        drop(ctx);
+        let events = said();
+        if response.status() != StatusCode::GATEWAY_TIMEOUT {
+            failures.push(format!("{label}: status={} != 504", response.status()));
+        }
+        if error_code(&response).as_deref() != Some("prepared_input") {
+            failures.push(format!("{label}: code={:?}", error_code(&response)));
+        }
+        if is_retryable_response(&response) {
+            failures.push(format!("{label}: expired 504 must be non-retryable"));
+        }
+        if response.extensions().get::<FailedEncode>().is_some() {
+            failures.push(format!("{label}: expired 504 must not attach FailedEncode"));
+        }
+        if had_guards {
+            failures.push(format!(
+                "{label}: built decode load guard before expiry check"
+            ));
+        }
+        if hits != (0, 0, 0) {
+            failures.push(format!("{label}: encoder RPCs sent: {hits:?}"));
+        }
+        if spy.0.load(Ordering::SeqCst) != 0 {
+            failures.push(format!(
+                "{label}: encoder load guards cycled: {}",
+                spy.0.load(Ordering::SeqCst)
+            ));
+        }
+        if events[2..] != ["released Abandoned", "released Abandoned"] {
+            failures.push(format!("{label}: leased events={:?}", &events[2..]));
+        }
+        if (prefill.load(), decode.load(), decode.pd_admitted()) != (0, 0, 0) {
+            failures.push(format!(
+                "{label}: residual loads ({}, {}, {})",
+                prefill.load(),
+                decode.load(),
+                decode.pd_admitted()
+            ));
+        }
+
+        for h in [a_srv, b_srv, c_srv, p_srv, d_srv] {
+            h.abort();
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "expired prepared-input deadline checks failed:\n{}",
+        failures.join("\n")
+    );
 }

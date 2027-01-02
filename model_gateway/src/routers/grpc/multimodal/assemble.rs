@@ -788,11 +788,8 @@ fn assemble_vllm(
     intermediate: PrecomputedMultimodalIntermediate,
     assembly: &VllmAssembly,
 ) -> Result<VllmMultimodalData> {
-    let dtype = vllm_batch_dtype(
-        &intermediate,
-        assembly.device_normalizes,
-        assembly.encoder_dtype.as_ref(),
-    )?;
+    let (norm, enc) = (assembly.device_normalizes, &assembly.encoder_dtype);
+    let dtype = vllm_batch_dtype(&intermediate, norm, enc)?;
     let (pixel_values, pixel_values_shape, pixel_values_dtype) =
         serialize_encoder_input_owned(intermediate.preprocessed.encoder_input, dtype)?;
     let model_specific_tensors = serialize_model_specific(intermediate.preprocessed.model_specific);

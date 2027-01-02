@@ -2276,3 +2276,9 @@ pub(crate) fn test_rendezvous_dispatch(workers: &[Arc<dyn Worker>]) -> EncodeDis
             .collect(),
     )
 }
+
+pub(crate) fn expire_prepared_plan(plan: &mut PreparedInputPlan) {
+    plan.deadline = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+}

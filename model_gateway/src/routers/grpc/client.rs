@@ -22,11 +22,10 @@ use crate::{
     observability::otel_trace::OtelTraceInjector,
     routers::grpc::{
         proto_wrapper::{
-            cleanup_generate_request_shm, cleanup_mm_shm_handles,
-            collect_tokenspeed_generate_request_shm_handles,
+            cleanup_generate_request_shm, collect_tokenspeed_generate_request_shm_handles,
             collect_vllm_generate_request_shm_handles, finish_tokenspeed_request,
             finish_vllm_request, ProtoEmbedComplete, ProtoEmbedRequest, ProtoGenerateRequest,
-            ProtoStream,
+            ProtoStream, ShmGuard,
         },
         MultimodalData,
     },
@@ -381,14 +380,9 @@ impl GrpcClient {
                 Ok(ProtoStream::Sglang(stream))
             }
             (Self::Vllm(client), ProtoGenerateRequest::Vllm(boxed_req)) => {
-                let shm_handles = collect_vllm_generate_request_shm_handles(&boxed_req);
-                match client.generate_framed(*boxed_req).await {
-                    Ok(stream) => Ok(hold_shm(ProtoStream::Vllm(stream), shm_handles)),
-                    Err(error) => {
-                        cleanup_mm_shm_handles(&shm_handles);
-                        Err(error)
-                    }
-                }
+                let shm = ShmGuard(collect_vllm_generate_request_shm_handles(&boxed_req));
+                let stream = client.generate_framed(*boxed_req).await?;
+                Ok(shm.attach(ProtoStream::Vllm(stream)))
             }
             (Self::Trtllm(client), ProtoGenerateRequest::Trtllm(boxed_req)) => {
                 let stream = client.generate(*boxed_req).await?;
@@ -399,14 +393,9 @@ impl GrpcClient {
                 Ok(ProtoStream::Mlx(stream))
             }
             (Self::TokenSpeed(client), ProtoGenerateRequest::TokenSpeed(boxed_req)) => {
-                let shm_handles = collect_tokenspeed_generate_request_shm_handles(&boxed_req);
-                match client.generate_framed(*boxed_req).await {
-                    Ok(stream) => Ok(hold_shm(ProtoStream::TokenSpeed(stream), shm_handles)),
-                    Err(error) => {
-                        cleanup_mm_shm_handles(&shm_handles);
-                        Err(error)
-                    }
-                }
+                let shm = ShmGuard(collect_tokenspeed_generate_request_shm_handles(&boxed_req));
+                let stream = client.generate_framed(*boxed_req).await?;
+                Ok(shm.attach(ProtoStream::TokenSpeed(stream)))
             }
             // No worker receives this request, so its shared-memory segments are unlinked here; the
             // status is the caller's to answer, where a panic would end the task with no answer.
@@ -784,19 +773,6 @@ fn engine_multimodal<T>(
         };
         proto
     })
-}
-
-fn hold_shm(mut stream: ProtoStream, handles: Vec<common_proto::ShmHandle>) -> ProtoStream {
-    struct Guard(Vec<common_proto::ShmHandle>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            cleanup_mm_shm_handles(&self.0);
-        }
-    }
-    if !handles.is_empty() {
-        stream.hold(Box::new(Guard(handles)));
-    }
-    stream
 }
 
 #[cfg(test)]

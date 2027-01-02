@@ -594,10 +594,8 @@ fn one_decode_room(
 ) -> OneDecodeRoom {
     use OneDecodeRoom as R;
     use WorkerSelectionMode as W;
-    if !one_text_prompt || excluded || compiled_reading {
-        return R::Never;
-    }
     match (mode, mm_inputs, sampling_n) {
+        _ if !one_text_prompt || excluded || compiled_reading => R::Never,
         (W::PrefillDecode | W::EncodePrefillDecode, false, 0 | 1) => R::Always,
         (W::PrefillDecode | W::EncodePrefillDecode, false, _) => R::Sequential,
         (W::PrefillDecode, true, _) => R::Always,
@@ -640,13 +638,13 @@ fn plan_one_decode_room(
     use ExecutionPlan as P;
     use WorkerSelectionMode as W;
     match (mode, plan) {
-        (W::PrefillDecode, P::PrefillDecode(r))
-        | (W::EncodePrefillDecode, P::EncodePrefillDecode { request: r }) => one_decode_room(
+        (W::PrefillDecode, P::PrefillDecode(req))
+        | (W::EncodePrefillDecode, P::EncodePrefillDecode { request: req }) => one_decode_room(
             mode,
             true,
-            (excluded || r.has_vllm_media_refs(), r.has_mm_inputs()),
+            (excluded || req.has_vllm_media_refs(), req.has_mm_inputs()),
             compiled_reading,
-            r.sampling_n(),
+            req.sampling_n(),
         ),
         _ => OneDecodeRoom::Never,
     }
@@ -1473,9 +1471,8 @@ impl WorkerSelectionStage {
                     plan_one_decode_room(self.mode, plan, excl, ctx.routing.compiled_reading);
                 let kept = ctx.workers.as_ref().and_then(WorkerSelection::decode);
                 let m = kept.map_or(ctx.pd_stated, Placed::stated).max_output_tokens;
-                let out = context_requirements
-                    .output_tokens()
-                    .or_else(|| (m > 0).then_some(m));
+                let cr = context_requirements.output_tokens();
+                let out = cr.or_else(|| (m > 0).then_some(m));
                 let (len, dv) = match plan {
                     ExecutionPlan::PrefillDecode(r)
                     | ExecutionPlan::EncodePrefillDecode { request: r } => (

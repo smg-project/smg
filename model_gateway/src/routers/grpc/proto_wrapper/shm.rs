@@ -24,6 +24,7 @@ use smg_grpc_client::{common_proto as common, tokenspeed_proto as tokenspeed, vl
 use super::{
     ProtoGenerateRequest, TokenSpeedMultimodalItem, TokenSpeedTensor, TokenSpeedTensorStorage,
 };
+use crate::routers::grpc::context::ExecutionPlan;
 
 static TOKENSPEED_SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -273,41 +274,73 @@ pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
     cleanup_mm_shm_handles(&handles);
 }
 
-pub(crate) fn restage_generate_request_shm(
-    request: &mut ProtoGenerateRequest,
-    out: &mut Vec<common::ShmHandle>,
-) -> std::io::Result<()> {
-    let mut restage = |h: &mut common::ShmHandle| -> std::io::Result<()> {
+pub(crate) struct ShmGuard(pub(crate) Vec<common::ShmHandle>);
+
+impl ShmGuard {
+    pub(crate) fn for_plan(plan: &mut ExecutionPlan) -> Self {
+        let mut out = Vec::new();
+        for req in plan.generate_requests_mut() {
+            if let ProtoGenerateRequest::Vllm(r) = req {
+                out.extend(collect_vllm_generate_request_shm_handles(r));
+            } else if let ProtoGenerateRequest::TokenSpeed(r) = req {
+                out.extend(collect_tokenspeed_generate_request_shm_handles(r));
+            }
+        }
+        Self(out)
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0.clear();
+    }
+
+    pub(crate) fn attach(self, mut s: super::ProtoStream) -> super::ProtoStream {
+        if !self.0.is_empty() {
+            s.hold(Box::new(self));
+        }
+        s
+    }
+}
+
+impl Drop for ShmGuard {
+    fn drop(&mut self) {
+        cleanup_mm_shm_handles(&self.0);
+    }
+}
+
+pub(crate) fn restage_plan_shm(plan: &mut ExecutionPlan) -> std::io::Result<()> {
+    let mut out = ShmGuard(Vec::new());
+    let mut dup = |h: &mut common::ShmHandle| -> std::io::Result<()> {
         let name = validate_tokenspeed_shm_name_for_cleanup(&h.name)
             .ok_or_else(|| std::io::Error::other("invalid shm name"))?;
         let (src, dst) = (tokenspeed_shm_path(name), next_tokenspeed_shm_name());
-        if std::fs::hard_link(&src, tokenspeed_shm_path(&dst)).is_ok() {
-            h.name = dst;
-        } else {
-            *h = write_tokenspeed_shm(&std::fs::read(&src)?)?;
+        match std::fs::hard_link(&src, tokenspeed_shm_path(&dst)) {
+            Ok(()) => h.name = dst,
+            Err(_) => *h = write_tokenspeed_shm(&std::fs::read(&src)?)?,
         }
-        out.push(h.clone());
+        out.0.push(h.clone());
         Ok(())
     };
-    if let ProtoGenerateRequest::Vllm(r) = request {
-        for m in r.mm_inputs.iter_mut().chain(&mut r.extra_mm_inputs) {
-            let p = m.pixel_values.iter_mut();
-            for t in p.chain(m.model_specific_tensors.values_mut()) {
-                if let Some(vllm::tensor_data::Payload::Shm(h)) = &mut t.payload {
-                    restage(h)?;
+    for req in plan.generate_requests_mut() {
+        if let ProtoGenerateRequest::Vllm(r) = req {
+            for m in r.mm_inputs.iter_mut().chain(&mut r.extra_mm_inputs) {
+                let p = m.pixel_values.iter_mut();
+                for t in p.chain(m.model_specific_tensors.values_mut()) {
+                    if let Some(vllm::tensor_data::Payload::Shm(h)) = &mut t.payload {
+                        dup(h)?;
+                    }
                 }
             }
-        }
-    } else if let ProtoGenerateRequest::TokenSpeed(r) = request {
-        for i in r.mm_inputs.iter_mut().flat_map(|m| &mut m.items) {
-            let e = i.encoder_input.iter_mut();
-            for t in e.chain(i.model_specific_tensors.values_mut()) {
-                if let Some(tokenspeed::tensor_data::Payload::Shm(h)) = &mut t.payload {
-                    restage(h)?;
+        } else if let ProtoGenerateRequest::TokenSpeed(r) = req {
+            for i in r.mm_inputs.iter_mut().flat_map(|m| &mut m.items) {
+                if let Some(tokenspeed::tensor_data::Payload::Shm(h)) =
+                    i.encoder_input.as_mut().and_then(|t| t.payload.as_mut())
+                {
+                    dup(h)?;
                 }
             }
         }
     }
+    out.disarm();
     Ok(())
 }
 

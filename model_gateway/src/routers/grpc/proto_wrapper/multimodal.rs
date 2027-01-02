@@ -384,11 +384,11 @@ impl TokenSpeedMultimodalItem {
             .map(|(offset, length)| tokenspeed::PlaceholderRange { offset, length })
             .collect::<Vec<_>>();
 
-        // Exclude model-specific tensors from RDMA to reserve the fixed slots for encoder inputs.
+        // Keep model-specific tensors inline so PD decode clones share neither RDMA slots nor SHM.
         let model_specific_tensors = self
             .model_specific_tensors
             .into_iter()
-            .map(|(k, v)| (k, tensor_bytes_to_tokenspeed(v, shm_enabled, shm_min_bytes)))
+            .map(|(k, v)| (k, tensor_bytes_to_tokenspeed(v, false, shm_min_bytes)))
             .collect::<HashMap<_, _>>();
 
         let encoder_rdma = rdma_exporter.map(|exporter| MmRdmaExport {

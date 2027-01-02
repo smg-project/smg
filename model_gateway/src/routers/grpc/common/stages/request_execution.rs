@@ -2,7 +2,6 @@
 
 use std::{
     future::Future,
-    ops::{Deref, DerefMut},
     pin::Pin,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -63,9 +62,8 @@ use crate::{
             },
             multimodal::ec_push::PushCleanup,
             proto_wrapper::{
-                cleanup_generate_request_shm, cleanup_mm_shm_handles, restage_generate_request_shm,
                 DispatchBooking, FanoutStream, FirstItem, PrefillTicket, ProtoEmbedRequest,
-                ProtoGenerateRequest, ProtoGenerateResponse, ProtoRequest, ProtoStream,
+                ProtoGenerateRequest, ProtoGenerateResponse, ProtoRequest, ProtoStream, ShmGuard,
             },
             sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
             utils::{
@@ -239,7 +237,7 @@ const PEER_LOOKUPS: Duration = Duration::from_millis(1);
 )]
 pub(crate) fn execute_plan<'a>(
     ctx: &'a mut DispatchContext,
-    execution_plan: ExecutionPlan,
+    mut execution_plan: ExecutionPlan,
     last_attempt: bool,
     request_timeout: Option<Duration>,
     grouped_dp_sticky: GroupedDpSticky,
@@ -247,7 +245,7 @@ pub(crate) fn execute_plan<'a>(
 ) -> impl Future<Output = Result<(), Response>> + Send + 'a {
     #[inline(always)]
     async move {
-        let mut execution_plan = PlanShm::new(execution_plan);
+        let mut shm = ShmGuard::for_plan(&mut execution_plan);
         if let Some(scope) = scope_of_meta(ctx.caller.as_ref()) {
             if scope.has_tls() {
                 return Err(backend_tls_unsupported(format!(
@@ -289,10 +287,8 @@ pub(crate) fn execute_plan<'a>(
                     pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests)
                         .await?;
                 let waited = admission.as_ref().is_some_and(|claim| claim.waited);
-                if waited || ctx.attempt > 0 {
-                    let reg = selection.worker_registry();
-                    pending_encoders_still_registered(ctx, &execution_plan, reg, waited)?;
-                }
+                let reg = selection.worker_registry();
+                pending_encoders_still_registered(ctx, &execution_plan, reg, waited)?;
                 if waited {
                     pair_still_registered(ctx.workers.as_ref(), selection.worker_registry())?;
                 }
@@ -399,7 +395,15 @@ pub(crate) fn execute_plan<'a>(
         }
         let language_model_reads_grids = ctx.routing.language_model_reads_grids;
         let dispatch = async {
-            match execution_plan.into_inner() {
+            if matches!(
+                execution_plan,
+                ExecutionPlan::PrefillDecode(_) | ExecutionPlan::EncodePrefillDecode { .. }
+            ) && prefill_guard.is_none()
+            {
+                require_prefill_guard(None)?;
+            }
+            shm.disarm();
+            match execution_plan {
                 ExecutionPlan::Single(request) => match request {
                     ProtoRequest::Generate(req) => {
                         execute_single(
@@ -423,8 +427,7 @@ pub(crate) fn execute_plan<'a>(
                 // The disaggregated arms are boxed: their futures are over ten times the single
                 // arm's and would size every attempt's dispatch future.
                 ExecutionPlan::PrefillDecode(req) => {
-                    let prefill = require_prefill_guard(prefill_guard)
-                        .inspect_err(|_| cleanup_generate_request_shm(&req))?;
+                    let prefill = require_prefill_guard(prefill_guard)?;
                     Box::pin(execute_pd_dispatch(
                         req,
                         clients,
@@ -442,8 +445,7 @@ pub(crate) fn execute_plan<'a>(
                     .await
                 }
                 ExecutionPlan::EncodePrefillDecode { request } => {
-                    let prefill = require_prefill_guard(prefill_guard)
-                        .inspect_err(|_| cleanup_generate_request_shm(&request))?;
+                    let prefill = require_prefill_guard(prefill_guard)?;
                     Box::pin(execute_epd_dispatch(
                         request,
                         clients,
@@ -792,63 +794,6 @@ fn pair_still_registered(
     Ok(())
 }
 
-pub(crate) struct PlanShm {
-    plan: ExecutionPlan,
-    unlink: bool,
-}
-
-impl PlanShm {
-    pub(crate) fn new(plan: ExecutionPlan) -> Self {
-        Self { plan, unlink: true }
-    }
-
-    pub(crate) fn into_inner(mut self) -> ExecutionPlan {
-        self.unlink = false;
-        std::mem::replace(
-            &mut self.plan,
-            ExecutionPlan::EmbedBatch {
-                shared_request_id: String::new(),
-                requests: Vec::new(),
-            },
-        )
-    }
-
-    pub(crate) fn clone_for_attempt(&self) -> Result<Self, Response> {
-        let mut plan = self.plan.clone();
-        let mut created = Vec::new();
-        for r in plan.generate_requests_mut() {
-            if let Err(err) = restage_generate_request_shm(r, &mut created) {
-                cleanup_mm_shm_handles(&created);
-                return Err(error::internal_error("shm_restage_failed", err.to_string()));
-            }
-        }
-        Ok(Self::new(plan))
-    }
-}
-
-impl Deref for PlanShm {
-    type Target = ExecutionPlan;
-    fn deref(&self) -> &ExecutionPlan {
-        &self.plan
-    }
-}
-
-impl DerefMut for PlanShm {
-    fn deref_mut(&mut self) -> &mut ExecutionPlan {
-        &mut self.plan
-    }
-}
-
-impl Drop for PlanShm {
-    fn drop(&mut self) {
-        if self.unlink {
-            for r in self.plan.generate_requests_mut() {
-                cleanup_generate_request_shm(r);
-            }
-        }
-    }
-}
-
 fn pending_encoders_still_registered(
     ctx: &DispatchContext,
     plan: &ExecutionPlan,
@@ -858,30 +803,35 @@ fn pending_encoders_still_registered(
     let stale = |w: &&Arc<dyn Worker>| !registry.is_current_handle(w);
     let mut retryable = false;
     let Some(w) = (match ctx.encode_outputs.as_ref() {
-        Some(EncodeOutputs::Rendezvous { dispatch, .. }) => {
+        Some(EncodeOutputs::Rendezvous { dispatch, .. }) if waited || ctx.attempt > 0 => {
             dispatch.jobs().iter().map(|j| j.worker()).find(stale)
         }
         Some(EncodeOutputs::Push(p)) if waited => {
-            let fanout = p.fanout.iter().flat_map(|f| &f.assignments);
-            let mut ws = std::iter::once(&p.encoder).chain(fanout.map(|a| &a.worker));
+            let f = p.fanout.iter().flat_map(|f| &f.assignments);
+            let mut ws = std::iter::once(&p.encoder).chain(f.map(|a| &a.worker));
             ws.find(stale)
         }
-        Some(EncodeOutputs::PreparedInput(input)) if waited => match (ctx.workers.as_ref(), plan) {
-            (Some(w), ExecutionPlan::EncodePrefillDecode { request }) => {
-                retryable = request.sampling_n() == 1;
-                input.active_encoders(w).into_iter().find(stale)
+        Some(EncodeOutputs::PreparedInput(input)) => {
+            if let Err(s) = input.remaining() {
+                let mut r = s.to_http_error("prepared_input", s.message().to_owned());
+                mark_non_retryable(&mut r);
+                return Err(r);
             }
-            _ => None,
-        },
+            match (waited, ctx.workers.as_ref(), plan) {
+                (true, Some(w), ExecutionPlan::EncodePrefillDecode { request: r }) => {
+                    retryable = r.sampling_n() == 1;
+                    input.active_encoders(w).into_iter().find(stale)
+                }
+                _ => return Ok(()),
+            }
+        }
         _ => return Ok(()),
     }) else {
         return Ok(());
     };
     warn!(worker = w.redacted_url(), "Selected encode worker departed");
-    let mut r = error::service_unavailable(
-        "encode_worker_failed_to_start",
-        "Encode worker failed to start: selected encode worker was deregistered or replaced",
-    );
+    let msg = "Encode worker failed to start: selected encode worker was deregistered or replaced";
+    let mut r = error::service_unavailable("encode_worker_failed_to_start", msg);
     mark_error_reason(&mut r, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
     if retryable {
         r.extensions_mut().insert(FailedEncode(w.base_url().into()));
