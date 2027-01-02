@@ -1274,10 +1274,14 @@ impl Rounds {
         sent_by: Instant,
     ) {
         let dp_rank = batch.dp_rank.unwrap_or(0);
+        // Local refreshes from `zmq_loads::scan_vllm` (paired with `liveness::on_load_record`).
+        let local_refresh = batch.replayed && *sub.worker.connection_mode() == ConnectionMode::Zmq;
         let roster = sub.roster.load();
         let mut resolved: Option<Option<Arc<dyn PushedLoadSink>>> = None;
         roster.for_rank_connected(dp_rank, |worker| {
-            sub.note_record(worker);
+            if !local_refresh {
+                sub.note_record(worker);
+            }
             let sink = resolved.get_or_insert_with(|| sub.load_sink.and_then(Weak::upgrade));
             if let Some(sink) = sink {
                 Arc::clone(sink).push_load_sent_by(worker, dp_rank, load, received_at, sent_by);
@@ -1327,7 +1331,8 @@ impl Rounds {
                 }
             }
             Role::Loads => {
-                let on_batch = |_: &KvEventBatch| applied = true;
+                let zmq = *sub.worker.connection_mode() == ConnectionMode::Zmq;
+                let on_batch = |b: &KvEventBatch| applied |= !(b.replayed && zmq);
                 tokio::select! {
                     biased;
                     _ = &mut *shutdown_rx => return Drained::Shutdown,

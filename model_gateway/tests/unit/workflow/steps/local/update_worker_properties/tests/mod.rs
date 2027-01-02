@@ -1367,8 +1367,19 @@ async fn a_zmq_refresh_keeps_the_window_the_operator_set() {
         labels.get("max_model_len").map(String::as_str),
         Some("2048")
     );
+    assert_eq!(
+        labels.get("max_num_seqs").map(String::as_str),
+        Some("256"),
+        "normalized vLLM server labels still propagate alongside the operator's context window"
+    );
+
+    let mut again = make_context(Arc::clone(&app_ctx), Arc::clone(&after), HashMap::new());
+    again.data.config.labels = None;
+    again.data.refresh_discovered_labels = true;
+    step_succeeds(RediscoverLabelsStep.execute(&mut again).await);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut again).await);
     assert!(
-        updated.is_empty(),
+        again.data.updated_workers.unwrap_or_default().is_empty(),
         "nothing changed: the worker is kept as it is"
     );
 }

@@ -1945,6 +1945,9 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub is_placeholder: bool,
+    /// Queue counts arrived before any finite KV ratio; `token_usage` stays `0.0` for JSON.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kv_unmeasured: bool,
     pub dp_rank: i32,
     pub num_running_reqs: i32,
     pub num_waiting_reqs: i32,
@@ -2160,6 +2163,26 @@ impl SchedulerLoadSnapshot {
         self.values.iter().cloned().chain(fixed)
     }
 
+    /// When `num_used_tokens` was stated relative to `at` (`None` if kept without an age).
+    pub fn used_tokens_stated_at(&self, at: std::time::Instant) -> Option<std::time::Instant> {
+        if !self.kept.contains(LoadTelemetry::USED_TOKENS) {
+            return Some(at);
+        }
+        let age = Duration::from_millis(u64::from(self.kept_used_tokens_age_ms?));
+        Some(at.checked_sub(age).unwrap_or(at))
+    }
+
+    /// Explicit age carried on a `kv_tokens_used` named value when this row stated `num_used_tokens`.
+    pub fn stated_used_tokens_age_ms(&self) -> Option<u32> {
+        if self.kept.contains(LoadTelemetry::USED_TOKENS) {
+            return None;
+        }
+        self.values
+            .iter()
+            .find(|v| v.name.as_ref() == KV_TOKENS_USED)
+            .and_then(|v| v.age_ms)
+    }
+
     /// Non-evictable KV tokens currently allocated on this rank for active
     /// requests, or `None` when the rank reports no positive KV capacity
     /// (such as a ratio-only Prometheus scrape) or when the selected ratio is
@@ -2171,7 +2194,7 @@ impl SchedulerLoadSnapshot {
     /// (including PD decode transfer allocations), and exclude reclaimable
     /// prefix cache on engines that distinguish it.
     pub fn active_kv_tokens(&self) -> Option<u64> {
-        if self.max_total_num_tokens <= 0 {
+        if self.max_total_num_tokens <= 0 || self.kv_unmeasured {
             return None;
         }
         let ratio = self.active_token_usage.unwrap_or(self.token_usage);
@@ -2318,6 +2341,18 @@ impl EngineAggregateMetricsSnapshot {
             let scale = 10f64.powi(decimals);
             (loads.iter().map(f).sum::<f64>() / n * scale).round() / scale
         };
+        let avg_kv = |f: fn(&SchedulerLoadSnapshot) -> f64| {
+            let (sum, count) = loads
+                .iter()
+                .filter(|l| !l.is_placeholder && !l.kv_unmeasured)
+                .map(f)
+                .fold((0.0, 0usize), |(s, c), v| (s + v, c + 1));
+            if count == 0 {
+                0.0
+            } else {
+                (sum / count as f64 * 10_000.0).round() / 10_000.0
+            }
+        };
 
         let total_running_reqs = sum_i32(|l| l.num_running_reqs);
         let total_waiting_reqs = sum_i32(|l| l.num_waiting_reqs);
@@ -2325,9 +2360,9 @@ impl EngineAggregateMetricsSnapshot {
             total_running_reqs,
             total_waiting_reqs,
             total_reqs: total_running_reqs.saturating_add(total_waiting_reqs),
-            avg_token_usage: avg(|l| l.token_usage, 4),
+            avg_token_usage: avg_kv(|l| l.token_usage),
             avg_throughput: avg(|l| l.gen_throughput, 2),
-            avg_utilization: avg(|l| l.utilization, 4),
+            avg_utilization: avg_kv(|l| l.utilization),
         })
     }
 }
@@ -2406,24 +2441,28 @@ impl WorkerLoadResponse {
         Some(self)
     }
 
-    /// Average token usage ratio across DP ranks. Returns 0.0 if empty.
-    pub fn effective_token_usage(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
+    fn mean_measured(&self, f: impl Fn(&SchedulerLoadSnapshot) -> f64) -> f64 {
+        let (sum, count) = self
+            .loads
+            .iter()
+            .filter(|l| !l.is_placeholder && !l.kv_unmeasured)
+            .map(f)
+            .fold((0.0, 0usize), |(s, n), r| (s + r, n + 1));
+        if count == 0 {
+            0.0
+        } else {
+            sum / count as f64
         }
-        self.loads.iter().map(|l| l.token_usage).sum::<f64>() / self.loads.len() as f64
     }
 
-    /// Average non-evictable KV pressure, with the legacy fallback per rank.
+    /// Average token usage ratio across measured DP ranks. Returns 0.0 if none.
+    pub fn effective_token_usage(&self) -> f64 {
+        self.mean_measured(|l| l.token_usage)
+    }
+
+    /// Average non-evictable KV pressure across measured ranks, with the legacy fallback per rank.
     pub fn effective_kv_pressure(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
-        }
-        self.loads
-            .iter()
-            .map(|load| load.active_token_usage.unwrap_or(load.token_usage))
-            .sum::<f64>()
-            / self.loads.len() as f64
+        self.mean_measured(|l| l.active_token_usage.unwrap_or(l.token_usage))
     }
 
     /// Total used tokens summed across all DP ranks.
@@ -4100,6 +4139,87 @@ mod active_kv_and_rank_coverage_tests {
                 .verified_dp_rank_count(),
             None
         );
+    }
+
+    #[test]
+    fn placeholder_and_unmeasured_ranks_do_not_dilute_kv_pressure() {
+        use crate::health::overload::OverloadThresholds;
+
+        let mut placeholder = rank(1, 100_000, 0, 0.0, None);
+        placeholder.is_placeholder = true;
+        let mixed = WorkerLoadResponse {
+            dp_rank_count: 2,
+            dp_rank_count_unverified: true,
+            loads: vec![
+                rank(0, 100_000, 95_000, 0.95, Some(0.95)),
+                placeholder.clone(),
+            ],
+            ..Default::default()
+        };
+        assert!((mixed.effective_kv_pressure() - 0.95).abs() < 1e-9);
+        assert!((mixed.effective_token_usage() - 0.95).abs() < 1e-9);
+        let thresh = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(0.90),
+        };
+        assert!(thresh.is_overloaded(&mixed));
+
+        let ph_only = WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: true,
+            loads: vec![placeholder],
+            ..Default::default()
+        };
+        assert_eq!(ph_only.effective_kv_pressure(), 0.0);
+        assert_eq!(ph_only.effective_token_usage(), 0.0);
+
+        let mut unmeasured = rank(1, 0, 0, 0.0, None);
+        unmeasured.kv_unmeasured = true;
+        unmeasured.num_waiting_reqs = 100;
+        let with_unmeasured = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                rank(0, 100_000, 95_000, 0.95, Some(0.95)),
+                unmeasured.clone(),
+            ],
+            ..Default::default()
+        };
+        assert!((with_unmeasured.effective_kv_pressure() - 0.95).abs() < 1e-9);
+        assert!((with_unmeasured.effective_token_usage() - 0.95).abs() < 1e-9);
+        assert_eq!(with_unmeasured.total_waiting_reqs(), 100);
+        assert!(thresh.is_overloaded(&with_unmeasured));
+        let agg =
+            super::EngineAggregateMetricsSnapshot::from_ranks(&with_unmeasured.loads).unwrap();
+        assert_eq!(agg.total_waiting_reqs, 100);
+        assert!((agg.avg_token_usage - 0.95).abs() < 1e-4);
+        assert_eq!(unmeasured.active_kv_tokens(), None);
+    }
+
+    #[test]
+    fn reported_non_finite_pressure_preserves_shared_api_for_other_backends() {
+        use crate::health::overload::OverloadThresholds;
+
+        let thresh = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(0.90),
+        };
+        let pos_inf = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![rank(0, 100_000, 0, f64::INFINITY, None)],
+            ..Default::default()
+        };
+        assert_eq!(pos_inf.effective_kv_pressure(), f64::INFINITY);
+        assert_eq!(pos_inf.effective_token_usage(), f64::INFINITY);
+        assert!(
+            thresh.is_overloaded(&pos_inf),
+            "reported +inf must keep the KV overload veto active"
+        );
+        let nan = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![rank(0, 100_000, 0, f64::NAN, None)],
+            ..Default::default()
+        };
+        assert!(nan.effective_kv_pressure().is_nan());
     }
 }
 

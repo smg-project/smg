@@ -447,7 +447,18 @@ fn fresh_in_rank_space(
             }
         }
     }
-    report_for_rank(fresh, worker.dp_rank().zip(worker.dp_size()), &width_source)
+    let mut mapped = report_for_rank(fresh, worker.dp_rank().zip(worker.dp_size()), &width_source);
+    if let Some(win) = worker
+        .dp_rank()
+        .zip(worker.engine_connection_if_initialized())
+        .and_then(|(r, c)| c.zmq_rank_window(r))
+    {
+        mapped.remove("max_num_seqs");
+        if win > 0 {
+            mapped.insert("max_num_seqs".into(), win.to_string());
+        }
+    }
+    mapped
 }
 
 fn refresh_left_no_grammar_start(

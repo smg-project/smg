@@ -468,6 +468,7 @@ struct BatchAccounting {
     engine_index: u32,
     held: bool,
     raw_counts: Option<(u64, u64)>,
+    raw_zero_kv: bool,
     received_at: Instant,
 }
 
@@ -880,6 +881,8 @@ enum InputAck {
 struct ReceivedLoad {
     load: EngineLoad,
     received_at: std::time::Instant,
+    kv_measured_at: Option<std::time::Instant>,
+    kv_fresh: bool,
 }
 
 /// How [`Client::engine_load_sample`] ages a confirmed-idle rank's cached snapshot.
@@ -898,6 +901,8 @@ pub enum IdleAging {
 pub struct EngineLoadSample {
     pub load: EngineLoad,
     pub received_at: std::time::Instant,
+    pub kv_measured_at: Option<std::time::Instant>,
+    pub kv_fresh: bool,
     pub age: Duration,
     pub measured_at: Instant,
 }
@@ -1038,6 +1043,7 @@ struct ClientInner<P: EngineProtocol> {
     output_clock: Instant,
     last_output_ms: AtomicU64,
     last_scheduler_output_ms: AtomicU64,
+    rank_output_gens: Vec<AtomicU64>,
     last_progress_ms: AtomicU64,
     step_reports_since_ms: AtomicU64,
     steps_reported: AtomicBool,
@@ -1177,17 +1183,14 @@ impl<P: EngineProtocol> ClientInner<P> {
             engine_index,
             held,
             raw_counts,
+            raw_zero_kv,
             received_at,
         } = batch;
         if !held {
             return;
         }
         let mut routing = self.routing.lock();
-        let zero_kv = raw_counts.is_some()
-            && routing
-                .load
-                .get(&engine_index)
-                .is_some_and(|report| report.load.kv_cache_usage == 0.0);
+        let zero_kv = raw_zero_kv;
         let rank = routing.ranks.entry(engine_index).or_default();
         let mut any_nonterminal = false;
         let mut live_aborted = false;
@@ -1947,6 +1950,7 @@ impl<P: EngineProtocol> Client<P> {
             input_byte_limit: AtomicUsize::new(ENGINE_INPUT_RETAINED_BYTES),
             writing_since: Mutex::new(None),
             refused: AtomicUsize::new(0),
+            rank_output_gens: (0..engines.len()).map(|_| 0.into()).collect(),
             engines,
             admitted_load_keys,
             engine_layouts,
@@ -2187,6 +2191,8 @@ impl<P: EngineProtocol> Client<P> {
         Some(EngineLoadSample {
             load: received.load,
             received_at: received.received_at,
+            kv_measured_at: received.kv_measured_at,
+            kv_fresh: received.kv_fresh,
             age,
             measured_at,
         })
@@ -2270,6 +2276,18 @@ impl<P: EngineProtocol> Client<P> {
     pub fn last_scheduler_output_at(&self) -> Option<Instant> {
         let millis = self.inner.last_scheduler_output_ms.load(Ordering::Relaxed);
         (millis > 0).then(|| self.inner.output_clock + Duration::from_millis(millis))
+    }
+
+    /// Output batches received from `index`, including token-only batches (`0` if none).
+    pub fn rank_output_generation(&self, index: u32) -> u64 {
+        let p = self
+            .inner
+            .engines
+            .iter()
+            .position(|x| x.engine_id.engine_index() == Some(index));
+        p.map_or(0, |p| {
+            self.inner.rank_output_gens[p].load(Ordering::Acquire)
+        })
     }
 
     /// Whether the engine reports every scheduler step: it has sent a stats-only step, or
@@ -2800,6 +2818,7 @@ const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 3;
 struct Dispatcher<P: EngineProtocol> {
     inner: Arc<ClientInner<P>>,
     consecutive_decode_errors: u32,
+    non_finite_kv: (Option<Instant>, u64),
 }
 
 enum Verdict {
@@ -2808,6 +2827,47 @@ enum Verdict {
 }
 
 impl<P: EngineProtocol> Dispatcher<P> {
+    fn fix(
+        (last, n): &mut (Option<Instant>, u64),
+        i: u32,
+        p: Option<ReceivedLoad>,
+        t: Instant,
+        mut load: EngineLoad,
+    ) -> ReceivedLoad {
+        let clamp = |v: f64| v.clamp(0.0, 1.0) + 0.0;
+        let kv_fresh = load.kv_cache_usage.is_finite();
+        let mut bad = !kv_fresh;
+        let kv_measured_at = if kv_fresh {
+            load.kv_cache_usage = clamp(load.kv_cache_usage);
+            Some(t.into_std())
+        } else if let Some(prev) = p.filter(|r| r.kv_measured_at.is_some()) {
+            load.kv_cache_usage = prev.load.kv_cache_usage;
+            prev.kv_measured_at
+        } else {
+            load.kv_cache_usage = 0.0;
+            None
+        };
+        match load.active_kv_usage {
+            Some(v) if v.is_finite() => load.active_kv_usage = Some(clamp(v)),
+            Some(_) => (bad, load.active_kv_usage) = (true, p.and_then(|x| x.load.active_kv_usage)),
+            None => {}
+        }
+        if bad {
+            if last.is_none_or(|at| t.saturating_duration_since(at) >= Duration::from_secs(60)) {
+                warn!(engine_index = i, suppressed = *n, "non-finite KV usage");
+                (*last, *n) = (Some(t), 0);
+            } else {
+                *n = n.saturating_add(1);
+            }
+        }
+        ReceivedLoad {
+            load,
+            received_at: t.into_std(),
+            kv_measured_at,
+            kv_fresh,
+        }
+    }
+
     fn arm_window(&self, now: Instant) -> Instant {
         self.inner.registry.lock().next_tick(now)
     }
@@ -2843,12 +2903,14 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 load.num_waiting.saturating_add(load.num_skipped_waiting),
             )
         });
+        let raw_zero_kv = batch.load.is_some_and(|l| l.kv_cache_usage == 0.0);
         // Only connected engines own entries in `routing.load`, `kv_transfer`, `cache_hits` and
         // `ranks`, keeping every per-rank map bounded by connected ranks.
-        let held = inner
+        let engine_pos = inner
             .engines
             .iter()
-            .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
+            .position(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
+        let held = engine_pos.is_some();
         let keys = inner.admitted_load_keys.as_ref();
         let admitted = keys.map_or(held, |k| k.contains(&batch.engine_index));
         if batch.load.is_some() || has_step || cache_hits.is_some() {
@@ -2869,13 +2931,12 @@ impl<P: EngineProtocol> Dispatcher<P> {
                             rank.last_idle_report = None;
                         }
                     }
-                    routing.load.insert(
+                    let (idx, prev) = (
                         batch.engine_index,
-                        ReceivedLoad {
-                            load,
-                            received_at: received_at.into_std(),
-                        },
+                        routing.load.get(&batch.engine_index).copied(),
                     );
+                    let fixed = Self::fix(&mut self.non_finite_kv, idx, prev, received_at, load);
+                    routing.load.insert(idx, fixed);
                 }
                 if has_step {
                     let at = received_at.into_std();
@@ -2957,6 +3018,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 engine_index: batch.engine_index,
                 held,
                 raw_counts,
+                raw_zero_kv,
                 received_at,
             },
             &registry,
@@ -2976,6 +3038,9 @@ impl<P: EngineProtocol> Dispatcher<P> {
         registry.work_resumes(now);
         let next = registry.next_tick(now);
         drop(registry);
+        if let Some(pos) = engine_pos {
+            inner.rank_output_gens[pos].fetch_add(1, Ordering::Release);
+        }
         if admitted && raw_counts.is_some() {
             inner.load_changed.send_replace(());
         }
@@ -3075,6 +3140,7 @@ async fn run_dispatcher<P: EngineProtocol>(
     let mut dispatcher = Dispatcher {
         inner,
         consecutive_decode_errors: 0,
+        non_finite_kv: (None, 0),
     };
     loop {
         tokio::select! {

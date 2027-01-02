@@ -20,7 +20,8 @@ use engine_zmq_client::{
     codec::{add_request_capacity, tensor::encode_with_aux_frames, OpaqueValue},
     connect_handshake,
     connector::{
-        Client, EngineCoreClient, IdleAging, SglangClient, TokenSpeedClient, TrtllmClient,
+        Client, EngineCoreClient, EngineLoadSample, IdleAging, SglangClient, TokenSpeedClient,
+        TrtllmClient,
     },
     protocol::{
         cache_hits::CacheHits,
@@ -41,7 +42,9 @@ use engine_zmq_client::{
 };
 use futures::StreamExt;
 use llm_tokenizer::traits::Tokenizer;
-use openai_protocol::worker::{RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType};
+use openai_protocol::worker::{
+    LoadTelemetry, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType,
+};
 use smg_grpc_client::{
     constraint_refused_status, sglang_managed::proto as managed, sglang_proto, tokenspeed_proto,
     trtllm_proto, vllm_proto as vllm,
@@ -102,6 +105,8 @@ pub struct RankLoadSample {
     /// `snapshot.num_waiting_uncached_tokens` reads as 0.
     pub waiting_uncached_tokens: Option<u64>,
     pub received_at: std::time::Instant,
+    pub kv_measured_at: Option<std::time::Instant>,
+    pub kv_fresh: bool,
     pub age: Duration,
     pub measured_at: Instant,
 }
@@ -293,6 +298,7 @@ pub(crate) struct ZmqConnectionMeta {
     tokenspeed: TokenSpeedHandshakes,
     tokenspeed_session_cache: OnceLock<SessionCache>,
     stop_id_caps: StopIdCaps,
+    load_signal: OnceLock<LoadSignal>,
     #[cfg(test)]
     engines_compared: AtomicUsize,
 }
@@ -843,6 +849,7 @@ impl ZmqEngineClient {
                 tokenspeed,
                 tokenspeed_session_cache: OnceLock::new(),
                 stop_id_caps,
+                load_signal: OnceLock::new(),
                 #[cfg(test)]
                 engines_compared: AtomicUsize::new(0),
             }),
@@ -2202,8 +2209,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// TokenSpeed resends unchanged load every second, even when idle; engines without idle
-    /// heartbeats rely on polling.
+    /// TokenSpeed resends unchanged load every second, even when idle; vLLM's idle records are
+    /// synthesized in `zmq_loads::scan_vllm`, and SGLang and TRT-LLM rely on polling.
     pub fn has_load_heartbeat(&self) -> bool {
         matches!(self.backend, ZmqBackend::TokenSpeed(_))
     }
@@ -2279,6 +2286,17 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Output batches received from `dp_rank` (`0` if none or unknown).
+    pub fn rank_output_generation(&self, dp_rank: u32) -> u64 {
+        match (&self.backend, self.engine_index_of_rank(dp_rank)) {
+            (ZmqBackend::Vllm(c), Some(i)) => c.rank_output_generation(i),
+            (ZmqBackend::TokenSpeed(c), Some(i)) => c.rank_output_generation(i),
+            (ZmqBackend::Sglang(c), Some(i)) => c.rank_output_generation(i),
+            (ZmqBackend::Trtllm(c), Some(i)) => c.rank_output_generation(i),
+            (_, None) => 0,
+        }
+    }
+
     /// When the engine last sent a scheduler output batch, `None` before the first; dispatches
     /// and control-only frames (utility replies, DP wave notices) never move it.
     pub fn last_scheduler_output_at(&self) -> Option<Instant> {
@@ -2326,12 +2344,19 @@ impl ZmqEngineClient {
     /// Notify `signal` at every write that may move this client's load figures, so a reader can
     /// wait on it instead of polling.
     pub fn signal_loads(&self, signal: LoadSignal) {
+        let signal = self.meta.load_signal.get_or_init(|| signal).clone();
         match &self.backend {
             ZmqBackend::Vllm(client) => client.signal_loads(signal),
             ZmqBackend::TokenSpeed(client) => client.signal_loads(signal),
             ZmqBackend::Sglang(client) => client.signal_loads(signal),
             ZmqBackend::Trtllm(client) => client.signal_loads(signal),
         }
+    }
+
+    /// The shared signal bumped at every write that may move this client's load figures.
+    pub fn load_signal(&self) -> LoadSignal {
+        self.signal_loads(LoadSignal::default());
+        self.meta.load_signal.get().cloned().unwrap_or_default()
     }
 
     /// Prompt tokens of the in-flight requests without a first output yet (the ZMQ client's
@@ -2376,6 +2401,22 @@ impl ZmqEngineClient {
     fn rank_loads_by_index(&self) -> RankLoadsSnapshot {
         let engines = self.engines();
         let expected = self.engine_count();
+        if let ZmqBackend::Vllm(c) = &self.backend {
+            let row = |e: &ConnectedEngine| {
+                let i = e.engine_id.engine_index()?;
+                let x = c.engine_load_sample(i, IdleAging::FromLastBatch)?;
+                let mut snapshot = Self::snapshot_of(i, x.load);
+                Self::stamp_vllm(&mut snapshot, Some(&e.ready_response), Some(&x));
+                let waiting_uncached_tokens = x.load.num_waiting_uncached_tokens;
+                Some(ObservedRankLoad {
+                    snapshot,
+                    waiting_uncached_tokens,
+                })
+            };
+            let loads: Vec<_> = engines.iter().filter_map(row).collect();
+            let all = expected > 0 && loads.len() == expected;
+            return Self::rank_loads_report(expected, all, loads);
+        }
         let obs = match &self.backend {
             ZmqBackend::Vllm(c) => c.engine_load_observations(),
             ZmqBackend::TokenSpeed(c) => c.engine_load_observations(),
@@ -2447,6 +2488,17 @@ impl ZmqEngineClient {
         })
     }
 
+    fn vllm_engine(&self, dp_rank: u32) -> Option<&ConnectedEngine> {
+        matches!(self.backend, ZmqBackend::Vllm(_)).then_some(())?;
+        let is = |e: &&ConnectedEngine| {
+            #[cfg(test)]
+            self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
+            e.engine_id.engine_index() == Some(dp_rank)
+        };
+        let (e, i) = (self.engines(), dp_rank as usize);
+        e.get(i).filter(is).or_else(|| e.iter().find(is))
+    }
+
     fn relay_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
         let (mut load, received_at) = self.observed_load(engine_index)?;
         load.rebase_prefill_work(received_at, std::time::Instant::now());
@@ -2465,19 +2517,24 @@ impl ZmqEngineClient {
         } else {
             IdleAging::ZeroWhileIdle
         };
+        let vllm_ready = self.vllm_engine(dp_rank).map(|e| &e.ready_response);
         let sample = match &self.backend {
             ZmqBackend::TokenSpeed(client) => {
                 client.engine_load_sample(self.engine_index_of_rank(dp_rank)?, aging)
             }
+            ZmqBackend::Vllm(c) => c.engine_load_sample(vllm_ready.map(|_| dp_rank)?, aging),
             _ if !self.has_engine(dp_rank) => return None,
-            ZmqBackend::Vllm(client) => client.engine_load_sample(dp_rank, aging),
             ZmqBackend::Sglang(client) => client.engine_load_sample(dp_rank, aging),
             ZmqBackend::Trtllm(client) => client.engine_load_sample(dp_rank, aging),
         }?;
+        let mut snapshot = Self::snapshot_of(dp_rank, sample.load);
+        Self::stamp_vllm(&mut snapshot, vllm_ready, Some(&sample));
         Some(RankLoadSample {
-            snapshot: Self::snapshot_of(dp_rank, sample.load),
+            snapshot,
             waiting_uncached_tokens: sample.load.num_waiting_uncached_tokens,
             received_at: sample.received_at,
+            kv_measured_at: sample.kv_measured_at,
+            kv_fresh: sample.kv_fresh,
             age: sample.age,
             measured_at: sample.measured_at,
         })
@@ -2547,6 +2604,47 @@ impl ZmqEngineClient {
         })
     }
 
+    /// Cold vLLM placeholder carrying the rank's READY running window and KV capacity.
+    pub fn vllm_placeholder(&self, dp_rank: u32) -> SchedulerLoadSnapshot {
+        let mut s = Default::default();
+        Self::stamp_vllm(&mut s, self.ready_response_for_rank(dp_rank), None);
+        s
+    }
+
+    fn stamp_vllm(
+        s: &mut SchedulerLoadSnapshot,
+        ready: Option<&EngineCoreReadyResponse>,
+        sample: Option<&EngineLoadSample>,
+    ) {
+        let Some(r) = ready else { return };
+        s.max_running_requests = i32::try_from(r.max_num_seqs).unwrap_or(i32::MAX);
+        s.num_total_reqs = s.num_running_reqs.saturating_add(s.num_waiting_reqs);
+        if sample.is_some_and(|x| x.kv_measured_at.is_none()) {
+            (s.kv_unmeasured, s.token_usage, s.active_token_usage) = (true, 0.0, None);
+            s.kept |= LoadTelemetry::USED_TOKENS;
+            return;
+        }
+        s.token_usage = s.token_usage.clamp(0.0, 1.0);
+        s.utilization = s.token_usage;
+        s.max_total_num_tokens = r.kv_cache_size_tokens.unwrap_or(0).min(i32::MAX as u64) as i32;
+        if s.max_total_num_tokens <= 0 {
+            return;
+        }
+        s.num_used_tokens = (s.token_usage * f64::from(s.max_total_num_tokens)).round() as i32;
+        if let Some(x) = sample.filter(|x| !x.kv_fresh) {
+            if let Some(at) = x.kv_measured_at {
+                let ns = x
+                    .measured_at
+                    .into_std()
+                    .saturating_duration_since(at)
+                    .as_nanos();
+                s.kept |= LoadTelemetry::USED_TOKENS;
+                s.kept_used_tokens_age_ms =
+                    Some(u32::try_from(ns.div_ceil(1_000_000)).unwrap_or(u32::MAX));
+            }
+        }
+    }
+
     fn snapshot_of(engine_index: u32, load: EngineLoad) -> SchedulerLoadSnapshot {
         SchedulerLoadSnapshot {
             dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
@@ -2572,6 +2670,11 @@ impl ZmqEngineClient {
         &self,
         engine_index: u32,
     ) -> Option<(SchedulerLoadSnapshot, std::time::Instant)> {
+        if matches!(self.backend, ZmqBackend::Vllm(_)) {
+            return self
+                .rank_load_sample_by_rank(engine_index)
+                .map(|s| (s.snapshot, s.received_at));
+        }
         self.engine_load_observation(engine_index)
             .map(|(load, received_at)| (Self::snapshot_of(engine_index, load), received_at))
     }
@@ -2692,10 +2795,17 @@ impl ZmqEngineClient {
             .first()
             .map(|e| e.ready_response.data_parallel_size)
             .unwrap_or(1);
+        let ready = self.ready_response();
+        let i = |n| i32::try_from(n).unwrap_or(i32::MAX);
+        let dtype = || ready.map_or_else(String::new, |r| r.dtype.as_str().into());
         match &self.backend {
             ZmqBackend::Vllm(_) => ZmqServerInfo::Vllm(Box::new(vllm::GetServerInfoResponse {
                 data_parallel_size: i32::try_from(data_parallel_size).unwrap_or(i32::MAX),
                 server_type: "vllm".to_string(),
+                block_size: ready.map_or(0, |r| i(r.block_size)),
+                model_dtype: dtype(),
+                multimodal_encoder_dtype: dtype(),
+                max_num_seqs: ready.map_or(0, |r| i(r.max_num_seqs)),
                 cache_partition_fields: ZmqDialect::Vllm
                     .cache_partition_fields()
                     .unwrap_or_default()
@@ -7142,14 +7252,14 @@ mod tests {
         };
 
         let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
-        for (step, (running, waiting, kv, expected_active)) in [
-            (2_u64, 1_u64, 0.25_f64, Some(0.25)),
-            (0, 1, 0.15, Some(0.15)),
-            (1, 0, 0.0, Some(0.0)),
-            (1, 0, 1.0, Some(1.0)),
-            (2, 0, f64::NAN, None),
-            (3, 0, 1.5, None),
-            (4, 0, -0.1, None),
+        for (step, (running, waiting, kv, expected_kv, expected_active)) in [
+            (2_u64, 1_u64, 0.25_f64, 0.25_f64, Some(0.25)),
+            (0, 1, 0.15, 0.15, Some(0.15)),
+            (1, 0, 0.0, 0.0, Some(0.0)),
+            (1, 0, 1.0, 1.0, Some(1.0)),
+            (2, 0, f64::NAN, 1.0, None),
+            (3, 0, 1.5, 1.0, None),
+            (4, 0, -0.1, 0.0, None),
         ]
         .into_iter()
         .enumerate()
@@ -7171,11 +7281,9 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if let Some(snap) = client.rank_load(0) {
-                    let kv_matches = (kv.is_nan() && snap.token_usage.is_nan())
-                        || (snap.token_usage - kv).abs() < 1e-9;
                     if snap.num_running_reqs == running as i32
                         && snap.num_waiting_reqs == waiting as i32
-                        && kv_matches
+                        && (snap.token_usage - expected_kv).abs() < 1e-9
                     {
                         break;
                     }
@@ -7457,6 +7565,580 @@ mod tests {
                 other => panic!("iteration {iteration}: expected Abort, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_vllm_server_info_populates_window_block_size_and_dtype() {
+        use engine_zmq_client::codec::dtype::ModelDtype;
+        use smg_grpc_client::engine_labels::ServerInfo;
+
+        use crate::test_support::connected_pair_declaring;
+
+        let (client, _engine, _dir) = connected_pair_declaring(
+            RuntimeType::Vllm,
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                max_num_seqs: 128,
+                block_size: 32,
+                dtype: ModelDtype::BFloat16,
+                ..default_ready_response()
+            },
+        )
+        .await;
+        let ZmqServerInfo::Vllm(info) = client.server_info() else {
+            panic!("expected vLLM server info");
+        };
+        assert_eq!(info.data_parallel_size, 2);
+        assert_eq!(info.max_num_seqs, 128);
+        assert_eq!(info.block_size, 32);
+        assert_eq!(info.model_dtype, "bfloat16");
+        assert_eq!(info.multimodal_encoder_dtype, "bfloat16");
+        let labels = ServerInfo::Vllm(info).to_labels();
+        assert_eq!(labels.get("max_num_seqs").map(String::as_str), Some("128"));
+        assert_eq!(labels.get("block_size").map(String::as_str), Some("32"));
+        assert_eq!(
+            labels.get("model_dtype").map(String::as_str),
+            Some("bfloat16")
+        );
+        assert_eq!(
+            labels.get("multimodal_encoder_dtype").map(String::as_str),
+            Some("bfloat16")
+        );
+        assert_eq!(
+            labels.get("cache_partition_fields").map(String::as_str),
+            Some("cache_salt")
+        );
+
+        let (zero_client, _zero_engine, _zero_dir) = connected_pair_declaring(
+            RuntimeType::Vllm,
+            EngineCoreReadyResponse {
+                max_num_seqs: 0,
+                block_size: 0,
+                dtype: ModelDtype::Float16,
+                ..default_ready_response()
+            },
+        )
+        .await;
+        let ZmqServerInfo::Vllm(zero_info) = zero_client.server_info() else {
+            panic!("expected vLLM server info");
+        };
+        assert_eq!(
+            (
+                zero_info.max_num_seqs,
+                zero_info.block_size,
+                zero_info.model_dtype.as_str(),
+                zero_info.multimodal_encoder_dtype.as_str(),
+            ),
+            (0, 0, "float16", "float16")
+        );
+        let zero_labels = ServerInfo::Vllm(zero_info).to_labels();
+        assert!(!zero_labels.contains_key("max_num_seqs"));
+        assert!(!zero_labels.contains_key("block_size"));
+        assert_eq!(
+            zero_labels.get("model_dtype").map(String::as_str),
+            Some("float16")
+        );
+
+        let (sg, _sg_engine, _sg_dir) = connected_pair_declaring(
+            RuntimeType::Sglang,
+            EngineCoreReadyResponse {
+                max_num_seqs: 64,
+                kv_cache_size_tokens: Some(40_960),
+                ..default_ready_response()
+            },
+        )
+        .await;
+        let ZmqServerInfo::Sglang(sg_info) = sg.server_info() else {
+            panic!("expected SGLang server info");
+        };
+        assert_eq!(sg_info.server_type, "zmq");
+        assert_eq!(sg_info.max_total_num_tokens, 40_960);
+
+        let (ts, _ts_engine, _ts_dir) = connected_pair(RuntimeType::TokenSpeed).await;
+        let ZmqServerInfo::TokenSpeed(ts_info) = ts.server_info() else {
+            panic!("expected TokenSpeed server info");
+        };
+        assert_eq!(ts_info.max_total_num_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_vllm_loads_populate_capacity_and_window_per_rank() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::{
+                sglang::output::BatchTokenIDSlimOutput,
+                tokenspeed::output::BatchTokenIDOutSlim,
+                vllm::{
+                    output::{EngineCoreOutputs, RequestBatchOutputs},
+                    stats::SchedulerStats,
+                },
+            },
+        };
+
+        use crate::test_support::connected_pair_declaring;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let specs = [
+            (0_u32, 64_u64, Some(100_000_u64)),
+            (1, 128, Some(200_000)),
+            (2, 32, None),
+        ];
+        let ranks = specs.iter().map(|&(rank, max_num_seqs, kv)| {
+            connect_to_frontend(
+                &hs,
+                EngineId::from_engine_index(rank),
+                EngineCoreReadyResponse {
+                    data_parallel_size: 3,
+                    data_parallel_rank: rank,
+                    max_num_seqs,
+                    kv_cache_size_tokens: kv,
+                    ..default_ready_response()
+                },
+            )
+        });
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                specs.len(),
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all(ranks),
+        );
+        let client = client.expect("vllm connect");
+        let mut engines: Vec<_> = engines.into_iter().map(Result::unwrap).collect();
+        let mut updates = client.load_updates();
+        for (rank, engine) in (0_u32..).zip(&mut engines) {
+            let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: rank,
+                scheduler_stats: Some(SchedulerStats {
+                    num_running_reqs: 4,
+                    num_waiting_reqs: 2,
+                    kv_cache_usage: 0.25,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            engine
+                .send_output(vec![bytes::Bytes::from(encode_msgpack(&batch).unwrap())])
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while (0_u32..3).any(|rank| client.engine_load(rank).is_none()) {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("all vLLM rank loads arrive");
+
+        let expected = [
+            (0, 64, 100_000, 25_000),
+            (1, 128, 200_000, 50_000),
+            (2, 32, 0, 0),
+        ];
+        for read in [client.get_loads(), client.get_loads_by_rank()] {
+            assert!(read.sampled_at.is_none());
+            let mut rows = read.loads;
+            rows.sort_by_key(|row| row.dp_rank);
+            assert_eq!(rows.len(), expected.len());
+            for (row, (rank, win, cap, used)) in rows.iter().zip(expected) {
+                assert_eq!(
+                    (
+                        row.dp_rank,
+                        row.max_running_requests,
+                        row.max_total_num_tokens,
+                        row.num_used_tokens,
+                        row.num_total_reqs,
+                        row.sampled_at,
+                    ),
+                    (rank, win, cap, used, 6, None)
+                );
+                assert!((row.utilization - 0.25).abs() < 1e-9);
+            }
+        }
+        for (rank, win, cap, used) in expected {
+            let rank_u32 = u32::try_from(rank).unwrap();
+            let sample = client.rank_load_sample_by_rank(rank_u32).expect("sample");
+            assert_eq!(
+                (
+                    sample.snapshot.max_running_requests,
+                    sample.snapshot.max_total_num_tokens,
+                    sample.snapshot.num_used_tokens,
+                ),
+                (win, cap, used)
+            );
+            let (obs, _) = client.observed_load(rank_u32).expect("observed");
+            assert_eq!(
+                (
+                    obs.max_running_requests,
+                    obs.max_total_num_tokens,
+                    obs.num_used_tokens,
+                ),
+                (win, cap, used)
+            );
+        }
+
+        let (ts, mut ts_engine, _ts_dir) = connected_pair_declaring(
+            RuntimeType::TokenSpeed,
+            EngineCoreReadyResponse {
+                max_num_seqs: 96,
+                kv_cache_size_tokens: Some(80_000),
+                ..default_ready_response()
+            },
+        )
+        .await;
+        let mut ts_updates = ts.load_updates();
+        let ts_batch = BatchTokenIDOutSlim {
+            engine_index: 0,
+            num_running: 2,
+            kv_total_pages: 10,
+            ..Default::default()
+        };
+        ts_engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&ts_batch).unwrap())])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while ts.engine_load(0).is_none() {
+                ts_updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("tokenspeed load");
+        let ts_row = &ts.get_loads_by_rank().loads[0];
+        assert_eq!(
+            (
+                ts_row.max_running_requests,
+                ts_row.max_total_num_tokens,
+                ts_row.num_used_tokens,
+            ),
+            (0, 0, 0)
+        );
+
+        let (sg, mut sg_engine, _sg_dir) = connected_pair_declaring(
+            RuntimeType::Sglang,
+            EngineCoreReadyResponse {
+                max_num_seqs: 96,
+                kv_cache_size_tokens: Some(80_000),
+                ..default_ready_response()
+            },
+        )
+        .await;
+        let mut sg_updates = sg.load_updates();
+        let sg_batch = BatchTokenIDSlimOutput {
+            engine_index: 0,
+            num_running: 3,
+            num_waiting: 1,
+            kv_used_tokens: 400,
+            kv_total_tokens: 1_000,
+            ..Default::default()
+        };
+        sg_engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&sg_batch).unwrap())])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sg.engine_load(0).is_none() {
+                sg_updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("sglang load");
+        let sg_row = &sg.get_loads().loads[0];
+        assert_eq!(
+            (
+                sg_row.max_running_requests,
+                sg_row.max_total_num_tokens,
+                sg_row.num_used_tokens,
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_vllm_clamps_overflow_usage_and_avoids_opaque_fallback() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{EngineCoreOutputs, RequestBatchOutputs},
+                stats::SchedulerStats,
+            },
+        };
+
+        use crate::test_support::connected_pair_declaring;
+
+        let (client, mut engine, _dir) = connected_pair_declaring(
+            RuntimeType::Vllm,
+            EngineCoreReadyResponse {
+                max_num_seqs: 64,
+                kv_cache_size_tokens: Some(100_000),
+                ..default_ready_response()
+            },
+        )
+        .await;
+        let mut updates = client.load_updates();
+        let make_frame = |running: u64, usage: f64| {
+            let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                scheduler_stats: Some(SchedulerStats {
+                    num_running_reqs: running,
+                    kv_cache_usage: usage,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            bytes::Bytes::from(encode_msgpack(&batch).unwrap())
+        };
+
+        let before = client.rank_output_generation(0);
+        engine
+            .send_output(vec![make_frame(1, f64::NAN)])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.rank_output_generation(0) == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial NaN batch processed");
+        let cold = client.get_loads();
+        assert_eq!(cold.loads.len(), 1);
+        assert_eq!(cold.loads[0].num_running_reqs, 1);
+        assert!(cold.loads[0].kv_unmeasured);
+        assert_eq!(cold.loads[0].token_usage, 0.0);
+        assert_eq!(cold.loads[0].max_total_num_tokens, 0);
+        assert_eq!(cold.loads[0].num_used_tokens, 0);
+        let cold_sample = client
+            .rank_load_sample_by_rank(0)
+            .expect("cold NaN preserves queue counts");
+        assert_eq!(cold_sample.snapshot.num_running_reqs, 1);
+        assert!(cold_sample.snapshot.kv_unmeasured);
+        assert_eq!(cold_sample.snapshot.token_usage, 0.0);
+        assert!(cold_sample.kv_measured_at.is_none());
+        assert!(!cold_sample.kv_fresh);
+
+        for (running, usage, expected_usage, expected_used, expected_overloaded) in [
+            (2_u64, 0.95_f64, 0.95_f64, 95_000_i32, true),
+            (3, f64::NAN, 0.95, 95_000, true),
+            (4, f64::INFINITY, 0.95, 95_000, true),
+            (5, 1.5, 1.0, 100_000, true),
+            (6, -0.25, 0.0, 0, false),
+        ] {
+            engine
+                .send_output(vec![make_frame(running, usage)])
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while client
+                    .engine_load(0)
+                    .is_none_or(|load| load.num_running != running)
+                {
+                    updates.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("stats arrived");
+            client.meta.engines_compared.store(0, Ordering::Relaxed);
+            let sample = client.rank_load_sample_by_rank(0).expect("rank 0 sample");
+            assert_eq!(
+                client.meta.engines_compared.load(Ordering::Relaxed),
+                1,
+                "indexed vLLM rank lookup must do a single O(1) comparison"
+            );
+            assert_eq!(sample.snapshot.max_total_num_tokens, 100_000);
+            assert_eq!(sample.snapshot.num_used_tokens, expected_used);
+            assert!((sample.snapshot.token_usage - expected_usage).abs() < 1e-9);
+            let polled = client.get_loads();
+            assert_eq!(polled.loads[0].num_used_tokens, expected_used);
+            assert!((polled.loads[0].token_usage - expected_usage).abs() < 1e-9);
+            assert_eq!(polled.loads[0].token_usage >= 0.90, expected_overloaded);
+            let (obs, _) = client.observed_load(0).expect("observed");
+            assert_eq!(obs.num_used_tokens, expected_used);
+        }
+
+        let mix_dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", mix_dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (mix, indexed, opaque) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                2,
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(
+                &hs,
+                EngineId::from_engine_index(0),
+                EngineCoreReadyResponse {
+                    data_parallel_size: 2,
+                    data_parallel_rank: 0,
+                    max_num_seqs: 64,
+                    kv_cache_size_tokens: Some(100_000),
+                    ..default_ready_response()
+                },
+            ),
+            connect_to_frontend(
+                &hs,
+                EngineId::from(b"opaque-r1"),
+                EngineCoreReadyResponse {
+                    data_parallel_size: 2,
+                    data_parallel_rank: 1,
+                    max_num_seqs: 77,
+                    kv_cache_size_tokens: Some(99_999),
+                    ..default_ready_response()
+                },
+            ),
+        );
+        let mix = mix.expect("mixed connect");
+        let _indexed = indexed.expect("indexed");
+        let mut opaque = opaque.expect("opaque");
+        assert!(mix.vllm_engine(0).is_some());
+        assert!(
+            mix.vllm_engine(1).is_none(),
+            "opaque peer declaring data_parallel_rank=1 must not match indexed lookup"
+        );
+        let bad = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 1,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 5,
+                kv_cache_usage: 0.5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        send_output_past_dispatcher(
+            &mix,
+            &mut opaque,
+            bytes::Bytes::from(encode_msgpack(&bad).unwrap()),
+        )
+        .await;
+        assert!(mix.observed_load(1).is_none());
+        assert!(mix.rank_load_sample_by_rank(1).is_none());
+    }
+
+    #[tokio::test]
+    async fn vllm_mixed_rank_cold_non_finite_json_round_trip_and_fallback_poll_token_age() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{EngineCoreOutputs, RequestBatchOutputs},
+                stats::SchedulerStats,
+            },
+        };
+        use openai_protocol::worker::{
+            EngineAggregateMetricsSnapshot, WorkerLoadResponse, KV_TOKENS_USED,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ready = |rank: u32| EngineCoreReadyResponse {
+            data_parallel_size: 2,
+            data_parallel_rank: rank,
+            max_num_seqs: 64,
+            kv_cache_size_tokens: Some(100_000),
+            ..default_ready_response()
+        };
+        let (client, r0, r1) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                2,
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&hs, EngineId::from_engine_index(0), ready(0)),
+            connect_to_frontend(&hs, EngineId::from_engine_index(1), ready(1)),
+        );
+        let client = client.expect("connect");
+        let (mut eng0, mut eng1) = (r0.expect("r0"), r1.expect("r1"));
+        let send_stats = |engine_index: u32, running: u64, waiting: u64, kv: f64| {
+            let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index,
+                scheduler_stats: Some(SchedulerStats {
+                    num_running_reqs: running,
+                    num_waiting_reqs: waiting,
+                    kv_cache_usage: kv,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            bytes::Bytes::from(encode_msgpack(&batch).unwrap())
+        };
+
+        let g0 = client.rank_output_generation(0);
+        let g1 = client.rank_output_generation(1);
+        eng0.send_output(vec![send_stats(0, 2, 0, 0.95)])
+            .await
+            .unwrap();
+        eng1.send_output(vec![send_stats(1, 1, 100, f64::NAN)])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.rank_output_generation(0) == g0 || client.rank_output_generation(1) == g1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("mixed rank stats processed");
+
+        let mut resp = client.get_loads_by_rank();
+        resp.aggregate = EngineAggregateMetricsSnapshot::from_ranks(&resp.loads);
+        let bytes = serde_json::to_vec(&resp).expect("serialize /loads");
+        let rt: WorkerLoadResponse =
+            serde_json::from_slice(&bytes).expect("cold non-finite /loads JSON must deserialize");
+        assert_eq!(rt.loads.len(), 2);
+        assert_eq!(rt.loads[1].num_running_reqs, 1);
+        assert_eq!(rt.loads[1].num_waiting_reqs, 100);
+        assert_eq!(rt.total_waiting_reqs(), 100);
+        let agg = rt.aggregate.as_ref().expect("aggregate");
+        assert_eq!(agg.total_running_reqs, 3);
+        assert_eq!(agg.total_waiting_reqs, 100);
+        assert!((agg.avg_token_usage - 0.95).abs() < 1e-4);
+        assert!((rt.effective_kv_pressure() - 0.95).abs() < 1e-9);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let g0_nan = client.rank_output_generation(0);
+        eng0.send_output(vec![send_stats(0, 3, 0, f64::NAN)])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.rank_output_generation(0) == g0_nan {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("nan processed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let polled = client.get_loads_by_rank();
+        let row0 = &polled.loads[0];
+        assert_eq!(row0.num_used_tokens, 95_000);
+        assert!(
+            row0.kept_used_tokens_age_ms.is_some_and(|ms| ms >= 25),
+            "fallback poll must age substituted token counts, got {:?}",
+            row0.kept_used_tokens_age_ms
+        );
+        let kv_used = row0
+            .named_values()
+            .find(|v| v.name.as_ref() == KV_TOKENS_USED)
+            .expect("kv_tokens_used offered");
+        assert_eq!(kv_used.value, 95_000.0);
+        assert!(kv_used.age_ms.is_some_and(|ms| ms >= 25));
     }
 
     #[tokio::test]

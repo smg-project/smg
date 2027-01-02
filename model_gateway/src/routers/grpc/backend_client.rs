@@ -363,6 +363,13 @@ impl EngineConnection for BackendClient {
             .filter(|n| *n > 1 && self.pinnable_ranks() == Some(*n))
     }
 
+    fn zmq_rank_window(&self, rank: usize) -> Option<i32> {
+        match self {
+            Self::Zmq(client) => zmq_client::vllm_rank_window(client, rank),
+            Self::Grpc(_) => None,
+        }
+    }
+
     fn carries_admin_calls(&self) -> bool {
         match self {
             Self::Grpc(_) => true,

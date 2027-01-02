@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use smg_worker::{
-    identity::basic::{tls_policy_guard, try_http_client, ConnectionMode},
+    identity::basic::{tls_policy_guard, try_http_client, BasicWorker, ConnectionMode},
     workflow::{discover_engine_labels_guarded, WorkflowHost},
 };
 use tracing::debug;
@@ -51,10 +51,16 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
             let BackendClient::Zmq(client) = link.as_ref() else {
                 return Ok(StepResult::Skip);
             };
-            let fresh = zmq_client::refreshed_labels(
+            let rank = (workers.len() == 1).then(|| worker.dp_rank()).flatten();
+            let mut fresh = zmq_client::refreshed_labels(
                 &worker.metadata().discovered_labels,
-                zmq_client::link_labels(client),
+                zmq_client::link_labels(client, rank),
             );
+            let basic = worker.as_any().downcast_ref::<BasicWorker>();
+            let awaiting = basic.is_some_and(|w| w.discovered_zmq_ranks().is_some());
+            if awaiting && client.dialect() == zmq_client::ZmqDialect::Vllm {
+                fresh.remove("max_num_seqs");
+            }
             debug!(
                 worker_url = %worker.redacted_url(),
                 labels = fresh.len(),

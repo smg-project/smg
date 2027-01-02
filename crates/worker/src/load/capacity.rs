@@ -12,7 +12,7 @@ use crate::{
     identity::{basic::Worker, running_window::WINDOW_LABELS},
     labels::shadow_set,
     registry::{event::WorkerEvent, snapshot::any_model_shown, Generation, WorkerRegistry},
-    worker::WorkerType,
+    worker::{ConnectionMode, RuntimeType, WorkerType},
 };
 
 /// One awaited event plus `MAX_COALESCED_EVENTS - 1` immediately ready events.
@@ -257,7 +257,9 @@ fn worker_window(w: &dyn Worker) -> Option<u64> {
     let attn_all = labels
         .get("enable_dp_attention")
         .is_some_and(|v| v == "true");
-    if w.dp_rank().is_some() || !discovered || attn_all {
+    let summed_link =
+        *w.connection_mode() == ConnectionMode::Zmq && meta.spec.runtime_type == RuntimeType::Vllm;
+    if w.dp_rank().is_some() || !discovered || attn_all || summed_link {
         return Some(window);
     }
     let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
@@ -966,6 +968,22 @@ mod tests {
                 .build(),
         );
         assert_eq!(reported_window_sum(&[rank0, rank1]), Some(128));
+
+        let grouped_zmq_vllm: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("ipc:///tmp/vllm-zmq-grouped.sock")
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::Vllm)
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Regular)
+                .label("dp_size", "2")
+                .label("max_num_seqs", "192")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "2".to_string()),
+                    ("max_num_seqs".to_string(), "192".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[grouped_zmq_vllm]), Some(192));
     }
 
     #[test]

@@ -174,6 +174,7 @@ impl ScoredSummary {
         let mut kv_usage_valid: usize = 0;
         let mut active_kv = 0.0f64;
         let mut active_kv_valid: usize = 0;
+        let mut measured: usize = 0;
         let mut gen_rate = 0.0f64;
         let mut prefill_rate: Option<f64> = Some(0.0);
         let mut resident: Option<i128> = Some(0);
@@ -212,12 +213,14 @@ impl ScoredSummary {
             queued += i64::from(rank.num_waiting_reqs.max(0));
             uncached += i64::from(rank.num_waiting_uncached_tokens.max(0));
             window.push(rank.max_running_requests);
-            if rank.token_usage.is_finite() {
+            let has_kv = !rank.is_placeholder && !rank.kv_unmeasured;
+            measured += usize::from(has_kv);
+            if has_kv && rank.token_usage.is_finite() {
                 kv_usage += rank.token_usage.clamp(0.0, 1.0);
                 kv_usage_valid += 1;
             }
             let active = rank.active_token_usage.unwrap_or(rank.token_usage);
-            if active.is_finite() {
+            if has_kv && active.is_finite() {
                 active_kv += active.clamp(0.0, 1.0);
                 active_kv_valid += 1;
             }
@@ -264,8 +267,8 @@ impl ScoredSummary {
             resident_tokens: resident.map_or(0, narrow),
             max_running,
             prefill_rate,
-            kv_usage_permille: permille(kv_usage, kv_usage_valid, counted),
-            active_kv_permille: permille(active_kv, active_kv_valid, counted),
+            kv_usage_permille: permille(kv_usage, kv_usage_valid, measured),
+            active_kv_permille: permille(active_kv, active_kv_valid, measured),
             queue_complete,
             // Counted when the report is complete and every rank it lists sends it.
             resident_counted: resident.is_some(),

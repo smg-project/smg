@@ -5,6 +5,7 @@ use crate::{
     identity::{
         basic::{BasicWorker, Worker, ZmqRankDiscovery},
         builder::{rank_url, BasicWorkerBuilder},
+        running_window::WINDOW_LABELS,
     },
     worker::WorkerStatus,
     workflow::{labels_for_rank, report_for_rank},
@@ -34,9 +35,25 @@ impl<G: Generation> WorkerRegistry<G> {
             .filter(|(k, v)| report.get(*k) != Some(*v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        let conn = basic.engine_connection.load_full();
+        let explicit_win = WINDOW_LABELS.iter().any(|k| explicit.contains_key(*k));
         let mut ranks = Vec::with_capacity(size);
         for rank in 0..size {
             let dp = Some((rank, size));
+            let mut rl = labels_for_rank(labels, dp, &explicit);
+            let mut rr = report_for_rank(report, dp, labels);
+            if let Some(w) = conn.get().and_then(|c| c.zmq_rank_window(rank)) {
+                let put = |m: &mut HashMap<String, String>| {
+                    m.remove("max_num_seqs");
+                    if w > 0 {
+                        m.insert("max_num_seqs".into(), w.to_string());
+                    }
+                };
+                put(&mut rr);
+                if !explicit_win {
+                    put(&mut rl);
+                }
+            }
             let builder: BasicWorkerBuilder = BasicWorkerBuilder::carrying(source);
             let worker = builder
                 .dp_config(rank, size)
@@ -46,8 +63,8 @@ impl<G: Generation> WorkerRegistry<G> {
                     id: id.clone(),
                     revision,
                 })
-                .labels(labels_for_rank(labels, dp, &explicit))
-                .discovered_labels(report_for_rank(report, dp, labels))
+                .labels(rl)
+                .discovered_labels(rr)
                 .status(WorkerStatus::Pending)
                 .build();
             worker.set_completion_sink(source.completion_sink());

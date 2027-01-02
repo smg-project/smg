@@ -128,15 +128,11 @@ async fn zmq_health_check_evicts_a_dead_client_and_resets_the_guard() {
     assert!(worker.engine_connection.load_full().get().is_some());
 
     let connection = cell.get().unwrap();
-    assert_eq!(
-        connection
-            .subscribe_load_records()
-            .await
-            .err()
-            .unwrap()
-            .code(),
-        tonic::Code::Unimplemented
-    );
+    let mut load_stream = connection
+        .subscribe_load_records()
+        .await
+        .expect("vLLM direct-ZMQ serves pushed load records");
+    assert!(futures::poll!(futures::StreamExt::next(&mut load_stream)).is_pending());
     let idle = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         scheduler_stats: Some(Default::default()),
         ..Default::default()
@@ -145,6 +141,18 @@ async fn zmq_health_check_evicts_a_dead_client_and_resets_the_guard() {
         .send_output(vec![bytes::Bytes::from(encode_msgpack(&idle).unwrap())])
         .await
         .unwrap();
+    let pushed = time::timeout(
+        Duration::from_secs(5),
+        futures::StreamExt::next(&mut load_stream),
+    )
+    .await
+    .expect("vLLM load batch arrives")
+    .expect("stream item")
+    .expect("ok batch");
+    assert_eq!(
+        pushed.load.expect("EngineLoad").max_running_requests,
+        u32::try_from(default_ready_response().max_num_seqs).unwrap()
+    );
     time::timeout(Duration::from_secs(5), async {
         loop {
             let report = connection.get_loads().await.unwrap();

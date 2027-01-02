@@ -18,6 +18,10 @@
         "null"
       ]
     },
+    "kv_unmeasured": {
+      "description": "Queue counts arrived before any finite KV ratio; `token_usage` stays `0.0` for JSON.",
+      "type": "boolean"
+    },
     "dp_rank": {
       "type": "integer",
       "format": "int32",

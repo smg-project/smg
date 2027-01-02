@@ -1114,6 +1114,7 @@ fn observe_request(client: &EngineCoreClient, id: &str, generated: bool) {
     Dispatcher {
         inner: client.inner.clone(),
         consecutive_decode_errors: 0,
+        non_finite_kv: (None, 0),
     }
     .route_batch(
         EngineBatch {
@@ -1152,6 +1153,7 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
     let mut dispatcher = Dispatcher {
         inner: client.inner.clone(),
         consecutive_decode_errors: 0,
+        non_finite_kv: (None, 0),
     };
     let mut report = |running, id: Option<&str>, kv| {
         dispatcher.route_batch(
@@ -1228,6 +1230,7 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
                 engine_index: 0,
                 held: true,
                 raw_counts: None,
+                raw_zero_kv: false,
                 received_at: Instant::now(),
             },
             &client.inner.registry.lock(),
@@ -1640,6 +1643,7 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
         Dispatcher {
             inner: client.inner.clone(),
             consecutive_decode_errors: 0,
+            non_finite_kv: (None, 0),
         }
         .route_batch(
             EngineBatch {
@@ -2136,6 +2140,8 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
                     ..Default::default()
                 },
                 received_at: base.into_std(),
+                kv_measured_at: Some(base.into_std()),
+                kv_fresh: true,
             },
         );
         let pending = routing
@@ -2154,6 +2160,7 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
             engine_index: 0,
             held: true,
             raw_counts: Some((0, 0)),
+            raw_zero_kv: false,
             received_at: base + Duration::from_millis(59),
         },
         &sg_client.inner.registry.lock(),
@@ -2173,6 +2180,7 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
             engine_index: 0,
             held: true,
             raw_counts: Some((0, 0)),
+            raw_zero_kv: false,
             received_at: base + Duration::from_millis(61),
         },
         &sg_client.inner.registry.lock(),
@@ -2286,6 +2294,7 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
     let mut dispatcher = Dispatcher {
         inner: client.inner.clone(),
         consecutive_decode_errors: 0,
+        non_finite_kv: (None, 0),
     };
     let old_output = |finish_reason| EngineCoreOutput {
         request_id: "retry-fence".into(),
@@ -2525,6 +2534,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     let mut dispatcher = Dispatcher {
         inner: client.inner.clone(),
         consecutive_decode_errors: 0,
+        non_finite_kv: (None, 0),
     };
     let mut finish = |id: &str, reason| {
         dispatcher.route_batch(
@@ -2573,6 +2583,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
             engine_index: 0,
             held: true,
             raw_counts: None,
+            raw_zero_kv: false,
             received_at: Instant::now(),
         },
         &client.inner.registry.lock(),
@@ -2867,6 +2878,7 @@ async fn leaving_confirmed_idle_does_not_resurrect_stale_active_kv_usage() {
                 engine_index: 0,
                 held: true,
                 raw_counts: None,
+                raw_zero_kv: false,
                 received_at: Instant::now(),
             },
             &registry,
@@ -7189,6 +7201,8 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
                     ..Default::default()
                 },
                 received_at: now,
+                kv_measured_at: Some(now),
+                kv_fresh: true,
             },
         );
         routing.load.insert(
@@ -7203,6 +7217,8 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
                     ..Default::default()
                 },
                 received_at: now,
+                kv_measured_at: Some(now),
+                kv_fresh: true,
             },
         );
     }
@@ -7246,6 +7262,8 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
                     ReceivedLoad {
                         load,
                         received_at: now,
+                        kv_measured_at: Some(now),
+                        kv_fresh: true,
                     },
                 );
                 routing.load.insert(
@@ -7253,6 +7271,8 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
                     ReceivedLoad {
                         load,
                         received_at: now,
+                        kv_measured_at: Some(now),
+                        kv_fresh: true,
                     },
                 );
             }
@@ -7606,4 +7626,190 @@ async fn steady_zero_and_tail_arrivals_do_not_postpone_silence_death() {
         "wedged engine took too long under steady arrivals: {elapsed:?}"
     );
     assert!(!client.is_alive());
+}
+
+#[tokio::test]
+async fn sanitized_kv_ratios_do_not_prematurely_release_transfer_leases() {
+    async fn send_stats(engine: &mut MockEngine, sig: &LoadSignal, kv: f64) {
+        let ver = sig.version();
+        let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: kv,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        engine
+            .send_output(vec![Bytes::from(encode_msgpack(&batch).unwrap())])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sig.changed(ver))
+            .await
+            .expect("stats batch processed");
+    }
+
+    async fn pin_dropped(
+        client: &Client<VllmProtocol>,
+        engine: &mut MockEngine,
+        sig: &LoadSignal,
+        id: &str,
+        kv: f64,
+    ) {
+        let stream = client.submit(pd_prefill_request(id, 0)).await.unwrap();
+        engine.recv_request().await.unwrap();
+        drop(stream);
+        let _ = engine.recv().await.unwrap();
+        let ver = sig.version();
+        let finish = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: id.into(),
+                new_token_ids: vec![1],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: kv,
+                ..Default::default()
+            }),
+            finished_requests: Some(std::collections::BTreeSet::from([id.to_string()])),
+            ..Default::default()
+        });
+        engine
+            .send_output(vec![Bytes::from(encode_msgpack(&finish).unwrap())])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sig.changed(ver))
+            .await
+            .expect("finish batch processed");
+    }
+
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let sig = LoadSignal::default();
+    client.signal_loads(sig.clone());
+
+    pin_dropped(&client, &mut engines[0], &sig, "pd-neg", 0.5).await;
+    {
+        let routing = client.inner.routing.lock();
+        let rank = &routing.ranks[&0];
+        assert!(rank.kv_pinned_by_transfer);
+        assert!(rank.pending_id("pd-neg"));
+    }
+
+    send_stats(&mut engines[0], &sig, -0.1).await;
+    {
+        let routing = client.inner.routing.lock();
+        let rank = &routing.ranks[&0];
+        assert!(
+            rank.kv_pinned_by_transfer && rank.pending_id("pd-neg"),
+            "negative KV ratio clamped to 0.0 must not release transfer leases"
+        );
+    }
+
+    send_stats(&mut engines[0], &sig, 0.0).await;
+    {
+        let routing = client.inner.routing.lock();
+        let rank = &routing.ranks[&0];
+        assert!(
+            !rank.kv_pinned_by_transfer && !rank.pending_id("pd-neg"),
+            "exact raw 0.0 KV ratio must release transfer leases"
+        );
+    }
+
+    pin_dropped(&client, &mut engines[0], &sig, "pd-nan", f64::NAN).await;
+    {
+        let routing = client.inner.routing.lock();
+        let rank = &routing.ranks[&0];
+        assert!(
+            rank.kv_pinned_by_transfer && rank.pending_id("pd-nan"),
+            "NaN inheriting prior 0.0 on finish must not release transfer leases"
+        );
+    }
+
+    send_stats(&mut engines[0], &sig, f64::NAN).await;
+    {
+        let routing = client.inner.routing.lock();
+        let rank = &routing.ranks[&0];
+        assert!(
+            rank.kv_pinned_by_transfer && rank.pending_id("pd-nan"),
+            "NaN inheriting prior 0.0 on follow-up stats must not release transfer leases"
+        );
+    }
+
+    send_stats(&mut engines[0], &sig, 0.0).await;
+    {
+        let routing = client.inner.routing.lock();
+        let rank = &routing.ranks[&0];
+        assert!(!rank.kv_pinned_by_transfer && !rank.pending_id("pd-nan"));
+    }
+}
+
+#[tokio::test]
+async fn cold_non_finite_kv_preserves_queue_counts_for_rank_selection() {
+    let (client, mut engines, _ns) = connect_ranks(2, false).await;
+    let sig = LoadSignal::default();
+    client.signal_loads(sig.clone());
+
+    let ver0 = sig.version();
+    let busy_nan = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 0,
+            num_waiting_reqs: 100,
+            kv_cache_usage: f64::NAN,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&busy_nan).unwrap())])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sig.changed(ver0))
+        .await
+        .expect("rank 0 cold NaN batch processed");
+
+    send_batch_and_wait_kv(
+        &mut engines[1],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 1,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 1,
+                kv_cache_usage: 0.1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.1,
+    )
+    .await;
+
+    let load0 = client
+        .engine_load(0)
+        .expect("cold non-finite KV report must preserve queue counts");
+    assert_eq!(load0.num_waiting, 100);
+    assert_eq!(load0.kv_cache_usage, 0.0);
+    assert_eq!(load0.active_kv_usage, None);
+    let sample0 = client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .expect("cold sample");
+    assert!(sample0.kv_measured_at.is_none());
+    assert!(!sample0.kv_fresh);
+
+    let r1 = engines_id(&client, 1);
+    for id in ["pick-0", "pick-1"] {
+        let (pos, _) = client.inner.select_engine(None, id, PLAIN).unwrap();
+        assert_eq!(
+            pos, 1,
+            "rank 0 with 100 waiting requests must not look idle during rank selection"
+        );
+        client.inner.release_one(&r1, id, None);
+    }
 }

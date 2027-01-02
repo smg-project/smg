@@ -1368,6 +1368,44 @@ async fn a_token_count_a_polls_answer_stated_is_as_old_as_that_poll() {
 }
 
 #[tokio::test]
+async fn a_fallback_poll_carrying_aged_used_tokens_preserves_token_age() {
+    let (registry, monitor) = build_monitor();
+    let worker = ready_worker("ipc:///tmp/vllm-poll-age.sock", "llama-3");
+    registry.register(Arc::clone(&worker)).unwrap();
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+
+    let heartbeat = pushed(7).used_tokens(95_000).total_tokens(100_000);
+    monitor.apply_pushed_load(&worker, 0, &heartbeat, at(0));
+
+    let answer = WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 3,
+            num_used_tokens: 95_000,
+            max_total_num_tokens: 100_000,
+            token_usage: 0.95,
+            kept: LoadTelemetry::USED_TOKENS,
+            kept_used_tokens_age_ms: Some(6_000),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    monitor.apply_polled_load(worker.url(), &answer, at(6_000));
+
+    let margin = u32::try_from(PUSHED_ONE_WAY_MARGIN.as_millis()).unwrap();
+    monitor.apply_pushed_load(&worker, 0, &pushed(8), at(10_000));
+    let row = published_rank0(&monitor, worker.url());
+    assert_eq!(row.num_used_tokens, 95_000);
+    assert_eq!(
+        row.kept_used_tokens_age_ms,
+        Some(10_000 - margin),
+        "fallback poll must not reset substituted token age to poll time"
+    );
+}
+
+#[tokio::test]
 async fn a_token_counts_statement_is_its_own_ranks_and_leaves_with_its_row() {
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);

@@ -9113,14 +9113,14 @@ async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() 
 async fn vllm_get_loads_and_pushed_record_populate_active_token_usage() {
     let (mut h, _rank1_in, mut rank1_out) = two_rank_harness(model_info()).await;
 
-    for (running, waiting, kv, expected_active) in [
-        (2_u64, 1_u64, 0.25_f64, Some(0.25)),
-        (0, 1, 0.35, Some(0.35)),
-        (1, 0, 0.0, Some(0.0)),
-        (3, 0, 1.0, Some(1.0)),
-        (4, 0, f64::NAN, None),
-        (5, 0, 1.25, None),
-        (6, 0, -0.1, None),
+    for (running, waiting, kv, expected_kv, expected_active) in [
+        (2_u64, 1_u64, 0.25_f64, 0.25_f64, Some(0.25)),
+        (0, 1, 0.35, 0.35, Some(0.35)),
+        (1, 0, 0.0, 0.0, Some(0.0)),
+        (3, 0, 1.0, 1.0, Some(1.0)),
+        (4, 0, f64::NAN, 1.0, None),
+        (5, 0, 1.25, 1.0, None),
+        (6, 0, -0.1, 0.0, None),
     ] {
         rank1_out
             .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
@@ -9146,11 +9146,9 @@ async fn vllm_get_loads_and_pushed_record_populate_active_token_usage() {
                 .into_inner();
             let rank1 = answer.loads.iter().find(|load| load.dp_rank == 1);
             if rank1.is_some_and(|load| {
-                let kv_matches = (kv.is_nan() && load.token_usage.is_nan())
-                    || (load.token_usage - kv).abs() < 1e-9;
                 load.num_running_reqs == running as i32
                     && load.num_waiting_reqs == waiting as i32
-                    && kv_matches
+                    && (load.token_usage - expected_kv).abs() < 1e-9
             }) {
                 break answer;
             }

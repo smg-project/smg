@@ -6936,7 +6936,7 @@ async fn mixed_partial_poll_remap_eligibility_ignores_excluded_sibling_flush_ord
         loads: vec![
             SchedulerLoadSnapshot {
                 dp_rank: 1,
-                is_placeholder: false,
+                is_placeholder: true,
                 token_usage: 0.0,
                 max_running_requests: 0,
                 sampled_at: Some(at),
@@ -6944,7 +6944,7 @@ async fn mixed_partial_poll_remap_eligibility_ignores_excluded_sibling_flush_ord
             },
             SchedulerLoadSnapshot {
                 dp_rank: 2,
-                is_placeholder: true,
+                is_placeholder: false,
                 token_usage: 0.0,
                 max_running_requests: 0,
                 sampled_at: Some(at),

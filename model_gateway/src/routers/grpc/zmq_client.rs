@@ -9,7 +9,9 @@ use llm_tokenizer::traits::Tokenizer;
 use smg_grpc_client::engine_labels::{ModelInfo, ServerInfo};
 use smg_worker::{
     identity::basic::CONTEXT_WINDOW_LABELS,
-    labels::{PEER_PREFIX_ENDPOINTS_LABEL, PEER_PREFIX_IDENTITY_LABEL},
+    labels::{
+        CACHE_PARTITION_FIELDS_LABEL, PEER_PREFIX_ENDPOINTS_LABEL, PEER_PREFIX_IDENTITY_LABEL,
+    },
 };
 
 use crate::routers::{common::placement::CountAtSend, grpc::proto_wrapper::ProtoGenerateRequest};
@@ -48,7 +50,10 @@ pub(crate) fn model_info(client: &ZmqEngineClient) -> ModelInfo {
     }
 }
 
-pub(crate) fn link_labels(client: &ZmqEngineClient) -> HashMap<String, String> {
+pub(crate) fn link_labels(
+    client: &ZmqEngineClient,
+    rank: Option<usize>,
+) -> HashMap<String, String> {
     let info = model_info(client);
     let tokenspeed = matches!(info, ModelInfo::TokenSpeed(_));
     let mut labels = info.to_labels();
@@ -60,13 +65,52 @@ pub(crate) fn link_labels(client: &ZmqEngineClient) -> HashMap<String, String> {
             .map_or(0, |engine| engine.ready_response.max_num_seqs);
         labels.extend(tokenspeed_running_window(max_num_seqs, engines.len()));
         labels.extend(tokenspeed_peer_prefix(client.peer_prefix()));
+    } else if matches!(info, ModelInfo::Vllm(_)) {
+        labels.extend(vllm_link_labels(client, rank));
     }
     labels
 }
 
-const LINK_OWNED_LABELS: [&str; 4] = [
+pub(crate) fn vllm_rank_window(client: &ZmqEngineClient, rank: usize) -> Option<i32> {
+    let r = (client.dialect() == ZmqDialect::Vllm).then(|| u32::try_from(rank).ok())??;
+    Some(i32::try_from(client.ready_response_for_rank(r)?.max_num_seqs).unwrap_or(i32::MAX))
+}
+
+fn vllm_link_labels(client: &ZmqEngineClient, rank: Option<usize>) -> HashMap<String, String> {
+    let mut out = server_info(client).to_labels();
+    if let Some(v) = out.remove("block_size") {
+        out.insert("page_size".into(), v);
+    }
+    out.retain(|k, _| LINK_OWNED_LABELS.contains(&k.as_str()) || k == CACHE_PARTITION_FIELDS_LABEL);
+    out.remove("max_num_seqs");
+    let e = client.engines();
+    if !e.is_empty() {
+        out.insert("dp_size".into(), e.len().to_string());
+    }
+    let sum = || {
+        e.iter()
+            .fold(0u64, |s, x| s.saturating_add(x.ready_response.max_num_seqs))
+    };
+    let win = match rank {
+        Some(r) => vllm_rank_window(client, r),
+        None if !e.is_empty() && e.iter().all(|x| x.ready_response.max_num_seqs > 0) => {
+            Some(i32::try_from(sum()).unwrap_or(i32::MAX))
+        }
+        None => None,
+    };
+    if let Some(w) = win.filter(|&w| w > 0) {
+        out.insert("max_num_seqs".into(), w.to_string());
+    }
+    out
+}
+
+const LINK_OWNED_LABELS: [&str; 8] = [
     "max_num_seqs",
     "attn_dp_size",
+    "dp_size",
+    "page_size",
+    "model_dtype",
+    "multimodal_encoder_dtype",
     PEER_PREFIX_ENDPOINTS_LABEL,
     PEER_PREFIX_IDENTITY_LABEL,
 ];

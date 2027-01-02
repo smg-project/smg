@@ -157,6 +157,33 @@ fn all_non_finite_kv_usage_fails_closed_while_empty_stays_zero() {
 }
 
 #[test]
+fn placeholder_rows_are_excluded_from_kv_usage_average_without_failing_closed() {
+    let mut ph = rank(1, 0, 0, 0, 0.0, None, 0.0);
+    ph.is_placeholder = true;
+    let mixed = summarize(vec![rank(0, 2, 0, 0, 0.95, Some(0.95), 0.0), ph.clone()]);
+    assert_eq!(mixed.kv_usage_permille, 950);
+    assert_eq!(mixed.active_kv_permille, 950);
+
+    let ph_only = summarize(vec![ph]);
+    assert_eq!(ph_only.kv_usage_permille, 0);
+    assert_eq!(ph_only.active_kv_permille, 0);
+
+    let mut unmeasured = rank(1, 1, 100, 0, 0.0, None, 0.0);
+    unmeasured.kv_unmeasured = true;
+    let mixed_unm = summarize(vec![
+        rank(0, 2, 0, 0, 0.95, Some(0.95), 0.0),
+        unmeasured.clone(),
+    ]);
+    assert_eq!(mixed_unm.kv_usage_permille, 950);
+    assert_eq!(mixed_unm.active_kv_permille, 950);
+    assert_eq!(mixed_unm.queued, 100);
+
+    let unm_only = summarize(vec![unmeasured]);
+    assert_eq!(unm_only.kv_usage_permille, 0);
+    assert_eq!(unm_only.active_kv_permille, 0);
+}
+
+#[test]
 fn out_of_range_finite_kv_usage_clamps_per_rank_before_averaging() {
     let neg_beside_healthy = summarize(vec![
         rank(0, 1, 0, 0, 0.6, Some(0.6), 0.0),
