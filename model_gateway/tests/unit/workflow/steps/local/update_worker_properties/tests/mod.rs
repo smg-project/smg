@@ -2471,3 +2471,168 @@ async fn priority_only_update_preserves_discovered_models_flag_on_external_worke
         "priority-only PATCH /workers/{{id}} must preserve discovered_models on external workers"
     );
 }
+
+#[tokio::test]
+async fn vllm_label_refresh_distinguishes_unknown_width_from_explicit_local_width() {
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+    use smg_worker::load::capacity::effective_running_window;
+
+    let vllm_decode =
+        |url, labels: &[(&str, &str)], discovered: &[(&str, &str)]| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Decode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .labels(labels_of(labels))
+                    .discovered_labels(labels_of(discovered))
+                    .status(WorkerStatus::Ready)
+                    .build(),
+            )
+        };
+
+    let missing_info = vllm_decode(
+        "grpc://vllm-late:50051",
+        &[("model_path", "org/model-a")],
+        &[("model_path", "org/model-a")],
+    );
+    let app_ctx = make_app_context(std::slice::from_ref(&missing_info));
+    let mut late_ctx = make_refresh_context(
+        Arc::clone(&app_ctx),
+        Arc::clone(&missing_info),
+        labels_of(&[
+            ("model_path", "org/model-a"),
+            ("dp_size", "4"),
+            ("max_num_seqs", "64"),
+        ]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut late_ctx).await);
+    let late_refreshed = app_ctx
+        .worker_registry
+        .get_by_url("grpc://vllm-late:50051")
+        .expect("refreshed late worker");
+    assert!(!late_refreshed
+        .metadata()
+        .spec
+        .labels
+        .contains_key("dp_size_local"));
+    assert_eq!(effective_running_window(late_refreshed.as_ref()), Some(64));
+    late_refreshed.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 3,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(effective_running_window(late_refreshed.as_ref()), Some(128));
+
+    let explicit = vllm_decode(
+        "grpc://vllm-explicit:50051",
+        &[
+            ("dp_size", "4"),
+            ("dp_size_local", "2"),
+            ("max_num_seqs", "64"),
+            ("weight_version", "v1"),
+        ],
+        &[
+            ("dp_size", "4"),
+            ("max_num_seqs", "64"),
+            ("weight_version", "v1"),
+        ],
+    );
+    assert_eq!(effective_running_window(explicit.as_ref()), Some(128));
+    let app_ctx2 = make_app_context(std::slice::from_ref(&explicit));
+    let mut explicit_ctx = make_refresh_context(
+        Arc::clone(&app_ctx2),
+        Arc::clone(&explicit),
+        labels_of(&[
+            ("dp_size", "4"),
+            ("max_num_seqs", "64"),
+            ("weight_version", "v2"),
+        ]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut explicit_ctx).await);
+    let explicit_refreshed = app_ctx2
+        .worker_registry
+        .get_by_url("grpc://vllm-explicit:50051")
+        .expect("refreshed explicit worker");
+    assert_eq!(
+        explicit_refreshed
+            .metadata()
+            .spec
+            .labels
+            .get("dp_size_local")
+            .map(String::as_str),
+        Some("2")
+    );
+    assert!(!explicit_refreshed
+        .metadata()
+        .discovered_labels
+        .contains_key("dp_size_local"));
+    assert_eq!(
+        effective_running_window(explicit_refreshed.as_ref()),
+        Some(128)
+    );
+
+    let unpinned = vllm_decode(
+        "grpc://vllm-unpinned:50051",
+        &[
+            ("dp_size", "4"),
+            ("max_num_seqs", "64"),
+            ("weight_version", "v1"),
+        ],
+        &[
+            ("dp_size", "4"),
+            ("max_num_seqs", "64"),
+            ("weight_version", "v1"),
+        ],
+    );
+    let app_ctx3 = make_app_context(std::slice::from_ref(&unpinned));
+    let mut unpinned_ctx = make_refresh_context(
+        Arc::clone(&app_ctx3),
+        Arc::clone(&unpinned),
+        labels_of(&[
+            ("dp_size", "4"),
+            ("max_num_seqs", "32"),
+            ("weight_version", "v2"),
+        ]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut unpinned_ctx).await);
+    let unpinned_refreshed = app_ctx3
+        .worker_registry
+        .get_by_url("grpc://vllm-unpinned:50051")
+        .expect("refreshed unpinned worker");
+    assert!(!unpinned_refreshed
+        .metadata()
+        .spec
+        .labels
+        .contains_key("dp_size_local"));
+    assert_eq!(
+        effective_running_window(unpinned_refreshed.as_ref()),
+        Some(32)
+    );
+    unpinned_refreshed.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 4,
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 32,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(
+        effective_running_window(unpinned_refreshed.as_ref()),
+        Some(128)
+    );
+}

@@ -1798,10 +1798,25 @@ fn widest_decode_short_of_uses_scaled_grouped_dp_decode_window() {
             .build(),
     );
     registry
-        .register(grouped_decode)
+        .register(Arc::clone(&grouped_decode))
         .expect("register grouped-DP decode");
 
     let stage = pd_stage(Arc::clone(&registry), PdPairingMode::Lenient);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 10),
+        Some((10, 4))
+    );
+    grouped_decode.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 4,
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 4,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
     assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 10), None);
     assert_eq!(
         stage.widest_decode_short_of(MODEL, None, |_| 17),
@@ -1827,6 +1842,7 @@ fn widest_decode_short_of_uses_scaled_grouped_dp_decode_window() {
             .connection_mode(ConnectionMode::Grpc)
             .kv_connector("NixlConnector")
             .label("dp_size", "4")
+            .label("dp_size_local", "4")
             .label("max_num_seqs", "30000")
             .discovered_labels(HashMap::from([
                 ("dp_size".to_string(), "4".to_string()),

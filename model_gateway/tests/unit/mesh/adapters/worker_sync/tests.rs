@@ -1845,18 +1845,19 @@ async fn round_trips_inference_pool_label_and_isolates_pools() {
 
 #[test]
 fn mesh_sync_preserves_grouped_dp_running_window_scale_and_operator_overrides() {
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
     use smg_worker::{
         identity::basic::{ConnectionMode, RuntimeType, WorkerType},
         load::capacity::effective_running_window,
     };
 
-    let build = |url, labels: &[(&str, &str)], discovered: &[(&str, &str)]| {
+    let build = |url, runtime, labels: &[(&str, &str)], discovered: &[(&str, &str)]| {
         Arc::new(
             BasicWorkerBuilder::new(url)
                 .model(ModelCard::new("m"))
                 .worker_type(WorkerType::Decode)
                 .connection_mode(ConnectionMode::Grpc)
-                .runtime_type(RuntimeType::Vllm)
+                .runtime_type(runtime)
                 .labels(
                     labels
                         .iter()
@@ -1880,21 +1881,51 @@ fn mesh_sync_preserves_grouped_dp_running_window_scale_and_operator_overrides() 
             decode_worker_state(&wire).expect("decode"),
         ));
     };
+    let full_dp4_load = || WorkerLoadResponse {
+        dp_rank_count: 4,
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
 
     let peer = WorkerRegistry::new();
+    let sglang_dp4 = build(
+        "grpc://sglang-dp4:50051",
+        RuntimeType::Sglang,
+        &[("dp_size", "4"), ("max_running_requests", "64")],
+        &[("dp_size", "4"), ("max_running_requests", "64")],
+    );
+    sync(&peer, "w-sglang", &sglang_dp4, 1);
+    let imported_sglang = peer
+        .get_by_url("grpc://sglang-dp4:50051")
+        .expect("imported sglang dp4");
+    assert_eq!(
+        effective_running_window(imported_sglang.as_ref()),
+        Some(256)
+    );
+    let carried: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&imported_sglang).build());
+    assert_eq!(effective_running_window(carried.as_ref()), Some(256));
+
     let dp4 = build(
         "grpc://dp4:50051",
+        RuntimeType::Vllm,
         &[("dp_size", "4"), ("max_num_seqs", "64")],
         &[("dp_size", "4"), ("max_num_seqs", "64")],
     );
     sync(&peer, "w-dp4", &dp4, 1);
     let imported_dp4 = peer.get_by_url("grpc://dp4:50051").expect("imported dp4");
+    assert_eq!(effective_running_window(imported_dp4.as_ref()), Some(64));
+    imported_dp4.record_running_window(&full_dp4_load());
     assert_eq!(effective_running_window(imported_dp4.as_ref()), Some(256));
-    let carried: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&imported_dp4).build());
-    assert_eq!(effective_running_window(carried.as_ref()), Some(256));
 
     let dp4_override = build(
         "grpc://dp4:50051",
+        RuntimeType::Vllm,
         &[("dp_size", "4"), ("max_running_requests", "80")],
         &[("dp_size", "4"), ("max_num_seqs", "64")],
     );
@@ -1904,20 +1935,19 @@ fn mesh_sync_preserves_grouped_dp_running_window_scale_and_operator_overrides() 
 
     let multi_fe = build(
         "grpc://fe:50051",
+        RuntimeType::Vllm,
         &[
             ("dp_size", "4"),
             ("dp_size_local", "2"),
             ("max_num_seqs", "64"),
         ],
-        &[
-            ("dp_size", "4"),
-            ("dp_size_local", "2"),
-            ("max_num_seqs", "64"),
-        ],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
     );
     sync(&peer, "w-fe", &multi_fe, 1);
     let imported_fe = peer.get_by_url("grpc://fe:50051").expect("imported fe");
     assert_eq!(effective_running_window(imported_fe.as_ref()), Some(128));
+    let carried_fe: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&imported_fe).build());
+    assert_eq!(effective_running_window(carried_fe.as_ref()), Some(128));
 
     let mut legacy = worker_state_of(
         &WorkerId::from_string("w-legacy".to_string()),
@@ -1932,11 +1962,13 @@ fn mesh_sync_preserves_grouped_dp_running_window_scale_and_operator_overrides() 
     let imported_legacy = peer
         .get_by_url("grpc://legacy:50051")
         .expect("imported legacy");
+    imported_legacy.record_running_window(&full_dp4_load());
     assert_eq!(effective_running_window(imported_legacy.as_ref()), Some(64));
 }
 
 #[test]
 fn mesh_sync_preserves_classifier_id2label_for_unscaled_and_grouped_dp_workers() {
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
     use smg_worker::{
         identity::basic::{ConnectionMode, RuntimeType, WorkerType},
         load::capacity::effective_running_window,
@@ -2020,5 +2052,17 @@ fn mesh_sync_preserves_classifier_id2label_for_unscaled_and_grouped_dp_workers()
     assert_eq!(imported_dp4.connection_mode(), &ConnectionMode::Grpc);
     assert_eq!(imported_dp4.metadata().spec.runtime_type, RuntimeType::Vllm);
     assert_eq!(imported_dp4.models()[0].id2label, id2label);
+    assert_eq!(effective_running_window(imported_dp4.as_ref()), Some(64));
+    imported_dp4.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 4,
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
     assert_eq!(effective_running_window(imported_dp4.as_ref()), Some(256));
 }

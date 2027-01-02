@@ -192,20 +192,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         } else {
             None
         };
-        if !rank_aware
-            && *connection_mode == ConnectionMode::Grpc
-            && runtime_type == RuntimeType::Vllm
-            && !config.labels.contains_key("dp_size_local")
-        {
-            if let (Some(local), Some(dp)) = (
-                context.data.dp_info.as_ref().map(|info| info.dp_size),
-                labels.get("dp_size").and_then(|v| v.parse::<usize>().ok()),
-            ) {
-                if (1..dp).contains(&local) {
-                    labels.insert("dp_size_local".to_string(), local.to_string());
-                }
-            }
-        }
         let dp_ranks = dp_rank_expansion(width);
 
         let mut spec = config.clone();

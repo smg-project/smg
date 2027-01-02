@@ -1140,7 +1140,7 @@ mod tests {
             &[("dp_size", "4"), ("max_num_seqs", "64")],
             &[("dp_size", "4"), ("max_num_seqs", "64")],
         );
-        assert_eq!(effective_running_window(multi_frontend.as_ref()), Some(256));
+        assert_eq!(effective_running_window(multi_frontend.as_ref()), Some(64));
         multi_frontend.record_running_window(&WorkerLoadResponse {
             dp_rank_count: 2,
             loads: vec![
@@ -1158,6 +1158,18 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(effective_running_window(multi_frontend.as_ref()), Some(128));
+
+        let single_local = make(
+            "grpc://vllm-fe-one",
+            RuntimeType::Vllm,
+            &[
+                ("dp_size", "4"),
+                ("dp_size_local", "1"),
+                ("max_num_seqs", "64"),
+            ],
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(single_local.as_ref()), Some(64));
 
         let explicit_override = make(
             "grpc://sglang-override",
@@ -1216,6 +1228,20 @@ mod tests {
                 ]))
                 .build(),
         );
+        assert_eq!(effective_running_window(dp4.as_ref()), Some(64));
+
+        dp4.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 4,
+            dp_rank_count_unverified: true,
+            loads: (0..4)
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_running_requests: 64,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
         assert_eq!(effective_running_window(dp4.as_ref()), Some(256));
 
         dp4.record_running_window(&WorkerLoadResponse {
@@ -1268,19 +1294,32 @@ mod tests {
         });
         assert_eq!(effective_running_window(dp4.as_ref()), Some(128));
 
-        dp4.record_running_window(&WorkerLoadResponse {
-            dp_rank_count: 4,
+        let dp4_local: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-local-dp4")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Vllm)
+                .label("dp_size", "4")
+                .label("dp_size_local", "4")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "4".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(effective_running_window(dp4_local.as_ref()), Some(256));
+        dp4_local.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 1,
             dp_rank_count_unverified: true,
-            loads: (0..4)
-                .map(|dp_rank| SchedulerLoadSnapshot {
-                    dp_rank,
-                    max_running_requests: 64,
-                    ..Default::default()
-                })
-                .collect(),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_running_requests: 64,
+                ..Default::default()
+            }],
             ..Default::default()
         });
-        assert_eq!(effective_running_window(dp4.as_ref()), Some(256));
+        assert_eq!(effective_running_window(dp4_local.as_ref()), Some(256));
     }
 
     #[tokio::test]

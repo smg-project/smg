@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
 use tracing::{debug, warn};
@@ -125,90 +122,6 @@ async fn grpc_fallback_width<H: WorkflowHost>(
     }
 }
 
-// Bounded below the 10 s `discover_dp_info` step budget so a stalled `GetLoads` never fails registration.
-const VLLM_LOCAL_DP_PROBE_MAX_TIMEOUT: Duration = Duration::from_secs(5);
-
-enum LocalDpProbeError {
-    Connect(String),
-    Rpc(tonic::Status),
-}
-
-async fn vllm_local_dp_width<H: WorkflowHost>(
-    host: &H,
-    url: &str,
-    dp: usize,
-    dial: &EngineDial,
-) -> Result<usize, String> {
-    let connector = host.engine_connector();
-    dial.check_grpc_with_tls(url, connector.supports_tls())?;
-    let deadline = Duration::from_secs(host.registration_settings().health_check_timeout_secs)
-        .clamp(Duration::from_secs(1), VLLM_LOCAL_DP_PROBE_MAX_TIMEOUT);
-    let read = async {
-        let conn = connect_grpc_for_probe(connector.as_ref(), url, RuntimeType::Vllm, dial)
-            .await
-            .map_err(LocalDpProbeError::Connect)?;
-        conn.get_loads().await.map_err(LocalDpProbeError::Rpc)
-    };
-    let worker = Endpoint::redacted_str(url);
-    match grpc_probe(dial, tokio::time::timeout(deadline, read)).await? {
-        Ok(Ok(loads)) => {
-            if !loads.dp_rank_count_unverified && loads.dp_rank_count >= 1 {
-                return Ok((loads.dp_rank_count as usize).min(dp));
-            }
-            let listed = loads
-                .loads
-                .iter()
-                .map(|row| row.dp_rank)
-                .collect::<HashSet<_>>()
-                .len();
-            if listed >= dp {
-                return Ok(dp);
-            }
-            debug!(
-                %worker,
-                dp,
-                listed,
-                "vLLM GetLoads unverified and partial; seeding per-rank window"
-            );
-            Ok(1)
-        }
-        Ok(Err(LocalDpProbeError::Rpc(e))) if e.code() == tonic::Code::Unimplemented => {
-            debug!(%worker, dp, "vLLM GetLoads unimplemented; seeding per-rank window");
-            Ok(1)
-        }
-        Ok(Err(LocalDpProbeError::Rpc(e))) => {
-            warn!(
-                %worker,
-                dp,
-                error = %e,
-                "vLLM GetLoads failed during DP discovery; seeding per-rank window"
-            );
-            Ok(1)
-        }
-        Ok(Err(LocalDpProbeError::Connect(reason))) if reason.contains(POOL_TLS_SUPERSEDED) => {
-            Err(reason)
-        }
-        Ok(Err(LocalDpProbeError::Connect(reason))) => {
-            warn!(
-                %worker,
-                dp,
-                %reason,
-                "vLLM GetLoads connect failed during DP discovery; seeding per-rank window"
-            );
-            Ok(1)
-        }
-        Err(_) => {
-            warn!(
-                %worker,
-                dp,
-                timeout_secs = deadline.as_secs(),
-                "vLLM GetLoads timed out during DP discovery; seeding per-rank window"
-            );
-            Ok(1)
-        }
-    }
-}
-
 /// A read that learned nothing lacks the rank loads too: the step has no later read.
 fn missing_rank_loads(loads: &NativeLoads, ranks: usize) -> Option<&'static str> {
     match loads {
@@ -235,40 +148,8 @@ fn plain_worker_warning(url: &str, ranks: usize, read: &str) -> String {
 pub(super) async fn discover_grpc_dp<H: WorkflowHost>(
     host: &H,
     data: &WorkerRegistrationWorkflowData<H>,
-    rank_aware: bool,
 ) -> WorkflowResult<Option<DpInfo>> {
     let (config, labels) = (&data.config, &data.discovered_labels);
-    if !rank_aware {
-        let runtime = data
-            .detected_runtime_type
-            .as_deref()
-            .and_then(|s| s.parse::<RuntimeType>().ok())
-            .unwrap_or(config.runtime_type);
-        let dp = config
-            .labels
-            .get("dp_size")
-            .or_else(|| labels.get("dp_size"))
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 1);
-        if runtime != RuntimeType::Vllm || config.labels.contains_key("dp_size_local") {
-            return Ok(None);
-        }
-        let Some(dp) = dp else {
-            return Ok(None);
-        };
-        let guard = data.check_pool_tls_guard(DISCOVER_DP_STEP)?;
-        let dial = EngineDial::for_key(config.api_key.as_deref()).with_policy_guard(guard);
-        let local = vllm_local_dp_width(host, &config.url, dp, &dial)
-            .await
-            .map_err(|message| WorkflowError::StepFailed {
-                step_id: StepId::new(DISCOVER_DP_STEP),
-                message,
-            })?;
-        return Ok(Some(DpInfo {
-            dp_size: local,
-            model_id: model_id_from_labels(labels),
-        }));
-    }
     let guard = data.check_pool_tls_guard(DISCOVER_DP_STEP)?;
     let profile = data
         .detected_runtime_type

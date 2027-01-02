@@ -28,7 +28,8 @@ pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<
 }
 
 /// Scaling and expected rank count for a discovered per-rank window on a grouped-DP worker.
-/// `ranks` is the managed local width when known (`scale > 1`), or the cluster-wide `dp_size` otherwise.
+/// Unpinned vLLM without `dp_size_local` starts at `scale = 1` with `ranks = dp_size` until a
+/// verified or full-width load report states the managed window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GroupedWindow {
     pub(crate) scale: u64,
@@ -61,19 +62,20 @@ pub(crate) fn grouped_window(
     {
         return GroupedWindow::SINGLE;
     }
-    let width = match (parse_pos("attn_dp_size"), spec.dp_size) {
-        (Some(attn), _) if attn > 1 => parse_pos("dp_size").map(|cluster| (cluster, cluster)),
+    let grouped = match (parse_pos("attn_dp_size"), spec.dp_size) {
+        (Some(attn), _) if attn > 1 => parse_pos("dp_size").map(|n| (n, n)),
         (_, Some(size)) => Some((size as u64, size as u64)),
-        _ => parse_pos("dp_size").map(|cluster| {
-            let scale = parse_pos("dp_size_local").map_or(cluster, |local| local.min(cluster));
-            (scale, cluster)
+        _ => parse_pos("dp_size").map(|cluster| match parse_pos("dp_size_local") {
+            Some(local) => {
+                let width = local.min(cluster);
+                (width, width)
+            }
+            None if spec.runtime_type == RuntimeType::Vllm => (1, cluster),
+            None => (cluster, cluster),
         }),
     };
-    match width.filter(|&(_, cluster)| cluster > 1) {
-        Some((scale, cluster)) => GroupedWindow {
-            scale,
-            ranks: if scale > 1 { scale } else { cluster },
-        },
+    match grouped.filter(|&(_, ranks)| ranks > 1) {
+        Some((scale, ranks)) => GroupedWindow { scale, ranks },
         None => GroupedWindow::SINGLE,
     }
 }

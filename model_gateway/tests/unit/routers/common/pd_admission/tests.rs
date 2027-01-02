@@ -14,7 +14,7 @@ use openai_protocol::{
     worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 use smg_worker::{
-    identity::basic::{ConnectionMode, WorkerType},
+    identity::basic::{ConnectionMode, RuntimeType, WorkerType},
     test_support::no_health_check,
 };
 
@@ -1654,4 +1654,38 @@ fn grouped_dp_admission_window_handles_multi_frontend_and_provisional_sglang_loa
         ..Default::default()
     });
     assert_eq!(admission_window(sglang_provisional.as_ref()), Some(3072));
+
+    let vllm_unknown_local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9945")
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("dp_size", "4")
+            .label("max_num_seqs", "64")
+            .discovered_labels(HashMap::from([
+                ("dp_size".to_string(), "4".to_string()),
+                ("max_num_seqs".to_string(), "64".to_string()),
+            ]))
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert_eq!(admission_window(vllm_unknown_local.as_ref()), Some(64));
+    vllm_unknown_local.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 3,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(admission_window(vllm_unknown_local.as_ref()), Some(128));
 }

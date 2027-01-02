@@ -885,8 +885,7 @@ async fn keyed_grpcs_vllm_fallback_width_honors_connector_tls() {
 }
 
 #[tokio::test]
-async fn unpinned_vllm_dp_discovery_preserves_cold_rank_width_and_handles_multi_frontend_or_slow_loads(
-) {
+async fn unpinned_vllm_registration_skips_get_loads_and_refines_window_from_reports() {
     use async_trait::async_trait;
     use wfaas::WorkflowContext;
 
@@ -907,7 +906,6 @@ async fn unpinned_vllm_dp_discovery_preserves_cold_rank_width_and_handles_multi_
     #[derive(Clone)]
     enum LoadOutcome {
         Answer(Result<WorkerLoadResponse, tonic::Code>),
-        Delayed(Duration, WorkerLoadResponse),
         Stall,
     }
 
@@ -934,10 +932,6 @@ async fn unpinned_vllm_dp_discovery_preserves_cold_rank_width_and_handles_multi_
                 LoadOutcome::Answer(res) => res
                     .clone()
                     .map_err(|code| tonic::Status::new(code, "scripted")),
-                LoadOutcome::Delayed(delay, resp) => {
-                    tokio::time::sleep(*delay).await;
-                    Ok(resp.clone())
-                }
                 LoadOutcome::Stall => std::future::pending().await,
             }
         }
@@ -1016,7 +1010,10 @@ async fn unpinned_vllm_dp_discovery_preserves_cold_rank_width_and_handles_multi_
         }
     }
 
-    let register = |dp_size: &'static str, dp_aware: bool, outcome: LoadOutcome| async move {
+    let register = |dp_size: &'static str,
+                    dp_aware: bool,
+                    extra_labels: &'static [(&'static str, &'static str)],
+                    outcome: LoadOutcome| async move {
         let calls = Arc::new(AtomicUsize::new(0));
         let conn = Arc::new(ProbeConn {
             inner: ScriptedAnswers::describing(
@@ -1038,6 +1035,9 @@ async fn unpinned_vllm_dp_discovery_preserves_cold_rank_width_and_handles_multi_
         let mut spec = WorkerSpec::new("grpc://127.0.0.1:50051");
         spec.worker_type = WorkerType::Decode;
         spec.runtime_type = RuntimeType::Vllm;
+        for &(key, val) in extra_labels {
+            spec.labels.insert(key.to_string(), val.to_string());
+        }
         let mut data = WorkerRegistrationWorkflowData::new(
             spec,
             WorkerRegistrationMode::Upsert,
@@ -1056,132 +1056,99 @@ async fn unpinned_vllm_dp_discovery_preserves_cold_rank_width_and_handles_multi_
         .expect("DiscoverMetadataStep must not block on GetLoads")
         .expect("DiscoverMetadataStep succeeds");
         assert_eq!(meta, StepResult::Success);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(!ctx.data.discovered_labels.contains_key("dp_size_local"));
-        let dp = tokio::time::timeout(
-            Duration::from_secs(10),
-            DiscoverDpInfoStep.execute(&mut ctx),
-        )
-        .await
-        .expect("DiscoverDpInfoStep must finish inside its 10 s step budget")
-        .expect("DiscoverDpInfoStep succeeds");
+        let dp = tokio::time::timeout(Duration::from_secs(1), DiscoverDpInfoStep.execute(&mut ctx))
+            .await
+            .expect("DiscoverDpInfoStep must not wait on GetLoads")
+            .expect("DiscoverDpInfoStep succeeds");
         assert_eq!(dp, StepResult::Success);
+        let dp_info = ctx.data.dp_info.clone();
         let created = CreateLocalWorkerStep
             .execute(&mut ctx)
             .await
             .expect("CreateLocalWorkerStep succeeds");
         assert_eq!(created, StepResult::Success);
         let workers = ctx.data.actual_workers.expect("workers built");
-        (
-            workers,
-            ctx.data.discovered_labels,
-            calls.load(Ordering::SeqCst),
-        )
+        (workers, dp_info, calls.load(Ordering::SeqCst))
     };
 
     tokio::time::pause();
 
-    let (cold_dp2, _, calls) = register(
-        "2",
+    let (workers, dp_info, calls) = register(
+        "4",
         false,
-        LoadOutcome::Answer(Ok(WorkerLoadResponse {
-            dp_rank_count: 2,
-            dp_rank_count_unverified: true,
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 0,
-                    is_placeholder: true,
-                    max_running_requests: 64,
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 1,
-                    max_running_requests: 64,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        })),
+        &[],
+        LoadOutcome::Answer(Err(tonic::Code::Unavailable)),
     )
     .await;
-    assert_eq!(calls, 1);
-    assert_eq!(effective_running_window(cold_dp2[0].as_ref()), Some(128));
-    assert!(!cold_dp2[0]
+    assert_eq!(calls, 0);
+    assert!(dp_info.is_none());
+    let w = &workers[0];
+    assert!(!w.metadata().spec.labels.contains_key("dp_size_local"));
+    assert!(!w.metadata().discovered_labels.contains_key("dp_size_local"));
+    assert_eq!(effective_running_window(w.as_ref()), Some(64));
+
+    w.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 3,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(effective_running_window(w.as_ref()), Some(128));
+
+    w.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 4,
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(effective_running_window(w.as_ref()), Some(256));
+
+    let (stalled, stalled_info, stalled_calls) =
+        register("4", false, &[], LoadOutcome::Stall).await;
+    assert_eq!(stalled_calls, 0);
+    assert!(stalled_info.is_none());
+    assert!(!stalled[0]
         .metadata()
         .spec
         .labels
         .contains_key("dp_size_local"));
+    assert_eq!(effective_running_window(stalled[0].as_ref()), Some(64));
 
-    let (multi_fe, discovered, _) = register(
-        "4",
-        false,
-        LoadOutcome::Delayed(
-            Duration::from_secs(3),
-            WorkerLoadResponse {
-                dp_rank_count: 2,
-                ..Default::default()
-            },
-        ),
-    )
-    .await;
-    assert!(!discovered.contains_key("dp_size_local"));
+    let (override_workers, override_info, override_calls) =
+        register("4", false, &[("max_num_seqs", "80")], LoadOutcome::Stall).await;
+    assert_eq!(override_calls, 0);
+    assert!(override_info.is_none());
     assert_eq!(
-        multi_fe[0]
-            .metadata()
-            .spec
-            .labels
-            .get("dp_size_local")
-            .map(String::as_str),
-        Some("2")
+        effective_running_window(override_workers[0].as_ref()),
+        Some(80)
     );
-    assert_eq!(effective_running_window(multi_fe[0].as_ref()), Some(128));
 
-    for outcome in [
-        LoadOutcome::Stall,
-        LoadOutcome::Answer(Err(tonic::Code::Unavailable)),
-        LoadOutcome::Answer(Err(tonic::Code::Unimplemented)),
-        LoadOutcome::Answer(Ok(WorkerLoadResponse {
-            dp_rank_count: 2,
-            dp_rank_count_unverified: true,
-            loads: vec![SchedulerLoadSnapshot {
-                dp_rank: 0,
-                max_running_requests: 64,
-                ..Default::default()
-            }],
-            ..Default::default()
-        })),
-    ] {
-        let (workers, _, _) = register("4", false, outcome).await;
-        let w = &workers[0];
-        assert_eq!(
-            w.metadata()
-                .spec
-                .labels
-                .get("model_path")
-                .map(String::as_str),
-            Some("org/model-a")
-        );
-        assert_eq!(effective_running_window(w.as_ref()), Some(64));
-        w.record_running_window(&WorkerLoadResponse {
-            dp_rank_count: 2,
-            loads: vec![
-                SchedulerLoadSnapshot {
-                    dp_rank: 2,
-                    max_running_requests: 64,
-                    ..Default::default()
-                },
-                SchedulerLoadSnapshot {
-                    dp_rank: 3,
-                    max_running_requests: 64,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        assert_eq!(effective_running_window(w.as_ref()), Some(128));
-    }
+    let (explicit_local, explicit_info, explicit_calls) =
+        register("4", false, &[("dp_size_local", "2")], LoadOutcome::Stall).await;
+    assert_eq!(explicit_calls, 0);
+    assert!(explicit_info.is_none());
+    assert_eq!(
+        effective_running_window(explicit_local[0].as_ref()),
+        Some(128)
+    );
 
-    let (pinned, _, pinned_calls) = register("4", true, LoadOutcome::Stall).await;
+    let (pinned, pinned_info, pinned_calls) = register("4", true, &[], LoadOutcome::Stall).await;
     assert_eq!(pinned.len(), 4);
+    assert_eq!(pinned_info.map(|info| info.dp_size), Some(4));
     assert_eq!(pinned_calls, 0);
 }
