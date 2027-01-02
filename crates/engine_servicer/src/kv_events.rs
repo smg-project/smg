@@ -757,7 +757,7 @@ pub(crate) trait RankLoads: Send + Sync {
     }
 
     /// Worker-wide realtime session accounting, when a realtime backend is mounted; `None` on
-    /// unary-only servicers so `EngineLoad.values` remains empty.
+    /// unary-only servicers so no realtime entries are appended to `EngineLoad.values`.
     fn realtime_load(&self) -> Option<crate::realtime::RealtimeAccountingSnapshot> {
         None
     }
@@ -802,7 +802,7 @@ pub(crate) async fn yield_for_flush() {
     .await;
 }
 
-fn ceil_millis(duration: Duration) -> u32 {
+pub(crate) fn ceil_millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 

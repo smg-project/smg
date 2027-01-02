@@ -7,6 +7,7 @@ use std::{
         Arc, Condvar, Mutex as StdMutex,
     },
     thread,
+    time::Duration,
 };
 
 use dashmap::try_result::TryResult;
@@ -15,6 +16,7 @@ use super::*;
 use crate::common::SizeKey;
 
 const MAX_WAIT_YIELDS: usize = 5_000_000;
+const GATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct AbortOnPanic<'a>(&'a AtomicBool);
 
@@ -54,7 +56,16 @@ impl SyncGate {
             return true;
         }
         while !guard.1 && !guard.2 {
-            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            let (next, wait_res) = self
+                .cvar
+                .wait_timeout(guard, GATE_TIMEOUT)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if wait_res.timed_out() && !guard.1 && !guard.2 {
+                guard.2 = true;
+                self.cvar.notify_all();
+                panic!("SyncGate timed out after {GATE_TIMEOUT:?} (deadlock or missing hook)");
+            }
         }
         !guard.2
     }
@@ -87,6 +98,7 @@ impl Drop for ClearInterleaveHooksOnDrop {
         BEFORE_EXTEND_PUBLISH_HOOK.with(|c| *c.borrow_mut() = None);
         ON_EXTEND_CONTEND_HOOK.with(|c| *c.borrow_mut() = None);
         AFTER_EVICT_LEAF_CHECK_HOOK.with(|c| *c.borrow_mut() = None);
+        AFTER_CLONE_GRAFT_HOOK.with(|c| *c.borrow_mut() = None);
         MERGE_AFTER_CLONE_HOOK.with(|c| *c.borrow_mut() = None);
         hit_state_tests::HIT_GAPS.with(|c| *c.borrow_mut() = (0, None));
         hit_state_tests::FALLBACK_STEPS.with(|c| *c.borrow_mut() = (0, None));
@@ -158,19 +170,7 @@ fn find_same_shard_chars(
     panic!("failed to find {count} same-shard chars");
 }
 
-#[derive(Clone, Copy)]
-struct RootCheckMode {
-    allow_empty_nodes: bool,
-    // Keep separate from purged-only checks so root-orphan race pins sit cleanly beside main.
-    check_root_bitset_parity: bool,
-}
-
-fn assert_string_tree_invariants(
-    tree: &Tree,
-    tracked: &[TenantKey],
-    purged: &[TenantKey],
-    mode: RootCheckMode,
-) {
+fn assert_string_tree_invariants(tree: &Tree, tracked: &[TenantKey], purged: &[TenantKey]) {
     let mut actual: BTreeMap<String, usize> = BTreeMap::new();
     let mut stack: Vec<NodeRef> = vec![Arc::clone(&tree.root)];
     while let Some(parent) = stack.pop() {
@@ -189,12 +189,10 @@ fn assert_string_tree_invariants(
                 .and_then(Weak::upgrade)
                 .expect("reachable child must have live parent");
             assert!(Arc::ptr_eq(&upgraded, &parent));
-            if !mode.allow_empty_nodes {
-                assert!(
-                    !child.is_empty(),
-                    "reachable non-root node must not be an empty orphan"
-                );
-            }
+            assert!(
+                !child.is_empty(),
+                "reachable non-root node must not be an empty orphan"
+            );
             let weight = chars + NODE_WEIGHT;
             for tenant_entry in &child.tenant_last_access_time {
                 *actual
@@ -228,30 +226,30 @@ fn assert_string_tree_invariants(
         );
     }
 
-    if mode.check_root_bitset_parity {
-        for key in tracked {
-            let in_root = tree.root.tenant_last_access_time.contains_key(key);
-            let in_bitset = tree.root_tenants.contains(key.slot());
-            assert_eq!(
-                in_bitset,
-                in_root,
-                "root_tenants bitset disagrees with root map for {}",
-                key.as_ref()
-            );
-        }
+    for key in tracked {
+        let in_root = tree.root.tenant_last_access_time.contains_key(key);
+        let in_bitset = tree.root_tenants.contains(key.slot());
+        assert_eq!(
+            in_bitset,
+            in_root,
+            "root_tenants bitset disagrees with root map for {}",
+            key.as_ref()
+        );
     }
 
     for key in purged {
-        let is_live = actual.get(key.as_ref()).copied().unwrap_or(0) > 0;
-        if !is_live {
-            assert!(
-                !tree.tenant_char_count.contains_key(key),
-                "purged tenant {} left a zero-count row",
-                key.as_ref()
-            );
-            assert!(!tree.root.tenant_last_access_time.contains_key(key));
-            assert!(!tree.root_tenants.contains(key.slot()));
-        }
+        assert!(
+            !actual.contains_key(key.as_ref()),
+            "purged tenant {} still owns reachable nodes",
+            key.as_ref()
+        );
+        assert!(
+            !tree.tenant_char_count.contains_key(key),
+            "purged tenant {} left a count row",
+            key.as_ref()
+        );
+        assert!(!tree.root.tenant_last_access_time.contains_key(key));
+        assert!(!tree.root_tenants.contains(key.slot()));
     }
 }
 
@@ -283,6 +281,7 @@ fn string_tree_same_shard_dashmap_lock_order_torture_three_threads() {
         let node_b = Arc::clone(tree.root.children.get(&ch_b).expect("ch_b").value());
         let aborted = AtomicBool::new(false);
         let t3_started = SyncGate::new(2);
+        let t3_saw_locked = AtomicBool::new(false);
 
         thread::scope(|scope| {
             let _abort = AbortOnPanic(&aborted);
@@ -327,17 +326,22 @@ fn string_tree_same_shard_dashmap_lock_order_torture_three_threads() {
                 let _guard = AbortOnPanic(&aborted);
                 let _ = tree.match_and_insert(&fork_a, t_a.as_ref());
             });
-            let t1_blocked = wait_until(&aborted, || node_a.text.try_read().is_none());
+            let t1_blocked = wait_until(&aborted, || {
+                node_a.text.try_read().is_none()
+                    && matches!(tree.root.children.try_get(&ch_b), TryResult::Locked)
+            });
 
-            // Thread 3 contends on the same `root.children` shard (`ch_b`) and same count shard.
+            // Thread 3 observes `t1`'s shared `root.children` shard lock before entering `match_and_insert`.
             let t3 = scope.spawn(|| {
                 let _guard = AbortOnPanic(&aborted);
                 let _g = AbortUnfinishedGatesOnDrop(&[&t3_started]);
+                if matches!(tree.root.children.try_get(&ch_b), TryResult::Locked) {
+                    t3_saw_locked.store(true, Ordering::Release);
+                }
                 t3_started.wait();
                 let _ = tree.match_and_insert(&leaf_b, t_a.as_ref());
             });
             assert!(t3_started.wait());
-            thread::yield_now();
 
             drop(count_shard_hold);
             t1.join().expect("split thread");
@@ -347,18 +351,14 @@ fn string_tree_same_shard_dashmap_lock_order_torture_three_threads() {
                 t1_blocked,
                 "mode {mode_idx}: split thread did not block holding root.children + node_a.text"
             );
+            assert!(
+                t3_saw_locked.load(Ordering::Acquire),
+                "mode {mode_idx}: t3 did not observe shared root.children shard locked by t1"
+            );
         });
 
         tree.remove_tenant_all(&tenant(t_c.as_ref()));
-        assert_string_tree_invariants(
-            &tree,
-            &tenants,
-            std::slice::from_ref(t_c),
-            RootCheckMode {
-                allow_empty_nodes: mode_idx == 2,
-                check_root_bitset_parity: true,
-            },
-        );
+        assert_string_tree_invariants(&tree, &tenants, std::slice::from_ref(t_c));
         let fork_hit = tree.match_prefix_with_counts(&fork_a);
         assert_eq!(fork_hit.matched_char_count, fork_a.len());
         assert_eq!(fork_hit.matched_tenants, vec![tenant(t_a.as_ref())]);
@@ -603,15 +603,7 @@ fn string_tree_split_hooks_pinned_beside_reader_evict_idle_and_size_sweep() {
         assert_eq!(hook_hits.load(Ordering::Acquire), 2);
         assert!(reader_hook_fired.load(Ordering::Acquire));
 
-        assert_string_tree_invariants(
-            &tree,
-            &[t_bystander, t_old, t_new],
-            &[],
-            RootCheckMode {
-                allow_empty_nodes: false,
-                check_root_bitset_parity: true,
-            },
-        );
+        assert_string_tree_invariants(&tree, &[t_bystander, t_old, t_new], &[]);
     }
 }
 
@@ -663,15 +655,7 @@ fn string_tree_match_and_insert_select_boundary_beside_all_eviction_paths() {
         });
 
         assert_eq!(result.matched_char_count, prompt.len());
-        assert_string_tree_invariants(
-            &tree,
-            &[t_old, t_new.clone()],
-            &[],
-            RootCheckMode {
-                allow_empty_nodes: evict_kind == 2,
-                check_root_bitset_parity: true,
-            },
-        );
+        assert_string_tree_invariants(&tree, &[t_old, t_new.clone()], &[]);
         let after = tree.match_prefix_with_counts(prompt);
         assert_eq!(after.matched_char_count, prompt.len());
         assert_eq!(after.tenant.as_ref(), t_new.as_ref());
@@ -691,12 +675,21 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
     let aborted = AtomicBool::new(false);
     let at_evict_leaf = Arc::new(SyncGate::new(2));
     let release_evict = Arc::new(SyncGate::new(2));
+    let reader_in_hit = Arc::new(SyncGate::new(2));
+    let release_reader = Arc::new(SyncGate::new(2));
     let evict_hook_fired = Arc::new(AtomicBool::new(false));
     let contend_hook_fired = Arc::new(AtomicBool::new(false));
+    let reader_hook_fired = Arc::new(AtomicBool::new(false));
+    let fallback_steps = Arc::new(AtomicUsize::new(0));
 
     thread::scope(|scope| {
         let _abort = AbortOnPanic(&aborted);
-        let _gates = AbortUnfinishedGatesOnDrop(&[&at_evict_leaf, &release_evict]);
+        let _gates = AbortUnfinishedGatesOnDrop(&[
+            &at_evict_leaf,
+            &release_evict,
+            &reader_in_hit,
+            &release_reader,
+        ]);
         let evictor = scope.spawn(|| {
             let _guard = AbortOnPanic(&aborted);
             let _g = AbortUnfinishedGatesOnDrop(&[&at_evict_leaf, &release_evict]);
@@ -725,6 +718,42 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
             "evictor must hold EvictGuard on base_node at AFTER_EVICT_LEAF_CHECK_HOOK"
         );
 
+        // Park `reader` inside `finish_fast_hit` on `base_node` before eviction detaches it.
+        let reader = scope.spawn(|| {
+            let _guard = AbortOnPanic(&aborted);
+            let _g = AbortUnfinishedGatesOnDrop(&[&reader_in_hit, &release_reader]);
+            let _clear = ClearInterleaveHooksOnDrop;
+            let r_in = Arc::clone(&reader_in_hit);
+            let r_rel = Arc::clone(&release_reader);
+            let r_fired = Arc::clone(&reader_hook_fired);
+            let fb_steps = Arc::clone(&fallback_steps);
+            hit_state_tests::HIT_GAPS.with(|c| {
+                *c.borrow_mut() = (
+                    0,
+                    Some(Box::new(move || {
+                        r_fired.store(true, Ordering::Release);
+                        r_in.wait();
+                        r_rel.wait();
+                    })),
+                );
+            });
+            hit_state_tests::FALLBACK_STEPS.with(|c| {
+                *c.borrow_mut() = (
+                    0,
+                    Some(Box::new(move || {
+                        fb_steps.fetch_add(1, Ordering::AcqRel);
+                    })),
+                );
+            });
+            let hit = tree.match_prefix_with_counts("base_extended");
+            assert!(
+                reader_hook_fired.load(Ordering::Acquire),
+                "reader HIT_GAPS hook did not fire"
+            );
+            hit
+        });
+        assert!(reader_in_hit.wait());
+
         let extender = scope.spawn(|| {
             let _guard = AbortOnPanic(&aborted);
             let _clear = ClearInterleaveHooksOnDrop;
@@ -740,32 +769,23 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
                 "ON_EXTEND_CONTEND_HOOK did not fire"
             );
         });
-        let reader = scope.spawn(|| {
-            let _guard = AbortOnPanic(&aborted);
-            tree.match_prefix_with_counts("base_extended")
-        });
 
         // Bounded spin avoids hanging if the hook never fires; always release evictor first.
         let contended = wait_until(&aborted, || contend_hook_fired.load(Ordering::Acquire));
         release_evict.wait();
-
-        let hit = reader.join().expect("reader thread");
-        let valid_hit = (hit.matched_char_count == 0
-            && hit.matched_tenants.is_empty()
-            && (hit.tenant.as_ref() == "empty"
-                || hit.tenant.as_ref() == t0.as_ref()
-                || hit.tenant.as_ref() == t1.as_ref()))
-            || ((hit.matched_char_count == "base".len()
-                || hit.matched_char_count == "base_extended".len())
-                && hit.tenant.as_ref() == t0.as_ref()
-                && hit.matched_tenants == vec![tenant(t0.as_ref())]);
-        assert!(
-            valid_hit,
-            "concurrent reader returned invalid answer: len={}, tenant={}, holders={:?}",
-            hit.matched_char_count, hit.tenant, hit.matched_tenants
-        );
-        extender.join().expect("extender thread");
         evictor.join().expect("evictor thread");
+        extender.join().expect("extender thread");
+
+        // Resume `reader` after `base_node` was evicted and `"base_extended"` published.
+        release_reader.wait();
+        let hit = reader.join().expect("reader thread");
+        assert_eq!(hit.matched_char_count, "base_extended".len());
+        assert_eq!(hit.tenant.as_ref(), t0.as_ref());
+        assert_eq!(hit.matched_tenants, vec![tenant(t0.as_ref())]);
+        assert!(
+            fallback_steps.load(Ordering::Acquire) > 0,
+            "detached base_node must force match_prefix_held fallback"
+        );
         assert!(
             contended,
             "extender did not hit ON_EXTEND_CONTEND_HOOK while evictor held EvictGuard"
@@ -774,6 +794,7 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
 
     assert!(evict_hook_fired.load(Ordering::Acquire));
     assert!(contend_hook_fired.load(Ordering::Acquire));
+    assert!(reader_hook_fired.load(Ordering::Acquire));
     assert_eq!(
         tree.prefix_match_tenant("base_extended", t0.as_ref()),
         "base_extended"
@@ -781,15 +802,7 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
     let post_hit = tree.match_prefix_with_counts("base_extended");
     assert_eq!(post_hit.matched_char_count, "base_extended".len());
     assert_eq!(post_hit.matched_tenants, vec![tenant(t0.as_ref())]);
-    assert_string_tree_invariants(
-        &tree,
-        &[t0, t1],
-        &[],
-        RootCheckMode {
-            allow_empty_nodes: false,
-            check_root_bitset_parity: true,
-        },
-    );
+    assert_string_tree_invariants(&tree, &[t0, t1], &[]);
 }
 
 #[test]
@@ -808,42 +821,46 @@ fn string_tree_merge_tree_after_clone_hook_pinned_beside_split_and_evict() {
     remote.insert_text("common_root_gamma", t_remote.as_ref());
     remote.insert_text("remote_only_path", t_remote.as_ref());
 
-    let at_after_clone = Arc::new(SyncGate::new(3));
+    let at_mid_merge = Arc::new(SyncGate::new(3));
     let release_merge = Arc::new(SyncGate::new(3));
     let hook_fired = Arc::new(AtomicBool::new(false));
 
     thread::scope(|scope| {
-        let _gates = AbortUnfinishedGatesOnDrop(&[&at_after_clone, &release_merge]);
+        let _gates = AbortUnfinishedGatesOnDrop(&[&at_mid_merge, &release_merge]);
         let merger = scope.spawn(|| {
-            let _g = AbortUnfinishedGatesOnDrop(&[&at_after_clone, &release_merge]);
+            let _g = AbortUnfinishedGatesOnDrop(&[&at_mid_merge, &release_merge]);
             let _clear = ClearInterleaveHooksOnDrop;
-            let m_a = Arc::clone(&at_after_clone);
+            let m_a = Arc::clone(&at_mid_merge);
             let m_r = Arc::clone(&release_merge);
             let fired = Arc::clone(&hook_fired);
-            MERGE_AFTER_CLONE_HOOK.with(|c| {
+            // Pause inside `merge_nodes` after splitting `common_root_` and cloning `gamma`,
+            // overlapping `dest` split/extension and idle eviction with live `merge_nodes`.
+            AFTER_CLONE_GRAFT_HOOK.with(|c| {
                 *c.borrow_mut() = Some(Box::new(move || {
-                    fired.store(true, Ordering::Release);
-                    m_a.wait();
-                    m_r.wait();
+                    if !fired.swap(true, Ordering::AcqRel) {
+                        m_a.wait();
+                        m_r.wait();
+                    }
                 }));
             });
             dest.merge_tree(&remote);
             assert!(
                 hook_fired.load(Ordering::Acquire),
-                "MERGE_AFTER_CLONE_HOOK did not fire"
+                "AFTER_CLONE_GRAFT_HOOK did not fire inside merge_nodes"
             );
         });
 
         let splitter = scope.spawn(|| {
-            let _g = AbortUnfinishedGatesOnDrop(&[&at_after_clone, &release_merge]);
-            at_after_clone.wait();
+            let _g = AbortUnfinishedGatesOnDrop(&[&at_mid_merge, &release_merge]);
+            at_mid_merge.wait();
             let _ = dest.match_and_insert("common_root_beta", t_split.as_ref());
+            let _ = dest.match_and_insert("common_root_alphax", t_split.as_ref());
             release_merge.wait();
         });
 
         let evictor = scope.spawn(|| {
-            let _g = AbortUnfinishedGatesOnDrop(&[&at_after_clone, &release_merge]);
-            at_after_clone.wait();
+            let _g = AbortUnfinishedGatesOnDrop(&[&at_mid_merge, &release_merge]);
+            at_mid_merge.wait();
             dest.evict_idle(cutoff);
             release_merge.wait();
         });
@@ -856,6 +873,7 @@ fn string_tree_merge_tree_after_clone_hook_pinned_beside_split_and_evict() {
     assert!(hook_fired.load(Ordering::Acquire));
     for (expected, owner) in [
         ("common_root_alpha", t_dest.as_ref()),
+        ("common_root_alphax", t_split.as_ref()),
         ("common_root_beta", t_split.as_ref()),
         ("common_root_gamma", t_remote.as_ref()),
         ("remote_only_path", t_remote.as_ref()),
@@ -866,15 +884,7 @@ fn string_tree_merge_tree_after_clone_hook_pinned_beside_split_and_evict() {
             "missing expected merged/live path {expected} for {owner}"
         );
     }
-    assert_string_tree_invariants(
-        &dest,
-        &[t_dest, t_split, t_remote],
-        &[],
-        RootCheckMode {
-            allow_empty_nodes: false,
-            check_root_bitset_parity: true,
-        },
-    );
+    assert_string_tree_invariants(&dest, &[t_dest, t_split, t_remote], &[]);
     let stale_hit = dest.match_prefix_with_counts("stale_leaf");
     assert_eq!(stale_hit.matched_char_count, 0);
     assert!(stale_hit.matched_tenants.is_empty());
@@ -953,24 +963,8 @@ fn string_tree_merge_tree_quiesce_waits_for_remote_mutation_without_deadlock() {
             "missing expected merged/dest path {expected} for {owner}"
         );
     }
-    assert_string_tree_invariants(
-        &remote,
-        std::slice::from_ref(&t_rem),
-        &[],
-        RootCheckMode {
-            allow_empty_nodes: false,
-            check_root_bitset_parity: true,
-        },
-    );
-    assert_string_tree_invariants(
-        &dest,
-        &[t_dest, t_rem],
-        &[],
-        RootCheckMode {
-            allow_empty_nodes: false,
-            check_root_bitset_parity: true,
-        },
-    );
+    assert_string_tree_invariants(&remote, std::slice::from_ref(&t_rem), &[]);
+    assert_string_tree_invariants(&dest, &[t_dest, t_rem], &[]);
 }
 
 #[test]
@@ -1039,26 +1033,10 @@ fn string_tree_clear_inner_interleaved_with_readers_evict_and_post_clear_insert(
     assert!(tree.tenant_char_count.is_empty());
     assert_eq!(tree.total_char_size(), 0);
     assert_eq!(tree.iter_entries().count(), 0);
-    assert_string_tree_invariants(
-        &tree,
-        &tenants,
-        &tenants,
-        RootCheckMode {
-            allow_empty_nodes: false,
-            check_root_bitset_parity: true,
-        },
-    );
+    assert_string_tree_invariants(&tree, &tenants, &tenants);
 
     let _ = tree.match_and_insert("fresh_after_clear", t0.as_ref());
-    assert_string_tree_invariants(
-        &tree,
-        &tenants,
-        std::slice::from_ref(t1),
-        RootCheckMode {
-            allow_empty_nodes: false,
-            check_root_bitset_parity: true,
-        },
-    );
+    assert_string_tree_invariants(&tree, &tenants, std::slice::from_ref(t1));
     assert_eq!(
         tree.prefix_match_tenant("fresh_after_clear", t0.as_ref()),
         "fresh_after_clear"
