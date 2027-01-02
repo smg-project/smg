@@ -1751,6 +1751,10 @@ async fn requeued_http_victim_sends_shadow_copy_only_once() {
     tokio::time::timeout(Duration::from_secs(5), arrived.notified())
         .await
         .expect("victim reaches live worker");
+    until("first victim shadow copy finishes before eviction", || {
+        trial_victim_seen.load(Ordering::SeqCst) == 1 && free(copies).0 == 1024
+    })
+    .await;
 
     let high_headers = interactive_headers();
     let high_tenant = caller_meta("high");
@@ -1787,4 +1791,385 @@ async fn requeued_http_victim_sends_shadow_copy_only_once() {
         "requeued victim must send only one shadow copy"
     );
     release.notify_waiters();
+}
+
+#[test]
+fn transcription_relay_finishing_before_watcher_polls_discards_breaker_credit_on_eviction_and_publishes_on_commit(
+) {
+    use std::task::{Context, Poll, Waker};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::oneshot,
+    };
+
+    use crate::server::http_client_builder;
+
+    let spec = preempt_spec(30_000, "before_first_byte");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    for evict_victim in [true, false] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        ::metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("stub port");
+                let url = format!("http://{}", listener.local_addr().expect("local addr"));
+                let body_release = Arc::new(Notify::new());
+                let (eof_tx, eof_rx) = oneshot::channel::<()>();
+                let srv_release = Arc::clone(&body_release);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "short-lived loopback HTTP server for test request"
+                )]
+                tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.expect("accept");
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let head = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    sock.write_all(head).await.expect("write head");
+                    srv_release.notified().await;
+                    sock.write_all(b"data: {\"text\":\"hi\"}\n\n")
+                        .await
+                        .expect("write body");
+                    sock.shutdown().await.expect("shutdown write");
+                    while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {}
+                    let _ = eof_tx.send(());
+                });
+
+                let registry = Arc::new(WorkerRegistry::new());
+                let slot_worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("http://127.0.0.1:25")
+                        .health_config(no_health_check())
+                        .models(vec![ModelCard::new("m")])
+                        .build(),
+                );
+                registry.register(Arc::clone(&slot_worker)).expect("register");
+                let relay_worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new(&url)
+                        .health_config(no_health_check())
+                        .models(vec![ModelCard::new("m")])
+                        .circuit_breaker_config(CircuitBreakerConfig {
+                            failure_threshold: 2,
+                            ..CircuitBreakerConfig::DEFAULT
+                        })
+                        .build(),
+                );
+                relay_worker.record_circuit_breaker_outcome(false);
+                assert_eq!(relay_worker.circuit_breaker_state(), CircuitState::Closed);
+
+                let policies = engine_registry();
+                policies.set_engine(engine_under(&registry, &spec));
+                tokio::task::yield_now().await;
+
+                let client = http_client_builder()
+                    .pool_max_idle_per_host(0)
+                    .build()
+                    .expect("http client");
+                let res = client.get(&url).send().await.expect("head response");
+
+                let relay_worker_inner = Arc::clone(&relay_worker);
+                let policies_inner = policies.clone();
+                let registry_inner = Arc::clone(&registry);
+                let _ = placement::watched(&policies, async move {
+                    let outcome =
+                        Router::begin_route_for(&registry_inner, "/v1/audio/transcriptions", "m", true);
+                    let hold = placement::RequestHold::default();
+                    let placed = placement::select_single(
+                        &registry_inner,
+                        &policies_inner,
+                        "m",
+                        RoutingPool::HttpRegular,
+                        None,
+                        PlacementInputs {
+                            hold: Some(&hold),
+                            ..PlacementInputs::default()
+                        },
+                        || placement::Stated::nothing().of_caller(0, 0),
+                    )
+                    .expect("victim placed");
+                    let wait = placement::take_preemptible();
+                    let guard = placed.guard_keeping_end(None);
+                    let end = placement::RequestEnd::of(&guard);
+                    let response = relay_transcription_stream(
+                        res,
+                        StatusCode::OK,
+                        &relay_worker_inner,
+                        end,
+                        guard,
+                        outcome,
+                        Charges::default(),
+                        Instant::now(),
+                    );
+                    let work = std::pin::pin!(async move { Ok(Some(response)) });
+                    let mut watched_attempt = std::pin::pin!(placement::watch_attempt(
+                        &policies_inner,
+                        "m",
+                        RoutingPool::HttpRegular,
+                        wait,
+                        work,
+                    ));
+                    let mut noop = Context::from_waker(Waker::noop());
+                    assert!(
+                        watched_attempt.as_mut().poll(&mut noop).is_pending(),
+                        "watcher must park in PendingFirstFrame before any frame arrives"
+                    );
+
+                    let _high_turn = if evict_victim {
+                        let high_hold = placement::RequestHold::default();
+                        let _ = placement::select_single(
+                            &registry_inner,
+                            &policies_inner,
+                            "m",
+                            RoutingPool::HttpRegular,
+                            None,
+                            PlacementInputs {
+                                hold: Some(&high_hold),
+                                ..PlacementInputs::default()
+                            },
+                            || placement::Stated::nothing().of_caller(0, 100),
+                        );
+                        placement::turn(high_hold, &policies_inner)
+                    } else {
+                        None
+                    };
+
+                    body_release.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), eof_rx)
+                        .await
+                        .expect("transcription relay reads EOF")
+                        .expect("eof channel");
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+
+                    let polled = watched_attempt.as_mut().poll(&mut noop);
+                    if evict_victim {
+                        let Poll::Ready(Err(turning)) = polled else {
+                            panic!("eviction must win when PendingFirstFrame polls after notification");
+                        };
+                        drop((turning, placed));
+                    } else {
+                        let Poll::Ready(Ok(Ok(Some(committed)))) = polled else {
+                            panic!("watcher must commit when not evicted");
+                        };
+                        drop((committed, placed));
+                    }
+                    Response::new(Body::empty())
+                })
+                .await;
+
+                until("transcription relay drops worker reference", || {
+                    Arc::strong_count(&relay_worker) == 1
+                })
+                .await;
+
+                relay_worker.record_circuit_breaker_outcome(false);
+                if evict_victim {
+                    assert_eq!(
+                        relay_worker.circuit_breaker_state(),
+                        CircuitState::Open,
+                        "evicted transcription relay must not reset worker failure streak"
+                    );
+                    assert!(
+                        !handle
+                            .render()
+                            .contains("smg_router_request_duration_seconds_count{"),
+                        "evicted transcription relay must suppress router duration"
+                    );
+                } else {
+                    assert_eq!(
+                        relay_worker.circuit_breaker_state(),
+                        CircuitState::Closed,
+                        "committed transcription relay must record 200 breaker credit"
+                    );
+                    assert!(
+                        handle
+                            .render()
+                            .contains("smg_router_request_duration_seconds_count{"),
+                        "committed transcription relay must publish router duration"
+                    );
+                }
+            });
+        });
+    }
+}
+
+#[tokio::test]
+async fn stalled_streaming_400_stays_preemptible_on_chat_and_transcription() {
+    #[derive(Clone, Copy, Debug)]
+    enum RouteKind {
+        Chat,
+        Transcription,
+    }
+
+    let spec = preempt_spec(30_000, "before_first_byte");
+    for kind in [RouteKind::Chat, RouteKind::Transcription] {
+        let head_sent = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let seen = Arc::new(AtomicUsize::new(0));
+
+        let make_stalled_400 = || {
+            let head_sent = Arc::clone(&head_sent);
+            let release = Arc::clone(&release);
+            let seen = Arc::clone(&seen);
+            move || {
+                let head_sent = Arc::clone(&head_sent);
+                let release = Arc::clone(&release);
+                let seen = Arc::clone(&seen);
+                async move {
+                    let idx = seen.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        let body = stream::once(async move {
+                            head_sent.notify_one();
+                            release.notified().await;
+                            Ok::<_, Infallible>(Bytes::from_static(b"{\"error\":\"late\"}"))
+                        });
+                        (
+                            StatusCode::BAD_REQUEST,
+                            [(CONTENT_TYPE, "application/json")],
+                            Body::from_stream(body),
+                        )
+                            .into_response()
+                    } else if idx == 1 {
+                        ([(CONTENT_TYPE, "application/json")], CHAT_JSON).into_response()
+                    } else {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            [(CONTENT_TYPE, "application/json")],
+                            r#"{"error":"bad"}"#,
+                        )
+                            .into_response()
+                    }
+                }
+            }
+        };
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(make_stalled_400()),
+            )
+            .route(
+                "/v1/audio/transcriptions",
+                axum::routing::post(make_stalled_400()),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback port");
+        let url = format!("http://{}", listener.local_addr().expect("local addr"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub serves");
+        });
+
+        let mut router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
+            1024 * 1024,
+            vec![worker_with_breaker(&url, 5)],
+        );
+        router.retry_config.max_retries = 1;
+        router.max_buffered_request_bytes = 1024;
+        let engine = engine_under(&router.worker_registry, &spec);
+        router.policy_registry.set_engine(engine);
+        router.policy_registry.single_pool_holds().set_enabled(true);
+        let router = Arc::new(router);
+        tokio::task::yield_now().await;
+
+        let low_router = Arc::clone(&router);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent victim request driven by this test"
+        )]
+        let low = tokio::spawn(async move {
+            let tenant = caller_meta("low");
+            let resp = match kind {
+                RouteKind::Chat => {
+                    placement::watched(
+                        &low_router.policy_registry,
+                        low_router.route_chat(None, &tenant, Arc::new(asking("hello", true)), "m"),
+                    )
+                    .await
+                }
+                RouteKind::Transcription => {
+                    let body = TranscriptionRequest {
+                        model: "m".to_string(),
+                        stream: Some(true),
+                        ..Default::default()
+                    };
+                    let audio = AudioFile {
+                        bytes: Bytes::from_static(b"audio"),
+                        file_name: "a.wav".to_string(),
+                        content_type: Some("audio/wav".to_string()),
+                    };
+                    placement::watched(
+                        &low_router.policy_registry,
+                        low_router.route_multipart_transcription(
+                            None,
+                            Some(&tenant),
+                            &body,
+                            audio,
+                            "/v1/audio/transcriptions",
+                            "m",
+                        ),
+                    )
+                    .await
+                }
+            };
+            let status = resp.status();
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect response body")
+                .to_bytes();
+            (status, bytes)
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), head_sent.notified())
+            .await
+            .expect("victim receives stalled 400 head");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let high_headers = interactive_headers();
+        let high_tenant = caller_meta("high");
+        let high_answer = tokio::time::timeout(
+            Duration::from_secs(2),
+            placement::watched(
+                &router.policy_registry,
+                router.route_chat(
+                    Some(&high_headers),
+                    &high_tenant,
+                    Arc::new(asking("urgent", false)),
+                    "m",
+                ),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{kind:?}: stalled streaming 400 must stay preemptible so high-priority work is not blocked")
+        });
+        assert_eq!(high_answer.status(), StatusCode::OK, "{kind:?}");
+
+        let (low_status, low_body) = tokio::time::timeout(Duration::from_secs(5), low)
+            .await
+            .expect("requeued victim finishes")
+            .expect("low task");
+        assert_eq!(low_status, StatusCode::BAD_REQUEST, "{kind:?}");
+        assert_eq!(&low_body[..], br#"{"error":"bad"}"#, "{kind:?}");
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            3,
+            "{kind:?}: low1 + high + low2"
+        );
+        release.notify_waiters();
+    }
 }

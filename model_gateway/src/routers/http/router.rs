@@ -1030,7 +1030,7 @@ impl Router {
                     Some(a) => a.convert_response(res, self.max_payload_size).await,
                     None => res,
                 };
-                if attempt.is_stream && res.status().is_success() {
+                if attempt.is_stream && !is_retryable_response(&res) && !closes_retry_window(&res) {
                     Ok(Some(res))
                 } else {
                     Err(res)
@@ -2031,7 +2031,7 @@ impl Router {
             mark_non_retryable(&mut response);
         }
         placement::insert_issued_session(response.headers_mut(), placed);
-        if attempt.is_stream && response.status().is_success() {
+        if attempt.is_stream && !is_retryable_response(&response) && !stands {
             Ok(Some(response))
         } else {
             Err(response)
@@ -3417,13 +3417,18 @@ fn relay_transcription_stream(
         let effective_status = if stream_failed {
             StatusCode::BAD_GATEWAY
         } else {
-            charges.record_outcome(worker_for_stream.as_ref(), stream_header_status.as_u16());
             stream_header_status
         };
-        worker_error(effective_status);
         if !(client_disconnected && stream_header_status.is_success()) {
             end.report(effective_status.as_u16(), || !stream_failed);
         }
+        drop(end);
+        placement::on_relay_commit(move || {
+            if !stream_failed {
+                charges.record_outcome(worker_for_stream.as_ref(), stream_header_status.as_u16());
+            }
+            worker_error(effective_status);
+        });
         // A client disconnect gets no terminal router metric: it is neither a completed request nor
         // a router or worker failure.
         if client_disconnected {

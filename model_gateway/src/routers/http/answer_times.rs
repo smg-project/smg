@@ -25,6 +25,7 @@ pub(crate) struct AnswerTimes {
     left: u8,
     events: Option<SseDecoder>,
     first_token: Option<Duration>,
+    ended: Option<Duration>,
     failed: bool,
 }
 
@@ -41,6 +42,7 @@ impl AnswerTimes {
             left: MAX_EVENTS,
             events: None,
             first_token: None,
+            ended: None,
             failed: false,
         })
     }
@@ -84,9 +86,18 @@ impl AnswerTimes {
         text || deltas("tool_calls")
     }
 
+    pub(crate) fn stop(&mut self) {
+        self.ended = Some(self.sent.elapsed());
+    }
+
     /// The first token's time, where the stream shows it, and the whole. `None` for a failure.
     pub(crate) fn ended(self) -> Option<(Option<Duration>, Duration)> {
-        (!self.failed).then(|| (self.first_token, self.sent.elapsed()))
+        (!self.failed).then(|| {
+            (
+                self.first_token,
+                self.ended.unwrap_or_else(|| self.sent.elapsed()),
+            )
+        })
     }
 }
 

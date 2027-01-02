@@ -276,9 +276,15 @@ where
                 }
             }
             drop(end);
-            let mirror = if good_head && ended_cleanly { "ok" } else { "error" };
+            if !good_head {
+                return;
+            }
+            if let Some(t) = source.times.as_mut().filter(|_| upstream_sse && ended_cleanly) {
+                t.stop();
+            }
+            let mirror = if ended_cleanly { "ok" } else { "error" };
             on_relay_commit(move || {
-                if good_head && upstream_sse && ended_cleanly {
+                if upstream_sse && ended_cleanly {
                     source.record_times(|| usage.as_ref()?.reported());
                 }
                 if !client_cut {

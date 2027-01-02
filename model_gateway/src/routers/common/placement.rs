@@ -1980,6 +1980,7 @@ type OnRelayCommit = Box<dyn FnOnce() + Send>;
 enum RelayOutcome {
     Pending(Option<DeferredOutcome>, Option<OnRelayCommit>),
     Committed,
+    Cancelled,
     Preempted,
     Requeued,
 }
@@ -2055,7 +2056,7 @@ fn defer_outcome(outcome: DeferredOutcome) -> bool {
     held || RELAY_OUTCOME
         .try_with(|slot| match &mut *slot.lock() {
             RelayOutcome::Committed => false,
-            RelayOutcome::Preempted | RelayOutcome::Requeued => true,
+            RelayOutcome::Cancelled | RelayOutcome::Preempted | RelayOutcome::Requeued => true,
             RelayOutcome::Pending(deferred, _) => {
                 *deferred = Some(outcome);
                 true
@@ -2091,7 +2092,7 @@ impl WatchedRoute {
 impl Drop for WatchedRoute {
     fn drop(&mut self) {
         if let Some(slot) = &self.relay {
-            finish_relay(slot, RelayOutcome::Committed);
+            finish_relay(slot, RelayOutcome::Cancelled);
         }
     }
 }
@@ -2100,7 +2101,7 @@ fn finish_relay(
     slot: &parking_lot::Mutex<RelayOutcome>,
     state: RelayOutcome,
 ) -> Option<DeferredOutcome> {
-    let commit = matches!(state, RelayOutcome::Committed);
+    let run_cb = matches!(state, RelayOutcome::Committed | RelayOutcome::Cancelled);
     let prev = {
         let mut g = slot.lock();
         matches!(*g, RelayOutcome::Pending(..)).then(|| std::mem::replace(&mut *g, state))
@@ -2108,7 +2109,7 @@ fn finish_relay(
     let Some(RelayOutcome::Pending(outcome, cb)) = prev else {
         return None;
     };
-    if let Some(cb) = cb.filter(|_| commit) {
+    if let Some(cb) = cb.filter(|_| run_cb) {
         cb();
     }
     outcome
@@ -2162,16 +2163,24 @@ impl RelaySlot {
     }
 }
 
-pub(crate) fn relay_slot() -> Option<RelaySlot> {
+fn relay_slot_with(replace: bool) -> Option<RelaySlot> {
     WATCHED_ROUTE
         .try_with(|route| {
             let mut r = route.take()?;
             let init = || Arc::new(parking_lot::Mutex::new(RelayOutcome::Pending(None, None)));
+            let prev = replace.then(|| r.relay.take()).flatten();
             let slot = Arc::clone(r.relay.get_or_insert_with(init));
             route.set(Some(r));
+            if let Some(prev) = prev {
+                finish_relay(&prev, RelayOutcome::Preempted);
+            }
             Some(RelaySlot(slot))
         })
         .ok()?
+}
+
+pub(crate) fn relay_slot() -> Option<RelaySlot> {
+    relay_slot_with(false)
 }
 
 pub(crate) fn in_relay_slot<F: Future>(slot: RelaySlot, f: F) -> impl Future<Output = F::Output> {
@@ -2179,7 +2188,7 @@ pub(crate) fn in_relay_slot<F: Future>(slot: RelaySlot, f: F) -> impl Future<Out
 }
 
 pub(crate) fn scope_relay_outcome<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    match relay_slot() {
+    match relay_slot_with(true) {
         Some(slot) => futures_util::future::Either::Right(in_relay_slot(slot, future)),
         None => futures_util::future::Either::Left(future),
     }
@@ -2200,7 +2209,7 @@ pub(crate) fn on_relay_commit(finish: impl FnOnce() + Send + 'static) {
                 *cb = f.take().map(|f| Box::new(f) as OnRelayCommit);
                 false
             }
-            s => matches!(*s, RelayOutcome::Committed),
+            s => matches!(*s, RelayOutcome::Committed | RelayOutcome::Cancelled),
         })
         .unwrap_or(true);
     if let Some(f) = f.filter(|_| run) {
