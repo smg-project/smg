@@ -134,17 +134,14 @@ impl Chooses for BestFit {
                 (at, _) => (room.measure(band, pf), at.unwrap_or(self.held)),
             }
         } else {
-            let measure = room.measure(band, FIRST | DECODES);
-            if !measure.full() {
-                self.fill(order, tickets, asks);
-            }
-            (measure, self.held)
+            (room.measure(band, FIRST | DECODES), usize::MAX)
         };
         if measure.full() {
             return Look::End;
         }
+        self.fill(order, tickets, asks);
         let (mut least, mut best) = (f64::INFINITY, None);
-        for (at, read) in self.reach.iter().take(limit).enumerate() {
+        for (at, read) in self.reach.iter().take(limit.min(self.held)).enumerate() {
             if read.lost {
                 continue;
             }

@@ -2058,7 +2058,7 @@ impl File {
         if lent < self.under || of_an_older_term(asked.minted_under, self.led) {
             return Some(Admitted::Passed { booked: None });
         }
-        if room.unstaffed() {
+        if room.free_on(asked.pools, false) {
             return Some(Admitted::Arrived {
                 booked: None,
                 returned,

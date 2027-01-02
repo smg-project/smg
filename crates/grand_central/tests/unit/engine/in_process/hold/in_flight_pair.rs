@@ -2093,6 +2093,205 @@ async fn prefill_only_first_fit_and_best_fit_advance_queued_pair_behind_oversize
     drop(sides);
 }
 
+#[test]
+fn prefill_only_aged_arrival_recheck_and_fits_summary_scope_to_prefill() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::{
+        engine::{
+            framework::admission::{
+                booked::{FastFit, Under, DECODES, FIRST, PREFILL_ONLY},
+                sizing::tests as sizing_tests,
+                Part,
+            },
+            in_process::tickets::{Admitted, Asked, Room, Rooms},
+            Prompt,
+        },
+        tracking::lease::Side,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+        "profiles": {
+            "p": {
+                "sent_report_delay_ms": 60_000,
+                "filter": ["healthy"],
+                "pick": "round-robin"
+            }
+        },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "prefill": [{
+                        "limit": 100,
+                        "metrics": [{ "name": "sent.tokens" }],
+                        "reopen_at_percent": 100
+                    }],
+                    "decode": [{
+                        "limit": 1,
+                        "metrics": [{ "name": "sent.requests" }],
+                        "reopen_at_percent": 100
+                    }]
+                },
+                "scheduler": {
+                    "size": 2,
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{
+                        "priority": -100,
+                        "size": 2,
+                        "timeout_ms": 600_000,
+                        "starvation_threshold_ms": 500,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "p", "decode": "p" },
+            "admission": "gate"
+        }]
+    }))
+    .expect("exact pd-pair aged spec");
+
+    let tok20 = [1_u32; 20];
+    let tok30 = [1_u32; 30];
+    let tok40 = [1_u32; 40];
+    let tok70 = [1_u32; 70];
+
+    // Closed decode still leaves `fits_fast` and `fits_exact` open for prefill-only counts.
+    let engine = counting_hosted(&spec);
+    let sides = Sides {
+        published: [
+            PublishedList::new(side("prefill", WorkerType::Prefill, 1)),
+            PublishedList::new(side("decode", WorkerType::Decode, 1)),
+        ],
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let mut d0 = engine
+        .place(&PlaceRequest {
+            priority: -100,
+            prompt: Prompt {
+                tokens: Some(&tok40),
+                ..Prompt::NONE
+            },
+            ..sides.request(false)
+        })
+        .expect("fill decode worker")
+        .kept();
+    d0.sent(Side::Prefill);
+    d0.sent(Side::Decode);
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "gate", MODEL, FIRST | PREFILL_ONLY).expect("room");
+    let part = Under {
+        part: Part {
+            tokens: u32::try_from(tok20.len()).expect("len fits u32"),
+            ..Part::default()
+        },
+        level: room.entries().level_of(-100),
+    };
+    assert_eq!(room.fits_fast(part, FIRST | DECODES), FastFit::NoRoom);
+    assert_eq!(room.fits_fast(part, FIRST | PREFILL_ONLY), FastFit::Dirty);
+    assert_eq!(room.fits_exact(part, FIRST | PREFILL_ONLY), FastFit::Fits);
+    assert_eq!(room.fits_fast(part, FIRST | PREFILL_ONLY), FastFit::Fits);
+    drop((d0, sides));
+
+    // Unstaffed decode with staffed prefill must keep holding after `maybe_starved_ahead` unlocks.
+    let engine = counting_hosted(&spec);
+    let prefills = PublishedList::new(side("prefill", WorkerType::Prefill, 1));
+    let place_pf = |tokens: &[u32]| {
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                prefill_only: true,
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+            })
+            .expect("prefill fill")
+            .kept()
+    };
+    let mut p1 = place_pf(&tok70);
+    let p2 = place_pf(&tok30);
+    let empty_decode = Sides {
+        published: [
+            PublishedList::new(Arc::clone(prefills.workers())),
+            PublishedList::new(Arc::from([])),
+        ],
+        classes: PartnerClasses::number(0, [&[][..]]),
+    };
+    let _ = engine.place(&empty_decode.request(false));
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "gate", MODEL, FIRST | PREFILL_ONLY).expect("room");
+    assert!(room.unstaffed(), "decode side has no workers");
+    assert!(
+        !room.unstaffed_on(FIRST | PREFILL_ONLY),
+        "prefill side is staffed"
+    );
+    let ask = |tokens: u32, seed: u64| Asked {
+        admission: "gate",
+        model: MODEL,
+        band: -100,
+        part: Part {
+            tokens,
+            ..Part::default()
+        },
+        pools: FIRST | PREFILL_ONLY,
+        seed,
+        tenant: 0,
+        ticket: None,
+        wait_left: None,
+        minted_under: 0,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        held_tokens: 0,
+    };
+    let t0 = Instant::now();
+    let Admitted::Held { id: l1, .. } = engine.tickets.admit(&ask(50, 1), &*room, &*doc, t0) else {
+        panic!("full prefill pool must hold l1");
+    };
+    let Admitted::Held { id: l2, .. } = engine.tickets.admit(&ask(50, 2), &*room, &*doc, t0) else {
+        panic!("full prefill pool must hold l2");
+    };
+    drop(p2);
+    p1.sent(Side::Single);
+    assert_eq!(sizing_tests::dirty_slots(&room, 0).len(), 1);
+    let p50 = Under {
+        part: Part {
+            tokens: 50,
+            ..Part::default()
+        },
+        level: room.entries().level_of(-100),
+    };
+    assert_eq!(room.fits_fast(p50, FIRST | PREFILL_ONLY), FastFit::Dirty);
+
+    let drained = Arc::new(AtomicBool::new(false));
+    let drained_flag = Arc::clone(&drained);
+    let _hook = sizing_tests::on_drain_dirty(move || {
+        assert!(!engine.tickets.file_is_locked());
+        drained_flag.store(true, Ordering::SeqCst);
+    });
+
+    let t_age = t0 + Duration::from_millis(500);
+    let admitted = engine.tickets.admit(&ask(10, 3), &*room, &*doc, t_age);
+    assert!(
+        drained.load(Ordering::SeqCst),
+        "dirty aged head must unlock and drain prefill exact summary; got {admitted:?}"
+    );
+    assert!(
+        matches!(admitted, Admitted::Held { .. }),
+        "unstaffed decode must not make recheck_unlocked bypass prefill admission, got {admitted:?}"
+    );
+    assert!(engine.tickets.turned_for(l1, MODEL, FIRST | PREFILL_ONLY));
+    assert!(!engine.tickets.turned_for(l2, MODEL, FIRST | PREFILL_ONLY));
+    drop((p1, prefills));
+}
+
 #[tokio::test]
 async fn a_replicated_prefill_batch_guard_updates_without_locking_admitted_kept() {
     let engine = counting_hosted(&prefill_limit(2));
