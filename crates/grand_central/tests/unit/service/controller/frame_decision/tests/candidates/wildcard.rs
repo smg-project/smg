@@ -410,6 +410,7 @@ fn concurrent_removal_after_wildcard_generation_acquisition_builds_zero_wire_sli
         gateway: GATEWAY,
         wires: None,
         subset: None,
+        defer_merge: false,
     };
     assert!(matches!(
         buffers.taken(first_reach, unfiltered, std::iter::empty()),
@@ -427,6 +428,7 @@ fn concurrent_removal_after_wildcard_generation_acquisition_builds_zero_wire_sli
         gateway: GATEWAY,
         wires: Some(WireModes::HTTP),
         subset: None,
+        defer_merge: false,
     };
     assert!(matches!(
         buffers.taken(second_reach, http, std::iter::empty()),

@@ -14,6 +14,11 @@ use crate::{
     store::{MembershipChange, MemoryStore, Registrant, WorkerFacts, WorkerPatch, WorkerRow},
     worker_host::found::untold_engine_id,
 };
+#[cfg(feature = "controller")]
+use crate::{
+    engine::Role,
+    worker_host::{members::PreparedAgain, Members},
+};
 
 impl<G: Generation> Objects<G> {
     /// Write `facts` registered by `maker` over the row under their key, deciding the change by
@@ -254,9 +259,41 @@ impl<G: Generation> Objects<G> {
         leave_whole(store, self, id, told, behind).then_some(change)
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn publish_again(&self) {
         let _turn = self.turn.lock();
+        self.registry.publish_again();
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Objects<Members> {
+    /// Prepares replacement role cells outside registry guards for labelled specs before publishing.
+    pub(crate) fn publish_again_for(&self, store: &MemoryStore) {
+        let _turn = self.turn.lock();
+        let world = store.snapshot();
+        let _staged = (world.spec().generation() != 0
+            && world.spec().engine().holds_labels()
+            && world.front().still_in_force())
+        .then(|| {
+            let mut prepared = PreparedAgain::default();
+            let fleet = self.registry.global_generation();
+            if !fleet.members().is_empty() {
+                let fleet = self
+                    .ready_generation(fleet, || Some(self.registry.global_generation()))
+                    .unwrap_or_else(|| self.registry.global_generation());
+                let _ = self.lent(&fleet, Role::Single);
+                prepared.push(&fleet, &world);
+            }
+            for model in self.registry.get_models() {
+                if let Some(generation) = self.registry.canonical_model_generation(&model) {
+                    if !generation.members().is_empty() {
+                        prepared.push(&generation, &world);
+                    }
+                }
+            }
+            prepared.stage()
+        });
         self.registry.publish_again();
     }
 }

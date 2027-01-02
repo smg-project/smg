@@ -50,6 +50,21 @@ impl PoolRecords {
     pub(crate) fn wire_cut_bitmap_words(&self) -> usize {
         self.wire_cuts.get().map_or(0, |cuts| cuts.bits.len())
     }
+
+    pub(crate) fn wire_cut_places_len(&self) -> usize {
+        self.wire_cuts.get().map_or(0, |cuts| cuts.places.len())
+    }
+
+    pub(crate) fn with_wire_cut_budget<R>(budget: usize, f: impl FnOnce() -> R) -> R {
+        struct Reset(usize);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                WIRE_CUT_BUDGET.set(self.0);
+            }
+        }
+        let _reset = Reset(WIRE_CUT_BUDGET.replace(budget));
+        f()
+    }
 }
 mod draw_reads;
 mod draws;

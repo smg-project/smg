@@ -62,6 +62,13 @@ impl Engine {
         entry.map_or(0, |entry| entry.labels)
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn pair_labels_of(&self, facts: &RequestFacts<'_>) -> u64 {
+        let entry = self.entry_of(facts, Phase::Prefill).and_then(super::paired);
+        let entry = entry.or_else(|| self.pair_first_taker(facts.model));
+        entry.map_or(0, |entry| entry.labels)
+    }
+
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn labels_lent(&self, facts: &RequestFacts<'_>) -> (u64, Option<usize>) {

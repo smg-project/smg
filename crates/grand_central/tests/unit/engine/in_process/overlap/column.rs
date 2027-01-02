@@ -441,3 +441,78 @@ fn a_sides_column_tracks_deepest_overlap_within_eligible_places() {
         }
     }
 }
+
+#[test]
+fn sparse_wire_cut_overlap_sizing_checks_places_without_building_pool_bitmap() {
+    let (affinity, _, index) = hosted(true);
+    let index = index.expect("the index");
+    let asked = prompt(2_000, 4);
+    let hashes = hashes_of(&asked);
+    store(&index, 64, &hashes[..2]);
+    store(&index, 65, &hashes);
+    let bed = Bed::new(affinity, paired(), 128);
+    let facts = request(&asked, 9, NOW);
+    let list = Asked {
+        affinity: &bed.affinity,
+        spec: &bed.spec,
+        workers: &bed.workers,
+        ids: &bed.ids,
+        model: MODEL,
+        phase: Phase::Prefill,
+        now: NOW,
+    };
+    bed.pool.with_table(&list, |table| {
+        let (mut buffers, mut col) = (Buffers::new(), Column::default());
+        table.fill(
+            &facts,
+            None,
+            (true, Eligible::Places(&[64])),
+            &mut buffers,
+            &mut col,
+            128,
+        );
+        assert_eq!(col.deepest(), 2, "sparse eligible row keeps its overlap");
+        assert_eq!(
+            buffers.within.len(),
+            0,
+            "sparse Eligible::Places must not build a pool-sized bitmap on the request path"
+        );
+        assert_eq!(buffers.within.capacity(), 0);
+    });
+
+    let (affinity, _, _) = hosted(false);
+    let rec = Bed::new(affinity, paired(), 128);
+    let (column_of, read) = rec.column(&facts, Phase::Prefill);
+    let read = read.expect("the record speaks for the prefills");
+    record_by_column(
+        &rec.pool,
+        Phase::Prefill,
+        &facts,
+        read,
+        &column_of,
+        rec.ids[64],
+    );
+    let rec_list = Asked {
+        affinity: &rec.affinity,
+        spec: &rec.spec,
+        workers: &rec.workers,
+        ids: &rec.ids,
+        model: MODEL,
+        phase: Phase::Prefill,
+        now: NOW,
+    };
+    rec.pool.with_table(&rec_list, |table| {
+        let (mut buffers, mut col) = (Buffers::new(), Column::default());
+        table.fill(
+            &facts,
+            None,
+            (true, Eligible::Places(&[64])),
+            &mut buffers,
+            &mut col,
+            128,
+        );
+        assert_eq!(col.deepest(), 4);
+        assert_eq!(buffers.within.len(), 0);
+        assert_eq!(buffers.within.capacity(), 0);
+    });
+}

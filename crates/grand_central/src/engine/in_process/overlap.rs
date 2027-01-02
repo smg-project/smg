@@ -2269,23 +2269,13 @@ impl Table {
         if blocks == 0 || sent.is_empty() {
             return;
         }
-        let mut run = |mask: Option<&[u64]>| {
-            for address in sent {
-                self.by_address.rows_at(workers, address, |row| {
-                    if let Some(entry) = column.write(row) {
-                        entry.predicted_blocks = blocks;
-                        column.note(row, blocks, mask);
-                    }
-                });
-            }
-        };
-        match eligible {
-            Eligible::All => run(None),
-            Eligible::Bits(bits) => run(Some(bits)),
-            Eligible::Places([]) => run(Some(&[])),
-            Eligible::Places(_) => {
-                with_buffers(|b| run(eligible.mask(workers.len(), &mut b.within, &mut false)));
-            }
+        for address in sent {
+            self.by_address.rows_at(workers, address, |row| {
+                if let Some(entry) = column.write(row) {
+                    entry.predicted_blocks = blocks;
+                    column.note(row, blocks, eligible);
+                }
+            });
         }
     }
 
@@ -2374,7 +2364,6 @@ impl Table {
             kept,
             keys,
             deepest,
-            within,
             waiting,
             ..
         } = buffers;
@@ -2383,7 +2372,6 @@ impl Table {
         if facts.block_hashes.is_empty() {
             return None;
         }
-        let mut built = false;
         let tokens = facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
         if let Some(index) = index.filter(|_| tokens && self.heard_any) {
@@ -2398,14 +2386,11 @@ impl Table {
             if !self.numbered() {
                 kept.clear();
             }
-            let mask = (!kept.is_empty())
-                .then(|| eligible.mask(rows, within, &mut built))
-                .flatten();
             for &(number, blocks) in kept.iter() {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
                 if let Some(entry) = column.write(row) {
                     entry.overlap_blocks = blocks;
-                    column.note(row, blocks, mask);
+                    column.note(row, blocks, eligible);
                 }
             }
         }
@@ -2425,16 +2410,13 @@ impl Table {
             queued[..n].copy_from_slice(&extra[..n]);
             queued_len = n as u8;
         }
-        let mask = (!deepest.is_empty())
-            .then(|| eligible.mask(rows, within, &mut built))
-            .flatten();
         for &id in deepest.iter() {
             let Some(row) = self.spoken_row(id, facts.hash_kind, reader) else {
                 continue;
             };
             if let Some(entry) = column.write(row) {
                 (entry.predicted_blocks, entry.cut) = (blocks, read.cut);
-                column.note(row, blocks, mask);
+                column.note(row, blocks, eligible);
             }
         }
         Some(PrefixRead {
@@ -2476,20 +2458,12 @@ impl<'a> Eligible<'a> {
         }
     }
 
-    fn mask(self, rows: usize, own: &'a mut Vec<u64>, built: &mut bool) -> Option<&'a [u64]> {
+    #[inline(always)]
+    fn contains(self, row: u32) -> bool {
         match self {
-            Self::All => None,
-            Self::Bits(bits) => Some(bits),
-            Self::Places([]) => Some(&[]),
-            Self::Places(places) => {
-                if !*built {
-                    own.clear();
-                    own.resize(rows.div_ceil(64), 0);
-                    places.iter().for_each(|&row| set(own, row as usize));
-                    *built = true;
-                }
-                Some(own)
-            }
+            Self::All => true,
+            Self::Bits(bits) => is_set(bits, row as usize),
+            Self::Places(places) => places.binary_search(&row).is_ok(),
         }
     }
 }
@@ -2567,8 +2541,8 @@ impl Column {
     }
 
     #[inline(always)]
-    fn note(&mut self, row: u32, blocks: u32, mask: Option<&[u64]>) {
-        if blocks > self.deepest && mask.is_none_or(|bits| is_set(bits, row as usize)) {
+    fn note(&mut self, row: u32, blocks: u32, eligible: Eligible<'_>) {
+        if blocks > self.deepest && eligible.contains(row) {
             self.deepest = blocks;
         }
     }

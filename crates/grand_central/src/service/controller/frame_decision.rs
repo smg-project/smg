@@ -36,8 +36,8 @@ use crate::{
             named_worker::{self, Reached, ReachedPair},
             Asker, Loaded, PoolMembers, WorkerLists,
         },
-        records::PoolRecords,
-        view::{Identity, Phase, RequestFacts, Role, Session, WorkerId},
+        records::{AskingGuard, PoolRecords},
+        view::{Identity, Phase, RequestFacts, Role, Session, WireModes, WorkerId},
         EncodeLists, LentList, PairLists,
     },
     policies::consistent_hashing::LentRing,
@@ -45,7 +45,7 @@ use crate::{
     store::{
         memory::HeldPair,
         snapshot::{GatewayVetoes, StandingVeto},
-        MemoryStore, StoreSnapshot,
+        GatewayId, MemoryStore, StoreSnapshot,
     },
     worker_host::{reach::ListReach, LeavingRead, Members, Objects, OpenAdmission, RowLent},
 };
@@ -372,7 +372,13 @@ fn decide_at(
             let records = members.records(spec, front.clock());
             let reach = objects.reach(generation, role);
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
-            let asking = Asking::of(gateway, frame);
+            let stated = frame
+                .named_worker()
+                .filter(|_| held_alone(spec, frame, &read, phase));
+            let defer = stated.is_none()
+                && records.has_wire_cuts()
+                && single_label_mask(spec, frame, &read, phase, already_estimated) != 0;
+            let asking = Asking::of(gateway, frame).deferring_merge(defer);
             let list = (reach, records);
             let decided = match taken_of(places, joins, leaving, list, asking, vetoes) {
                 Taken::Held(held) => {
@@ -401,11 +407,10 @@ fn decide_at(
                     let front = front
                         .for_ticket(asker.ticket, asker.gateway)
                         .for_list_revision(list_rev);
-                    let stated = frame.named_worker();
-                    match stated.filter(|_| held_alone(spec, frame, &read, phase)) {
+                    let ask = ask_scope(spec, asking, [held.places, None, None]);
+                    match stated {
                         None => {
-                            let _ask = (held.places.is_some() && spec.engine().holds_labels())
-                                .then(|| PoolRecords::with_asking(asking.gateway, asking.wires));
+                            let _ask = with_ask(ask);
                             let maker = maker.naming_entry(depth, spec.block_size());
                             if spec.engine().decides_apart() {
                                 let asked = (frame, &read, depth);
@@ -431,6 +436,7 @@ fn decide_at(
                                 held,
                                 read: &read,
                                 asker,
+                                ask,
                             };
                             let decided = if spec.engine().puts_out() {
                                 decide_named_apart(front, spec, frame, maker, named, now)
@@ -708,6 +714,68 @@ fn count_undialed(places: &GatewayPlaces, own: &Part) {
 
 type Leaving<'a> = (&'a MemoryStore, &'a StoreSnapshot, LeavingRead);
 
+type AskScope<'a> = Option<(GatewayId, Option<WireModes>, bool, [Option<&'a [u32]>; 3])>;
+
+fn ask_scope<'a>(
+    spec: &AppliedSpec,
+    asking: Asking,
+    slices: [Option<&'a [u32]>; 3],
+) -> AskScope<'a> {
+    (slices.iter().any(Option::is_some) && spec.engine().holds_labels()).then_some((
+        asking.gateway,
+        asking.wires,
+        asking.defer_merge,
+        slices,
+    ))
+}
+
+fn with_ask(ask: AskScope<'_>) -> Option<AskingGuard> {
+    ask.map(|(gw, w, d, s)| PoolRecords::with_asking(gw, w, d, s))
+}
+
+fn single_label_mask(
+    spec: &AppliedSpec,
+    frame: &Checked,
+    read: &FrameLists<'_>,
+    phase: Phase,
+    est: Option<u32>,
+) -> u64 {
+    let engine = spec.engine();
+    if !engine.holds_labels() {
+        return 0;
+    }
+    if let Some(mask) = engine.labels_for(frame.model(), phase) {
+        return mask;
+    }
+    if engine.matches_by_estimate() && est.is_none() {
+        return 0;
+    }
+    let mut facts = frame.facts(read, 0, 0);
+    if let Some(held) = est.filter(|&h| h != 0) {
+        facts.block_size = facts.block_size_or(spec.block_size());
+        facts.held_tokens = held;
+    }
+    engine.labels_of(&facts, phase)
+}
+
+fn pair_label_mask(
+    spec: &AppliedSpec,
+    frame: &Checked,
+    read: &FrameLists<'_>,
+    est: Option<u32>,
+) -> u64 {
+    let engine = spec.engine();
+    if !engine.holds_labels() || (engine.matches_by_estimate() && est.is_none()) {
+        return 0;
+    }
+    let mut facts = frame.facts(read, 0, 0);
+    if let Some(held) = est.filter(|&h| h != 0) {
+        facts.block_size = facts.block_size_or(spec.block_size());
+        facts.held_tokens = held;
+    }
+    engine.pair_labels_of(&facts)
+}
+
 #[inline(always)]
 fn taken_of<'a>(
     places: &'a mut GatewayPlaces,
@@ -809,6 +877,7 @@ struct Named<'a> {
     held: Held<'a>,
     read: &'a FrameLists<'a>,
     asker: Asker,
+    ask: AskScope<'a>,
 }
 
 #[cold]
@@ -829,6 +898,7 @@ fn decide_named(
         held,
         read,
         asker,
+        ask,
     } = named;
     let mut meeting = Vec::new();
     let demands = frame.demands().held_by(phase.role());
@@ -866,6 +936,7 @@ fn decide_named(
             Ok(booked(answer, None, frame, read, true))
         }
         Reached::NoneToCount => {
+            let _ask = with_ask(ask);
             let unkeyed = maker.unkeyed();
             let (decision, said) = front.decide_without_lease_asked(&unkeyed, &asker, now)?;
             Ok(booked(decision, said, frame, read, false))
@@ -983,22 +1054,32 @@ fn decide_sides(
             if prefill_records.is_empty() || decode_records.is_empty() {
                 front.decide_without_lease(&over_none(), now)?
             } else {
-                let asking = Asking::of(gateway, frame);
+                let encode_side = keyed.then(|| side(Role::Encode));
+                let named_honored = frame.named_worker().is_some_and(|_| {
+                    let f = || found_by(spec, frame, &read, Phase::Prefill);
+                    sides_named(spec, frame, f).0 != [false; 2]
+                });
+                let pair_defer = !named_honored
+                    && prefill_records.has_wire_cuts()
+                    && decode_records.has_wire_cuts()
+                    && encode_side.is_none_or(|(_, r, _)| r.has_wire_cuts())
+                    && pair_label_mask(spec, frame, &read, already_estimated) != 0;
+                let asking = Asking::of(gateway, frame).deferring_merge(pair_defer);
                 let vetoes = (world.gateway_vetoes(gateway), generation, now);
                 let list = (prefill_reach, prefill_records);
                 let prefills = taken_of(places, joins, leaving, list, asking, vetoes);
                 let list = (decode_reach, decode_records);
                 let decodes = taken_of(decode_places, joins, leaving, list, asking, vetoes);
-                let encoders = if keyed {
-                    let (_, records, reach) = side(Role::Encode);
-                    let list = (reach, records);
-                    taken_of(encoder_places, joins, leaving, list, asking, vetoes)
-                } else {
-                    Taken::Held(Held {
+                let encoders = match encode_side {
+                    Some((_, records, reach)) => {
+                        let list = (reach, records);
+                        taken_of(encoder_places, joins, leaving, list, asking, vetoes)
+                    }
+                    None => Taken::Held(Held {
                         places: None,
                         stalled: &[],
                         held: &[],
-                    })
+                    }),
                 };
                 let consent = spec.engine().puts_out().then(in_process::Consenting::begun);
                 let decided = match (prefills, decodes, encoders) {
@@ -1056,13 +1137,7 @@ fn decide_sides(
                         let front = front
                             .for_ticket(asker.ticket, asker.gateway)
                             .for_list_revision(list_rev);
-                        let named = || {
-                            let f = || found_by(spec, frame, &read, Phase::Prefill);
-                            sides_named(spec, frame, f).0 == [false; 2]
-                        };
-                        if spec.engine().matches_by_estimate()
-                            && frame.named_worker().is_none_or(|_| named())
-                        {
+                        if spec.engine().matches_by_estimate() && !named_honored {
                             held_tokens = if let Some(est) = already_estimated {
                                 est
                             } else {
@@ -1087,21 +1162,19 @@ fn decide_sides(
                                 ..three
                             }
                         });
-                        let narrowed = prefills.places.is_some()
-                            || decodes.places.is_some()
-                            || encoders.places.is_some();
+                        let ask = ask_scope(
+                            spec,
+                            asking,
+                            [prefills.places, decodes.places, encoders.places],
+                        );
                         match (three, frame.named_worker()) {
                             (None, None) => {
-                                let _ask = (narrowed && spec.engine().holds_labels()).then(|| {
-                                    PoolRecords::with_asking(asking.gateway, asking.wires)
-                                });
+                                let _ask = with_ask(ask);
                                 let room = Some(&mut said);
                                 front.decide_without_lease_beside(&maker, Some(&asker), now, room)
                             }
                             (Some(three), None) => {
-                                let _ask = (narrowed && spec.engine().holds_labels()).then(|| {
-                                    PoolRecords::with_asking(asking.gateway, asking.wires)
-                                });
+                                let _ask = with_ask(ask);
                                 let (items, placed) = (three.items, three.placed);
                                 let (asker, room) = (Some(&asker), Some(&mut said));
                                 front
@@ -1115,7 +1188,7 @@ fn decide_sides(
                                 spec,
                                 maker,
                                 (pair, [prefill_records, decode_records], three),
-                                (frame, &read, number, asker),
+                                (frame, &read, number, asker, ask),
                                 now,
                                 &mut said,
                             ),
@@ -1189,7 +1262,7 @@ fn decide_named_pair(
     spec: &AppliedSpec,
     maker: FrameRequest<'_>,
     (pair, records, three): (PairLists<'_>, [&PoolRecords; 2], Option<Three<'_, '_>>),
-    (frame, read, number, asker): (&Checked, &FrameLists<'_>, u32, Asker),
+    (frame, read, number, asker, ask): (&Checked, &FrameLists<'_>, u32, Asker, AskScope<'_>),
     now: Instant,
     room: &mut [Option<Shadowed>; 2],
 ) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
@@ -1197,6 +1270,7 @@ fn decide_named_pair(
     let find = || found_by(spec, frame, read, Phase::Prefill);
     let (sides, taken) = sides_named(spec, frame, find);
     if sides == [false; 2] {
+        let _ask = with_ask(ask);
         return decided(front, &maker, three, &asker, now, room);
     }
     // A pair's decision writes no items, so the room the answer reads is emptied and names no
@@ -1260,6 +1334,7 @@ fn decide_named_pair(
                 Some(at) => spec.engine().lifts_prefills_at(at),
             };
             let Some(decodes) = named_worker::opened(&pair, counted, None, lifts) else {
+                let _ask = with_ask(ask);
                 return decided(front, &maker, three, &asker, now, room);
             };
             let lent = PairLists {
@@ -1301,7 +1376,10 @@ fn decide_named_pair(
             Ok((held_answer(decision), said))
         }
         ReachedPair::NoWorker(side) => Ok((missed(side), None)),
-        ReachedPair::NoneToCount => decided(front, &maker, three, &asker, now, room),
+        ReachedPair::NoneToCount => {
+            let _ask = with_ask(ask);
+            decided(front, &maker, three, &asker, now, room)
+        }
     }
 }
 
@@ -1511,7 +1589,9 @@ pub(crate) fn decide_decode(
         Some((generation, decode, records)) => {
             let reach = objects.reach(generation, Role::Decode);
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
-            let asking = Asking::of(gateway, frame);
+            let defer =
+                records.has_wire_cuts() && pair_label_mask(spec, frame, &read, Some(est)) != 0;
+            let asking = Asking::of(gateway, frame).deferring_merge(defer);
             let list = (reach, records);
             let mut prefill_position = 0;
             let mut prefill_moved = || {
@@ -1571,8 +1651,7 @@ pub(crate) fn decide_decode(
                     } else {
                         maker
                     };
-                    let _ask = (decodes.places.is_some() && spec.engine().holds_labels())
-                        .then(|| PoolRecords::with_asking(asking.gateway, asking.wires));
+                    let _ask = with_ask(ask_scope(spec, asking, [decodes.places, None, None]));
                     front
                         .for_list_revision(list_rev)
                         .decide_decode_without_lease_beside(

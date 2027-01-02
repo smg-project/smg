@@ -1045,6 +1045,7 @@ fn taken_of_borrows_precomputed_leaving_slice_directly_via_taken_whole() {
             gateway: GATEWAY,
             wires: Some(WireModes::HTTP),
             subset: None,
+            defer_merge: false,
         };
         let taken = taken_of(
             &mut places,

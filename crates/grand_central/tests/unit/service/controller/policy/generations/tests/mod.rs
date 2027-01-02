@@ -11,6 +11,21 @@ pub(super) fn after_outside_warm() {
     ring_warm::after_outside_warm();
 }
 
+thread_local! {
+    static AFTER_PUBLISH_AGAIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn after_publish_again() {
+    if let Some(hook) = AFTER_PUBLISH_AGAIN.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+pub(crate) fn on_after_publish_again(hook: impl FnOnce() + 'static) {
+    AFTER_PUBLISH_AGAIN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
 use std::{
     sync::atomic::AtomicU64,
     thread,

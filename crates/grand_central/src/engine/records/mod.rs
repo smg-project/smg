@@ -219,8 +219,36 @@ thread_local! {
 }
 
 #[cfg(feature = "controller")]
+const WIRE_CUT_BUDGET_DEFAULT: usize = 1 << 22;
+#[cfg(feature = "controller")]
+const WIRE_CUT_ADDED_BIT: u32 = 1 << 31;
+
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy)]
+struct AskingScope {
+    gateway: GatewayId,
+    wires: Option<WireModes>,
+    deferred: bool,
+    slices: [(usize, usize); 3],
+}
+
+#[cfg(feature = "controller")]
 thread_local! {
-    static ASKING: Cell<Option<(GatewayId, Option<WireModes>)>> = const { Cell::new(None) };
+    static ASKING: Cell<Option<AskingScope>> = const { Cell::new(None) };
+    #[cfg(test)]
+    static WIRE_CUT_BUDGET: Cell<usize> = const { Cell::new(WIRE_CUT_BUDGET_DEFAULT) };
+}
+
+#[cfg(feature = "controller")]
+fn wire_cut_budget() -> usize {
+    #[cfg(test)]
+    {
+        WIRE_CUT_BUDGET.get()
+    }
+    #[cfg(not(test))]
+    {
+        WIRE_CUT_BUDGET_DEFAULT
+    }
 }
 
 macro_rules! with_unread {
@@ -826,7 +854,13 @@ struct WireCuts {
 }
 
 #[cfg(feature = "controller")]
-pub(crate) struct AskingGuard(Option<(GatewayId, Option<WireModes>)>);
+enum WireCutHit<'a> {
+    Borrow(&'a [u32]),
+    Added(&'a [u32], &'a [u32]),
+}
+
+#[cfg(feature = "controller")]
+pub(crate) struct AskingGuard(Option<AskingScope>);
 
 #[cfg(feature = "controller")]
 impl Drop for AskingGuard {
@@ -1317,8 +1351,15 @@ impl PoolRecords {
         met
     }
 
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn has_wire_cuts(&self) -> bool {
+        self.wire_cuts.get().is_some()
+    }
+
     /// Precomputes wire/label intersections from immutable `reach.workers()` independently of
-    /// `LocalReach`'s evictable merge cache; empty cuts share `&[]` and small cuts stay sparse.
+    /// `LocalReach`'s evictable merge cache; `reach` must be the reach of these records' own
+    /// generation and role, and overflow cuts store compact owner additions beside the shared slice.
     #[cfg(feature = "controller")]
     pub(crate) fn prepare_wire_cuts(&self, reach: &ListReach) {
         if self.carrying.is_empty() || self.wire_cuts.get().is_some() {
@@ -1332,19 +1373,18 @@ impl PoolRecords {
             let or_wires = workers.iter().fold(0u8, |a, w| a | w.wires.bits());
             let words = self.fixed.len().div_ceil(64);
             let budget = (words * 64).max(1024);
+            let cap = wire_cut_budget();
             let (mut places, mut bits) = (Vec::new(), Vec::new());
             let (mut by_owner, mut bits_at) = (FxHashMap::default(), FxHashMap::default());
             let mut any = Vec::with_capacity(self.carrying.len());
-            let (mut owned, mut tmp) = (FxHashMap::<GatewayId, Vec<u32>>::default(), Vec::new());
-            let mut push = |s: &[u32], whole: usize, merged: bool| -> (u32, u32) {
+            let mut owned = FxHashMap::<GatewayId, Vec<u32>>::default();
+            let (mut a, mut own_f, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
+            let mut push = |places: &mut Vec<u32>, s: &[u32], whole: usize| -> (u32, u32) {
                 if s.is_empty() {
                     return (0, 0);
                 }
                 if s.len() == whole {
                     return (u32::MAX, 0);
-                }
-                if merged && places.len() + s.len() > (1 << 22) {
-                    return (u32::MAX, 1);
                 }
                 let slot = (places.len() as u32, s.len() as u32);
                 places.extend_from_slice(s);
@@ -1369,32 +1409,52 @@ impl PoolRecords {
                 }
                 for m in (0..WIRE_SETS).filter(|&m| m == 0 || m & !or_wires == 0) {
                     let keep = |r: u32| m == 0 || workers[r as usize].wires.bits() & m != 0;
-                    let a: Vec<u32> = any_all.iter().copied().filter(|&r| keep(r)).collect();
+                    a.clear();
+                    a.extend(any_all.iter().copied().filter(|&r| keep(r)));
                     slots[usize::from(m)] = if m != 0 && a.len() == any_all.len() {
                         slots[0]
                     } else {
-                        push(&a, c.places.len(), false)
+                        push(&mut places, &a, c.places.len())
                     };
                     for (&gw, own) in &owned {
-                        tmp.clear();
-                        let mut i = 0;
-                        for &r in own.iter().filter(|&&r| keep(r)) {
-                            while i < a.len() && a[i] < r {
-                                tmp.push(a[i]);
-                                i += 1;
+                        own_f.clear();
+                        own_f.extend(own.iter().copied().filter(|&r| keep(r)));
+                        if own_f.is_empty() {
+                            continue;
+                        }
+                        let base = (ci as u32) << 4;
+                        let slot = if m != 0 && a.len() == any_all.len() && own_f.len() == own.len()
+                        {
+                            by_owner[&(gw, base)]
+                        } else if a.len() + own_f.len() == c.places.len() {
+                            (u32::MAX, 0)
+                        } else if a.is_empty() {
+                            push(&mut places, &own_f, c.places.len())
+                        } else if places.len() + a.len() + own_f.len() <= cap {
+                            tmp.clear();
+                            let mut i = 0;
+                            for &r in &own_f {
+                                while i < a.len() && a[i] < r {
+                                    tmp.push(a[i]);
+                                    i += 1;
+                                }
+                                tmp.push(r);
                             }
-                            tmp.push(r);
-                        }
-                        if !tmp.is_empty() {
                             tmp.extend_from_slice(&a[i..]);
-                            let base = (ci as u32) << 4;
-                            let slot = if m != 0 && tmp.len() == any_all.len() + own.len() {
-                                by_owner[&(gw, base)]
-                            } else {
-                                push(&tmp, c.places.len(), !a.is_empty())
-                            };
-                            by_owner.insert((gw, base | u32::from(m)), slot);
-                        }
+                            push(&mut places, &tmp, c.places.len())
+                        } else {
+                            let reused = (m != 0 && own_f.len() == own.len())
+                                .then(|| by_owner.get(&(gw, base)).copied())
+                                .flatten()
+                                .filter(|&(_, l)| l & WIRE_CUT_ADDED_BIT != 0);
+                            reused.unwrap_or_else(|| {
+                                debug_assert!(own_f.len() < WIRE_CUT_ADDED_BIT as usize);
+                                let at = places.len() as u32;
+                                places.extend_from_slice(&own_f);
+                                (at, (own_f.len() as u32) | WIRE_CUT_ADDED_BIT)
+                            })
+                        };
+                        by_owner.insert((gw, base | u32::from(m)), slot);
                     }
                 }
                 any.push(slots);
@@ -1410,32 +1470,61 @@ impl PoolRecords {
         });
     }
 
+    /// While the guard lives, [`Self::carrying_among`] answers the precomputed cut of `gateway`
+    /// and `wires` only when `among` matches one of `slices` by `(ptr, len)`; any other slice
+    /// falls back to intersecting `among` directly.
     #[cfg(feature = "controller")]
-    pub(crate) fn with_asking(gateway: GatewayId, wires: Option<WireModes>) -> AskingGuard {
-        AskingGuard(ASKING.replace(Some((gateway, wires))))
+    pub(crate) fn with_asking(
+        gateway: GatewayId,
+        wires: Option<WireModes>,
+        deferred: bool,
+        slices: [Option<&[u32]>; 3],
+    ) -> AskingGuard {
+        let slices = slices.map(|s| s.map_or((0, 0), |s| (s.as_ptr().addr(), s.len())));
+        AskingGuard(ASKING.replace(Some(AskingScope {
+            gateway,
+            wires,
+            deferred,
+            slices,
+        })))
     }
 
     #[cfg(feature = "controller")]
-    fn wire_cut_for(&self, mask: u64, gw: GatewayId, wires: Option<WireModes>) -> Option<&[u32]> {
+    fn wire_cut_for(
+        &self,
+        mask: u64,
+        gw: GatewayId,
+        wires: Option<WireModes>,
+    ) -> Option<WireCutHit<'_>> {
         let cuts = self.wire_cuts.get()?;
         let Some(ci) = self.carrying.iter().position(|c| c.mask == mask) else {
-            return Some(&[]);
+            return Some(WireCutHit::Borrow(&[]));
         };
         let m = match wires {
             None => 0,
-            Some(w) if w.bits() & cuts.or_wires == 0 => return Some(&[]),
+            Some(w) if w.bits() & cuts.or_wires == 0 => return Some(WireCutHit::Borrow(&[])),
             Some(w) => w.bits() & cuts.or_wires,
         };
+        let any_slot = cuts.any[ci][usize::from(m)];
         let (s, l) = (!cuts.by_owner.is_empty())
             .then(|| cuts.by_owner.get(&(gw, ((ci as u32) << 4) | u32::from(m))))
             .flatten()
             .copied()
-            .unwrap_or_else(|| cuts.any[ci][usize::from(m)]);
-        match (s, l) {
-            (u32::MAX, 0) => Some(&self.carrying[ci].places),
-            (u32::MAX, _) => None,
-            _ => Some(&cuts.places[s as usize..(s + l) as usize]),
+            .unwrap_or(any_slot);
+        if s == u32::MAX {
+            return Some(WireCutHit::Borrow(&self.carrying[ci].places));
         }
+        if l & WIRE_CUT_ADDED_BIT != 0 {
+            let own_len = (l & !WIRE_CUT_ADDED_BIT) as usize;
+            let (as_, al) = (any_slot.0 as usize, any_slot.1 as usize);
+            return Some(WireCutHit::Added(
+                &cuts.places[as_..as_ + al],
+                &cuts.places[s as usize..s as usize + own_len],
+            ));
+        }
+        Some(WireCutHit::Borrow(
+            &cuts.places[s as usize..(s + l) as usize],
+        ))
     }
 
     pub(crate) fn carrying_among<'a>(
@@ -1449,14 +1538,42 @@ impl PoolRecords {
             return cut;
         };
         #[cfg(feature = "controller")]
-        if let Some((gw, wires)) = ASKING.get() {
-            if let Some(found) = self.wire_cut_for(mask, gw, wires) {
-                debug_assert!(among
-                    .iter()
-                    .copied()
-                    .filter(|p| cut.binary_search(p).is_ok())
-                    .eq(found.iter().copied()));
-                return found;
+        if let Some(scope) = ASKING.get() {
+            let key = (among.as_ptr().addr(), among.len());
+            if scope.slices.contains(&key) {
+                if let Some(hit) = self.wire_cut_for(mask, scope.gateway, scope.wires) {
+                    let found: &[u32] = match hit {
+                        WireCutHit::Borrow(s) => s,
+                        WireCutHit::Added(any, own) => {
+                            kept.clear();
+                            kept.reserve(any.len() + own.len());
+                            let mut i = 0;
+                            for &r in own {
+                                let pos = any[i..].partition_point(|&x| x < r);
+                                kept.extend_from_slice(&any[i..i + pos]);
+                                kept.push(r);
+                                i += pos;
+                            }
+                            kept.extend_from_slice(&any[i..]);
+                            kept
+                        }
+                    };
+                    debug_assert!(found.windows(2).all(|w| w[0] < w[1]));
+                    debug_assert!(found.iter().all(|p| cut.binary_search(p).is_ok()));
+                    debug_assert!(
+                        scope.deferred
+                            || among
+                                .iter()
+                                .copied()
+                                .filter(|p| cut.binary_search(p).is_ok())
+                                .eq(found.iter().copied())
+                    );
+                    return found;
+                }
+                debug_assert!(
+                    !scope.deferred,
+                    "deferred merge requires precomputed wire_cuts"
+                );
             }
         }
         #[cfg(all(test, feature = "controller"))]

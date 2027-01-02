@@ -30,6 +30,7 @@ pub(crate) struct Asking {
     /// `None` where the gateway states no wires.
     pub(crate) wires: Option<WireModes>,
     pub(crate) subset: Option<u32>,
+    pub(crate) defer_merge: bool,
 }
 
 impl Asking {
@@ -38,7 +39,13 @@ impl Asking {
             gateway,
             wires: frame.wires(),
             subset: frame.subset(),
+            defer_merge: false,
         }
+    }
+
+    pub(crate) const fn deferring_merge(mut self, defer_merge: bool) -> Self {
+        self.defer_merge = defer_merge;
+        self
     }
 }
 
@@ -72,7 +79,13 @@ fn project_places<'a>(
     asking: Asking,
 ) -> Result<Option<&'a [u32]>, Taken<'a>> {
     (*cached, *undialed) = (None, 0);
-    match reach.project(asking.gateway, asking.wires, asking.subset, cached) {
+    let (gw, wires, sub, defer) = (
+        asking.gateway,
+        asking.wires,
+        asking.subset,
+        asking.defer_merge,
+    );
+    match reach.project_with(gw, wires, sub, defer, cached) {
         Projected::Unreached => Err(Taken::Unreached),
         Projected::Emptied(stage, n) => {
             *undialed = n;
@@ -177,7 +190,7 @@ impl GatewayPlaces {
         debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
         debug_assert!(!narrowed || asking.wires != Some(WireModes::NONE));
         let made;
-        let kept = match joins.held(asking.gateway, tag, places, vetoes, list) {
+        let kept = match joins.held(asking, tag, (reach, places), vetoes, list) {
             Some(kept) => kept,
             None => match joins.keep(asking.gateway, tag, vetoes, list, |p| {
                 !narrowed || reach.takes(p, asking.gateway, asking.wires)
@@ -264,19 +277,25 @@ struct Join {
 impl Joins {
     fn held(
         &self,
-        gateway: GatewayId,
+        asking: Asking,
         tag: usize,
-        places: Option<&[u32]>,
+        (reach, places): (&ListReach, Option<&[u32]>),
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
     ) -> Option<&Kept> {
-        let join = self.joins.get(&(gateway, list.ids.as_ptr().addr() | tag))?;
+        let join = self
+            .joins
+            .get(&(asking.gateway, list.ids.as_ptr().addr() | tag))?;
         let held = join.run == vetoes.address() && ptr::eq(join.of.as_ptr(), Arc::as_ptr(list.of));
         debug_assert!(
             !held
                 || join.kept
                     == vetoes.kept_among(list.ids, |p| {
-                        places.is_none_or(|places| places.binary_search(&p).is_ok())
+                        if asking.defer_merge {
+                            places.is_none() || reach.takes_quiet(p, asking.gateway, asking.wires)
+                        } else {
+                            places.is_none_or(|places| places.binary_search(&p).is_ok())
+                        }
                     }),
             "a held join equals one made now"
         );

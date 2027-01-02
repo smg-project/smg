@@ -116,6 +116,10 @@ impl Generation for Members {
     }
 
     fn again(&self) -> Self {
+        #[cfg(feature = "controller")]
+        let staged = take_staged_again(self);
+        #[cfg(all(feature = "in-process", not(feature = "controller")))]
+        let staged: Option<ByRole> = None;
         #[cfg(feature = "in-process")]
         let by_role = self.by_role.get();
         Self {
@@ -123,15 +127,20 @@ impl Generation for Members {
             #[cfg(feature = "in-process")]
             summaries: self.summaries.clone(),
             #[cfg(feature = "controller")]
-            staged_reach: by_role
+            staged_reach: staged
                 .is_none()
-                .then(|| self.staged_reach.clone())
+                .then(|| {
+                    by_role
+                        .is_none()
+                        .then(|| self.staged_reach.clone())
+                        .flatten()
+                })
                 .flatten(),
             #[cfg(feature = "in-process")]
             model: self.model.clone(),
             #[cfg(feature = "in-process")]
-            by_role: by_role
-                .map(|by_role| self.with_cells(Arc::clone(&by_role.cut)))
+            by_role: staged
+                .or_else(|| by_role.map(|by_role| self.with_cells(Arc::clone(&by_role.cut))))
                 .map_or_else(OnceLock::new, OnceLock::from),
             #[cfg(feature = "controller")]
             cut_init: parking_lot::Mutex::new(()),
@@ -234,9 +243,54 @@ impl CarriedRings {
 }
 
 #[cfg(feature = "controller")]
+#[derive(Default)]
+pub(super) struct PreparedAgain(FxHashMap<usize, Vec<ByRole>>);
+
+#[cfg(feature = "controller")]
+impl PreparedAgain {
+    pub(super) fn push(&mut self, members: &Members, world: &StoreSnapshot) {
+        let Some(by_role) = members.by_role.get() else {
+            return;
+        };
+        let next = members.with_cells(Arc::clone(&by_role.cut));
+        Members::warm_by_role(world, &next);
+        self.0
+            .entry(std::ptr::from_ref(members).addr())
+            .or_default()
+            .push(next);
+    }
+
+    pub(super) fn stage(self) -> StagedAgainGuard {
+        StagedAgainGuard(STAGED_AGAIN.with(|slot| slot.replace(self.0)))
+    }
+}
+
+#[cfg(feature = "controller")]
 thread_local! {
     static CARRY_RINGS: RefCell<CarriedRings> = RefCell::new(CarriedRings::default());
     static WARM_WORLD: RefCell<Option<Arc<StoreSnapshot>>> = const { RefCell::new(None) };
+    static STAGED_AGAIN: RefCell<FxHashMap<usize, Vec<ByRole>>> = RefCell::new(FxHashMap::default());
+}
+#[cfg(feature = "controller")]
+pub(super) struct StagedAgainGuard(FxHashMap<usize, Vec<ByRole>>);
+#[cfg(feature = "controller")]
+impl Drop for StagedAgainGuard {
+    fn drop(&mut self) {
+        STAGED_AGAIN.with(|slot| slot.replace(std::mem::take(&mut self.0)));
+    }
+}
+#[cfg(feature = "controller")]
+fn take_staged_again(members: &Members) -> Option<ByRole> {
+    STAGED_AGAIN.with(|slot| {
+        let mut map = slot.borrow_mut();
+        let key = std::ptr::from_ref(members).addr();
+        let entry = map.get_mut(&key)?;
+        let next = entry.pop();
+        if entry.is_empty() {
+            map.remove(&key);
+        }
+        next
+    })
 }
 #[cfg(feature = "controller")]
 pub(super) struct CarryRingsGuard(CarriedRings);
@@ -672,19 +726,8 @@ impl Members {
             let by_role = self.with_cells(cut);
             #[cfg(feature = "controller")]
             WARM_WORLD.with(|slot| {
-                if let Some(w) = slot
-                    .borrow()
-                    .as_ref()
-                    .filter(|w| w.front().still_in_force())
-                {
-                    for at in 0..4 {
-                        Self::warm_role(
-                            w,
-                            by_role.lent(at),
-                            &by_role.cut.reach[at],
-                            at == place(Role::Single),
-                        );
-                    }
+                if let Some(w) = slot.borrow().as_ref() {
+                    Self::warm_by_role(w, &by_role);
                 }
             });
             #[cfg(not(feature = "controller"))]
@@ -721,6 +764,21 @@ impl Members {
         let r = self.by_role_or_init(state);
         let f = || build(std::array::from_fn(|i| r.lent(i)));
         r.cut.ring.get_or_init(f)
+    }
+
+    #[cfg(feature = "controller")]
+    fn warm_by_role(w: &StoreSnapshot, by_role: &ByRole) {
+        if !w.front().still_in_force() {
+            return;
+        }
+        for at in 0..4 {
+            Self::warm_role(
+                w,
+                by_role.lent(at),
+                &by_role.cut.reach[at],
+                at == place(Role::Single),
+            );
+        }
     }
 
     #[cfg(feature = "controller")]

@@ -682,9 +682,9 @@ fn held_debug_assert_catches_mismatched_join_places() {
         held(Some(&[0, 2]), &[0, 2], &[])
     );
     let _ = table.held(
-        ASKER,
+        stating(ASKER, HTTP),
         usize::from(HTTP.bits()),
-        Some(&[1, 3]),
+        (&list.reach, Some(&[1, 3])),
         vetoes,
         list.listed(),
     );

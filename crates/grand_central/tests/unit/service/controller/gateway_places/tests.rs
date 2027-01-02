@@ -58,6 +58,7 @@ fn plain(gateway: GatewayId) -> Asking {
         gateway,
         wires: None,
         subset: None,
+        defer_merge: false,
     }
 }
 

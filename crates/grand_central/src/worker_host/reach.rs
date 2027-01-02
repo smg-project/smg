@@ -340,6 +340,7 @@ mod cache {
             reach: &ListReach,
             gateway: GatewayId,
             wires: Option<WireModes>,
+            defer_merge: bool,
             hold: &'a mut Option<Arc<[u32]>>,
         ) -> Projected<'a> {
             let (any, any_u, any_s) = self.any.places(&reach.workers, wires);
@@ -361,6 +362,7 @@ mod cache {
                 (true, true) => Projected::Emptied(WIRES, undialed),
                 (true, false) => Projected::Narrowed(own, undialed),
                 (false, true) => Projected::Narrowed(any, undialed),
+                (false, false) if defer_merge => Projected::Narrowed(any, undialed),
                 (false, false) => {
                     let key = (gateway, (any_s << 4) | own_s);
                     let cached = self.merged.read().entries.get(&key).cloned();
@@ -496,11 +498,36 @@ impl ListReach {
     }
 
     #[inline]
+    pub(crate) fn takes_quiet(
+        &self,
+        place: u32,
+        gateway: GatewayId,
+        wires: Option<WireModes>,
+    ) -> bool {
+        self.workers
+            .get(place as usize)
+            .is_some_and(|worker| worker.taken_by(gateway, wires) == Take::Place)
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(crate) fn project<'a>(
         &'a self,
         gateway: GatewayId,
         wires: Option<WireModes>,
         subset: Option<u32>,
+        hold: &'a mut Option<Arc<[u32]>>,
+    ) -> Projected<'a> {
+        self.project_with(gateway, wires, subset, false, hold)
+    }
+
+    #[inline]
+    pub(crate) fn project_with<'a>(
+        &'a self,
+        gateway: GatewayId,
+        wires: Option<WireModes>,
+        subset: Option<u32>,
+        defer_merge: bool,
         hold: &'a mut Option<Arc<[u32]>>,
     ) -> Projected<'a> {
         if subset == Some(0) {
@@ -513,7 +540,7 @@ impl ListReach {
             };
         }
         if let Some(local) = &self.local {
-            return local.project(self, gateway, wires, hold);
+            return local.project(self, gateway, wires, defer_merge, hold);
         }
         let Some(wires) = wires.filter(|&w| !self.whole(Some(w))) else {
             return Projected::Whole;
