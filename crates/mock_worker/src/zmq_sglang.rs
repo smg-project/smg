@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
+    fmt::Write as _,
     future::Future,
     pin::{pin, Pin},
     sync::{atomic::Ordering, Arc},
@@ -25,6 +26,7 @@ use engine_zmq_client::{
     },
     EngineId, Error, ENGINE_CORE_DEAD_SENTINEL,
 };
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
@@ -208,24 +210,42 @@ impl RealisticRank {
     }
 }
 
-/// Builds the engine's cache partition from an SGLang generate request.
-/// Matches SGLang v0.5.21 `Req.__init__` and `RadixKey`: empty strings normalize to `None`,
-/// non-empty `lora_id` concatenates onto `extra_key`, and `(extra_key, cache_salt)` stay distinct.
+/// Builds the engine's cache partition (v0.5.21 `Req.__init__` / `RadixKey`): empty `cache_salt`
+/// normalizes to `None`, while empty `extra_key`/`lora_id` stays distinct from absent (`lora_id`
+/// appends onto `extra_key`; the gateway adapter strips empty strings, so only direct wire clients send one).
 fn sglang_cache_partition(
     cache_salt: Option<&str>,
     extra_key: Option<&str>,
     lora_id: Option<&str>,
 ) -> (Option<String>, Option<Arc<RequestNamespace>>) {
     let salt = cache_salt.filter(|s| !s.is_empty()).map(str::to_string);
-    let extra = extra_key.filter(|s| !s.is_empty());
-    let lora = lora_id.filter(|s| !s.is_empty());
-    let combined = match (extra, lora) {
-        (Some(ek), Some(l)) => Some(format!("{ek}{l}")),
-        (Some(ek), None) => Some(ek.to_string()),
-        (None, Some(l)) => Some(l.to_string()),
+    let hasher = match (extra_key, lora_id) {
+        (Some(ek), Some(l)) => {
+            let mut h = Sha256::new();
+            h.update(ek.as_bytes());
+            h.update(l.as_bytes());
+            Some(h)
+        }
+        (Some(ek), None) => {
+            let mut h = Sha256::new();
+            h.update(ek.as_bytes());
+            Some(h)
+        }
+        (None, Some(l)) => {
+            let mut h = Sha256::new();
+            h.update(l.as_bytes());
+            Some(h)
+        }
         (None, None) => None,
     };
-    let namespace = combined.map(|name| {
+    // Fixed-size SHA-256 digest keeps empty keys non-empty for `RequestNamespace::adapter` and
+    // prevents copying arbitrary-length raw keys onto every cached block.
+    let namespace = hasher.map(|h| {
+        let mut name = String::with_capacity(66);
+        name.push_str("k:");
+        for byte in h.finalize() {
+            let _ = write!(name, "{byte:02x}");
+        }
         Arc::new(RequestNamespace {
             lora: Some(AdapterNamespace { id: None, name }),
             media: Vec::new(),
@@ -784,7 +804,7 @@ struct RankState<'a, O: RankOutput> {
     load_cache: LoadTailCache,
     dead_engine: bool,
     pending_flush: Option<(i64, Instant)>,
-    pending_reset: Option<(i64, oneshot::Receiver<bool>)>,
+    pending_resets: VecDeque<(i64, oneshot::Receiver<bool>)>,
 }
 
 impl<O: RankOutput> RankState<'_, O> {
@@ -803,8 +823,14 @@ impl<O: RankOutput> RankState<'_, O> {
                 let snap = rank.engine.load();
                 let w = usize::try_from(snap.num_waiting_reqs.max(0)).unwrap_or(0);
                 let r = usize::try_from(snap.num_running_reqs.max(0)).unwrap_or(0);
-                // Live requests not yet reflected in the published snapshot are queued, not running.
-                let unreflected = self.live.len().saturating_sub(w.saturating_add(r));
+                // Unfinished live requests not yet reflected in the published snapshot are queued;
+                // finished requests awaiting delayed delivery are excluded.
+                let active_live = self
+                    .realistic_live
+                    .values()
+                    .filter(|entry| !entry._lease.is_finished())
+                    .count();
+                let unreflected = active_live.saturating_sub(w.saturating_add(r));
                 (w.saturating_add(unreflected), r)
             }
             None => (0, self.live.len()),
@@ -828,7 +854,7 @@ impl<O: RankOutput> RankState<'_, O> {
     async fn start_idle_flush(&mut self, call_id: i64) -> bool {
         if let Some(rank) = self.realistic {
             let ack = rank.send_reset_prefix_cache();
-            self.pending_reset = Some((call_id, ack));
+            self.pending_resets.push_back((call_id, ack));
             return true;
         }
         self.send_control(call_id, true, None).await
@@ -886,7 +912,7 @@ impl<O: RankOutput> RankState<'_, O> {
             Ok(secs) => secs,
             Err(message) => return self.send_control(call_id, false, Some(message)).await,
         };
-        if self.pending_flush.is_some() || self.pending_reset.is_some() {
+        if self.pending_flush.is_some() {
             return self
                 .send_control(
                     call_id,
@@ -1260,9 +1286,9 @@ async fn recv_pass(rx: &mut Option<PassReceiver>) -> Option<(PassBatch, u64)> {
 }
 
 async fn recv_reset(
-    pending: &mut Option<(i64, oneshot::Receiver<bool>)>,
+    pending: &mut VecDeque<(i64, oneshot::Receiver<bool>)>,
 ) -> (i64, Result<bool, oneshot::error::RecvError>) {
-    match pending {
+    match pending.front_mut() {
         Some((call_id, rx)) => (*call_id, rx.await),
         None => std::future::pending().await,
     }
@@ -1325,7 +1351,7 @@ async fn serve_connected_with_realistic(
         load_cache: LoadTailCache::default(),
         dead_engine: false,
         pending_flush: None,
-        pending_reset: None,
+        pending_resets: VecDeque::new(),
     };
 
     const SHUTDOWN_INPUT_DRAIN_LIMIT: usize = 64;
@@ -1344,8 +1370,8 @@ async fn serve_connected_with_realistic(
                 let received = tokio::select! {
                     biased;
                     () = wait_dead(&mut die_rx) => { dead = true; break; }
-                    (call_id, res) = recv_reset(&mut state.pending_reset), if state.pending_reset.is_some() => {
-                        state.pending_reset = None;
+                    (call_id, res) = recv_reset(&mut state.pending_resets), if !state.pending_resets.is_empty() => {
+                        let _ = state.pending_resets.pop_front();
                         if !state.finish_pending_reset(call_id, res).await {
                             closed = true;
                             break;
@@ -1370,9 +1396,8 @@ async fn serve_connected_with_realistic(
                         }
                     },
                     r = input.recv_frames() => r,
-                    () = tokio::task::yield_now(), if state.pending_reset.is_none() => break,
+                    () = tokio::task::yield_now(), if state.pending_resets.is_empty() => break,
                 };
-                input_drained += 1;
                 match received {
                     Err(Error::HandshakeTimeout { .. }) => {}
                     Err(error) => {
@@ -1381,6 +1406,7 @@ async fn serve_connected_with_realistic(
                         break;
                     }
                     Ok(frames) => {
+                        input_drained += 1;
                         if let Some(inbound) = decode_inbound(idx, &frames, is_realistic) {
                             if !state
                                 .handle_inbound(inbound, true, &mut forwarders, pass_rx.as_ref())
@@ -1393,12 +1419,12 @@ async fn serve_connected_with_realistic(
                     }
                 }
             }
-            while !dead && !closed && state.pending_reset.is_some() {
+            while !dead && !closed && !state.pending_resets.is_empty() {
                 tokio::select! {
                     biased;
                     () = wait_dead(&mut die_rx) => { dead = true; break; }
-                    (call_id, res) = recv_reset(&mut state.pending_reset) => {
-                        state.pending_reset = None;
+                    (call_id, res) = recv_reset(&mut state.pending_resets) => {
+                        let _ = state.pending_resets.pop_front();
                         if !state.finish_pending_reset(call_id, res).await {
                             closed = true;
                             break;
@@ -1431,7 +1457,7 @@ async fn serve_connected_with_realistic(
                     received = input.recv_frames() => Work::Input(received),
                     Some((seq, batch)) = out_rx.recv() => Work::Output(seq, Box::new(batch)),
                     pass = recv_pass(&mut pass_rx), if pass_rx.is_some() => Work::Pass(pass),
-                    (call_id, res) = recv_reset(&mut state.pending_reset), if state.pending_reset.is_some() => {
+                    (call_id, res) = recv_reset(&mut state.pending_resets), if !state.pending_resets.is_empty() => {
                         Work::Reset(call_id, res)
                     }
                     Some(_) = forwarders.join_next() => Work::Joined,
@@ -1477,7 +1503,7 @@ async fn serve_connected_with_realistic(
                 break;
             }
             Work::Reset(call_id, res) => {
-                state.pending_reset = None;
+                let _ = state.pending_resets.pop_front();
                 if !state.finish_pending_reset(call_id, res).await {
                     closed = true;
                     break;
@@ -1493,7 +1519,7 @@ async fn serve_connected_with_realistic(
     if dead {
         forwarders.abort_all();
         while forwarders.join_next().await.is_some() {}
-        state.pending_reset = None;
+        state.pending_resets.clear();
         state.pending_flush = None;
         state.realistic_live.clear();
         drop(pass_rx);
@@ -1522,7 +1548,7 @@ async fn serve_connected_with_realistic(
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else {
         forwarders.abort_all();
-        state.pending_reset = None;
+        state.pending_resets.clear();
         state.pending_flush = None;
         state.realistic_live.clear();
         drop(pass_rx);
@@ -3496,42 +3522,73 @@ mod tests {
 
     #[test]
     fn sglang_cache_partition_normalizes_and_separates_salt_extra_key_and_lora() {
+        const EMPTY_DIGEST: &str =
+            "k:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let ns_name = |ns: Option<Arc<RequestNamespace>>| {
+            ns.and_then(|n| n.lora.as_ref().map(|a| a.name.clone()))
+        };
+
+        // Absent vs empty table for cache_salt, extra_key, lora_id.
         assert_eq!(sglang_cache_partition(None, None, None), (None, None));
-        assert_eq!(
-            sglang_cache_partition(Some(""), Some(""), Some("")),
-            (None, None)
+        assert_eq!(sglang_cache_partition(Some(""), None, None), (None, None));
+
+        for (salt, ek, lora) in [
+            (None, Some(""), None),
+            (None, None, Some("")),
+            (Some(""), Some(""), Some("")),
+        ] {
+            let (got_salt, got_ns) = sglang_cache_partition(salt, ek, lora);
+            assert_eq!(got_salt, None, "salt for ({salt:?}, {ek:?}, {lora:?})");
+            assert_eq!(
+                ns_name(got_ns).as_deref(),
+                Some(EMPTY_DIGEST),
+                "empty key digest for ({salt:?}, {ek:?}, {lora:?})"
+            );
+        }
+        assert_ne!(
+            sglang_cache_partition(None, None, None),
+            sglang_cache_partition(None, Some(""), None)
         );
+
         let (salt, ns) = sglang_cache_partition(Some("s1"), None, None);
         assert_eq!(salt.as_deref(), Some("s1"));
         assert!(ns.is_none());
 
-        let (salt, ns) = sglang_cache_partition(None, Some("ek"), None);
-        assert!(salt.is_none());
+        // Concatenation equivalence: ("ek", None) == ("ek", Some("")), ("a", "b") == ("ab", None).
         assert_eq!(
-            ns.as_deref()
-                .and_then(|n| n.lora.as_ref())
-                .map(|a| a.name.as_str()),
-            Some("ek")
+            sglang_cache_partition(None, Some("ek"), None),
+            sglang_cache_partition(None, Some("ek"), Some(""))
+        );
+        assert_eq!(
+            sglang_cache_partition(None, None, Some("lora-a")),
+            sglang_cache_partition(None, Some(""), Some("lora-a"))
+        );
+        assert_eq!(
+            sglang_cache_partition(None, Some("a"), Some("b")),
+            sglang_cache_partition(None, Some("ab"), None)
+        );
+        assert_ne!(
+            sglang_cache_partition(None, Some("ek"), None),
+            sglang_cache_partition(None, Some("ek"), Some("lora-a"))
         );
 
-        let (salt, ns) = sglang_cache_partition(None, None, Some("lora-a"));
-        assert!(salt.is_none());
+        let (s_triple, ns_triple) = sglang_cache_partition(Some("s1"), Some("ek"), Some("lora-a"));
+        assert_eq!(s_triple.as_deref(), Some("s1"));
         assert_eq!(
-            ns.as_deref()
-                .and_then(|n| n.lora.as_ref())
-                .map(|a| a.name.as_str()),
-            Some("lora-a")
+            ns_triple,
+            sglang_cache_partition(None, Some("eklora-a"), None).1
         );
 
-        // Matches SGLang Req.__init__: lora_id concatenates onto extra_key, distinct from cache_salt.
-        let (salt, ns) = sglang_cache_partition(Some("s1"), Some("ek"), Some("lora-a"));
-        assert_eq!(salt.as_deref(), Some("s1"));
-        assert_eq!(
-            ns.as_deref()
-                .and_then(|n| n.lora.as_ref())
-                .map(|a| a.name.as_str()),
-            Some("eklora-a")
-        );
+        // Digest length stays constant (66 bytes) for 1 MiB keys and distinguishes the last byte.
+        let mut big_a = "x".repeat(1 << 20);
+        let mut big_b = big_a.clone();
+        big_a.push('a');
+        big_b.push('b');
+        let name_a = ns_name(sglang_cache_partition(None, Some(&big_a), None).1).expect("name a");
+        let name_b = ns_name(sglang_cache_partition(None, Some(&big_b), None).1).expect("name b");
+        assert_eq!(name_a.len(), 66);
+        assert_eq!(name_b.len(), 66);
+        assert_ne!(name_a, name_b);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3573,9 +3630,19 @@ mod tests {
             Option<&'a str>,
             u32,
         );
+        let long_a = format!("{}a", "x".repeat(4096));
+        let long_b = format!("{}b", "x".repeat(4096));
         let cases: &[PartitionCase<'_>] = &[
             ("base-warm", None, None, None, 0),
-            ("base-empty-hit", Some(""), Some(""), Some(""), 16),
+            ("base-empty-salt-hit", Some(""), None, None, 16),
+            ("empty-ek-miss", None, Some(""), None, 0),
+            ("empty-lora-hit", None, None, Some(""), 16),
+            ("empty-all-hit", Some(""), Some(""), Some(""), 16),
+            ("concat-warm", None, Some("a"), Some("b"), 0),
+            ("concat-hit", None, Some("ab"), None, 16),
+            ("long-a-warm", None, Some(&long_a), None, 0),
+            ("long-a-hit", None, Some(&long_a), None, 16),
+            ("long-b-miss", None, Some(&long_b), None, 0),
             ("salt-a-warm", Some("salt-a"), None, None, 0),
             ("salt-a-hit", Some("salt-a"), None, None, 16),
             ("salt-b-miss", Some("salt-b"), None, None, 0),
@@ -3741,9 +3808,9 @@ mod tests {
             }
         }
 
-        // (b) & (c) While reset waits on a long 5s pass: a second flush_cache is refused
-        // immediately ("already in progress"), a new Add is accepted, then when the 5s pass ends
-        // the original flush_cache succeeds and the new Add completes on the cleared cache.
+        // (b) & (c) While flush 102 waits for idle, flush 103 is refused; once long-b aborts and
+        // 102 waits on the 5s reset, idle flush 104 queues behind 102 and a new Add is accepted,
+        // completing in call order [102, 104] with the new Add seeing a cleared cache.
         {
             let idx = 373u32;
             let name = format!("zmq:{idx}");
@@ -3796,33 +3863,17 @@ mod tests {
                 "long-b"
             );
 
+            // Flush 102 waits for idle (`pending_flush`); concurrent flush 103 is refused.
             in_tx
                 .send(encode_test_flush_with_timeout(102, 30.0))
                 .expect("send flush1");
             in_tx
-                .send(encode_abort_frames("long-b"))
-                .expect("send abort");
-            let fa = timeout(TEST_TIMEOUT, out_rx.recv())
-                .await
-                .expect("abort row")
-                .expect("abort frame");
-            assert_eq!(
-                SglangProtocol::decode_batch(&fa, &layout)
-                    .expect("dec abort")
-                    .outputs[0]
-                    .finish_reason
-                    .as_deref(),
-                Some("abort")
-            );
-
-            // Second flush_cache during the 5s reset wait is refused immediately (< 1s).
-            in_tx
                 .send(encode_test_flush_frames(103))
-                .expect("send second flush");
+                .expect("send dup while waiting");
             let f_dup = timeout(Duration::from_secs(1), out_rx.recv())
                 .await
-                .expect("second flush must be answered while first reset waits")
-                .expect("second flush frame");
+                .expect("second flush refused while first waits for idle")
+                .expect("dup flush frame");
             let dup_batch = SglangProtocol::decode_batch(&f_dup, &layout).expect("dec dup");
             let util = dup_batch.utility.expect("dup utility");
             assert_eq!(util.call_id, 103);
@@ -3843,7 +3894,27 @@ mod tests {
             assert_eq!(ok, Some(false));
             assert_eq!(msg, Some("Another flush_cache is already in progress."));
 
-            // New Add queued during the reset wait runs after the reset clears the prefix cache.
+            // Abort long-b so 102 moves into pending_resets, then queue idle flush 104 behind it.
+            in_tx
+                .send(encode_abort_frames("long-b"))
+                .expect("send abort");
+            let fa = timeout(TEST_TIMEOUT, out_rx.recv())
+                .await
+                .expect("abort row")
+                .expect("abort frame");
+            assert_eq!(
+                SglangProtocol::decode_batch(&fa, &layout)
+                    .expect("dec abort")
+                    .outputs[0]
+                    .finish_reason
+                    .as_deref(),
+                Some("abort")
+            );
+            in_tx
+                .send(encode_test_flush_frames(104))
+                .expect("send second idle flush");
+
+            // New Add queued during the reset wait runs after both resets clear the prefix cache.
             in_tx
                 .send(encode_add_with_tokens(
                     "after-reset",
@@ -3853,15 +3924,23 @@ mod tests {
                 ))
                 .expect("send after-reset");
 
-            let mut saw_flush_ok = false;
+            let mut flush_order = Vec::new();
             let mut saw_after_reset = false;
             timeout(Duration::from_secs(10), async {
-                while !(saw_flush_ok && saw_after_reset) {
+                while !(flush_order.len() == 2 && saw_after_reset) {
                     let f = out_rx.recv().await.expect("frame");
                     let b = SglangProtocol::decode_batch(&f, &layout).expect("dec");
-                    if b.utility.is_some() {
-                        assert!(decode_flush_success(&f, layout, 102));
-                        saw_flush_ok = true;
+                    if let Some(util) = b.utility {
+                        let ok = util
+                            .outcome
+                            .expect("outcome")
+                            .as_map()
+                            .expect("map")
+                            .iter()
+                            .find(|(k, _)| *k == OpaqueValue::from("success"))
+                            .and_then(|(_, v)| v.as_bool());
+                        assert_eq!(ok, Some(true), "idle flush {} must succeed", util.call_id);
+                        flush_order.push(util.call_id);
                     } else {
                         assert_eq!(b.outputs.len(), 1);
                         assert_eq!(b.outputs[0].request_id.as_str(), "after-reset");
@@ -3872,7 +3951,12 @@ mod tests {
                 }
             })
             .await
-            .expect("original flush completes and queued Add runs on cleared cache");
+            .expect("both idle flushes complete in order and queued Add runs on cleared cache");
+            assert_eq!(
+                flush_order,
+                vec![102, 104],
+                "queued idle flushes must be answered in FIFO call order"
+            );
 
             stop_tx.send(()).expect("rank still running");
             timeout(TEST_TIMEOUT, task)
@@ -5247,61 +5331,98 @@ mod tests {
     async fn serve_connected_realistic_shutdown_drain_waits_for_64th_frame_flush_reset() {
         let idx = 389u32;
         let name = format!("zmq:{idx}");
-        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let cfg = realistic_unit_cfg(idx, 2, 64, 5_000.0, 0.0);
         let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
         let (die_tx, die_rx) = watch::channel(false);
         register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
 
-        // 63 no-op aborts + idle flush_cache as the 64th frame spend SHUTDOWN_INPUT_DRAIN_LIMIT
-        // with pending_reset still open, exercising the trailing wait loop.
-        for _ in 0..63 {
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        // Hold a 5s pass open while `live` is empty so both queued resets wait in the trailing loop.
+        in_tx
+            .send(encode_add_with_tokens(
+                "hold-pass-389",
+                (1..=16).collect(),
+                Some(2),
+                layout,
+            ))
+            .expect("send hold-pass-389");
+        let _ = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("tok1")
+            .expect("tok1 frame");
+        in_tx
+            .send(encode_abort_frames("hold-pass-389"))
+            .expect("abort hold-pass-389");
+        let _ = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("abort")
+            .expect("abort frame");
+
+        // 62 no-op aborts + two idle flushes spend SHUTDOWN_INPUT_DRAIN_LIMIT with both queued.
+        for _ in 0..62 {
             in_tx
                 .send(encode_abort_frames("no-such-rid"))
                 .expect("queue no-op abort");
         }
         in_tx
-            .send(encode_test_flush_frames(389))
+            .send(encode_test_flush_frames(3891))
+            .expect("queue 63rd-frame flush");
+        in_tx
+            .send(encode_test_flush_frames(3892))
             .expect("queue 64th-frame flush");
+        stop_tx.send(()).expect("trigger shutdown");
 
-        timeout(
-            TEST_TIMEOUT,
-            serve_connected_with_realistic(
-                cfg,
-                idx,
-                &name,
-                TestInput(in_rx),
-                TestOutput::new(out_tx),
-                die_rx,
-                pin!(std::future::ready(())),
-                Some((rank_handle, pass_rx)),
-            ),
-        )
-        .await
-        .expect("rank finishes drain and trailing reset wait");
+        timeout(Duration::from_secs(10), task)
+            .await
+            .expect("rank finishes drain and trailing reset wait")
+            .expect("rank join");
         drop(in_tx);
 
-        let frame = out_rx
-            .recv()
-            .await
-            .expect("64th-frame flush_cache must receive its ControlReplySlim");
-        let util = SglangProtocol::decode_batch(&frame, &layout)
-            .expect("dec flush reply")
-            .utility
-            .expect("utility reply");
-        assert_eq!(util.call_id, 389);
-        let ok = util
-            .outcome
-            .expect("outcome")
-            .as_map()
-            .expect("map")
-            .iter()
-            .find(|(k, _)| *k == OpaqueValue::from("success"))
-            .and_then(|(_, v)| v.as_bool());
-        assert_eq!(ok, Some(true));
-        assert!(out_rx.recv().await.is_none());
+        let mut replies = Vec::new();
+        while let Some(frame) = out_rx.recv().await {
+            let util = SglangProtocol::decode_batch(&frame, &layout)
+                .expect("dec flush reply")
+                .utility
+                .expect("utility reply");
+            let ok = util
+                .outcome
+                .expect("outcome")
+                .as_map()
+                .expect("map")
+                .iter()
+                .find(|(k, _)| *k == OpaqueValue::from("success"))
+                .and_then(|(_, v)| v.as_bool());
+            assert_eq!(ok, Some(true));
+            replies.push(util.call_id);
+        }
+        assert_eq!(
+            replies,
+            vec![3891, 3892],
+            "trailing reset wait must answer every queued flush in FIFO call order"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -5503,11 +5624,14 @@ mod tests {
             Some("abort")
         );
 
-        // Start idle flush_cache, trigger shutdown, and spend all 64 drain frames with no-op
-        // aborts so the rank sits in the trailing pending_reset wait loop.
+        // Start two idle flushes, trigger shutdown, and spend all 64 drain frames with no-op
+        // aborts so the rank sits in the trailing pending_resets wait loop with both queued.
         in_tx
-            .send(encode_test_flush_frames(392))
-            .expect("send flush 392");
+            .send(encode_test_flush_frames(3921))
+            .expect("send flush 3921");
+        in_tx
+            .send(encode_test_flush_frames(3922))
+            .expect("send flush 3922");
         tokio::time::sleep(Duration::from_millis(1)).await;
         stop_tx.send(()).expect("trigger shutdown");
         for _ in 0..64 {
@@ -5518,7 +5642,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(
             !task.is_finished(),
-            "rank must be parked in trailing pending_reset wait"
+            "rank must be parked in trailing pending_resets wait"
         );
 
         assert!(send_engine_dead(&name));
@@ -5543,7 +5667,569 @@ mod tests {
             .expect("rank join");
         assert!(
             out_rx.recv().await.is_none(),
-            "dropped flush must send no reply after ENGINE_CORE_DEAD"
+            "dropped flushes must send no reply after ENGINE_CORE_DEAD"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_engine_exit_with_two_queued_resets_emits_only_dead() {
+        let idx = 393u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 5_000.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let stop_engine = rank_handle.engine.clone();
+
+        let (run, logged) = with_captured_errors({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+        let task = spawn_test_rank(run);
+
+        // Hold a 5s pass open, abort the request, queue StopForTest ahead of two idle flushes,
+        // and enter the biased shutdown drain so both resets stay queued until the engine exits.
+        in_tx
+            .send(encode_add_with_tokens(
+                "hold-pass-393",
+                (1..=16).collect(),
+                Some(2),
+                layout,
+            ))
+            .expect("send hold-pass-393");
+        let _ = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("tok1")
+            .expect("tok1 frame");
+        in_tx
+            .send(encode_abort_frames("hold-pass-393"))
+            .expect("abort hold-pass-393");
+        let _ = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("abort")
+            .expect("abort frame");
+
+        stop_engine.stop_for_test();
+        in_tx
+            .send(encode_test_flush_frames(3931))
+            .expect("send flush 3931");
+        in_tx
+            .send(encode_test_flush_frames(3932))
+            .expect("send flush 3932");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stop_tx.send(()).expect("trigger shutdown");
+
+        timeout(Duration::from_secs(10), task)
+            .await
+            .expect("rank exits after engine dies with two resets queued")
+            .expect("rank join");
+        drop(in_tx);
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(
+            msgs,
+            vec![vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]],
+            "engine exit with two queued resets must emit only ENGINE_CORE_DEAD and no flush reply"
+        );
+        let text = logged.text();
+        assert!(
+            text.contains(
+                "zmq sglang 393: realistic engine exited before flush_cache 3931 reset ack:"
+            ),
+            "expected error log for first queued reset, got: {text:?}"
+        );
+        assert!(
+            !text.contains("flush_cache 3932"),
+            "rank must exit on first reset error without polling the second queued reset: {text:?}"
+        );
+    }
+
+    struct ResultInput(mpsc::UnboundedReceiver<engine_zmq_client::Result<Vec<Bytes>>>);
+
+    impl RankInput for ResultInput {
+        async fn recv_frames(&mut self) -> engine_zmq_client::Result<Vec<Bytes>> {
+            match self.0.recv().await {
+                Some(item) => item,
+                None => Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "test result input closed",
+                ))),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_shutdown_drain_timeouts_do_not_exhaust_input_limit() {
+        let idx = 394u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 5_000.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    ResultInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        // Hold a 5s pass open so an idle flush stays pending in the shutdown drain loop.
+        in_tx
+            .send(Ok(encode_add_with_tokens(
+                "hold-pass-394",
+                (1..=16).collect(),
+                Some(2),
+                layout,
+            )))
+            .expect("send hold-pass-394");
+        let _ = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("tok1")
+            .expect("tok1 frame");
+        in_tx
+            .send(Ok(encode_abort_frames("hold-pass-394")))
+            .expect("abort hold-pass-394");
+        let _ = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("abort")
+            .expect("abort frame");
+
+        in_tx
+            .send(Ok(encode_test_flush_frames(394)))
+            .expect("send flush 394");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        stop_tx.send(()).expect("trigger shutdown");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // 70 receive timeouts (> SHUTDOWN_INPUT_DRAIN_LIMIT = 64) must spend 0 drain slots.
+        for _ in 0..70 {
+            in_tx
+                .send(Err(Error::HandshakeTimeout {
+                    stage: "recv",
+                    timeout: Duration::from_secs(30),
+                }))
+                .expect("send receive timeout");
+        }
+        in_tx
+            .send(Ok(encode_add_with_tokens(
+                "late-after-timeouts-394",
+                (1..=8).collect(),
+                Some(1),
+                layout,
+            )))
+            .expect("send late Add after timeouts");
+
+        let late_frame = timeout(Duration::from_millis(500), out_rx.recv())
+            .await
+            .expect("late Add must still be aborted after 70 receive timeouts")
+            .expect("late abort frame");
+        let late_out = SglangProtocol::decode_batch(&late_frame, &layout)
+            .expect("dec late abort")
+            .outputs
+            .into_iter()
+            .next()
+            .expect("late row");
+        assert_eq!(late_out.request_id.as_str(), "late-after-timeouts-394");
+        assert_eq!(late_out.finish_reason.as_deref(), Some("abort"));
+        assert_eq!(
+            late_out.finish_message.as_deref(),
+            Some("rank is shutting down")
+        );
+
+        let flush_frame = timeout(Duration::from_secs(10), out_rx.recv())
+            .await
+            .expect("flush reply after 5s pass")
+            .expect("flush frame");
+        let util = SglangProtocol::decode_batch(&flush_frame, &layout)
+            .expect("dec flush")
+            .utility
+            .expect("utility");
+        assert_eq!(util.call_id, 394);
+        let ok = util
+            .outcome
+            .expect("outcome")
+            .as_map()
+            .expect("map")
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("success"))
+            .and_then(|(_, v)| v.as_bool());
+        assert_eq!(ok, Some(true));
+
+        drop(in_tx);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("rank exits cleanly")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_shutdown_drain_stops_reading_after_64_inbound_frames() {
+        let idx = 397u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 5_000.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        // Hold a 5s pass open so an idle flush keeps the drain loop open while 65 late Adds arrive.
+        in_tx
+            .send(encode_add_with_tokens(
+                "hold-pass-397",
+                (1..=16).collect(),
+                Some(2),
+                layout,
+            ))
+            .expect("send hold-pass-397");
+        let _ = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("tok1")
+            .expect("tok1 frame");
+        in_tx
+            .send(encode_abort_frames("hold-pass-397"))
+            .expect("abort hold-pass-397");
+        let _ = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("abort")
+            .expect("abort frame");
+
+        in_tx
+            .send(encode_test_flush_frames(397))
+            .expect("send flush 397");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        stop_tx.send(()).expect("trigger shutdown");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        for i in 0..65 {
+            in_tx
+                .send(encode_add_with_tokens(
+                    &format!("drain-add-{i}"),
+                    (1..=8).collect(),
+                    Some(1),
+                    layout,
+                ))
+                .expect("send late Add");
+        }
+
+        // Wait up to 10s (virtual) for the 5s pass + 1s linger to finish and close output.
+        timeout(Duration::from_secs(10), task)
+            .await
+            .expect("rank finishes trailing reset wait and exits cleanly")
+            .expect("rank join");
+        drop(in_tx);
+
+        let mut aborted_rids = Vec::new();
+        let mut flush_replies = Vec::new();
+        while let Some(frame) = out_rx.recv().await {
+            let batch = SglangProtocol::decode_batch(&frame, &layout).expect("decode output");
+            if let Some(util) = batch.utility {
+                let ok = util
+                    .outcome
+                    .expect("outcome")
+                    .as_map()
+                    .expect("map")
+                    .iter()
+                    .find(|(k, _)| *k == OpaqueValue::from("success"))
+                    .and_then(|(_, v)| v.as_bool());
+                assert_eq!(ok, Some(true));
+                flush_replies.push(util.call_id);
+            } else {
+                assert_eq!(batch.outputs.len(), 1);
+                assert_eq!(batch.outputs[0].finish_reason.as_deref(), Some("abort"));
+                assert_eq!(
+                    batch.outputs[0].finish_message.as_deref(),
+                    Some("rank is shutting down")
+                );
+                aborted_rids.push(batch.outputs[0].request_id.as_str().to_string());
+            }
+        }
+        let expected_rids: Vec<String> = (0..64).map(|i| format!("drain-add-{i}")).collect();
+        assert_eq!(
+            aborted_rids, expected_rids,
+            "shutdown drain must answer exactly SHUTDOWN_INPUT_DRAIN_LIMIT=64 inbound frames and ignore the 65th"
+        );
+        assert_eq!(flush_replies, vec![397]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_busy_flush_excludes_delayed_completion_beside_running() {
+        let idx = 395u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 50.0, 200.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let rank_engine = rank_handle.engine.clone();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        // One max_new=1 request beside one long running request under 200ms request_overhead_ms:
+        // pass 1 retires short-395 from the published snapshot at ~50ms while delaying its Done
+        // until ~250ms.
+        in_tx
+            .send(encode_add_with_tokens(
+                "short-395",
+                (1..=14).collect(),
+                Some(1),
+                layout,
+            ))
+            .expect("send short-395");
+        in_tx
+            .send(encode_add_with_tokens(
+                "long-395",
+                (101..=114).collect(),
+                Some(10),
+                layout,
+            ))
+            .expect("send long-395");
+        timeout(Duration::from_millis(150), async {
+            loop {
+                let s = rank_engine.load();
+                if s.num_running_reqs == 1 && s.num_waiting_reqs == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pass 1 publishes snapshot with short-395 retired and long-395 running");
+        assert!(
+            out_rx.try_recv().is_err(),
+            "delayed pass 1 output must still be pending delivery"
+        );
+
+        in_tx
+            .send(encode_test_flush_frames(395))
+            .expect("send immediate busy flush");
+        let reply_frame = timeout(Duration::from_millis(50), out_rx.recv())
+            .await
+            .expect("busy flush reply arrives before delayed delivery")
+            .expect("busy flush frame");
+        let util = SglangProtocol::decode_batch(&reply_frame, &layout)
+            .expect("dec busy flush")
+            .utility
+            .expect("utility");
+        assert_eq!(util.call_id, 395);
+        let entries = util
+            .outcome
+            .expect("outcome")
+            .as_map()
+            .expect("map")
+            .to_vec();
+        let ok = entries
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("success"))
+            .and_then(|(_, v)| v.as_bool());
+        let msg = entries
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("message"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("busy message");
+        assert_eq!(ok, Some(false));
+        assert_eq!(
+            msg,
+            "Cache not flushed because there are pending requests. \
+             #queue-req: 0, #running-req: 1"
+        );
+
+        stop_tx.send(()).expect("trigger shutdown");
+        drop(in_tx);
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank drains and exits")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_busy_flush_reports_zero_counts_when_only_delayed_completion_remains(
+    ) {
+        let idx = 396u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 1, 64, 50.0, 200.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let rank_engine = rank_handle.engine.clone();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        in_tx
+            .send(encode_add_with_tokens(
+                "only-396",
+                (1..=14).collect(),
+                Some(1),
+                layout,
+            ))
+            .expect("send only-396");
+        // Advance past the 50ms pass while staying inside the 200ms request_overhead_ms delay.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(rank_engine.in_flight(), 0);
+        let snap = rank_engine.load();
+        assert_eq!((snap.num_waiting_reqs, snap.num_running_reqs), (0, 0));
+        assert!(
+            out_rx.try_recv().is_err(),
+            "only-396 Done must still wait out request_overhead_ms"
+        );
+
+        in_tx
+            .send(encode_test_flush_frames(396))
+            .expect("send busy flush while only delayed completion remains");
+        let reply_frame = timeout(Duration::from_millis(50), out_rx.recv())
+            .await
+            .expect("busy flush reply arrives before delayed delivery")
+            .expect("busy flush frame");
+        let util = SglangProtocol::decode_batch(&reply_frame, &layout)
+            .expect("dec busy flush")
+            .utility
+            .expect("utility");
+        assert_eq!(util.call_id, 396);
+        let entries = util
+            .outcome
+            .expect("outcome")
+            .as_map()
+            .expect("map")
+            .to_vec();
+        let ok = entries
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("success"))
+            .and_then(|(_, v)| v.as_bool());
+        let msg = entries
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("message"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("busy message");
+        assert_eq!(ok, Some(false));
+        assert_eq!(
+            msg,
+            "Cache not flushed because there are pending requests. \
+             #queue-req: 0, #running-req: 0"
+        );
+
+        let done_frame = timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .expect("delayed Done arrives")
+            .expect("done frame");
+        let done_out = SglangProtocol::decode_batch(&done_frame, &layout)
+            .expect("dec done")
+            .outputs
+            .into_iter()
+            .next()
+            .expect("done row");
+        assert_eq!(done_out.request_id.as_str(), "only-396");
+        assert_eq!(done_out.finish_reason.as_deref(), Some("length"));
+
+        stop_tx.send(()).expect("trigger shutdown");
+        drop(in_tx);
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank exits cleanly")
+            .expect("rank join");
     }
 }

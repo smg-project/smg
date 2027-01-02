@@ -535,8 +535,11 @@ output table when configured, plus `--max-running`, `--max-batched-tokens`,
 `--kv-tokens`/`--kv-blocks`, prefix cache, timing model, and
 `--request-overhead-ms`), partitions its prefix cache by `cache_salt`,
 `extra_key`, and `lora_id` (matching SGLang `v0.5.21` `Req.__init__` and
-`RadixKey`: empty strings normalize to absent, non-empty `lora_id` appends onto
-`extra_key`, and `(extra_key, cache_salt)` stay distinct), emits
+`RadixKey`: empty `cache_salt` normalizes to absent, while empty `extra_key` or
+`lora_id` stays a distinct partition from absent, `lora_id` appends onto
+`extra_key`, and `(extra_key, cache_salt)` stay distinct; the gateway adapter
+strips empty strings before they reach this wire, so only a direct wire client
+can send one), emits
 at most one multi-row `BatchTokenIDSlimOutput` per scheduler pass (joining each
 finishing request's final token and `"length"`/`"stop"` reason into one row,
 skipping empty passes, reporting the engine's `cached_tokens`), and attaches
@@ -546,9 +549,15 @@ requests excluding idle cached blocks, clamped once in token units to
 `kv_total_tokens`, `kv_total_tokens` = token capacity, or
 all zeros when KV capacity is `0`), captured per pass before finished requests
 retire and cached for 50 ms matching `zmq_msgpack.py::LOAD_TAIL_REFRESH_S`;
-idle `flush_cache` enqueues the engine prefix-cache reset asynchronously inside
-the rank's select loop so input, concurrent-flush refusals, and `engine-dead`
-stay live while the reset waits, and on `engine-dead` or premature engine exit
+idle `flush_cache` enqueues the engine prefix-cache reset asynchronously in a
+FIFO queue inside the rank's select loop so back-to-back idle flushes both
+succeed in order while input and `engine-dead` stay live (a concurrent second
+flush is refused only while another flush is waiting for idle). When every
+remaining live request has already finished in the engine and is only waiting
+out `--request-overhead-ms` delivery, an immediate busy `flush_cache`
+(`timeout_s <= 0`) still refuses until delivery finishes and reports
+`#queue-req: 0, #running-req: 0`. On
+`engine-dead` or premature engine exit
 the rank releases its leases, aborts live requests, retires from the arrival
 oracle, drops any delayed overhead batches or pending `flush_cache`, and emits
 `ENGINE_CORE_DEAD`. Realistic SGLang

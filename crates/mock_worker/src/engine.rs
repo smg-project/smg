@@ -700,18 +700,30 @@ pub(crate) struct PassBatch {
 
 /// Drop guard keeping a pass-batched request alive on the engine; dropping it marks the
 /// request closed so `reap_closed` and `step_pass` release its slot and blocks at once.
-pub(crate) struct PassLease(Arc<AtomicBool>);
+pub(crate) struct PassLease {
+    closed: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+}
 
-#[cfg(test)]
 impl PassLease {
+    #[cfg(test)]
     pub(crate) fn dummy_for_test() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self {
+            closed: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// True once the engine finishes this request right before publishing a snapshot without it
+    /// (an older snapshot read just before this store can briefly under-count one submission).
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
     }
 }
 
 impl Drop for PassLease {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::Release);
     }
 }
 
@@ -744,6 +756,7 @@ struct PassSink {
     seq: u64,
     req_closed: Arc<AtomicBool>,
     rx_closed: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -1704,7 +1717,11 @@ impl Engine {
         pass_rx: &PassReceiver,
     ) -> PassLease {
         let req_closed = Arc::new(AtomicBool::new(false));
-        let lease = PassLease(Arc::clone(&req_closed));
+        let finished = Arc::new(AtomicBool::new(false));
+        let lease = PassLease {
+            closed: Arc::clone(&req_closed),
+            finished: Arc::clone(&finished),
+        };
         let cache_salt = normalize_salt(cache_salt);
         let _ = self.tx.send(EngineMsg::Request(
             QueuedRequest {
@@ -1716,6 +1733,7 @@ impl Engine {
                     seq,
                     req_closed,
                     rx_closed: Arc::clone(&pass_rx.closed),
+                    finished,
                 }),
             },
             None,
@@ -2495,6 +2513,13 @@ async fn run(
             step.snapshot.prefill_throughput = Some(rate);
         }
         shared.note_output();
+        for (sink, ev) in &step.sends {
+            if matches!(ev, GenEvent::Done { .. }) {
+                if let EventSink::Pass(pass) = sink {
+                    pass.finished.store(true, Ordering::Release);
+                }
+            }
+        }
         shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
         shared.publish(&state, step.snapshot);
         drop(replay_guard);
@@ -19791,5 +19816,60 @@ mod tests {
             GenEvent::Token { .. } => None,
         });
         assert_eq!(cached_c, Some(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_for_pass_lease_finished_tracks_snapshot_under_delivery_delay() {
+        let mut p = base_params(16, 64, 256, 2);
+        p.request_overhead_ms = 200.0;
+        p.timing = TimingModel::Linear {
+            prefill_tps: 100.0,
+            decode_base_ms: 50.0,
+            decode_per_req_ms: 0.0,
+        };
+        let (engine, mut pass_rx) =
+            Engine::spawn_named_for_pass(p, "test-pass-lease-finished".into(), false);
+
+        let l_one = engine.submit_for_pass("one".into(), vec![1, 2, 3, 4], 1, 1, &pass_rx);
+        let l_multi = engine.submit_for_pass("multi".into(), vec![5, 6, 7, 8], 5, 2, &pass_rx);
+        let l_wait = engine.submit_for_pass("wait".into(), vec![9, 10, 11, 12], 2, 3, &pass_rx);
+
+        // Mid-pass 1 (8 prefill tokens at 100 tps take 80ms): none is finished yet at t=10ms.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!l_one.is_finished());
+        assert!(!l_multi.is_finished());
+        assert!(!l_wait.is_finished());
+
+        // After pass 1 publishes (t=100ms) and before delayed delivery (t=280ms): `one` (max_new=1)
+        // is marked finished while `multi` (running) and `wait` (waiting/admitted) remain false.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(
+            l_one.is_finished(),
+            "finished max_new=1 lease must read true once snapshot without it is published"
+        );
+        assert!(
+            !l_multi.is_finished(),
+            "still-running request lease must stay false"
+        );
+        assert!(
+            !l_wait.is_finished(),
+            "waiting/unfinished request lease must stay false"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), pass_rx.recv_with_active_tokens())
+                .await
+                .is_err(),
+            "delayed pass 1 Done must still be waiting out request_overhead_ms"
+        );
+
+        let (b1, _) =
+            tokio::time::timeout(Duration::from_secs(1), pass_rx.recv_with_active_tokens())
+                .await
+                .expect("delayed pass 1 arrives")
+                .expect("pass 1 batch");
+        assert!(b1
+            .events
+            .iter()
+            .any(|(seq, ev)| *seq == 1 && matches!(ev, GenEvent::Done { .. })));
     }
 }
