@@ -451,21 +451,15 @@ fn fresh_in_rank_space(
         }
     }
     let mut mapped = report_for_rank(fresh, worker.dp_rank().zip(worker.dp_size()), &width_source);
-    if let Some(win) = worker
-        .dp_rank()
-        .zip(
-            backend_client_if_initialized(worker.as_ref())
-                .ok()
-                .flatten(),
-        )
-        .and_then(|(rank, link)| match link.as_ref() {
-            BackendClient::Zmq(c) => zmq_client::vllm_rank_window(c, rank),
-            BackendClient::Grpc(_) => None,
-        })
-    {
+    let w = worker.as_ref();
+    let link = backend_client_if_initialized(w).ok().flatten();
+    if let Some(win) = match (w.dp_rank(), link.as_deref()) {
+        (Some(r), Some(BackendClient::Zmq(c))) => zmq_client::vllm_rank_window(c, r),
+        _ => None,
+    } {
         mapped.remove("max_num_seqs");
         if win > 0 {
-            mapped.insert("max_num_seqs".to_string(), win.to_string());
+            mapped.insert("max_num_seqs".into(), win.to_string());
         }
     }
     mapped

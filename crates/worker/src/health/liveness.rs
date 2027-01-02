@@ -1174,8 +1174,9 @@ pub(crate) fn on_load_poll(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntim
     on_load_report_on(worker, state, waiting, Silence::Poll, false, None, wedge);
 }
 
-/// From its first load record on, `worker` is judged by its stream's cadence. A record that comes
-/// in behind the worker's replacement says nothing of the stream of the runtime's new owner.
+/// From its first load record on, `worker` is judged by its stream's cadence, except direct-ZMQ
+/// vLLM: it has no idle heartbeat, so `zmq_loads::scan_vllm` builds idle records locally (skipped
+/// for contact in `subscription.rs`). A record behind replacement says nothing of the new owner.
 pub(crate) fn on_load_record(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
     if state.pushes_load_records()
         || (*worker.connection_mode() == ConnectionMode::Zmq

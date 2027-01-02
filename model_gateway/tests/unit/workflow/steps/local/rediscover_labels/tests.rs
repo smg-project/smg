@@ -321,7 +321,7 @@ async fn a_direct_zmq_vllm_label_refresh_propagates_bf16_media_per_rank_window_a
     );
     let updated = app.worker_registry.get_by_url(grouped.url()).unwrap();
     let labels = &updated.metadata().spec.labels;
-    assert_eq!(labels.get("max_num_seqs").map(String::as_str), Some("64"));
+    assert_eq!(labels.get("max_num_seqs").map(String::as_str), Some("192"));
     assert_eq!(labels.get("dp_size").map(String::as_str), Some("2"));
     assert_eq!(labels.get("page_size").map(String::as_str), Some("32"));
     assert_eq!(
@@ -336,7 +336,7 @@ async fn a_direct_zmq_vllm_label_refresh_propagates_bf16_media_per_rank_window_a
     assert!(!labels.contains_key("data_parallel_size"));
     assert!(!labels.contains_key("server_type"));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while (bucket.available_tokens() - 115.0).abs() > f64::EPSILON {
+        while (bucket.available_tokens() - 172.0).abs() > f64::EPSILON {
             tokio::task::yield_now().await;
         }
     })
@@ -505,4 +505,265 @@ async fn a_direct_zmq_vllm_label_refresh_propagates_bf16_media_per_rank_window_a
         ov_labels.get("model_dtype").map(String::as_str),
         Some("bfloat16")
     );
+}
+
+#[tokio::test]
+async fn a_direct_zmq_vllm_grouped_window_sums_ranks_in_either_order() {
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{WorkerStatus, WorkerType, WorkerUpdateRequest},
+    };
+    use smg_worker::{
+        identity::basic::RuntimeType,
+        jobs::WorkerJobAsker,
+        test_support::{connected_zmq_group, no_health_check},
+    };
+
+    use crate::{
+        middleware::{concurrency::AutoAdmissionBound, TokenBucket},
+        routers::grpc::zmq_client::{EosTokenIds, ZmqEngineClient},
+        workflow::steps::local::{FindWorkerToUpdateStep, UpdateWorkerPropertiesStep},
+    };
+
+    let make_ready = |rank: u32, seqs: u64| EngineCoreReadyResponse {
+        data_parallel_size: 2,
+        data_parallel_rank: rank,
+        max_num_seqs: seqs,
+        ..default_ready_response()
+    };
+
+    for (w0, w1) in [(64_u64, 128_u64), (128, 64)] {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (client, r0, r1) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                2,
+                "test-model".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&hs, EngineId::from_engine_index(0), make_ready(0, w0)),
+            connect_to_frontend(&hs, EngineId::from_engine_index(1), make_ready(1, w1)),
+        );
+        let client = client.expect("vllm connect");
+        let (_r0, _r1) = (r0.expect("r0"), r1.expect("r1"));
+
+        let app = create_test_app_context();
+        let url = format!("ipc:///tmp/vllm-group-{w0}-{w1}.sock");
+        let grouped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::Vllm)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("test-model"))
+                .health_config(no_health_check())
+                .engine_connection(BackendClient::Zmq(client.clone()))
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        app.worker_registry.register(Arc::clone(&grouped)).unwrap();
+        let bucket = Arc::new(TokenBucket::new(4096, 0));
+        let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
+        bound.watch_workers(Arc::clone(&app.worker_registry));
+
+        let mut ctx = WorkflowContext::new(
+            WorkflowInstanceId::new(),
+            WorkerUpdateWorkflowData {
+                asker: WorkerJobAsker::Health,
+                config: WorkerUpdateRequest {
+                    priority: None,
+                    cost: None,
+                    labels: None,
+                    api_key: None,
+                    health: None,
+                },
+                worker_url: url.clone(),
+                app_context: Some(Arc::clone(&app)),
+                workers_to_update: None,
+                updated_workers: None,
+                refresh_discovered_labels: true,
+                fresh_engine_labels: None,
+                expanded_zmq_source: None,
+                snapshot: None,
+            },
+        );
+        assert_eq!(
+            FindWorkerToUpdateStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        assert_eq!(
+            RediscoverLabelsStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        assert_eq!(
+            UpdateWorkerPropertiesStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        let updated = app.worker_registry.get_by_url(&url).unwrap();
+        assert_eq!(
+            updated
+                .metadata()
+                .spec
+                .labels
+                .get("max_num_seqs")
+                .map(String::as_str),
+            Some("192"),
+            "order=({w0}, {w1})"
+        );
+        assert_eq!(
+            updated
+                .metadata()
+                .spec
+                .labels
+                .get("dp_size")
+                .map(String::as_str),
+            Some("2")
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while (bucket.available_tokens() - 172.0).abs() > f64::EPSILON {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "order=({w0}, {w1}): expected 90% grouped bound 172, got {}",
+                bucket.available_tokens()
+            )
+        });
+
+        let app_exp = create_test_app_context();
+        let exp_url = format!("ipc:///tmp/vllm-exp-{w0}-{w1}.sock");
+        let seed = connected_zmq_group(&exp_url, 2);
+        let awaiting: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::carrying(&seed)
+                .runtime_type(RuntimeType::Vllm)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("test-model"))
+                .health_config(no_health_check())
+                .engine_connection(BackendClient::Zmq(client))
+                .status(WorkerStatus::Pending)
+                .build(),
+        );
+        app_exp
+            .worker_registry
+            .register(Arc::clone(&awaiting))
+            .unwrap();
+        let mut exp_ctx = WorkflowContext::new(
+            WorkflowInstanceId::new(),
+            WorkerUpdateWorkflowData {
+                asker: WorkerJobAsker::Health,
+                config: WorkerUpdateRequest {
+                    priority: None,
+                    cost: None,
+                    labels: None,
+                    api_key: None,
+                    health: None,
+                },
+                worker_url: exp_url.clone(),
+                app_context: Some(Arc::clone(&app_exp)),
+                workers_to_update: None,
+                updated_workers: None,
+                refresh_discovered_labels: true,
+                fresh_engine_labels: None,
+                expanded_zmq_source: None,
+                snapshot: None,
+            },
+        );
+        assert_eq!(
+            FindWorkerToUpdateStep.execute(&mut exp_ctx).await.unwrap(),
+            StepResult::Success
+        );
+        assert_eq!(
+            RediscoverLabelsStep.execute(&mut exp_ctx).await.unwrap(),
+            StepResult::Success
+        );
+        assert_eq!(
+            UpdateWorkerPropertiesStep
+                .execute(&mut exp_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        let expanded = exp_ctx.data.updated_workers.expect("expanded ranks");
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].max_running_requests(), None);
+        assert_eq!(expanded[1].max_running_requests(), None);
+        let mut pinned_ctx = WorkflowContext::new(
+            WorkflowInstanceId::new(),
+            WorkerUpdateWorkflowData {
+                asker: WorkerJobAsker::Health,
+                config: WorkerUpdateRequest {
+                    priority: None,
+                    cost: None,
+                    labels: None,
+                    api_key: None,
+                    health: None,
+                },
+                worker_url: exp_url,
+                app_context: Some(Arc::clone(&app_exp)),
+                workers_to_update: None,
+                updated_workers: None,
+                refresh_discovered_labels: true,
+                fresh_engine_labels: None,
+                expanded_zmq_source: None,
+                snapshot: None,
+            },
+        );
+        assert_eq!(
+            FindWorkerToUpdateStep
+                .execute(&mut pinned_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert_eq!(
+            RediscoverLabelsStep.execute(&mut pinned_ctx).await.unwrap(),
+            StepResult::Success
+        );
+        assert_eq!(
+            UpdateWorkerPropertiesStep
+                .execute(&mut pinned_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        let refreshed = pinned_ctx.data.updated_workers.expect("refreshed ranks");
+        assert_eq!(refreshed.len(), 2);
+        let win_of = |rank: usize| {
+            refreshed
+                .iter()
+                .find(|w| w.dp_rank() == Some(rank))
+                .expect("rank present")
+                .max_running_requests()
+        };
+        assert_eq!(win_of(0), Some(w0 as u16));
+        assert_eq!(win_of(1), Some(w1 as u16));
+    }
+
+    let inc_dir = tempfile::tempdir().unwrap();
+    let ep = |name: &str| format!("ipc://{}", inc_dir.path().join(name).display());
+    let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+    let (inc_client, r0, r1) = tokio::join!(
+        ZmqEngineClient::connect(
+            &hs,
+            &inp,
+            &out,
+            2,
+            "test-model".to_string(),
+            EosTokenIds::default(),
+            RuntimeType::Vllm,
+            Duration::from_secs(10),
+        ),
+        connect_to_frontend(&hs, EngineId::from_engine_index(0), make_ready(0, 128)),
+        connect_to_frontend(&hs, EngineId::from_engine_index(1), make_ready(1, 0)),
+    );
+    let (_r0, _r1) = (r0.expect("r0"), r1.expect("r1"));
+    let labels = zmq_client::link_labels(&inc_client.expect("inc"), None);
+    assert!(!labels.contains_key("max_num_seqs"));
 }

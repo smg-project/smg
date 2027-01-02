@@ -2406,24 +2406,29 @@ impl WorkerLoadResponse {
         Some(self)
     }
 
-    /// Average token usage ratio across DP ranks. Returns 0.0 if empty.
-    pub fn effective_token_usage(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
+    fn mean_measured(&self, f: impl Fn(&SchedulerLoadSnapshot) -> f64) -> f64 {
+        let (sum, count) = self
+            .loads
+            .iter()
+            .filter(|l| !l.is_placeholder)
+            .map(f)
+            .filter(|r| r.is_finite())
+            .fold((0.0, 0usize), |(s, n), r| (s + r, n + 1));
+        if count == 0 {
+            0.0
+        } else {
+            sum / count as f64
         }
-        self.loads.iter().map(|l| l.token_usage).sum::<f64>() / self.loads.len() as f64
     }
 
-    /// Average non-evictable KV pressure, with the legacy fallback per rank.
+    /// Average token usage ratio across measured DP ranks. Returns 0.0 if none.
+    pub fn effective_token_usage(&self) -> f64 {
+        self.mean_measured(|l| l.token_usage)
+    }
+
+    /// Average non-evictable KV pressure across measured ranks, with the legacy fallback per rank.
     pub fn effective_kv_pressure(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
-        }
-        self.loads
-            .iter()
-            .map(|load| load.active_token_usage.unwrap_or(load.token_usage))
-            .sum::<f64>()
-            / self.loads.len() as f64
+        self.mean_measured(|l| l.active_token_usage.unwrap_or(l.token_usage))
     }
 
     /// Total used tokens summed across all DP ranks.
@@ -4100,6 +4105,51 @@ mod active_kv_and_rank_coverage_tests {
                 .verified_dp_rank_count(),
             None
         );
+    }
+
+    #[test]
+    fn placeholder_and_unmeasured_ranks_do_not_dilute_kv_pressure() {
+        use crate::health::overload::OverloadThresholds;
+
+        let mut placeholder = rank(1, 100_000, 0, 0.0, None);
+        placeholder.is_placeholder = true;
+        let mixed = WorkerLoadResponse {
+            dp_rank_count: 2,
+            dp_rank_count_unverified: true,
+            loads: vec![
+                rank(0, 100_000, 95_000, 0.95, Some(0.95)),
+                placeholder.clone(),
+            ],
+            ..Default::default()
+        };
+        assert!((mixed.effective_kv_pressure() - 0.95).abs() < 1e-9);
+        assert!((mixed.effective_token_usage() - 0.95).abs() < 1e-9);
+        let thresh = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(0.90),
+        };
+        assert!(thresh.is_overloaded(&mixed));
+
+        let ph_only = WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: true,
+            loads: vec![placeholder],
+            ..Default::default()
+        };
+        assert_eq!(ph_only.effective_kv_pressure(), 0.0);
+        assert_eq!(ph_only.effective_token_usage(), 0.0);
+
+        let mut cold_nan = rank(1, 0, 0, f64::NAN, None);
+        cold_nan.num_waiting_reqs = 100;
+        let with_cold_nan = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![rank(0, 100_000, 95_000, 0.95, Some(0.95)), cold_nan],
+            ..Default::default()
+        };
+        assert!((with_cold_nan.effective_kv_pressure() - 0.95).abs() < 1e-9);
+        assert!((with_cold_nan.effective_token_usage() - 0.95).abs() < 1e-9);
+        assert_eq!(with_cold_nan.total_waiting_reqs(), 100);
+        assert!(thresh.is_overloaded(&with_cold_nan));
     }
 }
 

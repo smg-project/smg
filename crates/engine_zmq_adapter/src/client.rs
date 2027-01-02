@@ -102,6 +102,7 @@ pub struct RankLoadSample {
     /// `snapshot.num_waiting_uncached_tokens` reads as 0.
     pub waiting_uncached_tokens: Option<u64>,
     pub received_at: std::time::Instant,
+    pub kv_fresh: bool,
     pub age: Duration,
     pub measured_at: Instant,
 }
@@ -2191,8 +2192,8 @@ impl ZmqEngineClient {
         }
     }
 
-    /// Whether the engine's wire itself resends unchanged load while idle (TokenSpeed); vLLM
-    /// synthesizes idle heartbeats in `zmq_loads`, while SGLang and TRT-LLM rely on polling.
+    /// TokenSpeed resends unchanged load every second, even when idle; engines without idle
+    /// heartbeats rely on polling.
     pub fn has_load_heartbeat(&self) -> bool {
         matches!(self.backend, ZmqBackend::TokenSpeed(_))
     }
@@ -2265,6 +2266,17 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.last_output_at(),
             ZmqBackend::Sglang(client) => client.last_output_at(),
             ZmqBackend::Trtllm(client) => client.last_output_at(),
+        }
+    }
+
+    /// Output batches received from `dp_rank` (`0` if none or unknown).
+    pub fn rank_output_generation(&self, dp_rank: u32) -> u64 {
+        match (&self.backend, self.engine_index_of_rank(dp_rank)) {
+            (ZmqBackend::Vllm(c), Some(i)) => c.rank_output_generation(i),
+            (ZmqBackend::TokenSpeed(c), Some(i)) => c.rank_output_generation(i),
+            (ZmqBackend::Sglang(c), Some(i)) => c.rank_output_generation(i),
+            (ZmqBackend::Trtllm(c), Some(i)) => c.rank_output_generation(i),
+            (_, None) => 0,
         }
     }
 
@@ -2378,13 +2390,12 @@ impl ZmqEngineClient {
             ZmqBackend::Sglang(c) => c.engine_load_observations(),
             ZmqBackend::Trtllm(c) => c.engine_load_observations(),
         };
+        let is_vllm = matches!(self.backend, ZmqBackend::Vllm(_));
         let loads: Vec<_> = engines
             .iter()
             .filter_map(|e| {
                 let mut row = self.observed_from(&obs, e.engine_id.engine_index()?)?;
-                if matches!(self.backend, ZmqBackend::Vllm(_)) {
-                    Self::stamp_vllm_capacity(&mut row.snapshot, &e.ready_response);
-                }
+                Self::stamp_vllm(&mut row.snapshot, is_vllm.then_some(&e.ready_response));
                 Some(row)
             })
             .collect();
@@ -2450,19 +2461,14 @@ impl ZmqEngineClient {
     }
 
     fn vllm_engine(&self, dp_rank: u32) -> Option<&ConnectedEngine> {
-        let ZmqBackend::Vllm(_) = &self.backend else {
-            return None;
-        };
+        matches!(self.backend, ZmqBackend::Vllm(_)).then_some(())?;
         let is = |e: &&ConnectedEngine| {
             #[cfg(test)]
             self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
             e.engine_id.engine_index() == Some(dp_rank)
         };
-        let engines = self.engines();
-        engines
-            .get(dp_rank as usize)
-            .filter(is)
-            .or_else(|| engines.iter().find(is))
+        let (e, i) = (self.engines(), dp_rank as usize);
+        e.get(i).filter(is).or_else(|| e.iter().find(is))
     }
 
     fn relay_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
@@ -2488,22 +2494,18 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => {
                 client.engine_load_sample(self.engine_index_of_rank(dp_rank)?, aging)
             }
-            ZmqBackend::Vllm(client) if vllm_ready.is_some() => {
-                client.engine_load_sample(dp_rank, aging)
-            }
-            ZmqBackend::Vllm(_) => return None,
+            ZmqBackend::Vllm(c) => c.engine_load_sample(vllm_ready.map(|_| dp_rank)?, aging),
             _ if !self.has_engine(dp_rank) => return None,
             ZmqBackend::Sglang(client) => client.engine_load_sample(dp_rank, aging),
             ZmqBackend::Trtllm(client) => client.engine_load_sample(dp_rank, aging),
         }?;
         let mut snapshot = Self::snapshot_of(dp_rank, sample.load);
-        if let Some(r) = vllm_ready {
-            Self::stamp_vllm_capacity(&mut snapshot, r);
-        }
+        Self::stamp_vllm(&mut snapshot, vllm_ready);
         Some(RankLoadSample {
             snapshot,
             waiting_uncached_tokens: sample.load.num_waiting_uncached_tokens,
             received_at: sample.received_at,
+            kv_fresh: sample.kv_fresh,
             age: sample.age,
             measured_at: sample.measured_at,
         })
@@ -2573,18 +2575,24 @@ impl ZmqEngineClient {
         })
     }
 
-    fn stamp_vllm_capacity(s: &mut SchedulerLoadSnapshot, r: &EngineCoreReadyResponse) {
+    /// Cold vLLM placeholder carrying the rank's READY running window and KV capacity.
+    pub fn vllm_placeholder(&self, dp_rank: u32) -> SchedulerLoadSnapshot {
+        let mut s = Default::default();
+        Self::stamp_vllm(&mut s, self.ready_response_for_rank(dp_rank));
+        s
+    }
+
+    fn stamp_vllm(s: &mut SchedulerLoadSnapshot, ready: Option<&EngineCoreReadyResponse>) {
+        let Some(r) = ready else { return };
         s.max_running_requests = i32::try_from(r.max_num_seqs).unwrap_or(i32::MAX);
         s.num_total_reqs = s.num_running_reqs.saturating_add(s.num_waiting_reqs);
         if s.token_usage.is_finite() {
             s.token_usage = s.token_usage.clamp(0.0, 1.0);
             s.utilization = s.token_usage;
-            s.max_total_num_tokens = r
-                .kv_cache_size_tokens
-                .map_or(0, |n| i32::try_from(n).unwrap_or(i32::MAX));
-            if s.max_total_num_tokens > 0 {
-                s.num_used_tokens =
-                    (s.token_usage * f64::from(s.max_total_num_tokens)).round() as i32;
+            let cap = r.kv_cache_size_tokens.unwrap_or(0).min(i32::MAX as u64) as i32;
+            s.max_total_num_tokens = cap;
+            if cap > 0 {
+                s.num_used_tokens = (s.token_usage * f64::from(cap)).round() as i32;
             }
         }
     }
@@ -2615,12 +2623,13 @@ impl ZmqEngineClient {
         engine_index: u32,
     ) -> Option<(SchedulerLoadSnapshot, std::time::Instant)> {
         self.engine_load_observation(engine_index)
-            .map(|(load, received_at)| {
-                let mut snapshot = Self::snapshot_of(engine_index, load);
-                if let Some(e) = self.vllm_engine(engine_index) {
-                    Self::stamp_vllm_capacity(&mut snapshot, &e.ready_response);
-                }
-                (snapshot, received_at)
+            .map(|(load, at)| {
+                let mut s = Self::snapshot_of(engine_index, load);
+                Self::stamp_vllm(
+                    &mut s,
+                    self.vllm_engine(engine_index).map(|e| &e.ready_response),
+                );
+                (s, at)
             })
     }
 
@@ -2725,16 +2734,16 @@ impl ZmqEngineClient {
             .map(|e| e.ready_response.data_parallel_size)
             .unwrap_or(1);
         let ready = self.ready_response();
-        let dtype = || ready.map_or_else(String::new, |r| r.dtype.as_str().to_string());
+        let i = |n| i32::try_from(n).unwrap_or(i32::MAX);
+        let dtype = || ready.map_or_else(String::new, |r| r.dtype.as_str().into());
         match &self.backend {
             ZmqBackend::Vllm(_) => ZmqServerInfo::Vllm(Box::new(vllm::GetServerInfoResponse {
                 data_parallel_size: i32::try_from(data_parallel_size).unwrap_or(i32::MAX),
                 server_type: "vllm".to_string(),
-                block_size: ready.map_or(0, |r| i32::try_from(r.block_size).unwrap_or(i32::MAX)),
+                block_size: ready.map_or(0, |r| i(r.block_size)),
                 model_dtype: dtype(),
                 multimodal_encoder_dtype: dtype(),
-                max_num_seqs: ready
-                    .map_or(0, |r| i32::try_from(r.max_num_seqs).unwrap_or(i32::MAX)),
+                max_num_seqs: ready.map_or(0, |r| i(r.max_num_seqs)),
                 cache_partition_fields: ZmqDialect::Vllm
                     .cache_partition_fields()
                     .unwrap_or_default()
@@ -7826,23 +7835,30 @@ mod tests {
             bytes::Bytes::from(encode_msgpack(&batch).unwrap())
         };
 
-        let before = client.last_output_at();
+        let before = client.rank_output_generation(0);
         engine
             .send_output(vec![make_frame(1, f64::NAN)])
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while client.last_output_at() <= before {
+            while client.rank_output_generation(0) == before {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("initial NaN batch processed");
-        assert!(
-            client.get_loads().loads.is_empty(),
-            "initial NaN must not publish actionable load data"
-        );
-        assert!(client.rank_load_sample_by_rank(0).is_none());
+        let cold = client.get_loads();
+        assert_eq!(cold.loads.len(), 1);
+        assert_eq!(cold.loads[0].num_running_reqs, 1);
+        assert!(cold.loads[0].token_usage.is_nan());
+        assert_eq!(cold.loads[0].max_total_num_tokens, 0);
+        assert_eq!(cold.loads[0].num_used_tokens, 0);
+        let cold_sample = client
+            .rank_load_sample_by_rank(0)
+            .expect("cold NaN preserves queue counts");
+        assert_eq!(cold_sample.snapshot.num_running_reqs, 1);
+        assert!(cold_sample.snapshot.token_usage.is_nan());
+        assert!(!cold_sample.kv_fresh);
 
         for (running, usage, expected_usage, expected_used, expected_overloaded) in [
             (2_u64, 0.95_f64, 0.95_f64, 95_000_i32, true),

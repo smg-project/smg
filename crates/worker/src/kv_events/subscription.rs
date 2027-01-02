@@ -1274,6 +1274,7 @@ impl Rounds {
         sent_by: Instant,
     ) {
         let dp_rank = batch.dp_rank.unwrap_or(0);
+        // Local refreshes from `zmq_loads::scan_vllm` (paired with `liveness::on_load_record`).
         let local_refresh = batch.replayed && *sub.worker.connection_mode() == ConnectionMode::Zmq;
         let roster = sub.roster.load();
         let mut resolved: Option<Option<Arc<dyn PushedLoadSink>>> = None;
@@ -1330,10 +1331,8 @@ impl Rounds {
                 }
             }
             Role::Loads => {
-                let on_batch = |batch: &KvEventBatch| {
-                    applied |=
-                        !(batch.replayed && *sub.worker.connection_mode() == ConnectionMode::Zmq);
-                };
+                let zmq = *sub.worker.connection_mode() == ConnectionMode::Zmq;
+                let on_batch = |b: &KvEventBatch| applied |= !(b.replayed && zmq);
                 tokio::select! {
                     biased;
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
