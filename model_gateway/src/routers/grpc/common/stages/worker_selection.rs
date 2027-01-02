@@ -55,7 +55,7 @@ use crate::{
             cache_namespace::{CacheNamespace, PrefillImagePrefix},
             kv_transfer::is_moriio_worker,
             overload,
-            pair_index::{PdPairIndex, PdWire},
+            pair_index::{LastList, PdPairIndex, PdWire},
             pd_admission::{self, PdAdmissionGuard, Tried},
             place_request::seeds,
             placement::{
@@ -182,7 +182,7 @@ struct EncodeKeys<'a> {
 
 pub(crate) struct WorkerSelectionStage {
     worker_registry: Arc<WorkerRegistry>,
-    policy_registry: Arc<PolicyRegistry>,
+    pub(crate) policy_registry: Arc<PolicyRegistry>,
     mode: WorkerSelectionMode,
     prefill_admission: Option<Arc<PrefillAdmission>>,
     queue_timeout: Option<Duration>,
@@ -1234,7 +1234,20 @@ impl WorkerSelectionStage {
         // The failed attempt's pick is never the retry's: a reselection that notes no pick of its
         // own leaves its attempt untagged.
         selection_tag::clear();
-        self.reselect_workers(ctx, plan).await.map_err(|refusal| {
+        let selected = loop {
+            let res = self.reselect_workers(ctx, plan).await;
+            let turn = ctx
+                .requeue_hold
+                .take()
+                .and_then(|h| placement::turn(h, &self.policy_registry));
+            let Some(turn) = turn else { break res };
+            drop(res);
+            match turn.await {
+                Ok(hold) => ctx.requeue_hold = Some(hold),
+                Err(refusal) => break Err(refusal),
+            }
+        };
+        selected.map_err(|refusal| {
             self.report_refusal(
                 "WorkerSelectionStage::reselect",
                 ctx.request_id.as_deref(),
@@ -1320,7 +1333,7 @@ impl WorkerSelectionStage {
                             prefill_image_prefix: None,
                             candidate_filter: None,
                             tried: &ctx.tried,
-                            hold: None,
+                            hold: ctx.requeue_hold.as_ref(),
                             asked_again: false,
                             missed: None,
                             ..Default::default()
@@ -1356,7 +1369,7 @@ impl WorkerSelectionStage {
                     restated,
                     own,
                     answer,
-                    None,
+                    ctx.requeue_hold.as_ref(),
                     None,
                 ) {
                     Ok(w) => {
@@ -1370,6 +1383,14 @@ impl WorkerSelectionStage {
                         WorkerSelection::Single { worker: w }
                     }
                     Err(miss) => {
+                        // Held again: `reselect` turns the hold and selects again.
+                        if ctx
+                            .requeue_hold
+                            .as_ref()
+                            .is_some_and(placement::RequestHold::waits)
+                        {
+                            return Err(placement::decision_failed(model_id));
+                        }
                         if let Some(pool) = scope {
                             let snapshot = self.canonical_snapshot(model_id);
                             let counts = snapshot.routing().inference_pool(pool.key());
@@ -2312,6 +2333,109 @@ fn unheld_by(
     context.enforce(limit, model_id).err()
 }
 
+#[derive(Clone, Copy, Default)]
+struct DecodeWindows {
+    any_admits: bool,
+    has_unstated: bool,
+    max_stated: Option<u32>,
+}
+
+impl DecodeWindows {
+    fn fold(
+        self,
+        context: ContextRequirements,
+        p_win: Option<u32>,
+        largest: &mut Option<u32>,
+        widest_decode: &mut Option<u32>,
+    ) {
+        let limit = match p_win {
+            Some(pv) if self.has_unstated => Some(pv),
+            Some(pv) => self.max_stated.map(|dv| pv.min(dv)),
+            None => self.max_stated,
+        };
+        *largest = (*largest).max(limit);
+        if let Some(dv) = self
+            .max_stated
+            .filter(|&dv| p_win.is_none_or(|pv| context.input_fits(pv)) && context.input_fits(dv))
+        {
+            *widest_decode = (*widest_decode).max(Some(dv));
+        }
+    }
+}
+
+fn pair_unheld_per_side(
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    context: ContextRequirements,
+    model_id: &str,
+    takes: &dyn Fn(&dyn Worker) -> bool,
+) -> Result<(), Response> {
+    if context.binds_nobody() {
+        return Ok(());
+    }
+    let (mut largest, mut widest_decode) = (None, None);
+    let mut summaries: LastList<'_, RuntimeType, DecodeWindows> = LastList::new();
+    for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
+        if !WireConstraint::admits(wire, prefill.as_ref()) || !takes(prefill.as_ref()) {
+            continue;
+        }
+        let p_spec = &prefill.metadata().spec;
+        let runtime = p_spec.runtime_type;
+        let (p_admits, p_win) = context.admits_window(p_spec, || prefill.context_length(model_id));
+        let narrow_cap = match p_win {
+            Some(Some(pv)) if !p_admits && !context.input_fits(pv) => Some(pv),
+            _ => None,
+        };
+        if narrow_cap.is_some_and(|pv| largest >= Some(pv)) {
+            continue;
+        }
+        if let Some(summary) = summaries.get(partners, runtime) {
+            if p_admits && summary.any_admits {
+                return Ok(());
+            }
+            let p_win = p_win.unwrap_or_else(|| prefill.context_length(model_id));
+            summary.fold(context, p_win, &mut largest, &mut widest_decode);
+            continue;
+        }
+        let (mut summary, mut partial) = (DecodeWindows::default(), false);
+        for (at, decode) in partners.iter().enumerate() {
+            if !WireConstraint::admits(wire, decode.as_ref()) {
+                continue;
+            }
+            let d_spec = &decode.metadata().spec;
+            if d_spec.runtime_type != runtime || !takes(decode.as_ref()) {
+                continue;
+            }
+            let (d_admits, d_win) =
+                context.admits_window(d_spec, || decode.context_length(model_id));
+            if d_admits {
+                if p_admits {
+                    return Ok(());
+                }
+                summary.any_admits = true;
+            }
+            let d_win = d_win.unwrap_or_else(|| decode.context_length(model_id));
+            match d_win {
+                None => summary.has_unstated = true,
+                Some(dv) => summary.max_stated = summary.max_stated.max(Some(dv)),
+            }
+            if narrow_cap.is_some_and(|pv| d_win.is_none_or(|dv| dv >= pv)) {
+                if at + 1 < partners.len() {
+                    largest = largest.max(narrow_cap);
+                    partial = true;
+                }
+                break;
+            }
+        }
+        if !partial {
+            summaries.set(partners, runtime, summary);
+            let p_win = p_win.unwrap_or_else(|| prefill.context_length(model_id));
+            summary.fold(context, p_win, &mut largest, &mut widest_decode);
+        }
+    }
+    context.enforce_for_pair(largest, widest_decode, model_id)
+}
+
 fn pair_unheld_by(
     pairs: &PdPairIndex,
     wire: Option<WireConstraint>,
@@ -2362,6 +2486,7 @@ fn pair_admitted_by(
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref()) && accepts(worker.as_ref())
     };
+    let mut any_admitted = LastList::new();
     pairs
         .prefill
         .iter()
@@ -2369,9 +2494,11 @@ fn pair_admitted_by(
         .filter(|(prefill, _)| admitted(prefill))
         .any(|(prefill, partners)| {
             let runtime = prefill.metadata().spec.runtime_type;
-            partners
-                .iter()
-                .any(|decode| admitted(decode) && decode.metadata().spec.runtime_type == runtime)
+            any_admitted.get_or_ask(partners, runtime, || {
+                partners.iter().any(|decode| {
+                    admitted(decode) && decode.metadata().spec.runtime_type == runtime
+                })
+            })
         })
 }
 
@@ -3567,8 +3694,12 @@ impl WorkerSelectionStage {
         // A request no pair holds is refused here, by membership. A demand
         // that binds nobody fits every pair there is.
         let binds = !demand.context.binds_nobody();
-        pair_unheld_by(pairs, wire, demand.context, model_id, &takes_media)
-            .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
+        let held = if fallback_paired {
+            pair_unheld_by(pairs, wire, demand.context, model_id, &takes_media)
+        } else {
+            pair_unheld_per_side(pairs, wire, demand.context, model_id, &side_takes_media)
+        };
+        held.map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
         // The context demand adds its filter only while a window can refuse
         // it: otherwise the candidates reach the placement as they were.
         let inputs = PlacementInputs {
@@ -10669,6 +10800,7 @@ mod tests {
             load_guards: None,
             multimodal_inflight: None,
             pd_prefill_guard: None,
+            requeue_hold: None,
             response: Default::default(),
         }
     }
@@ -10729,6 +10861,157 @@ mod tests {
                 }
                 WorkerSelection::Disaggregated { .. } => panic!("expected single selection"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn reselect_held_cache_salt_request_does_not_scan_workers_for_discarded_refusal() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        use openai_protocol::worker::WorkerStatus;
+        use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;
+
+        use crate::routers::common::{
+            placement::hold::{engine_under, holding_spec},
+            snapshot::test_support::counted,
+        };
+
+        const MODEL: &str = "reselect-held-cache-salt";
+        let registry = Arc::new(WorkerRegistry::new());
+
+        let busy = BasicWorkerBuilder::new("grpc://127.0.0.1:19911")
+            .model(ModelCard::new(MODEL).with_context_length(4096))
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt")
+            .health_config(no_health_check())
+            .build();
+        busy.set_status(WorkerStatus::Ready);
+        registry.register(Arc::new(busy)).expect("register busy");
+
+        let down_reads = Arc::new(AtomicUsize::new(0));
+        let down = BasicWorkerBuilder::new("grpc://127.0.0.1:19912")
+            .model(ModelCard::new(MODEL).with_context_length(4096))
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt")
+            .health_config(no_health_check())
+            .build();
+        down.set_status(WorkerStatus::NotReady);
+        registry
+            .register(counted(down, Arc::clone(&down_reads)))
+            .expect("register down");
+
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let engine = engine_under(&registry, &holding_spec(30_000, false));
+        policies.set_engine(engine);
+
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+
+        let full = stage
+            .select_regular(
+                MODEL,
+                ContextRequirements::default(),
+                MediaDemands::NONE,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(grpc_wire(RuntimeType::Vllm)),
+                &[],
+                placement::Stated::nothing,
+                placement::OwnPlacer(Some(engine)),
+                None,
+                None,
+                None,
+            )
+            .expect("first request fills the single in-flight slot")
+            .into_guard(None);
+
+        let mut ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Vllm));
+        ctx.routing.context_requirements = ContextRequirements::of_counts(100, 10);
+        let partition = CachePartitionDemand::of(&CachePartition {
+            cache_salt: Some("salt"),
+            extra_key: None,
+            lora_path: None,
+        });
+        ctx.routing.cache_partition = partition;
+        ctx.requeue_hold = Some(placement::RequestHold::default());
+        let plan = retained_plan(&[1, 2, 3]);
+
+        // Warm the snapshot floor cache, then measure one `select_regular` call without refusal classification.
+        let admits = |worker: &dyn Worker| partition.met_by(worker);
+        for _ in 0..2 {
+            down_reads.store(0, Ordering::Relaxed);
+            assert!(stage
+                .select_regular(
+                    MODEL,
+                    ctx.routing.context_requirements,
+                    MediaDemands::NONE,
+                    Some(&admits),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(grpc_wire(RuntimeType::Vllm)),
+                    &[],
+                    placement::Stated::nothing,
+                    placement::OwnPlacer(Some(engine)),
+                    None,
+                    None,
+                    None,
+                )
+                .is_err());
+        }
+        let single_select_reads = down_reads.load(Ordering::Relaxed);
+
+        down_reads.store(0, Ordering::Relaxed);
+        {
+            let mut reselecting = std::pin::pin!(stage.reselect(&mut ctx, &plan));
+            assert!(
+                futures::poll!(reselecting.as_mut()).is_pending(),
+                "reselect must park on the held turn while capacity is full"
+            );
+            assert_eq!(
+                down_reads.load(Ordering::Relaxed),
+                single_select_reads,
+                "held requeued cache_salt request must not scan workers to build a discarded refusal"
+            );
+
+            drop(full);
+            tokio::time::timeout(Duration::from_secs(5), reselecting)
+                .await
+                .expect("reselect completes once capacity returns")
+                .expect("reselect places on busy worker after hold turn");
+        }
+        assert_eq!(
+            down_reads.load(Ordering::Relaxed),
+            2 * single_select_reads,
+            "reselect must only read workers during its two select_regular attempts, never in a refusal scan"
+        );
+        assert!(ctx.requeue_hold.is_none());
+        match ctx.workers.as_ref().expect("selected worker") {
+            WorkerSelection::Single { worker } => {
+                assert_eq!(worker.url(), "grpc://127.0.0.1:19911");
+            }
+            WorkerSelection::Disaggregated { .. } => panic!("expected single selection"),
         }
     }
 
@@ -22770,3 +23053,7 @@ mod under_controller;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/decode_window.rs"]
 mod decode_window;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_walks.rs"]
+mod pair_walks;

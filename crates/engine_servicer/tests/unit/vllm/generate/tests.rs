@@ -64,18 +64,45 @@ fn queued_prompt_tokens_bounds_pd_decode_to_local_tail() {
     const PREFILL: Option<&str> = Some(r#"{"do_remote_decode":true,"do_remote_prefill":false}"#);
 
     let nixl = |tail| model("NixlConnector", "kv_consumer", tail);
-    assert_eq!(queued(&req(1, None, None), 32_000, &nixl(1)), 32_000);
-    assert_eq!(queued(&req(1, PREFILL, None), 32_000, &nixl(1)), 32_000);
-    assert_eq!(queued(&req(1, DECODE, None), 32_000, &nixl(0)), 1);
-    assert_eq!(queued(&req(1, DECODE, None), 32_000, &nixl(1)), 1);
-    assert_eq!(queued(&req(1, DECODE, None), 32_000, &nixl(3)), 3);
-    assert_eq!(queued(&req(1, DECODE, None), 2, &nixl(3)), 2);
-    assert_eq!(queued(&req(1, DECODE, None), 0, &nixl(3)), 0);
-    assert_eq!(queued(&req(1, DECODE, Some(0)), 32_000, &nixl(1)), 32_000);
-    assert_eq!(queued(&req(3, DECODE, None), 32_000, &nixl(1)), 32_000);
+    assert_eq!(
+        queued(&req(1, None, None), 32_000, &nixl(1)),
+        QueuedTokens::Prompt(32_000)
+    );
+    assert_eq!(
+        queued(&req(1, PREFILL, None), 32_000, &nixl(1)),
+        QueuedTokens::Prompt(32_000)
+    );
+    assert_eq!(
+        queued(&req(1, DECODE, None), 32_000, &nixl(0)),
+        QueuedTokens::Uncached(1)
+    );
+    assert_eq!(
+        queued(&req(1, DECODE, None), 32_000, &nixl(1)),
+        QueuedTokens::Uncached(1)
+    );
+    assert_eq!(
+        queued(&req(1, DECODE, None), 32_000, &nixl(3)),
+        QueuedTokens::Uncached(3)
+    );
+    assert_eq!(
+        queued(&req(1, DECODE, None), 2, &nixl(3)),
+        QueuedTokens::Uncached(2)
+    );
+    assert_eq!(
+        queued(&req(1, DECODE, None), 0, &nixl(3)),
+        QueuedTokens::Uncached(0)
+    );
+    assert_eq!(
+        queued(&req(1, DECODE, Some(0)), 32_000, &nixl(1)),
+        QueuedTokens::Prompt(32_000)
+    );
+    assert_eq!(
+        queued(&req(3, DECODE, None), 32_000, &nixl(1)),
+        QueuedTokens::Prompt(32_000)
+    );
     assert_eq!(
         queued(&req(1, DECODE, None), 32_000, &model("", "", 0)),
-        32_000
+        QueuedTokens::Prompt(32_000)
     );
     assert_eq!(
         queued(
@@ -83,7 +110,7 @@ fn queued_prompt_tokens_bounds_pd_decode_to_local_tail() {
             32_000,
             &model("NixlConnector", "kv_producer", 1)
         ),
-        32_000
+        QueuedTokens::Prompt(32_000)
     );
     assert_eq!(
         queued(
@@ -91,7 +118,7 @@ fn queued_prompt_tokens_bounds_pd_decode_to_local_tail() {
             32_000,
             &model("MultiConnector", "kv_consumer", 0)
         ),
-        1
+        QueuedTokens::Uncached(1)
     );
     assert_eq!(
         queued(
@@ -99,6 +126,6 @@ fn queued_prompt_tokens_bounds_pd_decode_to_local_tail() {
             32_000,
             &model("MultiConnector", "kv_consumer", 3)
         ),
-        3
+        QueuedTokens::Uncached(3)
     );
 }

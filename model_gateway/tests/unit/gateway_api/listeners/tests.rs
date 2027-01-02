@@ -1,4 +1,5 @@
 use std::{
+    array,
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
     sync::Arc,
@@ -23,7 +24,7 @@ use rustls::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpSocket, TcpStream},
     sync::{mpsc, Notify},
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -81,14 +82,31 @@ fn leaf_der(pair: &PemKeyPair) -> Vec<u8> {
         .to_vec()
 }
 
-fn pick_distinct_unused_ports(count: usize) -> Vec<u16> {
-    let listeners: Vec<StdTcpListener> = (0..count)
-        .map(|_| StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-        .collect();
-    listeners
-        .iter()
-        .map(|l| l.local_addr().unwrap().port())
-        .collect()
+/// Reserves `N` distinct loopback ports for the guard's lifetime on Linux via non-listening
+/// `SO_REUSEADDR` sockets so parallel tests cannot claim them before bind or rebind.
+#[must_use = "ports stay reserved only while the guard lives"]
+struct ReservedPorts<const N: usize> {
+    ports: [u16; N],
+    _guards: Option<[TcpSocket; N]>,
+}
+
+fn reserve_distinct_unused_ports<const N: usize>() -> ReservedPorts<N> {
+    let sockets: [TcpSocket; N] = array::from_fn(|_| {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        socket
+    });
+    let ports = sockets
+        .each_ref()
+        .map(|socket| socket.local_addr().unwrap().port());
+    let guards = cfg!(target_os = "linux").then_some(sockets);
+    ReservedPorts {
+        ports,
+        _guards: guards,
+    }
 }
 
 fn tls_client_trusting(pair: &PemKeyPair, hostname: &str, addr: SocketAddr) -> reqwest::Client {
@@ -661,9 +679,8 @@ async fn reconcile_applies_sni_swap_and_healthy_binds_despite_occupied_port() {
     let blocker = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let occupied_port = blocker.local_addr().unwrap().port();
 
-    let ports = pick_distinct_unused_ports(2);
-    let https_port = ports[0];
-    let new_http_port = ports[1];
+    let reserved = reserve_distinct_unused_ports::<2>();
+    let [https_port, new_http_port] = reserved.ports;
 
     manager
         .reconcile(vec![ListenerBinding {
@@ -772,8 +789,8 @@ async fn concurrent_drain_signals_all_ports_simultaneously_and_avoids_serial_wai
     };
     let manager = ListenerManager::new(router, cfg);
 
-    let ports = pick_distinct_unused_ports(3);
-    let (p1, p2, p3) = (ports[0], ports[1], ports[2]);
+    let reserved = reserve_distinct_unused_ports::<3>();
+    let [p1, p2, p3] = reserved.ports;
     manager
         .reconcile(vec![
             ListenerBinding {
@@ -882,8 +899,8 @@ async fn reconcile_concurrently_drains_removed_ports_without_holding_lock() {
     };
     let manager = ListenerManager::new(router, cfg);
 
-    let ports = pick_distinct_unused_ports(3);
-    let (p1, p2, keep_port) = (ports[0], ports[1], ports[2]);
+    let reserved = reserve_distinct_unused_ports::<3>();
+    let [p1, p2, keep_port] = reserved.ports;
     manager
         .reconcile(vec![
             ListenerBinding {
@@ -985,7 +1002,8 @@ async fn reconcile_live_protocol_change_https_to_http_on_same_port() {
     };
     let manager = ListenerManager::new(router, cfg);
 
-    let port = pick_distinct_unused_ports(1)[0];
+    let reserved = reserve_distinct_unused_ports::<1>();
+    let [port] = reserved.ports;
 
     manager
         .reconcile(vec![ListenerBinding {
@@ -1042,7 +1060,8 @@ async fn reconcile_rejects_duplicate_port_without_mutating_active_listeners() {
     };
     let manager = ListenerManager::new(router, cfg);
 
-    let port = pick_distinct_unused_ports(1)[0];
+    let reserved = reserve_distinct_unused_ports::<1>();
+    let [port] = reserved.ports;
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -1108,7 +1127,8 @@ async fn shutdown_during_protocol_change_drain_leaves_port_closed() {
     let manager = ListenerManager::new(router, cfg);
     let cert = generate_self_signed("api.example.com", &["api.example.com"], 61);
 
-    let port = pick_distinct_unused_ports(1)[0];
+    let reserved = reserve_distinct_unused_ports::<1>();
+    let [port] = reserved.ports;
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -1187,8 +1207,8 @@ async fn shutdown_signals_untouched_ports_immediately_during_reconcile_drain() {
     let manager = ListenerManager::new(router, cfg);
     let cert = generate_self_signed("api.example.com", &["api.example.com"], 62);
 
-    let ports = pick_distinct_unused_ports(2);
-    let (keep_port, change_port) = (ports[0], ports[1]);
+    let reserved = reserve_distinct_unused_ports::<2>();
+    let [keep_port, change_port] = reserved.ports;
     manager
         .reconcile(vec![
             ListenerBinding {
@@ -1308,8 +1328,8 @@ async fn cancelled_shutdown_during_reconcile_drain_allows_rebind() {
     let manager = ListenerManager::new(router, cfg);
     let cert = generate_self_signed("api.example.com", &["api.example.com"], 63);
 
-    let ports = pick_distinct_unused_ports(2);
-    let (keep_port, change_port) = (ports[0], ports[1]);
+    let reserved = reserve_distinct_unused_ports::<2>();
+    let [keep_port, change_port] = reserved.ports;
     manager
         .reconcile(vec![
             ListenerBinding {
@@ -1538,7 +1558,8 @@ async fn cancelling_shutdown_all_preserves_graceful_drain_of_inflight_request() 
         ..ListenerSetConfig::default()
     };
     let manager = ListenerManager::new(router, cfg);
-    let port = pick_distinct_unused_ports(1)[0];
+    let reserved = reserve_distinct_unused_ports::<1>();
+    let [port] = reserved.ports;
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -1684,7 +1705,8 @@ async fn reconcile_waits_for_pending_drain_before_rebinding_same_port() {
         ..ListenerSetConfig::default()
     };
     let manager = ListenerManager::new(router, cfg);
-    let port = pick_distinct_unused_ports(1)[0];
+    let reserved = reserve_distinct_unused_ports::<1>();
+    let [port] = reserved.ports;
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -1976,7 +1998,8 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         ..ListenerSetConfig::default()
     };
     let manager = ListenerManager::new(router, cfg);
-    let port = pick_distinct_unused_ports(1)[0];
+    let reserved = reserve_distinct_unused_ports::<1>();
+    let [port] = reserved.ports;
 
     manager
         .reconcile(vec![ListenerBinding {
@@ -2222,7 +2245,8 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
         ..ListenerSetConfig::default()
     };
     let manager = ListenerManager::new(router, cfg);
-    let port = pick_distinct_unused_ports(1)[0];
+    let reserved = reserve_distinct_unused_ports::<1>();
+    let [port] = reserved.ports;
 
     let build_keepalive_h1 = |client_cert: Option<&PemKeyPair>, addr: SocketAddr| {
         install_crypto_provider();
@@ -2486,7 +2510,8 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         ..ListenerSetConfig::default()
     };
     let manager = ListenerManager::new(router, cfg);
-    let port = pick_distinct_unused_ports(1)[0];
+    let reserved = reserve_distinct_unused_ports::<1>();
+    let [port] = reserved.ports;
 
     let build_h2_client = |client_cert: Option<&PemKeyPair>, addr: SocketAddr| {
         install_crypto_provider();

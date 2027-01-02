@@ -17,7 +17,8 @@ use crate::{
         encode::{encode_handoff, EncodeHandoff},
         pairing::KvTransferProfile,
     },
-    worker::{RuntimeType, WorkerType},
+    runtime_profile::{PrefillBootstrapPolicy, RuntimeProfile},
+    worker::{WorkerSpec, WorkerType},
 };
 
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -98,6 +99,15 @@ fn prepared_input_receive_address(
     (capability.role == "encoder").then(|| parse_receive_endpoint(&capability.receive_endpoint))
 }
 
+fn prefill_bootstrap_applies(spec: &WorkerSpec) -> bool {
+    match RuntimeProfile::of(spec.runtime_type).prefill_bootstrap_policy() {
+        PrefillBootstrapPolicy::Always => true,
+        PrefillBootstrapPolicy::MooncakeOnly => {
+            spec.kv_connector.as_deref() == Some(MOONCAKE_CONNECTOR)
+        }
+    }
+}
+
 /// The host, port and port source that `worker`'s disaggregated partners dial; `None` when no
 /// partner is handed a rendezvous or receive address, or when `worker.bootstrap_host()` is empty.
 fn partners_bootstrap_address(worker: &dyn Worker) -> Option<(String, u16, BootstrapPortSource)> {
@@ -125,23 +135,9 @@ fn partners_bootstrap_address(worker: &dyn Worker) -> Option<(String, u16, Boots
         return host_and(port, BootstrapPortSource::Registered);
     }
     match worker.worker_type() {
-        WorkerType::Prefill => {
-            let default_applies = match spec.runtime_type {
-                RuntimeType::Vllm => spec.kv_connector.as_deref() == Some(MOONCAKE_CONNECTOR),
-                // Listed as the PD protocol table lists them, so that a runtime added later
-                // decides its probe here instead of inheriting one.
-                RuntimeType::Sglang
-                | RuntimeType::TokenSpeed
-                | RuntimeType::Trtllm
-                | RuntimeType::Mlx
-                | RuntimeType::Generic
-                | RuntimeType::External
-                | RuntimeType::Unspecified => true,
-            };
-            default_applies
-                .then(|| host_and(DEFAULT_BOOTSTRAP_PORT, BootstrapPortSource::Default))
-                .flatten()
-        }
+        WorkerType::Prefill => prefill_bootstrap_applies(spec)
+            .then(|| host_and(DEFAULT_BOOTSTRAP_PORT, BootstrapPortSource::Default))
+            .flatten(),
         WorkerType::Regular | WorkerType::Decode | WorkerType::Encode => None,
     }
 }
@@ -164,10 +160,8 @@ pub fn effective_bootstrap_port_for_test(
 /// A port registered on a vLLM prefill side not on the Mooncake connector plays no part in the
 /// handoff, so it never turns a request's failure into a rendezvous failure.
 fn handed_on_the_request_path(worker: &dyn Worker) -> bool {
-    let spec = &worker.metadata().spec;
-    !(matches!(worker.worker_type(), WorkerType::Prefill)
-        && matches!(spec.runtime_type, RuntimeType::Vllm)
-        && spec.kv_connector.as_deref() != Some(MOONCAKE_CONNECTOR))
+    !matches!(worker.worker_type(), WorkerType::Prefill)
+        || prefill_bootstrap_applies(&worker.metadata().spec)
 }
 
 /// `None` for a worker that is not probed or whose port is not handed on the request path;
@@ -307,7 +301,10 @@ mod tests {
     use metrics_exporter_prometheus::PrometheusBuilder;
 
     use super::*;
-    use crate::test_support::{BasicWorkerBuilder, RefusedAddress};
+    use crate::{
+        test_support::{BasicWorkerBuilder, RefusedAddress},
+        worker::RuntimeType,
+    };
 
     fn worker_of(
         worker_type: WorkerType,
