@@ -2918,7 +2918,7 @@ class TestPdPairingMode:
 class TestGrandCentral:
     def test_the_switch_and_document_have_defaults(self):
         for args in (RouterArgs(), parse_router_args([])):
-            assert args.grand_central == "off"
+            assert args.grand_central == "on"
             assert args.policy_spec is None
 
     @pytest.mark.parametrize("value", ["on", "off"])

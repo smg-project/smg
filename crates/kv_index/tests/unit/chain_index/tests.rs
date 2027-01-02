@@ -4358,11 +4358,512 @@ fn a_mid_run_store_declined_before_or_after_its_split_credits_nothing() {
         let split = index.splits_mid_run.load(Ordering::Relaxed);
         assert_eq!(split, splits, "{left} ids left");
         assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 1);
-        assert_eq!(index.stats().landing_mismatches, 0);
+        assert_eq!(index.landing_mismatches.load(Ordering::Relaxed), 0);
         assert_eq!(index.slab.allocated(), end, "the suffix alone took an id");
         assert_eq!(index.worker_block_count(b), 4);
         assert_eq!(map_b.get(other[0].seq_hash), None);
         assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 4)]);
+    }
+}
+
+#[test]
+fn colliding_root_heads_both_store_and_score() {
+    let index = ChainIndex::with_max_workers(8);
+    let (w0, w1, w2, w3) = (
+        index.intern_worker("w0").expect("w0"),
+        index.intern_worker("w1").expect("w1"),
+        index.intern_worker("w2").expect("w2"),
+        index.intern_worker("w3").expect("w3"),
+    );
+    let (mut m0, mut m1, mut m2, mut m3) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let salt0 = 1u64.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+    let h_zero = ContentHash(index.child_key_xor ^ salt0);
+    let h_one = ContentHash(0x50bf_0966_8364_6df0 ^ index.child_key_xor ^ salt0);
+    assert_ne!(h_zero, h_one);
+    assert_eq!(index.child_key(0, h_zero.0), 1);
+    assert_eq!(index.child_key(0, h_one.0), 1);
+
+    let chain_zero = vec![h_zero, content(90, 1), content(90, 2)];
+    let chain_one = vec![h_one, content(91, 1), content(91, 2), content(91, 3)];
+    let blocks_zero = blocks_of(&chain_zero);
+    let blocks_one = blocks_of(&chain_one);
+
+    index
+        .apply_stored(w0, &blocks_zero, None, &mut m0)
+        .expect("w0 root single_key");
+    let c0 = index.head_entry(h_zero.0).expect("c0 single_key");
+    assert_eq!(index.resolve_root_child(h_zero.0), Some(c0));
+    assert_eq!(index.resolve_root_child(h_one.0), None);
+    // Non-colliding stale entry at position == 0 must not fall back to walk_colliding_root.
+    let mut non_colliding = Vec::new();
+    assert_eq!(
+        index.score_from(
+            (c0.0, c0.1.wrapping_add(1)),
+            &chain_zero,
+            |c| c.0,
+            false,
+            |w, s| non_colliding.push((w, s)),
+        ),
+        0
+    );
+    assert!(non_colliding.is_empty());
+
+    index
+        .apply_stored(w1, &blocks_one, None, &mut m1)
+        .expect("w1 colliding root promotes single_key");
+    assert_eq!(scores(&index, &chain_zero), vec![(w0, 3)]);
+    assert_eq!(scores(&index, &chain_one), vec![(w1, 4)]);
+
+    index
+        .apply_stored(w2, &blocks_one, None, &mut m2)
+        .expect("w2 joins colliding root child");
+    assert_eq!(scores(&index, &chain_one), vec![(w1, 4), (w2, 4)]);
+
+    // Evict and reincarnate C1 while C2 stays live: score_from holding stale C1 must still find C2.
+    let names_zero: Vec<_> = blocks_zero.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w0, &names_zero, &mut m0);
+    let reincarnated = blocks_of(&[content(92, 0), content(92, 1)]);
+    index
+        .apply_stored(w3, &reincarnated, None, &mut m3)
+        .expect("w3 reuses c0 slab slot");
+    assert_ne!(index.slab.run(c0.0).generation(), c0.1);
+    let mut recovered = Vec::new();
+    let walked = index.score_from(
+        c0,
+        &chain_one,
+        |c| c.0,
+        false,
+        |w, s| {
+            recovered.push((w, s));
+        },
+    );
+    recovered.sort_unstable();
+    assert_eq!(recovered, vec![(w1, 4), (w2, 4)]);
+    assert_eq!(walked, 1);
+
+    assert_eq!(scores(&index, &chain_zero), vec![]);
+    assert_eq!(scores(&index, &chain_one), vec![(w1, 4), (w2, 4)]);
+
+    // A stale non-root child (position > 0) under child_key_collision must emit the parent prefix
+    // rather than calling walk_colliding_root.
+    let parent_chain = vec![content(93, 0), content(93, 1), content(93, 2)];
+    let child_chain = vec![content(93, 0), content(93, 1), content(94, 0)];
+    let parent_blocks = blocks_of(&parent_chain);
+    let child_blocks = blocks_of(&child_chain);
+    index
+        .apply_stored(w0, &parent_blocks, None, &mut m0)
+        .expect("parent");
+    index
+        .apply_stored(w0, &child_blocks, None, &mut m0)
+        .expect("child");
+    let (p_id, p_gen) = index.head_entry(parent_chain[0].0).expect("p");
+    let stale_child_tbl = index.arena.alloc_table(MIN_TABLE_SLOTS).expect("tbl");
+    let p_run = index.slab.run(p_id);
+    let real_child = index
+        .arena
+        .table_find(
+            p_run.children.load(Ordering::Acquire),
+            index.child_key(2, content(94, 0).0),
+        )
+        .expect("real child");
+    index.arena.table_put(
+        stale_child_tbl,
+        index.child_key(2, content(94, 0).0),
+        real_child.0,
+        real_child.1.wrapping_add(1),
+    );
+    p_run.begin_update();
+    p_run.children.store(stale_child_tbl, Ordering::Relaxed);
+    p_run.end_update();
+    let mut prefix_only = Vec::new();
+    index.score_from(
+        (p_id, p_gen),
+        &child_chain,
+        |c| c.0,
+        false,
+        |w, s| {
+            prefix_only.push((w, s));
+        },
+    );
+    assert_eq!(prefix_only, vec![(w0, 2)]);
+}
+
+#[test]
+fn colliding_moved_children_across_a_split_both_score() {
+    // After splitting at offset 2, offsets 4 and 8 move to offsets 2 and 6 on the suffix where
+    // child_key(2, 0x9f036b085644911b) == child_key(6, 7).
+    let index = ChainIndex::with_max_workers(8);
+    let (w0, w1) = (
+        index.intern_worker("w0").expect("w0"),
+        index.intern_worker("w1").expect("w1"),
+    );
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let base: Vec<ContentHash> = (0..10).map(|p| content(95, p)).collect();
+    let mut b4 = base[..4].to_vec();
+    b4.push(ContentHash(0x9f03_6b08_5644_911b));
+    let mut b8 = base[..8].to_vec();
+    b8.push(ContentHash(7));
+    let base_blocks = blocks_of(&base);
+    let b8_blocks = blocks_of(&b8);
+    index
+        .apply_stored(w0, &base_blocks, None, &mut m0)
+        .expect("base");
+    index
+        .apply_stored(w0, &blocks_of(&b4), None, &mut m0)
+        .expect("branch at 4");
+    index
+        .apply_stored(w1, &b8_blocks, None, &mut m1)
+        .expect("branch at 8");
+    // Before the split their keys differ; no collision yet.
+    assert!(!index.arena.child_key_collision.load(Ordering::Acquire));
+    // Removing block 1 from both workers splits `base` at 2, moving both children to the suffix.
+    index.apply_removed(w0, &[base_blocks[1].seq_hash], &mut m0);
+    index.apply_removed(w1, &[base_blocks[1].seq_hash], &mut m1);
+    assert!(index.arena.child_key_collision.load(Ordering::Acquire));
+    // Restore block 1 on both workers so lookups reach the split suffix and both moved children.
+    index
+        .apply_stored(w0, &base_blocks[..2], None, &mut m0)
+        .expect("restore w0");
+    index
+        .apply_stored(w1, &base_blocks[..2], None, &mut m1)
+        .expect("restore w1");
+    assert_eq!(scores(&index, &b4), vec![(w0, 5), (w1, 4)]);
+    assert_eq!(scores(&index, &b8), vec![(w0, 8), (w1, 9)]);
+
+    // Removing b8's moved child leaves b4's colliding child on the suffix at position 2; querying
+    // b8 hits the non-root collision-miss path at position=2, matched=6 (score 2 + 6 = 8).
+    index.apply_removed(w1, &[b8_blocks[8].seq_hash], &mut m1);
+    assert_eq!(scores(&index, &b8), vec![(w0, 8), (w1, 8)]);
+}
+
+#[test]
+fn a_restarted_mid_run_split_preserves_its_deferred_same_engine_mismatch() {
+    for cap_hit in [false, true] {
+        let mut index = ChainIndex::with_max_workers(8);
+        let (a, b) = (
+            index.intern_worker("a").expect("a"),
+            index.intern_worker("b").expect("b"),
+        );
+        let (mut map_a, mut map_b) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let chain: Vec<ContentHash> = (0..8).map(|p| content(97, p)).collect();
+        let blocks = blocks_of(&chain);
+        index
+            .apply_stored(a, &blocks, None, &mut map_a)
+            .expect("a base");
+        index
+            .apply_stored(b, &blocks, None, &mut map_b)
+            .expect("b base");
+        let twins = twins_of(&blocks[4..6]);
+        index
+            .apply_stored(b, &twins, Some(blocks[3].seq_hash), &mut map_b)
+            .expect("b twins");
+        let tail: Vec<_> = blocks[4..].iter().map(|blk| blk.seq_hash).collect();
+        index.apply_removed(b, &tail, &mut map_b);
+
+        let (run_id, _) = index.head_entry(chain[0].0).expect("head");
+        let mut meta = index.slab.writer(run_id).meta.lock();
+        assert!(index.split_locked(run_id, &mut meta, 6).is_ok());
+        drop(meta);
+        if cap_hit {
+            // Fill the 4-slot child table and cap table growth so `Plan::InsertAt` returns
+            // `Claim::Full`, forcing `Plan::Lock` -> `InRun::Continue` -> `store_at -> AtCap`.
+            let tbl = index.slab.run(run_id).children.load(Ordering::Acquire);
+            for k in 1u64..=3 {
+                index.arena.table_put(tbl, 0x1111_0000 + k, 0, 99);
+            }
+            index.arena.cap_words = 14;
+        }
+        let other = [StoredBlock {
+            seq_hash: blocks[6].seq_hash,
+            content_hash: content(98, 0),
+        }];
+        let origin = map_b
+            .find(twins[1].seq_hash)
+            .map(|(at, twin)| (twins[1].seq_hash, at, twin));
+        let mut pending = PendingRuns::Empty;
+        let outcome = index.store_walk(
+            b,
+            &other,
+            origin,
+            &mut map_b,
+            &mut pending,
+            (Mismatches(1), false),
+        );
+        if cap_hit {
+            assert!(matches!(outcome, Walk::AtCap(0)));
+            assert_eq!(index.landing_mismatches.load(Ordering::Relaxed), 0);
+        } else {
+            assert!(matches!(outcome, Walk::Done(1)));
+            assert_eq!(index.landing_mismatches.load(Ordering::Relaxed), 1);
+        }
+    }
+}
+
+#[test]
+fn a_deferred_mismatch_accepts_when_in_run_places_before_diverging() {
+    let index = ChainIndex::with_max_workers(8);
+    let (a, b) = (
+        index.intern_worker("a").expect("a"),
+        index.intern_worker("b").expect("b"),
+    );
+    let (mut map_a, mut map_b) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..6).map(|p| content(99, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("a base");
+    index
+        .apply_stored(b, &blocks[..1], None, &mut map_b)
+        .expect("b head");
+    // Cap the slab so the diverging child at offset 3 fails AtCap after placing blocks 1..3.
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let mut rest = blocks[1..4].to_vec();
+    rest[2].content_hash = content(100, 0);
+    let origin = map_b
+        .find(blocks[0].seq_hash)
+        .map(|(at, twin)| (blocks[0].seq_hash, at, twin));
+    let mut pending = PendingRuns::Empty;
+    let outcome = index.store_walk(
+        b,
+        &rest,
+        origin,
+        &mut map_b,
+        &mut pending,
+        (Mismatches(1), false),
+    );
+    assert!(matches!(outcome, Walk::AtCap(2)));
+    assert_eq!(index.landing_mismatches.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn child_match_and_resolve_in_window_handle_stale_kill_and_split() {
+    let index = ChainIndex::with_max_workers(8);
+    let (w0, w1) = (
+        index.intern_worker("w0").expect("w0"),
+        index.intern_worker("w1").expect("w1"),
+    );
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    // Recycle 6 slab slots so prefix, suffix, and both colliding children have generation >= 1.
+    let warmup: Vec<StoredBlock> = (0..6)
+        .map(|i| blocks_of(&[content(200 + i, 0)])[0])
+        .collect();
+    for blk in &warmup {
+        index
+            .apply_stored(w0, &[*blk], None, &mut m0)
+            .expect("warm");
+    }
+    let warm_names: Vec<_> = warmup.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w0, &warm_names, &mut m0);
+
+    let base: Vec<ContentHash> = (0..10).map(|p| content(101, p)).collect();
+    let mut b4 = base[..4].to_vec();
+    b4.push(ContentHash(0x9f03_6b08_5644_911b));
+    let mut b8 = base[..8].to_vec();
+    b8.push(ContentHash(7));
+    let base_blocks = blocks_of(&base);
+    index
+        .apply_stored(w0, &base_blocks, None, &mut m0)
+        .expect("base");
+    index
+        .apply_stored(w0, &blocks_of(&b4), None, &mut m0)
+        .expect("b4");
+    index
+        .apply_stored(w1, &blocks_of(&b8), None, &mut m1)
+        .expect("b8");
+    // Split at 2 so suffix starts at 2 (len 8) with colliding children at local offsets 2 and 6.
+    index.apply_removed(w0, &[base_blocks[1].seq_hash], &mut m0);
+    index.apply_removed(w1, &[base_blocks[1].seq_hash], &mut m1);
+    let (prefix_id, _) = index.head_entry(base[0].0).expect("prefix");
+    let suffix_id = index
+        .arena
+        .table_find(
+            index.slab.run(prefix_id).children.load(Ordering::Acquire),
+            index.child_key(2, base[2].0),
+        )
+        .expect("suffix")
+        .0;
+    let suffix = index.slab.run(suffix_id);
+    let (w, ver) = suffix.snapshot();
+    let key = index.child_key(2, 0x9f03_6b08_5644_911b);
+    let c4 = index
+        .resolve_in_window(suffix, ver, w.children, key, (4, 0x9f03_6b08_5644_911b))
+        .expect("c4");
+    let c8 = index
+        .resolve_in_window(suffix, ver, w.children, key, (8, 7))
+        .expect("c8");
+    assert_ne!(c4.0, c8.0);
+    assert!(c4.1 >= 1 && c8.1 >= 1);
+    assert_eq!(
+        index.child_match(c4.0, c4.1, 4, 0x9f03_6b08_5644_911b),
+        Some(true)
+    );
+    assert_eq!(
+        index.child_match(c4.0, c4.1, 8, 0x9f03_6b08_5644_911b),
+        Some(false)
+    );
+    assert_eq!(index.child_match(c4.0, c4.1, 4, 7), Some(false));
+    assert_eq!(
+        index.child_match(c4.0, c4.1.wrapping_add(1), 4, 0x9f03_6b08_5644_911b),
+        None
+    );
+    // Stale parent version must abort table_find_if without touching slab.run(u32::MAX).
+    let bogus_tbl = index.arena.alloc_table(MIN_TABLE_SLOTS).expect("bogus");
+    index.arena.table_put(bogus_tbl, key, u32::MAX, 0);
+    assert_eq!(
+        index.resolve_in_window(suffix, ver.wrapping_add(2), bogus_tbl, key, (8, 7)),
+        Some((u32::MAX, 0))
+    );
+    assert!(!suffix.confirm(ver.wrapping_add(2)));
+
+    // High #1: killing colliding candidate c4 while c8 stays live must probe past c4 to c8.
+    let mut cmeta = index.slab.writer(c4.0).meta.lock();
+    index.kill(w0, c4.0, &mut cmeta);
+    drop(cmeta);
+    assert_eq!(
+        index.child_match(c4.0, c4.1, 4, 0x9f03_6b08_5644_911b),
+        None
+    );
+    assert_eq!(
+        index.resolve_in_window(suffix, ver, w.children, key, (8, 7)),
+        Some(c8)
+    );
+
+    // Medium #2: a split at local offset 4 (< 6) advances suffix's version, failing hop_confirmed
+    // so the walk retries into the new sub-suffix and preserves full score 9.
+    index
+        .apply_stored(w0, &base_blocks[..2], None, &mut m0)
+        .expect("restore w0");
+    index
+        .apply_stored(w1, &base_blocks[..2], None, &mut m1)
+        .expect("restore w1");
+    let mut smeta = index.slab.writer(suffix_id).meta.lock();
+    assert!(index.split_locked(suffix_id, &mut smeta, 4).is_ok());
+    drop(smeta);
+    assert!(!suffix.confirm(ver));
+    assert_eq!(scores(&index, &b8), vec![(w0, 8), (w1, 9)]);
+}
+
+#[test]
+fn table_claim_if_none_does_not_latch_child_key_collision() {
+    let arena = WordArena::new();
+    let table = arena.alloc_table(8).expect("table");
+    assert!(matches!(
+        arena.table_claim_if(table, 0x1234, 42, 7, |_, _| Some(true)),
+        Claim::Inserted
+    ));
+    assert!(matches!(
+        arena.table_claim_if(table, 0x1234, 99, 8, |_, _| None),
+        Claim::Inserted
+    ));
+    assert!(
+        !arena.child_key_collision.load(Ordering::Acquire),
+        "stale candidate returning None must not latch child_key_collision"
+    );
+    assert!(matches!(
+        arena.table_claim_if(table, 0x1234, 100, 9, |_, _| Some(false)),
+        Claim::Inserted
+    ));
+    assert!(arena.child_key_collision.load(Ordering::Acquire));
+
+    let arena2 = WordArena::new();
+    let table2 = arena2.alloc_table(8).expect("table2");
+    arena2.table_put(table2, 8, 10, 1);
+    assert!(!arena2.child_key_collision.load(Ordering::Acquire));
+    arena2.table_put(table2, 8, 11, 2);
+    assert!(arena2.child_key_collision.load(Ordering::Acquire));
+}
+
+#[test]
+fn colliding_children_survive_table_growth_compaction_and_concurrent_split() {
+    // Low #1: grow child table (4 -> 8 -> 16) and compact (>50% dead) with both colliding children live.
+    let index = ChainIndex::with_max_workers(8);
+    let (w0, w1) = (
+        index.intern_worker("w0").expect("w0"),
+        index.intern_worker("w1").expect("w1"),
+    );
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let base: Vec<ContentHash> = (0..8).map(|p| content(105, p)).collect();
+    let mut b2 = base[..2].to_vec();
+    b2.push(ContentHash(0x9f03_6b08_5644_911b));
+    let mut b6 = base[..6].to_vec();
+    b6.push(ContentHash(7));
+    index
+        .apply_stored(w0, &blocks_of(&base), None, &mut m0)
+        .expect("base");
+    index
+        .apply_stored(w0, &blocks_of(&b2), None, &mut m0)
+        .expect("b2");
+    index
+        .apply_stored(w1, &blocks_of(&b6), None, &mut m1)
+        .expect("b6");
+
+    let mut siblings = Vec::new();
+    for i in 0..9u64 {
+        let mut s = base[..3].to_vec();
+        s.push(content(120 + i, 0));
+        let blks = blocks_of(&s);
+        index.apply_stored(w0, &blks, None, &mut m0).expect("sib");
+        siblings.push(blks[3].seq_hash);
+    }
+    let (run_id, _) = index.head_entry(base[0].0).expect("head");
+    let grown_tbl = index.slab.run(run_id).children.load(Ordering::Acquire);
+    assert!(index.arena.table_slots(grown_tbl) >= 16);
+    assert_eq!(scores(&index, &b2), vec![(w0, 3), (w1, 2)]);
+    assert_eq!(scores(&index, &b6), vec![(w0, 6), (w1, 7)]);
+
+    // Removing all 9 siblings leaves >50% tombstones on the 16-slot table and compacts via table_from.
+    for h in siblings {
+        index.apply_removed(w0, &[h], &mut m0);
+    }
+    let compacted_tbl = index.slab.run(run_id).children.load(Ordering::Acquire);
+    assert_eq!(index.arena.table_dead(compacted_tbl), 0);
+    assert_eq!(scores(&index, &b2), vec![(w0, 3), (w1, 2)]);
+    assert_eq!(scores(&index, &b6), vec![(w0, 6), (w1, 7)]);
+
+    // Medium #2 real-thread check: concurrent split at offset 4 never drops live colliding b6 score.
+    use std::sync::atomic::AtomicBool;
+    for round in 0..32u64 {
+        let idx = ChainIndex::with_max_workers(8);
+        let (a, b) = (
+            idx.intern_worker("a").expect("a"),
+            idx.intern_worker("b").expect("b"),
+        );
+        let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let base_r: Vec<ContentHash> = (0..8).map(|p| content(300 + round, p)).collect();
+        let mut c1 = base_r[..2].to_vec();
+        c1.push(ContentHash(0x9f03_6b08_5644_911b));
+        let mut c2 = base_r[..6].to_vec();
+        c2.push(ContentHash(7));
+        idx.apply_stored(a, &blocks_of(&base_r), None, &mut ma)
+            .expect("base");
+        idx.apply_stored(a, &blocks_of(&c1), None, &mut ma)
+            .expect("c1");
+        idx.apply_stored(b, &blocks_of(&c2), None, &mut mb)
+            .expect("c2");
+        let (rid, _) = idx.head_entry(base_r[0].0).expect("rid");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut reads = 0usize;
+                while !done.load(Ordering::Acquire) || reads < 64 {
+                    assert_eq!(scores(&idx, &c2), vec![(a, 6), (b, 7)]);
+                    reads += 1;
+                }
+            });
+            let mut meta = idx.slab.writer(rid).meta.lock();
+            assert!(idx.split_locked(rid, &mut meta, 4).is_ok());
+            drop(meta);
+            done.store(true, Ordering::Release);
+            reader.join().expect("reader");
+        });
     }
 }
 

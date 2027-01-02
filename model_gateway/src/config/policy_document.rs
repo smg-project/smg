@@ -169,6 +169,30 @@ impl RouterConfig {
         self.routing_settings().left_out_in(document, stages)
     }
 
+    /// Whether `--grand-central off` can start this gateway: a supplied spec and a controller
+    /// each need Grand Central on.
+    pub(crate) fn classic_can_start(&self) -> bool {
+        self.policy_spec.is_none() && self.grand_central_address.is_none()
+    }
+
+    /// `refusal` as a start under `--grand-central on` says it: where `--grand-central off` can
+    /// start, it names that way back, which this release keeps.
+    pub(crate) fn with_classic_way_back(&self, refusal: impl std::fmt::Display) -> String {
+        if self.classic_can_start() {
+            format!("{refusal}; pass --grand-central off to keep the classic routing policies for this release")
+        } else {
+            refusal.to_string()
+        }
+    }
+
+    /// A setting with no Grand Central form names the way back; other refusals are said as they are.
+    pub(crate) fn settings_refusal(&self, refusal: &RoutingSettingsError) -> String {
+        match refusal {
+            RoutingSettingsError::UnsupportedSetting { .. } => self.with_classic_way_back(refusal),
+            _ => refusal.to_string(),
+        }
+    }
+
     /// Beside a supplied document the answer is yes under a provider's mode too, and the start then
     /// refuses the document by the mode's name, so a yes may still end in a refused start.
     pub(crate) fn engine_decides(&self) -> bool {
@@ -237,8 +261,9 @@ impl RouterConfig {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
         // A controller's cap (`scheduler.size`) is its whole fleet's: this
-        // gateway's own bound judges no cap under an address.
-        let in_flight = if self.grand_central_address.is_some() {
+        // gateway judges caps only under an explicit positive bound.
+        let in_flight = if self.grand_central_address.is_some() || self.max_concurrent_requests <= 0
+        {
             None
         } else {
             effective_max_concurrent_requests(self.max_concurrent_requests)
@@ -439,7 +464,7 @@ impl RouterConfig {
     }
 
     /// Under a controller the judge holds no cap against this gateway's bound, so routes keep it:
-    /// one fewer than the bound, 0 beside the priority scheduler.
+    /// one fewer than the bound, 0 beside priority scheduler, bypassed when outer limiter is bypassed.
     pub(crate) fn hold_room(&self) -> Option<usize> {
         self.grand_central_address.as_ref()?;
         if self.priority_scheduler_enabled {
@@ -526,7 +551,8 @@ impl RouterConfig {
                 GroupedDpSticky::Off => None,
                 pin @ GroupedDpSticky::Hash => Some(pin.as_str()),
             },
-            dp_minimum_tokens_scheduler: self.dp_minimum_tokens_scheduler,
+            dp_minimum_tokens_scheduler: self.dp_minimum_tokens_scheduler
+                && (!self.prefill_dp_aware || !self.decode_dp_aware || !self.encode_dp_aware),
             pd_pairing_mode: match self.pd_pairing_mode {
                 PdPairingMode::Off => Pairing::Off,
                 PdPairingMode::Lenient => Pairing::Lenient,

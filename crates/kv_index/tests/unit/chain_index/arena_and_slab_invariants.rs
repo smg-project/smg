@@ -719,6 +719,7 @@ fn store_walk_locked_restarts_on_stale_child_to_reincarnated_run() {
         )),
         &mut map1,
         &mut pending,
+        Mismatches::default(),
     );
     assert!(matches!(outcome, Walk::Restart(_)));
     assert!(pending.as_slice().is_empty());

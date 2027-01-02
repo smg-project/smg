@@ -125,7 +125,7 @@ impl ChainIndex {
         // rest for every run visited would cost most of a lookup in a small fleet.
         let mut words = self.coverage_words();
         if let 1 = words {
-            if let Some(walked) = self.walk_from_sized::<1, true, _, _>(
+            if let Some(walked) = self.walk_from_sized::<1, true, true, _, _>(
                 entry,
                 1,
                 content_hashes,
@@ -138,7 +138,7 @@ impl ChainIndex {
             words = self.coverage_words();
         }
         if let 2 = words {
-            if let Some(walked) = self.walk_from_sized::<2, true, _, _>(
+            if let Some(walked) = self.walk_from_sized::<2, true, true, _, _>(
                 entry,
                 2,
                 content_hashes,
@@ -166,7 +166,7 @@ impl ChainIndex {
         holders: &mut H,
     ) -> usize {
         // Never `None`: `coverage_words()` is capped at `MAX_WORDS` (`max_workers` is clamped).
-        self.walk_from_sized::<MAX_WORDS, false, _, _>(
+        self.walk_from_sized::<MAX_WORDS, false, true, _, _>(
             entry,
             words,
             content_hashes,
@@ -177,7 +177,7 @@ impl ChainIndex {
         .unwrap_or(0)
     }
 
-    fn walk_from_sized<const W: usize, const EXACT: bool, T, H: Holders>(
+    fn walk_from_sized<const W: usize, const EXACT: bool, const RETRY_ROOT: bool, T, H: Holders>(
         &self,
         entry: (u32, u32),
         mut dyn_words: usize,
@@ -203,10 +203,19 @@ impl ChainIndex {
             let matched =
                 self.matched_blocks(window.block + window.base, &rest[..available], &hash_of);
             let next = if window.children != NONE && matched < rest.len() {
-                self.arena.table_find(
-                    window.children,
-                    self.child_key(matched, hash_of(&rest[matched])),
-                )
+                let head = hash_of(&rest[matched]);
+                let key = self.child_key(matched, head);
+                if self.arena.child_key_collision.load(Ordering::Acquire) {
+                    self.resolve_in_window(
+                        run,
+                        version,
+                        window.children,
+                        key,
+                        (position + matched, head),
+                    )
+                } else {
+                    self.arena.table_find(window.children, key)
+                }
             } else {
                 None
             };
@@ -322,9 +331,70 @@ impl ChainIndex {
                 }
             }
         }
+        if position == 0 && self.arena.child_key_collision.load(Ordering::Acquire) {
+            if RETRY_ROOT {
+                return Some(self.walk_colliding_root(rest, hash_of, early_exit, holders));
+            }
+            return Some(walked);
+        }
         let words = if EXACT { W } else { dyn_words };
         emit(&alive[..words], position as u32, holders);
         Some(walked)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn walk_colliding_root<T, H: Holders>(
+        &self,
+        contents: &[T],
+        hash_of: impl Fn(&T) -> u64,
+        early_exit: bool,
+        holders: &mut H,
+    ) -> usize {
+        let (h, w) = (hash_of(&contents[0]), self.coverage_words());
+        let Some(e) = self.resolve_root_child(h) else {
+            return 0;
+        };
+        self.walk_from_sized::<MAX_WORDS, false, false, _, _>(
+            e, w, contents, hash_of, early_exit, holders,
+        )
+        .unwrap_or(0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn resolve_root_child(&self, head: u64) -> Option<(u32, u32)> {
+        let (shard, key) = self.root_for_key(head);
+        let root = &self.roots[shard as usize].run;
+        let ok = |id, g| self.child_match(id, g, 0, head) == Some(true);
+        loop {
+            let (w, pv) = root.run.snapshot();
+            let found = if w.children == NONE {
+                root.find_single(key)
+                    .filter(|&(id, g)| root.run.confirm(pv) && ok(id, g))
+            } else {
+                self.arena
+                    .table_find_if(w.children, key, |id, g| !root.run.confirm(pv) || ok(id, g))
+            };
+            if root.run.confirm(pv) {
+                return found;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn resolve_in_window(
+        &self,
+        parent: &Run,
+        ver: u64,
+        table: u32,
+        key: u64,
+        (start, head): (usize, u64),
+    ) -> Option<(u32, u32)> {
+        self.arena.table_find_if(table, key, |id, g| {
+            !parent.confirm(ver) || self.child_match(id, g, start, head) == Some(true)
+        })
     }
 
     /// Kept out of the walk: inlined there, the loop takes six or eight instructions a block, by

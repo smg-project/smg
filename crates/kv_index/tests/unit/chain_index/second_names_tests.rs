@@ -181,10 +181,24 @@ fn store_in_two_walks(
     let name = SequenceHash(parent);
     let origin = w.map.find(name).map(|(at, twin)| (name, at, twin));
     let mut pending = PendingRuns::Empty;
-    let walk = index.store_walk_locked(w.id, &blocks[..cut], origin, &mut w.map, &mut pending);
+    let walk = index.store_walk_locked(
+        w.id,
+        &blocks[..cut],
+        origin,
+        &mut w.map,
+        &mut pending,
+        Mismatches::default(),
+    );
     assert!(matches!(walk, Walk::Done(_)));
     let origin = index.after_placed(&blocks, &pending);
-    let walk = index.store_walk(w.id, &blocks, origin, &mut w.map, &mut pending, (0, false));
+    let walk = index.store_walk(
+        w.id,
+        &blocks,
+        origin,
+        &mut w.map,
+        &mut pending,
+        (Mismatches::default(), false),
+    );
     assert!(matches!(walk, Walk::Done(_)));
 }
 

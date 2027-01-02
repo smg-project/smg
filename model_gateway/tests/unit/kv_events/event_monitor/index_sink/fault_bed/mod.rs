@@ -3,3 +3,5 @@
 
 mod engine_faults;
 mod harness;
+mod scenarios;
+mod transport_faults;

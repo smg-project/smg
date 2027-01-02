@@ -293,7 +293,7 @@ impl<'a> RunState<'a> {
 enum Walk {
     /// Every block placed; carries the mismatches whose destinations placed blocks.
     Done(usize),
-    Restart(usize),
+    Restart(Mismatches),
     NoParent,
     /// From `store_walk_locked`, the mismatches whose destinations placed blocks before the cap;
     /// `store_walk` turns it into the leading blocks placed (0 if writing cleared the worker).
@@ -306,6 +306,7 @@ enum Plan {
     Skip(usize, usize),
     Descend(u32, u32),
     InsertAt(usize),
+    Collided,
     Lock,
 }
 
@@ -318,6 +319,7 @@ enum Claim {
 
 enum InRun<'b> {
     Done,
+    /// The run was not compared as it is now: look again, without its lock.
     Again,
     Continue(&'b [StoredBlock]),
     ContinueAt(&'b [StoredBlock], usize, bool),
@@ -806,15 +808,6 @@ impl ChainIndex {
             .load(Ordering::Relaxed)
     }
 
-    #[inline]
-    fn engine_at(&self, run_id: u32, run: &Run, offset: usize) -> u64 {
-        let data = self.slab.writer(run_id).engine.load(Ordering::Relaxed)
-            + run.base.load(Ordering::Relaxed);
-        self.arena
-            .word(data + offset as u32)
-            .load(Ordering::Relaxed)
-    }
-
     /// The value that mixes to 0 reads as 1: a key is never zero, which a slot reads as empty.
     #[inline]
     fn child_key(&self, offset: usize, head: u64) -> u64 {
@@ -847,6 +840,29 @@ impl ChainIndex {
                 return head;
             }
         }
+    }
+
+    /// Returns `None` if `child` is stale, `Some(true)` if its `(start, head)` matches, `Some(false)` on collision.
+    fn child_match(&self, id: u32, g: u32, start: usize, head: u64) -> Option<bool> {
+        let run = self.slab.run(id);
+        loop {
+            let (w, v) = run.snapshot();
+            if (v >> 32) as u32 != g || w.len == 0 {
+                return None;
+            }
+            let ok = run.start() == start
+                && self.arena.word(w.block + w.base).load(Ordering::Relaxed) == head;
+            if run.confirm(v) {
+                return Some(ok);
+            }
+        }
+    }
+
+    fn claim_child(&self, table: u32, run: &Run, at: usize, head: u64, id: u32, g: u32) -> Claim {
+        let (key, start) = (self.child_key(at, head), run.start() + at);
+        self.arena.table_claim_if(table, key, id, g, |cand, cg| {
+            self.child_match(cand, cg, start, head)
+        })
     }
 
     /// A split publishes its shorter length and its forwarding record in two steps, so a reader at
@@ -945,7 +961,7 @@ impl ChainIndex {
         let key = self.child_key(offset, head);
         loop {
             let table = run.children.load(Ordering::Acquire);
-            match self.arena.table_claim(table, key, child, generation) {
+            match self.claim_child(table, run, offset, head, child, generation) {
                 Claim::Inserted => return Ok(None),
                 Claim::Exists(other, other_generation) => {
                     return Ok(Some((other, other_generation)));
@@ -1009,7 +1025,8 @@ impl ChainIndex {
                     .then(|| self.arena.table_compacted(table))
                     .flatten();
                 if let Some(compacted) = compacted {
-                    let result = match self.arena.table_claim(compacted, key, child, generation) {
+                    let claim = self.claim_child(compacted, run, offset, head, child, generation);
+                    let result = match claim {
                         Claim::Inserted => Ok(None),
                         Claim::Exists(other, other_generation) => {
                             Ok(Some((other, other_generation)))
@@ -1133,12 +1150,7 @@ impl ChainIndex {
                 .start
                 .store((run.start() + offset) as u32, Ordering::Relaxed);
             new_writer.parent.store(run_id, Ordering::Release);
-            let claim = self.arena.table_claim(
-                table,
-                self.child_key(offset, head),
-                child,
-                new_run.generation(),
-            );
+            let claim = self.claim_child(table, run, offset, head, child, new_run.generation());
             writer.inflight.fetch_sub(1, Ordering::SeqCst);
             return claim;
         }
@@ -1611,13 +1623,13 @@ impl ChainIndex {
                 }
             }
         };
-        let (mut pending, mut landed) = (PendingRuns::Empty, 0usize);
+        let (mut pending, mut miss) = (PendingRuns::Empty, Mismatches::default());
         let rebuild = self.worker_block_count(worker) != map.first_name_count();
         loop {
-            match self.store_walk(worker, blocks, origin, map, &mut pending, (landed, rebuild)) {
+            match self.store_walk(worker, blocks, origin, map, &mut pending, (miss, rebuild)) {
                 Walk::Done(_) => return Ok(()),
-                Walk::Restart(mismatches) => {
-                    landed += mismatches;
+                Walk::Restart(carried) => {
+                    miss = carried;
                     origin = self.after_placed(blocks, &pending).or(origin);
                 }
                 Walk::NoParent => return Err(ApplyError::ParentBlockNotFound),
@@ -1637,9 +1649,9 @@ impl ChainIndex {
         origin: Option<Origin>,
         map: &mut ChainBlockMap,
         pending: &mut PendingRuns,
-        (landed, rebuild): (usize, bool),
+        (mismatches, rebuild): (Mismatches, bool),
     ) -> Walk {
-        let outcome = self.store_walk_locked(worker, blocks, origin, map, pending);
+        let outcome = self.store_walk_locked(worker, blocks, origin, map, pending, mismatches);
         if matches!(outcome, Walk::Restart(_)) {
             return outcome;
         }
@@ -1647,7 +1659,6 @@ impl ChainIndex {
             return Walk::AtCap(0);
         }
         if let Walk::Done(mismatches) | Walk::AtCap(mismatches) = outcome {
-            let mismatches = landed + mismatches;
             if mismatches != 0 {
                 self.landing_mismatches
                     .fetch_add(mismatches, Ordering::Relaxed);
@@ -1860,10 +1871,10 @@ impl ChainIndex {
         origin: Option<Origin>,
         map: &mut ChainBlockMap,
         pending: &mut PendingRuns,
+        mut mismatches: Mismatches,
     ) -> Walk {
         // Kept until the walk moves: others can change a run faster than it is compared.
         let mut found: Option<Compared> = None;
-        let mut mismatches = Mismatches::default();
         let origin_name = origin.map(|origin| origin.0);
         let (mut run_id, mut offset, mut expected) = match origin {
             None => {
@@ -1896,11 +1907,11 @@ impl ChainIndex {
             if (version >> 32) as u32 != expected || (!is_root(run_id) && window.len == 0) {
                 #[cfg(test)]
                 self.arena.walk_restarts.fetch_add(1, Ordering::Relaxed);
-                return Walk::Restart(mismatches.landed());
+                return Walk::Restart(mismatches);
             }
             let len = window.len as usize;
             if offset > len {
-                return Walk::Restart(mismatches.landed());
+                return Walk::Restart(mismatches);
             }
             let block_start = blocks.len() - remaining.len();
             let head = remaining[0].content_hash.0;
@@ -1920,6 +1931,7 @@ impl ChainIndex {
                 (_, Some(found)) if found.matched == 0 && offset > 0 => {
                     self.plan_child(&window, offset, head)
                 }
+                (_, Some(found)) if found.matched == 0 => Plan::Collided,
                 (Some(held), Some(found)) if (1..=held - offset).contains(&found.matched) => {
                     Plan::Skip(found.matched, found.conflicts)
                 }
@@ -1996,7 +2008,7 @@ impl ChainIndex {
                         }
                         Claim::Changed => {
                             self.discard_run(new_id, worker);
-                            return Walk::Restart(mismatches.landed());
+                            return Walk::Restart(mismatches);
                         }
                     }
                 }
@@ -2028,12 +2040,26 @@ impl ChainIndex {
                         hit_walk_hook(WalkPoint::AfterDescend);
                     }
                 }
+                Plan::Collided => {
+                    (run_id, offset, expected) = match self.after_placed(blocks, pending).or(origin)
+                    {
+                        Some((_, from, twin)) => match self.resolve_from(from, twin) {
+                            Some((at, g)) => (at.run, at.offset as usize + 1, g),
+                            None => return Walk::Restart(mismatches),
+                        },
+                        None => {
+                            let r = self.root_for(head);
+                            (root_id(r), 0, self.roots[r as usize].run.run.generation())
+                        }
+                    };
+                    (found, force_lock) = (None, true);
+                }
                 Plan::Lock => {
                     let mut meta = writer.meta.lock();
                     if meta.dead || run.generation() != expected || offset > run.len() {
                         #[cfg(test)]
                         self.arena.walk_restarts.fetch_add(1, Ordering::Relaxed);
-                        return Walk::Restart(mismatches.landed());
+                        return Walk::Restart(mismatches);
                     }
                     let in_run = match coverage {
                         Some(coverage) => self.store_in_run(
@@ -2057,7 +2083,9 @@ impl ChainIndex {
                         }
                         InRun::Again => continue,
                         InRun::Continue(rest) => {
-                            mismatches.accept();
+                            if rest.len() < remaining.len() {
+                                mismatches.accept();
+                            }
                             remaining = rest;
                             let end = run.len();
                             let placed = blocks.len() - remaining.len();
@@ -2069,7 +2097,9 @@ impl ChainIndex {
                             )
                         }
                         InRun::ContinueAt(rest, at, mismatch) => {
-                            mismatches.accept();
+                            if rest.len() < remaining.len() {
+                                mismatches.accept();
+                            }
                             mismatches.defer(mismatch);
                             remaining = rest;
                             let next = self.store_at(
@@ -2233,7 +2263,11 @@ impl ChainIndex {
         let held = current.held(len);
         if held < offset {
             let same_content = remaining[0].content_hash.0 == self.hash_at(run, offset);
-            let same_engine = remaining[0].seq_hash.0 == self.engine_at(run_id, run, offset);
+            let eng = self.slab.writer(run_id).engine.load(Ordering::Relaxed)
+                + run.base.load(Ordering::Relaxed)
+                + offset as u32;
+            let same_engine =
+                remaining[0].seq_hash.0 == self.arena.word(eng).load(Ordering::Relaxed);
             let Ok(suffix) = self.split_locked(run_id, meta, offset) else {
                 return InRun::AtCap;
             };
@@ -2311,10 +2345,14 @@ impl ChainIndex {
         let head = remaining[0].content_hash.0;
         let children = run.children.load(Ordering::Relaxed);
         let key = self.child_key(offset, head);
+        let ok = |id, g| self.child_match(id, g, run.start() + offset, head) == Some(true);
         let found = if children != NONE {
-            self.arena.table_find(children, key)
+            self.arena.table_find_if(children, key, ok)
         } else if is_root(run_id) {
-            self.roots[root_index(run_id)].run.find_single(key)
+            self.roots[root_index(run_id)]
+                .run
+                .find_single(key)
+                .filter(|&(id, g)| ok(id, g))
         } else {
             None
         };

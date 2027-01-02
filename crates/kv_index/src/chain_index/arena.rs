@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use super::*;
 
 pub(super) fn array_class(capacity: usize) -> usize {
@@ -40,6 +42,7 @@ pub(super) struct WordArena {
     /// Words one allocation may take (a chunk); a larger table or array is refused, which the grow
     /// paths ask first (`largest_table_slots`, `array_fits`). Tests lower it to reach the caps.
     pub(super) cap_words: usize,
+    pub(super) child_key_collision: AtomicBool,
     pub(super) next: CachePadded<AtomicU64>,
     #[cfg(test)]
     pub(super) compared: AtomicUsize,
@@ -63,6 +66,7 @@ impl WordArena {
             free_partials: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             dir: (0..WORD_DIR).map(|_| OnceLock::new()).collect(),
             cap_words: WORD_CHUNK,
+            child_key_collision: AtomicBool::new(false),
             next: CachePadded::new(AtomicU64::new(1)),
             #[cfg(test)]
             compared: AtomicUsize::new(0),
@@ -285,6 +289,16 @@ impl WordArena {
     }
 
     pub(super) fn table_find(&self, table: u32, head: u64) -> Option<(u32, u32)> {
+        self.table_find_if(table, head, |_, _| true)
+    }
+
+    #[inline(always)]
+    pub(super) fn table_find_if(
+        &self,
+        table: u32,
+        head: u64,
+        mut matches: impl FnMut(u32, u32) -> bool,
+    ) -> Option<(u32, u32)> {
         if table == NONE {
             return None;
         }
@@ -304,7 +318,7 @@ impl WordArena {
             }
             if slot_head == head {
                 let entry = run_word.load(Ordering::Acquire);
-                if entry != 0 && entry != TOMB {
+                if entry != 0 && entry != TOMB && matches(entry as u32, (entry >> 32) as u32) {
                     return Some((entry as u32, (entry >> 32) as u32));
                 }
             }
@@ -313,8 +327,21 @@ impl WordArena {
         None
     }
 
-    /// Head is CAS-claimed before run; probes skip in-flight slots, same-key writers wait.
+    #[cfg(test)]
+    #[inline]
     pub(super) fn table_claim(&self, table: u32, key: u64, child: u32, generation: u32) -> Claim {
+        self.table_claim_if(table, key, child, generation, |_, _| Some(true))
+    }
+
+    /// Head is CAS-claimed before run; probes skip in-flight slots, same-key writers wait.
+    pub(super) fn table_claim_if(
+        &self,
+        table: u32,
+        key: u64,
+        child: u32,
+        generation: u32,
+        mut matches: impl FnMut(u32, u32) -> Option<bool>,
+    ) -> Claim {
         if table == NONE {
             return Claim::Full;
         }
@@ -364,7 +391,13 @@ impl WordArena {
                     if run == TOMB {
                         break;
                     }
-                    return Claim::Exists(run as u32, (run >> 32) as u32);
+                    let (existing, existing_gen) = (run as u32, (run >> 32) as u32);
+                    match matches(existing, existing_gen) {
+                        Some(true) => return Claim::Exists(existing, existing_gen),
+                        Some(false) => self.child_key_collision.store(true, Ordering::Release),
+                        None => {}
+                    }
+                    break;
                 }
             }
             index = (index + 1) & mask;
@@ -411,6 +444,9 @@ impl WordArena {
                 header.store(slots as u64 | (used << 32), Ordering::Relaxed);
                 self.word(table + 1).fetch_add(1, Ordering::Relaxed);
                 return;
+            }
+            if words[2 * index].load(Ordering::Relaxed) == head {
+                self.child_key_collision.store(true, Ordering::Release);
             }
             index = (index + 1) & mask;
         }

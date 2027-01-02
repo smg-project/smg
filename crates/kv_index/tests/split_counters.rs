@@ -557,3 +557,135 @@ fn mid_run_divergence_counts_reused_engine_hash_as_landing_mismatch() {
     assert_eq!(index.stats().splits_by_mid_run_store, 1);
     assert_eq!(index.stats().landing_mismatches, 1);
 }
+
+#[test]
+fn a_diverging_mid_run_store_under_a_child_key_collision_keeps_both_branches() {
+    // child_key(2, 0x9f036b085644911b) == child_key(6, 7) for every random salt.
+    const COLLIDING_HEAD: u64 = 0x9f03_6b08_5644_911b;
+    const DIVERGENT_HEAD: u64 = 7;
+
+    let index = ChainIndex::new();
+    let w0 = index.intern_worker("w0").expect("worker 0");
+    let w1 = index.intern_worker("w1").expect("worker 1");
+    let w2 = index.intern_worker("w2").expect("worker 2");
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+
+    let mut base_contents = chain_contents(80, 8);
+    base_contents[6] = ContentHash(8);
+    let base = blocks_of(&base_contents);
+
+    let mut branch_contents = base_contents[..2].to_vec();
+    branch_contents.push(ContentHash(COLLIDING_HEAD));
+    branch_contents.push(content(81, 0));
+    let branch = blocks_of(&branch_contents);
+
+    let mut diverged_contents = base_contents[..6].to_vec();
+    diverged_contents.push(ContentHash(DIVERGENT_HEAD));
+    let diverged = blocks_of(&diverged_contents);
+
+    // Recycle slab run 0 once so `base` runs with generation >= 1 (pinning generation shifts).
+    let warmup = blocks_of(&chain_contents(79, 1));
+    index
+        .apply_stored(w0, &warmup, None, &mut m0)
+        .expect("warmup");
+    index.apply_removed(w0, &[warmup[0].seq_hash], &mut m0);
+
+    index
+        .apply_stored(w0, &base, None, &mut m0)
+        .expect("w0 base");
+    index
+        .apply_stored(w0, &branch, None, &mut m0)
+        .expect("w0 colliding branch at offset 2");
+    index
+        .apply_stored(w1, &base, None, &mut m1)
+        .expect("w1 base");
+
+    let twin4 = StoredBlock {
+        seq_hash: blocks_of(&chain_contents(82, 1))[0].seq_hash,
+        content_hash: base[4].content_hash,
+    };
+    let twin5 = StoredBlock {
+        seq_hash: blocks_of(&chain_contents(83, 1))[0].seq_hash,
+        content_hash: base[5].content_hash,
+    };
+    index
+        .apply_stored(w1, &[twin4, twin5], Some(base[3].seq_hash), &mut m1)
+        .expect("w1 twins");
+    let remove_tail: Vec<_> = base[4..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &remove_tail, &mut m1);
+
+    // Diverging mid-run store at offset 6 whose key collides with `branch` at offset 2.
+    index
+        .apply_stored(w1, &diverged[6..], Some(twin5.seq_hash), &mut m1)
+        .expect("w1 diverging mid-run store");
+    let stats = index.stats();
+    assert_eq!(stats.splits_by_mid_run_store, 1);
+    assert_eq!(
+        stats.runs_live, 4,
+        "prefix, offset-2 branch, suffix, and offset-6 divergence"
+    );
+    assert_eq!(stats.blocks_live, 11);
+
+    // Restore w1's gap: BOTH colliding branches must score accurately while both are live.
+    index
+        .apply_stored(w1, &base[4..6], Some(base[3].seq_hash), &mut m1)
+        .expect("w1 fills gap");
+    assert_eq!(
+        scores_of(&index, &branch_contents),
+        BTreeMap::from([(w0, 4), (w1, 2)])
+    );
+    assert_eq!(
+        scores_of(&index, &diverged_contents),
+        BTreeMap::from([(w0, 6), (w1, 7)])
+    );
+    assert_eq!(
+        scores_of(&index, &base_contents),
+        BTreeMap::from([(w0, 8), (w1, 6)])
+    );
+
+    // Another worker holding the prefix and storing `diverged` from root while the colliding
+    // offset-2 branch is still live must hit `Plan::Collided` after `Plan::Skip(6)` and join
+    // the offset-6 diverging child rather than colliding with the offset-2 branch.
+    index
+        .apply_stored(w2, &base[..6], None, &mut m2)
+        .expect("w2 prefix");
+    index
+        .apply_stored(w2, &diverged, None, &mut m2)
+        .expect("w2 joins diverging child under collision");
+    // Also store `base` via `w2` so `child_match` verifies the nonzero-base suffix (`base == 6`).
+    index
+        .apply_stored(w2, &base, None, &mut m2)
+        .expect("w2 joins nonzero-base suffix");
+    assert_eq!(index.stats().runs_live, 4, "no duplicate run");
+    assert_eq!(index.stats().blocks_live, 11);
+    assert_eq!(
+        scores_of(&index, &diverged_contents),
+        BTreeMap::from([(w0, 6), (w1, 7), (w2, 7)])
+    );
+    assert_eq!(
+        scores_of(&index, &base_contents),
+        BTreeMap::from([(w0, 8), (w1, 6), (w2, 8)])
+    );
+
+    // Removing the offset-2 branch leaves the offset-6 divergence intact; w0 then joins it cleanly.
+    let remove_branch: Vec<_> = branch[2..].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w0, &remove_branch, &mut m0);
+    assert_eq!(index.stats().runs_live, 3);
+    assert_eq!(index.stats().blocks_live, 9);
+    assert_eq!(
+        scores_of(&index, &branch_contents),
+        BTreeMap::from([(w0, 2), (w1, 2), (w2, 2)])
+    );
+    index
+        .apply_stored(w0, &diverged, None, &mut m0)
+        .expect("w0 stores diverged after removing colliding branch");
+    assert_eq!(index.stats().runs_live, 3);
+    assert_eq!(
+        scores_of(&index, &diverged_contents),
+        BTreeMap::from([(w0, 7), (w1, 7), (w2, 7)])
+    );
+}
