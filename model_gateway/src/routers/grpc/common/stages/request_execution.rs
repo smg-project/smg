@@ -13,7 +13,8 @@ use futures::{
     stream::{FuturesUnordered, Stream, StreamExt},
 };
 use smg_grpc_client::{
-    is_transport_failure, media_identity::sglang as media_contract, RequestDeadline,
+    abort_on_drop::DEFERRED_ABORT_MAX_WAIT, is_transport_failure,
+    media_identity::sglang as media_contract, RequestDeadline,
 };
 use smg_worker::{
     health::{liveness, liveness::SideReprieve},
@@ -2658,6 +2659,7 @@ pub(crate) enum Retirement {
     PartnerSilent,
     Silent,
     HandoffSilent,
+    HandoffCapped(Charges, String),
 }
 
 impl Retirement {
@@ -2667,6 +2669,7 @@ impl Retirement {
             Self::PartnerSilent => "its partner fell silent",
             Self::Silent => "its silence bound passed",
             Self::HandoffSilent => "its first-token bound passed during the handoff",
+            Self::HandoffCapped(..) => "its stepping reprieve cap passed during the handoff",
         }
     }
 
@@ -2676,8 +2679,17 @@ impl Retirement {
 
     fn charges(&self) -> Option<&Charges> {
         match self {
-            Self::PartnerFailed(charges) => Some(charges),
+            Self::PartnerFailed(charges) | Self::HandoffCapped(charges, _) => Some(charges),
             Self::PartnerSilent | Self::Silent | Self::HandoffSilent => None,
+        }
+    }
+
+    fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::HandoffCapped(_, request_id) => Some(request_id.as_str()),
+            Self::PartnerFailed(_) | Self::PartnerSilent | Self::Silent | Self::HandoffSilent => {
+                None
+            }
         }
     }
 }
@@ -2696,7 +2708,27 @@ pub(crate) fn retire_pd_side(
     retirement: Retirement,
 ) {
     tokio::spawn(async move {
-        let result = dispatch.await;
+        let result = match (dispatch.await, &retirement) {
+            (Ok(mut stream), Retirement::HandoffCapped(_, request_id)) => {
+                let late = tokio::time::timeout(DEFERRED_ABORT_MAX_WAIT, stream.next()).await;
+                drop(stream.defer_abort_within(Duration::ZERO));
+                match late {
+                    Ok(Some(Err(error))) => Err(error),
+                    Err(_) => {
+                        warn!(
+                            request_id = %request_id,
+                            side = side.name(),
+                            worker = worker.redacted_url(),
+                            cause = retirement.cause(),
+                            "Deferred abort for capped PD side timed out waiting for the first item"
+                        );
+                        return;
+                    }
+                    Ok(Some(Ok(_)) | None) => return,
+                }
+            }
+            (result, _) => result,
+        };
         if let (Some(charges), Some(status)) = (
             retirement.charges(),
             result.breaker_status().filter(|_| result.is_err()),
@@ -2719,9 +2751,12 @@ pub(crate) fn retire_pd_side(
                 }
             }
             Err(error) if retirement.charges().is_some() => {
-                UpstreamClass::account_dispatch_failure(side.name(), connection, &error);
+                if !matches!(retirement, Retirement::HandoffCapped(..)) {
+                    UpstreamClass::account_dispatch_failure(side.name(), connection, &error);
+                }
                 error!(
                     function = "retire_pd_side",
+                    request_id = retirement.request_id(),
                     side = side.name(),
                     worker = worker.redacted_url(),
                     cause,

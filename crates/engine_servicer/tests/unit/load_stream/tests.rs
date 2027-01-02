@@ -850,3 +850,92 @@ async fn terminal_engine_disconnect_ends_load_stream_immediately_without_heartbe
     }
     assert!(parked.next().await.is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn continuously_stepping_rank_with_stable_load_keeps_heartbeat_interval_without_backing_off()
+{
+    use std::sync::atomic::AtomicBool;
+
+    struct SteppingRank {
+        stepping: AtomicBool,
+        running: AtomicUsize,
+        last_step: Mutex<std::time::Instant>,
+    }
+
+    impl RankedLoads for SteppingRank {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.push(0);
+        }
+
+        fn rank_record(&self, _rank: i32) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(self.running.load(Ordering::Relaxed)).unwrap_or(0),
+                waiting_requests: 32,
+                gen_throughput: 0.0,
+                dp_rank_count: Some(1),
+                engine_silence_ms: Some(37),
+                engine_reports_steps: Some(true),
+                ..record(0, 32)
+            })
+        }
+
+        fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
+            let now = Instant::now();
+            let mut last = self
+                .last_step
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.stepping.load(Ordering::Relaxed) {
+                *last = now.into_std();
+            }
+            let sampled_at = *last;
+            self.rank_record(rank)
+                .map(|load| LoadSample::new(load, Some(sampled_at), Some(now)))
+        }
+    }
+
+    let source = Arc::new(SteppingRank {
+        stepping: AtomicBool::new(true),
+        running: AtomicUsize::new(160),
+        last_step: Mutex::new(Instant::now().into_std()),
+    });
+    let signal = LoadSignal::default();
+    let mut stream = load_records(
+        Arc::clone(&source) as Arc<dyn RankedLoads>,
+        Some(signal),
+        production(),
+    );
+    let start = Instant::now();
+    read(&mut stream).await;
+    let mut beats = Vec::new();
+    for _ in 0..5 {
+        let _ = read(&mut stream).await;
+        beats.push(start.elapsed());
+    }
+    assert_eq!(
+        beats,
+        (1..=5).map(Duration::from_secs).collect::<Vec<_>>(),
+        "actively stepping rank must keep 1 s cadence instead of backing off to 5 s"
+    );
+
+    source.stepping.store(false, Ordering::Relaxed);
+    let frozen_at = Instant::now();
+    let b1 = read(&mut stream).await;
+    assert_eq!(b1.dp_rank, Some(0));
+    let t1 = frozen_at.elapsed();
+    let b2 = read(&mut stream).await;
+    assert_eq!(b2.dp_rank, Some(0));
+    let t2 = frozen_at.elapsed();
+    let b3 = read(&mut stream).await;
+    assert_eq!(b3.dp_rank, Some(0));
+    let t3 = frozen_at.elapsed();
+    assert_eq!(
+        (t1, t2, t3),
+        (
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(7),
+        ),
+        "stopping steps must resume 5 s heartbeat backoff"
+    );
+}

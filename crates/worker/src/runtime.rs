@@ -1039,6 +1039,8 @@ pub struct WorkerRuntime {
 #[derive(Debug)]
 pub struct EngineActivity {
     last_token_ms: AtomicU64,
+    last_progress_ms: AtomicU64,
+    last_step_ms: AtomicU64,
     busy_since_ms: AtomicU64,
     active_requests: AtomicUsize,
     tracked_in_flight: AtomicUsize,
@@ -1055,6 +1057,8 @@ impl EngineActivity {
     pub(crate) fn new(now_ms: u64) -> Self {
         Self {
             last_token_ms: AtomicU64::new(now_ms),
+            last_progress_ms: AtomicU64::new(0),
+            last_step_ms: AtomicU64::new(0),
             busy_since_ms: AtomicU64::new(0),
             active_requests: AtomicUsize::new(0),
             tracked_in_flight: AtomicUsize::new(0),
@@ -1257,6 +1261,24 @@ impl EngineActivity {
         if self.last_token_ms.load(Ordering::Relaxed) < now {
             self.last_token_ms.fetch_max(now, Ordering::Relaxed);
         }
+    }
+
+    pub fn note_decode_output_at(&self, now: u64) {
+        let s = now.max(1);
+        if self.last_progress_ms.load(Ordering::Relaxed) < s {
+            self.last_progress_ms.fetch_max(s, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn note_step_at(&self, at: u64) {
+        self.last_step_ms.fetch_max(at, Ordering::Relaxed);
+    }
+
+    pub(crate) fn decode_activity_stamps_ms(&self) -> [u64; 2] {
+        [
+            self.last_step_ms.load(Ordering::Relaxed),
+            self.last_progress_ms.load(Ordering::Relaxed),
+        ]
     }
 
     pub(crate) fn tracked_load(&self) -> usize {

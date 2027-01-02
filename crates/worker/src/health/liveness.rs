@@ -365,6 +365,62 @@ fn decode_side_bound_with(
     side_bound_with(prefills, prompt_tokens, wedge, 1)
 }
 
+/// Standing of a sequential decode side past its bound (see [`decode_side_reprieve_at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeSideReprieve {
+    WithinBound(Duration),
+    Capped,
+    Silent,
+}
+
+/// Total reprieve ceiling for a sequential decode `bound`, or `None` when `bound` leaves no headroom.
+pub fn decode_side_reprieve_cap(bound: Duration) -> Option<Duration> {
+    let cap = bound.saturating_mul(10).min(bound.max(WEDGE_BOUND_CAP));
+    (cap > bound).then_some(cap)
+}
+
+fn decode_activity_age(stamps: [u64; 2], now_ms: u64, cap_ms: Option<u64>) -> Option<Duration> {
+    stamps
+        .into_iter()
+        .filter(|&s| s > 0)
+        .map(|s| match cap_ms {
+            Some(c) if s <= c => c - s,
+            // Post-cap stamps overwrote earlier stamps of that signal, so judge them as of now.
+            _ => now_ms.saturating_sub(s),
+        })
+        .min()
+        .map(Duration::from_millis)
+}
+
+/// Judge a sequential decode side past its bound against steps and token progress on the Tokio clock.
+pub fn decode_side_reprieve_at(
+    w: &Arc<dyn Worker>,
+    bound: Duration,
+    dispatched: Instant,
+    now: Instant,
+) -> DecodeSideReprieve {
+    let waited = now.saturating_duration_since(dispatched);
+    let now_ms = ms_at(now);
+    let (wedge, act) = (thresholds().1, w.engine_activity());
+    let win = bound.min(if wedge.is_zero() { bound } else { wedge });
+    let bad = matches!(w.status(), WorkerStatus::NotReady | WorkerStatus::Failed)
+        || w.stall_reason().is_some()
+        || w.runtime_state().is_some_and(|r| r.engine_stalled());
+    let cap = decode_side_reprieve_cap(bound).filter(|_| !bad);
+    let stamps = act
+        .as_deref()
+        .map_or([0, 0], EngineActivity::decode_activity_stamps_ms);
+    let ago = cap.and_then(|c| {
+        let cap_ms = (waited >= c).then(|| dispatched.checked_add(c).map_or(now_ms, ms_at));
+        decode_activity_age(stamps, now_ms, cap_ms)
+    });
+    match cap.zip(reprieve(ago, win)) {
+        None => DecodeSideReprieve::Silent,
+        Some((cap, _)) if waited >= cap => DecodeSideReprieve::Capped,
+        Some((cap, left)) => DecodeSideReprieve::WithinBound(left.min(cap.saturating_sub(waited))),
+    }
+}
+
 /// Where a prefill side past its own bound stands (see [`prefill_side_reprieve`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SideReprieve {
@@ -1185,6 +1241,15 @@ pub(crate) fn on_load_record(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
     let same_engine = activity.is_none_or(|own| Arc::ptr_eq(&own, &state.engine_activity()));
     if same_engine && !is_retired(worker) {
         state.note_load_record();
+    }
+}
+
+pub(crate) fn on_step_report(w: &Arc<dyn Worker>, st: Option<&WorkerRuntime>, at: u64) {
+    let _lock = st.map(WorkerRuntime::liveness_lock);
+    if let Some(a) = w.engine_activity().filter(|_| !is_superseded(w)) {
+        if st.is_none_or(|s| Arc::ptr_eq(&a, &s.engine_activity())) {
+            a.note_step_at(at);
+        }
     }
 }
 
@@ -6179,5 +6244,412 @@ mod tests {
             50
         );
         assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
+    }
+
+    fn record_step(worker: &Arc<dyn Worker>, waiting: i64, silence: Duration, wedge: Duration) {
+        let state = worker.runtime_state();
+        on_load_report_on(
+            worker,
+            state.as_deref(),
+            waiting,
+            Silence::Reported(Some(silence)),
+            true,
+            None,
+            wedge,
+        );
+        let ms = u64::try_from(silence.as_millis()).unwrap_or(u64::MAX);
+        on_step_report(worker, state.as_deref(), now_ms().saturating_sub(ms));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decode_side_reprieve_grants_bounded_reprieves_when_stepping_and_caps_at_ten_bounds() {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let w = worker();
+        w.set_status(WorkerStatus::Ready);
+        let bound = DEFAULT_WEDGE;
+        let now = tokio::time::Instant::now().into_std();
+
+        assert_eq!(
+            decode_side_reprieve_cap(bound),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            decode_side_reprieve_cap(Duration::from_secs(30)),
+            Some(WEDGE_BOUND_CAP)
+        );
+        assert_eq!(decode_side_reprieve_cap(WEDGE_BOUND_CAP), None);
+
+        assert_eq!(
+            decode_side_reprieve_at(&w, bound, now - bound, now),
+            DecodeSideReprieve::Silent,
+            "fresh worker without steps or tokens gets no reprieve"
+        );
+
+        record_step(&w, 10, Duration::from_millis(40), bound);
+        assert_eq!(
+            decode_side_reprieve_at(&w, bound, now - bound, now),
+            DecodeSideReprieve::WithinBound(Duration::from_millis(2_960)),
+        );
+
+        assert_eq!(
+            decode_side_reprieve_at(&w, bound, now - Duration::from_secs(29), now),
+            DecodeSideReprieve::WithinBound(Duration::from_secs(1)),
+            "reprieve clamps to remaining cap"
+        );
+        assert_eq!(
+            decode_side_reprieve_at(&w, bound, now - Duration::from_secs(30), now),
+            DecodeSideReprieve::Capped,
+            "reaching cap while actively stepping yields Capped"
+        );
+
+        w.set_status(WorkerStatus::Draining);
+        assert_eq!(
+            decode_side_reprieve_at(&w, bound, now - bound, now),
+            DecodeSideReprieve::WithinBound(Duration::from_millis(2_960)),
+            "draining worker still stepping keeps its reprieve"
+        );
+        w.set_status(WorkerStatus::Ready);
+
+        tokio::time::advance(Duration::from_millis(2_960)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&w, bound, now - Duration::from_secs(6), now),
+            DecodeSideReprieve::Silent,
+            "aging past window without fresh steps yields Silent"
+        );
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&w, bound, now - Duration::from_millis(30_500), now),
+            DecodeSideReprieve::Capped,
+            "late-polled cap round judges activity as of the cap instant (2.7 s < 3 s)"
+        );
+        assert_eq!(
+            decode_side_reprieve_at(&w, bound, now - Duration::from_millis(30_100), now),
+            DecodeSideReprieve::Silent,
+            "activity already past the 3 s window at the cap instant stays Silent"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decode_side_reprieve_does_not_rewind_post_cap_activity() {
+        let w = worker();
+        w.set_status(WorkerStatus::Ready);
+        let bound = DEFAULT_WEDGE;
+        let act = w.engine_activity().unwrap();
+
+        let dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_secs(26)).await;
+        act.note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        act.note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&w, bound, dispatched, now),
+            DecodeSideReprieve::Silent,
+            "post-cap output at 31 s polled at 35 s (4 s silent) must not be rewound to Capped"
+        );
+
+        let at_cap = worker();
+        at_cap.set_status(WorkerStatus::Ready);
+        let dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        at_cap
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&at_cap, bound, dispatched, now),
+            DecodeSideReprieve::Capped,
+            "observation made at the 30 s cap rewinds cleanly on a 35 s late poll"
+        );
+
+        let fresh_post_cap = worker();
+        fresh_post_cap.set_status(WorkerStatus::Ready);
+        let dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_secs(34)).await;
+        fresh_post_cap
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&fresh_post_cap, bound, dispatched, now),
+            DecodeSideReprieve::Capped,
+            "post-cap output still fresh at judgment (1 s < 3 s) stays Capped"
+        );
+
+        let overwritten = worker();
+        overwritten.set_status(WorkerStatus::Ready);
+        let overwritten_act = overwritten.engine_activity().unwrap();
+        let dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_secs(29)).await;
+        overwritten_act.note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        overwritten_act.note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&overwritten, bound, dispatched, now),
+            DecodeSideReprieve::Silent,
+            "same-signal post-cap output at 31 s overwrites the 29 s stamp and is judged as of now"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decode_side_reprieve_rejects_wedged_unhealthy_and_stale_long_bound_workers() {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let bound = DEFAULT_WEDGE;
+
+        let token_worker = worker();
+        token_worker.set_status(WorkerStatus::Ready);
+        on_token_progress(&token_worker);
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&token_worker, bound, now - bound, now),
+            DecodeSideReprieve::Silent,
+            "generic contact alone must not grant decode reprieve"
+        );
+        token_worker
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&token_worker, bound, now - bound, now),
+            DecodeSideReprieve::WithinBound(Duration::from_millis(2_900)),
+            "genuine gateway token output grants reprieve"
+        );
+
+        for status in [WorkerStatus::NotReady, WorkerStatus::Failed] {
+            token_worker.set_status(status);
+            assert_eq!(
+                decode_side_reprieve_at(&token_worker, bound, now - bound, now),
+                DecodeSideReprieve::Silent,
+                "{status:?} worker must not be reprieved"
+            );
+        }
+        token_worker.set_status(WorkerStatus::Ready);
+
+        token_worker.set_stall(Some(StallReason::Unreachable));
+        assert_eq!(
+            decode_side_reprieve_at(&token_worker, bound, now - bound, now),
+            DecodeSideReprieve::Silent
+        );
+        token_worker.set_stall(None);
+
+        let stalled = worker();
+        stalled.set_status(WorkerStatus::Ready);
+        record_step(&stalled, 0, Duration::from_millis(20), bound);
+        record_step(&stalled, 0, bound, bound);
+        assert_eq!(stalled.stall_reason(), Some(StallReason::Wedged));
+        assert_eq!(
+            decode_side_reprieve_at(&stalled, bound, now - Duration::from_secs(30), now),
+            DecodeSideReprieve::Silent
+        );
+
+        let long_bound = worker();
+        long_bound.set_status(WorkerStatus::Ready);
+        let mid_bound = Duration::from_secs(30);
+        record_step(&long_bound, 0, Duration::from_millis(20), bound);
+        assert_eq!(
+            decode_side_reprieve_at(&long_bound, mid_bound, now - mid_bound, now),
+            DecodeSideReprieve::WithinBound(Duration::from_millis(2_980)),
+            "fresh step within the 3 s wedge window reprieves an intermediate 30 s bound"
+        );
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&long_bound, mid_bound, now - mid_bound, now),
+            DecodeSideReprieve::Silent,
+            "an intermediate 30 s bound must still judge stepping against the 3 s wedge window"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decode_side_reprieve_resets_step_activity_across_engine_replacement() {
+        use crate::worker::RuntimeType;
+
+        tokio::time::advance(DEFAULT_WEDGE).await;
+        let build = |engine: &str| {
+            let mut spec = WorkerSpec::new("grpc://decode-replace:8000");
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Vllm;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+
+        let old = build("grpc://eng-a:8000");
+        old.set_status(WorkerStatus::Ready);
+        record_step(&old, 4, Duration::from_millis(25), DEFAULT_WEDGE);
+        let now = tokio::time::Instant::now().into_std();
+        assert!(matches!(
+            decode_side_reprieve_at(&old, DEFAULT_WEDGE, now - DEFAULT_WEDGE, now),
+            DecodeSideReprieve::WithinBound(_)
+        ));
+
+        let replacement = build("grpc://eng-b:8000");
+        replacement.set_status(WorkerStatus::Ready);
+        assert!(replacement.inherit_shared_state_from(old.as_ref()));
+        assert_eq!(
+            decode_side_reprieve_at(&replacement, DEFAULT_WEDGE, now - DEFAULT_WEDGE, now),
+            DecodeSideReprieve::Silent,
+            "different engine identity must start with clean decode activity"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_shape_bound_at_wedge_cap_returns_silent_not_capped_when_stepping() {
+        let w = worker();
+        w.set_status(WorkerStatus::Ready);
+        let dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(WEDGE_BOUND_CAP).await;
+        record_step(&w, 0, Duration::from_millis(20), DEFAULT_WEDGE);
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&w, WEDGE_BOUND_CAP, dispatched, now),
+            DecodeSideReprieve::Silent,
+            "bound already at cap fits no reprieve and must return Silent, not Capped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decode_side_reprieve_evaluates_step_and_token_against_cap_independently() {
+        let bound = DEFAULT_WEDGE;
+
+        let step_then_token = worker();
+        step_then_token.set_status(WorkerStatus::Ready);
+        let dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_secs(29)).await;
+        record_step(&step_then_token, 10, Duration::ZERO, bound);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        step_then_token
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&step_then_token, bound, dispatched, now),
+            DecodeSideReprieve::Capped,
+            "step fresh at the 30 s cap (1 s old) must not be hidden by a stale post-cap token at 31 s"
+        );
+
+        let token_then_step = worker();
+        token_then_step.set_status(WorkerStatus::Ready);
+        let dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_secs(29)).await;
+        token_then_step
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        record_step(&token_then_step, 10, Duration::ZERO, bound);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&token_then_step, bound, dispatched, now),
+            DecodeSideReprieve::Capped,
+            "token fresh at the 30 s cap (1 s old) must not be hidden by a stale post-cap step at 31 s"
+        );
+
+        let both_stale = worker();
+        both_stale.set_status(WorkerStatus::Ready);
+        let dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_secs(26)).await;
+        record_step(&both_stale, 10, Duration::ZERO, bound);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        both_stale
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&both_stale, bound, dispatched, now),
+            DecodeSideReprieve::Silent,
+            "stale pre-cap step (26 s) and stale post-cap token (31 s) polled at 35 s must stay Silent"
+        );
+
+        let stale_step_fresh_token = worker();
+        stale_step_fresh_token.set_status(WorkerStatus::Ready);
+        let dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_secs(26)).await;
+        record_step(&stale_step_fresh_token, 10, Duration::ZERO, bound);
+        tokio::time::advance(Duration::from_secs(8)).await;
+        stale_step_fresh_token
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(now_ms());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let now = tokio::time::Instant::now().into_std();
+        assert_eq!(
+            decode_side_reprieve_at(&stale_step_fresh_token, bound, dispatched, now),
+            DecodeSideReprieve::Capped,
+            "fresh post-cap token (34 s, 1 s old at 35 s) must stay Capped alongside a stale pre-cap step (26 s)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decode_side_reprieve_judges_exact_cap_observation_on_millisecond_clock() {
+        let bound = DEFAULT_WEDGE;
+        let mut hit_5000ms_age = false;
+
+        for phase in 0..2 {
+            let w = worker();
+            w.set_status(WorkerStatus::Ready);
+            let dispatched = tokio::time::Instant::now().into_std();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            let cap_stamp = now_ms();
+            w.engine_activity()
+                .unwrap()
+                .note_decode_output_at(cap_stamp);
+            tokio::time::advance(Duration::from_micros(5_000_500)).await;
+            let now = tokio::time::Instant::now().into_std();
+            hit_5000ms_age |= now_ms() - cap_stamp == 5_000;
+            assert_eq!(
+                decode_side_reprieve_at(&w, bound, dispatched, now),
+                DecodeSideReprieve::Capped,
+                "phase {phase}: observation at exact 30 s cap polled 5000.5 ms late must judge Capped"
+            );
+        }
+        assert!(
+            hit_5000ms_age,
+            "two 5000.5 ms advances must cover the submillisecond phase with 5000 ms whole-ms age"
+        );
+
+        let mut post_hit_5000ms_age = false;
+        for phase in 0..2 {
+            let post = worker();
+            post.set_status(WorkerStatus::Ready);
+            let dispatched = tokio::time::Instant::now().into_std();
+            tokio::time::advance(Duration::from_millis(30_001)).await;
+            let post_stamp = now_ms();
+            post.engine_activity()
+                .unwrap()
+                .note_decode_output_at(post_stamp);
+            tokio::time::advance(Duration::from_micros(4_999_500)).await;
+            let now = tokio::time::Instant::now().into_std();
+            post_hit_5000ms_age |= now_ms() - post_stamp == 5_000;
+            assert_eq!(
+                decode_side_reprieve_at(&post, bound, dispatched, now),
+                DecodeSideReprieve::Silent,
+                "phase {phase}: strictly post-cap observation (+1 ms) polled 5000.5 ms late must stay Silent"
+            );
+        }
+        assert!(
+            post_hit_5000ms_age,
+            "two +1 ms post-cap iterations must cover the submillisecond phase with 5000 ms whole-ms age"
+        );
     }
 }
