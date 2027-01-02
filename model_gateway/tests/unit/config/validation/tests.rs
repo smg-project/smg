@@ -3250,6 +3250,36 @@ fn an_admin_connection_limit_above_the_permit_maximum_is_rejected() {
 }
 
 #[test]
+fn a_queue_size_above_the_permit_maximum_is_rejected() {
+    let config = |queue_size: Option<usize>| RouterConfig {
+        queue_size,
+        mode: RoutingMode::Regular {
+            worker_urls: vec!["http://worker:8000".to_string()],
+        },
+        ..Default::default()
+    };
+    for accepted in [None, Some(0), Some(1), Some(Semaphore::MAX_PERMITS)] {
+        ConfigValidator::validate(&config(accepted))
+            .unwrap_or_else(|e| panic!("queue_size {accepted:?}: {e}"));
+    }
+    match ConfigValidator::validate(&config(Some(Semaphore::MAX_PERMITS + 1))) {
+        Err(ConfigError::InvalidValue {
+            field,
+            value,
+            reason,
+        }) => {
+            assert_eq!(field, "queue_size");
+            assert_eq!(value, (Semaphore::MAX_PERMITS + 1).to_string());
+            assert!(
+                reason.contains(&Semaphore::MAX_PERMITS.to_string()),
+                "{reason}"
+            );
+        }
+        other => panic!("expected an invalid queue_size, got {other:?}"),
+    }
+}
+
+#[test]
 fn an_admin_connection_bound_without_an_admin_port_is_rejected() {
     let config = |admin_max_connections: usize, admin_port: Option<u16>| RouterConfig {
         admin_max_connections,
