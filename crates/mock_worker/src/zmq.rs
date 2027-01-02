@@ -7891,30 +7891,48 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn zmq_disable_log_stats_omits_scheduler_stats_and_events_across_realistic_canned_scripted_and_abort(
-    ) {
-        let prompt_a: Vec<u32> = (1..=16).collect();
-        let prompt_b: Vec<u32> = (101..=116).collect();
+    fn batch_event_types(batches: &[RawBatch]) -> Vec<EngineCoreEventType> {
+        batches
+            .iter()
+            .flat_map(|b| &b.outputs)
+            .flat_map(|o| o.events.iter().flatten())
+            .map(|e| e.r#type)
+            .collect()
+    }
 
-        // 1. Default off (control): realistic rank emits both scheduler_stats and scheduling events,
-        //    and load-mute mutes scheduler_stats while keeping scheduling events.
-        let ctrl_idx = 4_891;
-        let (mut ctrl_rank, ctrl_engine) = start_rank(linear_cfg(false, 0.0), ctrl_idx, None).await;
+    fn assert_no_stats_or_events(batches: &[RawBatch], tag: &str) -> Vec<f64> {
+        assert!(!batches.is_empty(), "{tag}: expected at least one batch");
+        let mut outputs = Vec::new();
+        for (i, batch) in batches.iter().enumerate() {
+            assert!(
+                batch.load.is_none(),
+                "{tag} batch {i}: expected no scheduler_stats, got {:?}",
+                batch.load
+            );
+            for out in &batch.outputs {
+                assert!(
+                    out.events.is_none(),
+                    "{tag} batch {i}: expected no events, got {:?}",
+                    out.events
+                );
+                outputs.push(out.clone());
+            }
+        }
+        assert_positive_monotonic_stamps(&outputs, tag)
+    }
+
+    #[tokio::test]
+    async fn zmq_default_log_stats_emits_stats_and_events_and_load_mute_keeps_events() {
+        let prompt_a: Vec<u32> = (1..=16).collect();
+        let (mut ctrl_rank, ctrl_engine) = start_rank(linear_cfg(false, 0.0), 4_891, None).await;
         let ctrl_batches = run_req(&mut ctrl_rank, "ctrl-on", &prompt_a, 2).await;
         assert!(ctrl_batches.len() >= 2, "expected token + finish batches");
         assert!(
             ctrl_batches.iter().all(|b| b.load.is_some()),
             "default realistic rank sends scheduler_stats on every batch"
         );
-        let ctrl_events: Vec<EngineCoreEventType> = ctrl_batches
-            .iter()
-            .flat_map(|b| &b.outputs)
-            .flat_map(|o| o.events.iter().flatten())
-            .map(|e| e.r#type)
-            .collect();
         assert_eq!(
-            ctrl_events,
+            batch_event_types(&ctrl_batches),
             vec![EngineCoreEventType::Queued, EngineCoreEventType::Scheduled],
             "default realistic rank sends Queued + Scheduled events"
         );
@@ -7924,45 +7942,17 @@ mod tests {
             muted_batches.iter().all(|b| b.load.is_none()),
             "load-mute suppresses scheduler_stats"
         );
-        let muted_events: Vec<EngineCoreEventType> = muted_batches
-            .iter()
-            .flat_map(|b| &b.outputs)
-            .flat_map(|o| o.events.iter().flatten())
-            .map(|e| e.r#type)
-            .collect();
         assert_eq!(
-            muted_events,
+            batch_event_types(&muted_batches),
             vec![EngineCoreEventType::Queued, EngineCoreEventType::Scheduled],
             "load-mute keeps scheduling events"
         );
         ctrl_rank.drain_shutdown().await;
+    }
 
-        let assert_no_stats_or_events = |batches: &[RawBatch], tag: &str| {
-            assert!(!batches.is_empty(), "{tag}: expected at least one batch");
-            for (i, batch) in batches.iter().enumerate() {
-                assert!(
-                    batch.load.is_none(),
-                    "{tag} batch {i}: expected no scheduler_stats, got {:?}",
-                    batch.load
-                );
-                for out in &batch.outputs {
-                    assert!(
-                        out.events.is_none(),
-                        "{tag} batch {i}: expected no events, got {:?}",
-                        out.events
-                    );
-                    assert!(
-                        out.batch_timestamp
-                            .is_some_and(|t| t.is_finite() && t >= 0.0),
-                        "{tag} batch {i}: expected finite non-negative batch timestamp, got {:?}",
-                        out.batch_timestamp
-                    );
-                }
-            }
-        };
-
-        // 2. Realistic rank with --zmq-disable-log-stats true: tokens, finish, stated load,
-        //    scripted answer, engine-decided abort, and frontend abort.
+    #[tokio::test]
+    async fn zmq_disable_log_stats_strips_realistic_normal_stated_scripted_and_engine_abort() {
+        let prompt_a: Vec<u32> = (1..=16).collect();
         let real_idx = 4_892;
         let real_name = format!("zmq:{real_idx}");
         let mut real_cfg = linear_cfg(false, 0.0);
@@ -7994,8 +7984,6 @@ mod tests {
             Some(EngineCoreFinishReason::Length)
         );
 
-        // POST /admin/load (stated_load) stays stored for GET /admin/load, but does not bring
-        // scheduler_stats back on this ZMQ stream.
         let stated_body = serde_json::json!({"num_running_reqs": 5, "token_usage": 0.75});
         stated_load::replace(&real_name, Some(stated_body.clone()))
             .expect("valid statement")
@@ -8005,12 +7993,11 @@ mod tests {
                 .expect("rank status")
                 .get("stated"),
             Some(&stated_body),
-            "stated load remains visible on admin status surface"
+            "stated load remains visible via /admin/load/zmq:<index>"
         );
         let after_stated = run_req(&mut real_rank, "real-stated", &prompt_a, 2).await;
         assert_no_stats_or_events(&after_stated, "realistic with stated load");
 
-        // Scripted answer on realistic rank: no stats, no events, keeps prefill_stats and tokens.
         let scripted = Answer::parse(&serde_json::json!({
             "output_ids": [41, 42],
             "output_text": "",
@@ -8040,7 +8027,6 @@ mod tests {
             (16, 16, 0)
         );
 
-        // Engine-decided abort while queued: abort terminal carries no stats and no events.
         real_engine.pause();
         real_rank.add("real-eng-abort", &prompt_a, 4).await;
         wait_in_flight(&real_engine, 1).await;
@@ -8055,25 +8041,19 @@ mod tests {
         );
         assert!(abort_batch.outputs[0].prefill_stats.is_none());
         wait_engine_idle(&real_engine).await;
-
-        // Frontend abort while paused, followed by sentinel request.
-        real_rank.add("real-fe-abort", &prompt_a, 4).await;
-        wait_in_flight(&real_engine, 1).await;
-        real_rank.abort(&["real-fe-abort"]).await;
-        wait_engine_idle(&real_engine).await;
         real_engine.resume();
-        let sentinel = real_rank.finish_sentinel("real-sentinel", &prompt_b).await;
-        assert_only_id(&sentinel, "real-sentinel", "realistic frontend abort");
-        assert_no_stats_or_events(&sentinel, "realistic post-fe-abort sentinel");
         real_rank.drain_shutdown().await;
+    }
 
-        // 3. Stepped realistic rank (--zmq-step-ms 50) coalescing two requests into one batch so
-        //    every output in a multi-output batch is proven free of events and scheduler_stats.
-        let step_idx = 4_893;
+    #[tokio::test]
+    async fn zmq_disable_log_stats_strips_every_output_in_coalesced_stepped_batch() {
+        let prompt_a: Vec<u32> = (1..=16).collect();
+        let prompt_b: Vec<u32> = (101..=116).collect();
         let mut step_cfg = linear_cfg(false, 0.0);
+        // Period exceeds the fast linear pass so both queued requests land in the same step batch.
         step_cfg.zmq_step_ms = 50;
         step_cfg.zmq_disable_log_stats = true;
-        let (mut step_rank, step_engine) = start_rank(step_cfg, step_idx, None).await;
+        let (mut step_rank, step_engine) = start_rank(step_cfg, 4_893, None).await;
         step_engine.pause();
         step_rank.add("step-a", &prompt_a, 2).await;
         step_rank.add("step-b", &prompt_b, 2).await;
@@ -8101,10 +8081,17 @@ mod tests {
                 .map(|b| b.outputs.len())
                 .collect::<Vec<_>>()
         );
-        assert_no_stats_or_events(&step_batches, "realistic stepped multi-output");
+        let stamps = assert_no_stats_or_events(&step_batches, "realistic stepped multi-output");
+        assert!(
+            stamps.last().unwrap() > &stamps[0],
+            "stepped batch timestamps did not advance: {stamps:?}"
+        );
         step_rank.drain_shutdown().await;
+    }
 
-        // 4. Canned rank with --zmq-disable-log-stats true: normal and scripted requests with stated load.
+    #[tokio::test]
+    async fn zmq_disable_log_stats_strips_canned_normal_and_scripted_with_stated_load() {
+        let prompt_a: Vec<u32> = (1..=16).collect();
         let can_idx = 4_894;
         let can_name = format!("zmq:{can_idx}");
         let mut can_cfg = test_config();

@@ -572,10 +572,10 @@ vLLM ZMQ ranks only, refused on `--zmq-wire tokenspeed`, `--zmq-wire sglang`,
 and workers without `--zmq-count`) omits `scheduler_stats` and per-output
 scheduling `events` on every batch from the first on in both realistic and
 canned modes (matching vLLM `--disable-log-stats`) while keeping
-`prefill_stats` and batch timestamps; while it is on, `POST /admin/load` does
-not bring `scheduler_stats` back on the ZMQ stream (the stated body still
-stands in `GET /admin/load` and on other surfaces), and `load-mute` keeps its
-existing meaning;
+`prefill_stats` and batch timestamps; while it is on, `POST
+/admin/load/zmq:<index>` does not bring `scheduler_stats` back on the ZMQ
+stream (the stated body still stands in `GET /admin/load/zmq:<index>` and on
+other surfaces), and `load-mute` keeps its existing meaning;
 `GET /admin/zmq/zmq:<index>` reads what the rank pushed since it connected,
 the messages that carried request outputs and the outputs in them
 (cumulative; a reset does not clear them). A frontend `Abort` frame cancels
