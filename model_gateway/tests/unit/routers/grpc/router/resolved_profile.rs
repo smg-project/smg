@@ -1615,6 +1615,298 @@ async fn resolved_k3_checks_the_values_flash_replaced() {
 }
 
 #[tokio::test]
+async fn a_deepseek_alias_cannot_raise_the_k3_stop_limit() {
+    let stops_sent = |seen: &Seen| {
+        seen.lock()
+            .expect("recorded request")
+            .take()
+            .expect("request reached engine")
+            .sampling_params
+            .expect("sampling params")
+            .stop
+    };
+    let distinct = |n: usize| -> Vec<String> { (0..n).map(|i| format!("s{i}")).collect() };
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("projected-thinking/kimi-k3")
+            .with_alias("projected-thinking/deepseek-v4-pro"),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    for count in [5, 16] {
+        let resp = chat_under_alias(
+            &router,
+            "projected-thinking/deepseek-v4-pro",
+            json!({"stop": distinct(count)}),
+        )
+        .await;
+        let body = assert_refused_before_dispatch(resp, &seen, "array_above_max_length").await;
+        assert_eq!(body["error"]["param"], "stop");
+    }
+    let four = distinct(4);
+    assert_eq!(
+        chat_under_alias(
+            &router,
+            "projected-thinking/deepseek-v4-pro",
+            json!({"stop": four})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(stops_sent(&seen), four);
+
+    let ds_ctx = grpc_ctx(regular_routing_mode()).await;
+    let ds_seen = Seen::default();
+    serve(
+        &ds_ctx,
+        &ds_seen,
+        ModelCard::new("partial-grpc/deepseek-v4-pro").with_alias("http-pairing/deepseek-v4-pro"),
+    )
+    .await;
+    let ds_router = GrpcRouter::new(&ds_ctx, Mode::Regular).expect("regular router");
+    for count in [5, 16] {
+        let expected = distinct(count);
+        assert_eq!(
+            chat_under_alias(
+                &ds_router,
+                "http-pairing/deepseek-v4-pro",
+                json!({"stop": expected})
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(stops_sent(&ds_seen), expected);
+    }
+
+    const SHADOWED: &str = "live-k2-override/kimi-k3";
+    const BESIDE_DEEPSEEK: &str = "served-beside-an-alias-of-deepseek";
+    ProviderProfile::register_model_aliases([
+        (SHADOWED, "live-k2-override/deepseek-v4-pro"),
+        (BESIDE_DEEPSEEK, "deepseek-v4-pro"),
+    ]);
+    let shadow_ctx = grpc_ctx(regular_routing_mode()).await;
+    let shadow_seen = Seen::default();
+    serve(&shadow_ctx, &shadow_seen, ModelCard::new(SHADOWED)).await;
+    let shadow_router = GrpcRouter::new(&shadow_ctx, Mode::Regular).expect("regular router");
+    let resp = chat_under_alias(&shadow_router, SHADOWED, json!({"stop": distinct(5)})).await;
+    let body = assert_refused_before_dispatch(resp, &shadow_seen, "array_above_max_length").await;
+    assert_eq!(body["error"]["param"], "stop");
+    assert_eq!(
+        chat_under_alias(&shadow_router, SHADOWED, json!({"stop": four}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(stops_sent(&shadow_seen), four);
+
+    let direct_ctx = grpc_ctx(regular_routing_mode()).await;
+    let direct_seen = Seen::default();
+    serve(&direct_ctx, &direct_seen, ModelCard::new(BESIDE_DEEPSEEK)).await;
+    let direct_router = GrpcRouter::new(&direct_ctx, Mode::Regular).expect("regular router");
+    for count in [5, 16] {
+        let expected = distinct(count);
+        assert_eq!(
+            chat_under_alias(&direct_router, BESIDE_DEEPSEEK, json!({"stop": expected}))
+                .await
+                .status(),
+            StatusCode::OK,
+            "{BESIDE_DEEPSEEK} ({count})"
+        );
+        assert_eq!(stops_sent(&direct_seen), expected);
+    }
+
+    // SGLang LoRA `base:adapter` passes ValidatedJson ingress for 16 stops, normalizes to the
+    // DeepSeek base, and keeps all 16 stops in pipeline prep; unstripped `:adapter` enforces 4.
+    let lora_ctx = grpc_ctx(regular_routing_mode()).await;
+    let sglang_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .models(vec![
+            ModelCard::new("deepseek-v4-pro"),
+            ModelCard::new(BESIDE_DEEPSEEK),
+            ModelCard::new(SHADOWED),
+        ])
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    lora_ctx
+        .worker_registry
+        .register(Arc::new(sglang_worker))
+        .expect("register sglang");
+    let lora_router = GrpcRouter::new(&lora_ctx, Mode::Regular).expect("lora router");
+    let sixteen = distinct(16);
+    for base in ["deepseek-v4-pro", BESIDE_DEEPSEEK] {
+        let mut selector_chat: ChatCompletionRequest = validated(json!({
+            "model": format!("{base}:adapter"),
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": sixteen,
+        }))
+        .await;
+        let stripped = lora::normalize_model(
+            &lora_ctx.worker_registry,
+            false,
+            None,
+            &mut selector_chat.model,
+            &mut selector_chat.lora_path,
+        )
+        .expect("normalize lora")
+        .expect("adapter stripped");
+        assert_eq!(stripped, base);
+        assert_eq!(selector_chat.lora_path.as_deref(), Some("adapter"));
+        let lora_tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"))
+            .with_extension(lora::NormalizedChatBase);
+        let (prepared, target, _) = lora_router
+            .chat_request_for_pipeline(&lora_tenant, Arc::new(selector_chat), &stripped)
+            .expect("lora base keeps 16 stops");
+        assert_eq!(target, base);
+        assert_eq!(
+            prepared.stop,
+            Some(openai_protocol::common::StringOrArray::Array(
+                sixteen.clone()
+            ))
+        );
+
+        let explicit_chat: ChatCompletionRequest = validated(json!({
+            "model": base,
+            "lora_path": "adapter",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": sixteen,
+        }))
+        .await;
+        let plain_tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let (prepared, target, _) = lora_router
+            .chat_request_for_pipeline(&plain_tenant, Arc::new(explicit_chat), base)
+            .expect("explicit lora_path keeps 16 stops");
+        assert_eq!(target, base);
+        assert_eq!(
+            prepared.stop,
+            Some(openai_protocol::common::StringOrArray::Array(
+                sixteen.clone()
+            ))
+        );
+    }
+
+    let mut shadowed_selector: ChatCompletionRequest = validated(json!({
+        "model": format!("{SHADOWED}:adapter"),
+        "messages": [{"role": "user", "content": "hi"}],
+        "stop": distinct(5),
+    }))
+    .await;
+    let stripped_shadow = lora::normalize_model(
+        &lora_ctx.worker_registry,
+        false,
+        None,
+        &mut shadowed_selector.model,
+        &mut shadowed_selector.lora_path,
+    )
+    .expect("normalize shadow")
+    .expect("shadow stripped");
+    assert_eq!(stripped_shadow, SHADOWED);
+    let lora_tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"))
+        .with_extension(lora::NormalizedChatBase);
+    let refusal = lora_router
+        .chat_request_for_pipeline(&lora_tenant, Arc::new(shadowed_selector), &stripped_shadow)
+        .expect_err("directly served vendor base enforces 4 stops");
+    assert_chat_error(refusal, "array_above_max_length").await;
+
+    let alias_lora_ctx = grpc_ctx(regular_routing_mode()).await;
+    let alias_sglang_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:3")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .model(ModelCard::new("partial-grpc/deepseek-v4-pro").with_alias(SHADOWED))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    alias_lora_ctx
+        .worker_registry
+        .register(Arc::new(alias_sglang_worker))
+        .expect("register aliased sglang");
+    let alias_lora_router = GrpcRouter::new(&alias_lora_ctx, Mode::Regular).expect("alias router");
+    let mut aliased_selector: ChatCompletionRequest = validated(json!({
+        "model": format!("{SHADOWED}:adapter"),
+        "messages": [{"role": "user", "content": "hi"}],
+        "stop": sixteen,
+    }))
+    .await;
+    let stripped_alias = lora::normalize_model(
+        &alias_lora_ctx.worker_registry,
+        false,
+        None,
+        &mut aliased_selector.model,
+        &mut aliased_selector.lora_path,
+    )
+    .expect("normalize aliased vendor")
+    .expect("aliased vendor stripped");
+    assert_eq!(stripped_alias, SHADOWED);
+    let (prepared, target, profile) = alias_lora_router
+        .chat_request_for_pipeline(&lora_tenant, Arc::new(aliased_selector), &stripped_alias)
+        .expect("aliased vendor selector keeps 16 stops");
+    assert_eq!(
+        (target.as_str(), profile),
+        ("partial-grpc/deepseek-v4-pro", ProviderProfile::DeepSeek)
+    );
+    assert_eq!(
+        prepared.stop,
+        Some(openai_protocol::common::StringOrArray::Array(sixteen))
+    );
+
+    let unstripped_ctx = grpc_ctx(regular_routing_mode()).await;
+    let exact_alias_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:2")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("older-glm/glm-5.2").with_alias("deepseek-v4-pro:adapter"))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    unstripped_ctx
+        .worker_registry
+        .register(Arc::new(exact_alias_worker))
+        .expect("register exact colon alias");
+    let unstripped_router = GrpcRouter::new(&unstripped_ctx, Mode::Regular).expect("router");
+    let mut unstripped_chat: ChatCompletionRequest = validated(json!({
+        "model": "deepseek-v4-pro:adapter",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stop": distinct(5),
+    }))
+    .await;
+    assert_eq!(
+        lora::normalize_model(
+            &unstripped_ctx.worker_registry,
+            false,
+            None,
+            &mut unstripped_chat.model,
+            &mut unstripped_chat.lora_path,
+        )
+        .expect("normalize"),
+        None
+    );
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let refusal = unstripped_router
+        .chat_request_for_pipeline(
+            &tenant,
+            Arc::new(unstripped_chat),
+            "deepseek-v4-pro:adapter",
+        )
+        .expect_err("unstripped colon alias enforces 4-stop cap");
+    assert_chat_error(refusal, "array_above_max_length").await;
+}
+
+#[tokio::test]
 async fn a_k3_card_discards_only_the_thinking_switch_deepseek_supplied() {
     const ALIAS: &str = "projected-thinking/deepseek-v4-pro";
     let ctx = grpc_ctx(regular_routing_mode()).await;

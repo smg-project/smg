@@ -850,3 +850,259 @@ fn deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
         );
     }
 }
+
+#[test]
+fn deepseek_chat_accepts_up_to_sixteen_stop_sequences_and_rejects_seventeen() {
+    for model in [
+        "deepseek-flash",
+        "deepseek-v4-pro",
+        "deepseek-v4-flash",
+        "deepseek-v4.1-flash-1214",
+    ] {
+        for count in [4, 5, 16] {
+            assert!(
+                request(json!({"model": model, "stop": vec!["end"; count]}))
+                    .validate()
+                    .is_ok(),
+                "{model} ({count})"
+            );
+        }
+        let errs = request(json!({"model": model, "stop": vec!["end"; 17]}))
+            .validate()
+            .expect_err("17 stops");
+        let err = &errs.field_errors()["stop"][0];
+        assert_eq!(err.code, "array_above_max_length");
+        assert!(err
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("maximum length 16") && m.contains("length 17")));
+        assert!(
+            request(json!({"model": model, "stop": ["a", "b", "c", "d", ""]}))
+                .validate()
+                .is_err()
+        );
+        let long = request(json!({"model": model, "stop": ["a", "b", "c", "d", "x".repeat(1025)]}))
+            .validate()
+            .expect_err("1025-byte stop");
+        assert_eq!(
+            long.field_errors()["stop"][0].code,
+            "stop_sequence_too_long"
+        );
+    }
+    for model in ["gpt-4o", "glm-5.2", "deepseek-chat", "test-model"] {
+        assert!(request(json!({"model": model, "stop": vec!["end"; 4]}))
+            .validate()
+            .is_ok());
+        let bad = request(json!({"model": model, "stop": vec!["end"; 5]}))
+            .validate()
+            .expect_err("5 stops");
+        assert_eq!(bad.field_errors()["stop"][0].code, "array_above_max_length");
+    }
+}
+
+#[test]
+fn deepseek_chat_stop_limit_rechecks_when_resolved_to_another_provider() {
+    const ALIAS: &str = "relay/deepseek-v4-pro";
+    let mut five = request(json!({"model": ALIAS, "stop": vec!["end"; 5]}));
+    assert!(five.validate().is_ok());
+    for canonical in ["glm-5.2", "kimi-k3", "minimax-m2.5"] {
+        let err = ProviderProfile::for_resolved_model(ALIAS, Some(canonical))
+            .prepare_resolved_chat(&mut five, ALIAS, Some(canonical))
+            .expect_err("cross-provider alias enforces 4-stop cap");
+        assert_eq!(err.code, "array_above_max_length");
+        assert_eq!(
+            err.params.get("field").and_then(Value::as_str),
+            Some("stop")
+        );
+    }
+    let mut four = request(json!({"model": ALIAS, "stop": vec!["end"; 4]}));
+    assert!(ProviderProfile::for_resolved_model(ALIAS, Some("glm-5.2"))
+        .prepare_resolved_chat(&mut four, ALIAS, Some("glm-5.2"))
+        .is_ok());
+    let mut sixteen = request(json!({"model": ALIAS, "stop": vec!["end"; 16]}));
+    for canonical in ["deepseek-v4.1-flash-1214", "opaque-card"] {
+        assert!(ProviderProfile::for_resolved_model(ALIAS, Some(canonical))
+            .prepare_resolved_chat(&mut sixteen, ALIAS, Some(canonical))
+            .is_ok());
+    }
+
+    const STARTUP_ALIAS: &str = "stop-limit-startup/deepseek-v4-pro";
+    const SHADOWED_GLM: &str = "stop-limit-shadow/glm-5.2";
+    const BOUND_ALIAS: &str = "stop-ds-contract/deepseek-v4-pro";
+    const BOUND_SERVED: &str = "stop-ds-contract/gpt-4o";
+    ProviderProfile::register_model_aliases([
+        (STARTUP_ALIAS, "stop-limit-startup/glm-5.2"),
+        (SHADOWED_GLM, "stop-limit-shadow/deepseek-v4-pro"),
+        (BOUND_ALIAS, BOUND_SERVED),
+    ]);
+    assert_eq!(
+        request(json!({"model": STARTUP_ALIAS, "stop": vec!["end"; 5]}))
+            .validate()
+            .expect_err("startup non-DeepSeek alias rejects 5 stops")
+            .field_errors()["stop"][0]
+            .code,
+        "array_above_max_length"
+    );
+    let mut shadowed_five = request(json!({"model": SHADOWED_GLM, "stop": vec!["end"; 5]}));
+    assert!(shadowed_five.validate().is_ok());
+    let err = ProviderProfile::for_resolved_model(SHADOWED_GLM, None)
+        .prepare_resolved_chat(&mut shadowed_five, SHADOWED_GLM, None)
+        .expect_err("directly served GLM shadowing a DeepSeek alias enforces 4-stop cap");
+    assert_eq!(err.code, "array_above_max_length");
+    assert_eq!(
+        err.params.get("field").and_then(Value::as_str),
+        Some("stop")
+    );
+    let mut shadowed_four = request(json!({"model": SHADOWED_GLM, "stop": vec!["end"; 4]}));
+    assert!(ProviderProfile::for_resolved_model(SHADOWED_GLM, None)
+        .prepare_resolved_chat(&mut shadowed_four, SHADOWED_GLM, None)
+        .is_ok());
+    for (requested, canonical) in [(BOUND_SERVED, None), (BOUND_ALIAS, Some(BOUND_SERVED))] {
+        for count in [5, 16] {
+            let mut req = request(json!({"model": requested, "stop": vec!["end"; count]}));
+            assert!(req.validate().is_ok());
+            assert!(ProviderProfile::for_resolved_model(requested, canonical)
+                .prepare_resolved_chat(&mut req, requested, canonical)
+                .is_ok());
+        }
+    }
+
+    // SGLang LoRA `base:adapter` ingress relaxes only unregistered selectors whose base is
+    // DeepSeek; unstripped exact names still trigger unaliased rechecks to enforce 4 stops.
+    const LORA_FAST: &str = "stop-lora/fast";
+    const LORA_OPENAI: &str = "stop-lora/gpt-4o";
+    const EXACT_COLON: &str = "stop-lora/deepseek-v4-pro:v1";
+    const EXACT_OPENAI_COLON: &str = "stop-lora/gpt-4o:v1";
+    ProviderProfile::register_model_aliases([
+        (LORA_FAST, "stop-lora/deepseek-v4-pro"),
+        (LORA_OPENAI, "stop-lora/deepseek-v4-pro"),
+        (EXACT_COLON, "stop-lora/opaque"),
+        (EXACT_OPENAI_COLON, "stop-lora/opaque"),
+    ]);
+    for model in [
+        "deepseek-v4-pro:adapter",
+        "stop-lora/fast:adapter",
+        "stop-lora/gpt-4o:adapter",
+    ] {
+        for count in [5, 16] {
+            assert!(
+                request(json!({"model": model, "stop": vec!["end"; count]}))
+                    .validate()
+                    .is_ok(),
+                "{model} ({count})"
+            );
+        }
+        let errs = request(json!({"model": model, "stop": vec!["end"; 17]}))
+            .validate()
+            .expect_err("17 stops");
+        assert_eq!(
+            errs.field_errors()["stop"][0].code,
+            "array_above_max_length"
+        );
+        assert!(
+            request(json!({"model": model, "stop": ["a", "b", "c", "d", ""]}))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            request(json!({"model": model, "stop": ["a", "b", "c", "d", "x".repeat(1025)]}))
+                .validate()
+                .is_err()
+        );
+        let mut unstripped = request(json!({"model": model, "stop": vec!["end"; 5]}));
+        let profile = ProviderProfile::for_model(model);
+        assert!(profile.needs_unaliased_chat_check(&unstripped));
+        let err = profile
+            .prepare_resolved_chat(&mut unstripped, model, None)
+            .expect_err("unstripped colon selector enforces 4-stop cap");
+        assert_eq!(err.code, "array_above_max_length");
+        assert_eq!(
+            err.params.get("field").and_then(Value::as_str),
+            Some("stop")
+        );
+    }
+    for base in [LORA_FAST, LORA_OPENAI] {
+        for count in [5, 16] {
+            assert!(request(
+                json!({"model": base, "lora_path": "adapter", "stop": vec!["end"; count]})
+            )
+            .validate()
+            .is_ok());
+        }
+        assert_eq!(
+            request(json!({"model": base, "lora_path": "adapter", "stop": vec!["end"; 17]}))
+                .validate()
+                .expect_err("17 stops")
+                .field_errors()["stop"][0]
+                .code,
+            "array_above_max_length"
+        );
+    }
+    for model in [
+        "deepseek-v4-pro: ",
+        "stop-lora/gpt-4o: ",
+        "glm-5.2:adapter",
+        EXACT_COLON,
+        EXACT_OPENAI_COLON,
+    ] {
+        let errs = request(json!({"model": model, "stop": vec!["end"; 5]}))
+            .validate()
+            .expect_err("non-DeepSeek/blank/registered colon model rejects 5 stops");
+        assert_eq!(
+            errs.field_errors()["stop"][0].code,
+            "array_above_max_length",
+            "{model}"
+        );
+    }
+    for canonical in [None, Some(LORA_FAST)] {
+        let profile = ProviderProfile::for_resolved_model(LORA_FAST, canonical);
+        assert_eq!(
+            profile.effective_dispatch_profile(LORA_FAST, canonical),
+            ProviderProfile::DeepSeek
+        );
+        for count in [5, 16] {
+            let mut req = request(json!({"model": LORA_FAST, "stop": vec!["end"; count]}));
+            assert!(profile
+                .prepare_resolved_chat(&mut req, LORA_FAST, canonical)
+                .is_ok());
+        }
+    }
+    let mut fast_to_glm = request(json!({"model": LORA_FAST, "stop": vec!["end"; 5]}));
+    assert_eq!(
+        ProviderProfile::for_resolved_model(LORA_FAST, Some("stop-lora/glm-5.2"))
+            .prepare_resolved_chat(&mut fast_to_glm, LORA_FAST, Some("stop-lora/glm-5.2"))
+            .expect_err("opaque alias to GLM enforces 4 stops")
+            .code,
+        "array_above_max_length"
+    );
+    for canonical in [None, Some(LORA_OPENAI)] {
+        let profile = ProviderProfile::for_resolved_model(LORA_OPENAI, canonical);
+        assert_eq!(
+            profile.effective_dispatch_profile(LORA_OPENAI, canonical),
+            ProviderProfile::OpenAi
+        );
+        let mut req = request(json!({"model": LORA_OPENAI, "stop": vec!["end"; 5]}));
+        assert_eq!(
+            profile
+                .prepare_resolved_chat(&mut req, LORA_OPENAI, canonical)
+                .expect_err("directly served gpt-4o shadows DeepSeek alias")
+                .code,
+            "array_above_max_length"
+        );
+    }
+    let mut openai_to_ds = request(json!({"model": LORA_OPENAI, "stop": vec!["end"; 16]}));
+    assert!(
+        ProviderProfile::for_resolved_model(LORA_OPENAI, Some("stop-lora/deepseek-v4-pro"))
+            .prepare_resolved_chat(
+                &mut openai_to_ds,
+                LORA_OPENAI,
+                Some("stop-lora/deepseek-v4-pro"),
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        ProviderProfile::for_resolved_model(SHADOWED_GLM, None)
+            .effective_dispatch_profile(SHADOWED_GLM, None),
+        ProviderProfile::Zai
+    );
+}

@@ -94,6 +94,10 @@ impl ExternalWorker for GatewayWorker {
         self.0.model_id()
     }
 
+    fn canonical_model_id(&self, model: &str) -> Option<String> {
+        self.0.canonical_model_id(model)
+    }
+
     fn is_healthy(&self) -> bool {
         self.0.is_healthy()
     }
@@ -152,6 +156,10 @@ impl ExternalWorker for PlacedWorker {
 
     fn model_id(&self) -> &str {
         self.worker.model_id()
+    }
+
+    fn canonical_model_id(&self, model: &str) -> Option<String> {
+        self.worker.canonical_model_id(model)
     }
 
     fn is_healthy(&self) -> bool {
