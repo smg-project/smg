@@ -1029,6 +1029,7 @@ pub(crate) struct ResponseState {
     pub execution_result: Option<ExecutionResult>,
 
     pub final_response: Option<FinalResponse>,
+    pub mirror_failed: bool,
 
     /// The engine's counters of a collected chat, messages or transcription answer, which the
     /// settlement reads: the client-facing usage differs from them.

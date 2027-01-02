@@ -78,7 +78,7 @@ impl GenerateResponseProcessingStage {
 
         let stop_decoder = stage_output(ctx.response.stop_decoder.as_mut(), FUNCTION)?;
 
-        let result_array = self
+        let (result_array, aborted) = self
             .processor
             .process_non_streaming_generate_response(
                 execution_result,
@@ -90,6 +90,7 @@ impl GenerateResponseProcessingStage {
             )
             .await?;
 
+        ctx.response.mirror_failed = aborted;
         ctx.response.final_response = Some(FinalResponse::Generate(result_array));
 
         Ok(None)

@@ -945,7 +945,7 @@ impl StreamingProcessor {
                     }
 
                     let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
-                    ReadingEnd::of(&result)
+                    result.unwrap_or(ReadingEnd::Failed)
                 })
             }
             context::ExecutionResult::PrefillDecode {
@@ -1014,6 +1014,7 @@ impl StreamingProcessor {
     ) -> Result<(), utils::StreamFailure> {
         Self::process_generate_streaming_at(Instant::now(), tokenizer, stream, ctx, tx, reservation)
             .await
+            .map(|_| ())
     }
 
     async fn process_generate_streaming_at(
@@ -1023,7 +1024,7 @@ impl StreamingProcessor {
         ctx: GenerateStreamContext,
         tx: &SseSender,
         reservation: Option<Arc<SharedReservationHandle>>,
-    ) -> Result<(), utils::StreamFailure> {
+    ) -> Result<ReadingEnd, utils::StreamFailure> {
         let start_time = Instant::now();
         let mut first_token_time: Option<Instant> = None;
 
@@ -1032,6 +1033,7 @@ impl StreamingProcessor {
         let mut sse_buffer = BytesMut::with_capacity(4096);
         let mut room_owed = 0;
         let mut first_token_out = false;
+        let mut aborted = false;
 
         loop {
             let next = Self::next_packed(
@@ -1053,6 +1055,7 @@ impl StreamingProcessor {
                     return Err(utils::StreamFailure::upstream(e, usage.completion_total()));
                 }
             };
+            aborted |= !gen_response.is_control_frame() && !gen_response.is_output();
 
             let read: Result<(), String> = async {
                 match gen_response.into_response() {
@@ -1212,12 +1215,13 @@ impl StreamingProcessor {
         usage.settle(reservation, ctx.expected_choices).await;
         // A read ended by the client's leaving records no terminal router metric, as the HTTP
         // router has none for a disconnect.
+        use ReadingEnd::{Aborted, Complete};
         if stream.client_left() {
-            return Ok(());
+            return Ok(Complete);
         }
         Self::record_generate_metrics(dispatch_start, first_token_time, &usage, &ctx);
 
-        Ok(())
+        Ok(if aborted { Aborted } else { Complete })
     }
 
     #[expect(

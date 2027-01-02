@@ -1309,3 +1309,46 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
         .summary()
         .is_none());
 }
+
+#[test]
+fn heterogeneous_grpc_windows_attach_no_per_tier_routing_summaries() {
+    let registry = WorkerRegistry::new();
+    let windows = [4_096_u32, 8_192, 16_384, 32_768, 65_536, 131_072];
+    let workers: Vec<Arc<dyn Worker>> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| worker_with_a_window(&format!("grpc://win-{i}:8000"), "llama-3", w))
+        .collect();
+    for w in &workers {
+        registry.register(Arc::clone(w)).expect("register");
+    }
+    let widest = workers.last().expect("widest");
+    let widest_rt = widest.runtime_state().expect("widest runtime");
+    // Only the global and per-model snapshots may attach routing summaries: never one per tier.
+    assert_eq!(
+        widest_rt.live_routing_summary_count(),
+        2,
+        "heterogeneous context windows must not attach per-tier routing summaries"
+    );
+    let snap = registry.get_routing_snapshot("llama-3");
+    let lent = snap.lent(RoutingPool::GrpcPipelineRegular);
+    let facts = lent.facts.expect("facts");
+    let mut stated: Vec<u32> = facts.iter().map(|f| f.demands.window).collect();
+    stated.sort_unstable();
+    assert_eq!(stated, windows, "per-model lent facts must carry windows");
+
+    assert!(registry.refresh_models(
+        &workers[0],
+        vec![ModelCard::new("llama-3").with_context_length(24_576)],
+    ));
+    let refreshed = registry.get_routing_snapshot("llama-3");
+    let mut after: Vec<u32> = refreshed
+        .lent(RoutingPool::GrpcPipelineRegular)
+        .facts
+        .expect("refreshed facts")
+        .iter()
+        .map(|f| f.demands.window)
+        .collect();
+    after.sort_unstable();
+    assert_eq!(after, [8_192, 16_384, 24_576, 32_768, 65_536, 131_072]);
+}

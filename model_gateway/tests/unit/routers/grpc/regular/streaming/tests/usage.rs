@@ -387,7 +387,7 @@ async fn non_streamed_generate(
 ) -> Vec<GenerateResponse> {
     let tokenizer = tokenizer();
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
-    let responses = response_processor()
+    let (responses, _) = response_processor()
         .process_non_streaming_generate_response(
             context::ExecutionResult::Single {
                 stream,

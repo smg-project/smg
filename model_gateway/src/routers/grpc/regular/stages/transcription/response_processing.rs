@@ -48,7 +48,7 @@ impl ProcessStage for TranscriptionResponseProcessingStage {
 
         let stop_decoder = stage_output(ctx.response.stop_decoder.as_mut(), FUNCTION)?;
 
-        let responses = self
+        let (responses, _) = self
             .processor
             .process_non_streaming_generate_response(
                 execution_result,

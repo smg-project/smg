@@ -122,7 +122,7 @@ fn a_collected_generate_answer_counts_its_prompt_and_cache_hit_once_per_request(
                 weight_version: None,
                 selection: None,
             };
-            let responses = ResponseProcessor::new()
+            let (responses, _) = ResponseProcessor::new()
                 .process_non_streaming_generate_response(
                     context::ExecutionResult::Single {
                         stream,

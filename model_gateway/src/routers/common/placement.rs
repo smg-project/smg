@@ -1031,7 +1031,7 @@ pub(crate) fn with_copy_request<R>(
     (model_id, wire): (&str, Option<WireConstraint>),
     inputs: &PlacementInputs<'_>,
     stated: Stated,
-    ask: impl FnOnce(&PlaceRequest<'_>) -> R,
+    ask: impl FnOnce(&mut PlaceRequest<'_>) -> R,
 ) -> R {
     let pool = if wire.is_some() {
         RoutingPool::GrpcPipelineRegular
@@ -1039,7 +1039,7 @@ pub(crate) fn with_copy_request<R>(
         RoutingPool::HttpRegular
     };
     let ring = ModelRing::of(engine, policies, model_id, list, &[Phase::Single]);
-    let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
+    let ring = ring.lent();
     with_single_request::<false, _>(
         engine, model_id, list, pool, ring, wire, inputs, stated, ask, no_id,
     )

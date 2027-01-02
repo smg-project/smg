@@ -2834,9 +2834,9 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   When the live client leaves before its first send ends, it is cut, and both sides count `cut`.
   At `--request-timeout-secs`, it ends as `send_failed` and as `error` on `shadow`.
 
-- Over gRPC, the copy runs after the live answer ends and cuts when the live client leaves (`cut` on both sides).
-  At `--grpc-request-timeout-secs`, it ends as `send_failed` (504) and `error` on `shadow`.
-  When that flag is 0, a 30-minute cap ends it as `send_failed` and `error` without charging.
+- Over gRPC, the copy runs to its end, also after the live answer ends.
+  If the live client leaves before the live answer ends, both sides count `cut`.
+  At `--grpc-request-timeout-secs` (504), or a 30-minute cap when 0 without charging, it ends as `send_failed` and `error`.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
@@ -2907,9 +2907,9 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   That covers HTTP `/generate` without `model` on a multi-model or untagged fleet, any model-less gRPC `/generate`, and aliases to `unknown`.
   Under a `shadow` without `labels`, only untagged workers count it.
 
-- Embeddings, rerank, classify, Responses, decisions, `/v1/systemone`, multi-prompt gRPC batches, token counts, and non-`/generate` gRPC routes get none.
+- Embeddings, rerank, classify, Responses, decisions, `/v1/systemone`, token counts, and non-`/generate` gRPC routes get none.
   Neither does an `InferencePool` request, a direct-ZMQ request under `--enable-igw`, or a gRPC request whose string stops the gateway matches itself (#15034).
-  Each is counted.
+  Each is counted (multi-prompt gRPC batches are rejected before shadow checks).
 
 - Realtime sessions and HTTP audio uploads get none, and are not counted yet.
   Nor is an HTTP body that the gateway passes on unread because it is over `--max-buffered-request-bytes` (1 MiB by default): raise it for larger images.

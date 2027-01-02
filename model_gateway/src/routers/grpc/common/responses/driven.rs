@@ -25,6 +25,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadingEnd {
     Complete,
+    Aborted,
     Failed,
 }
 
@@ -111,6 +112,8 @@ impl Stream for DrivenBody {
                 Poll::Ready(end) => {
                     if end == ReadingEnd::Failed {
                         this.failure.tell();
+                    } else if end == ReadingEnd::Aborted {
+                        this.failure.tell_aborted();
                     }
                 }
                 // Only the body's first frame gets a yield; to flush a later frame before resuming,

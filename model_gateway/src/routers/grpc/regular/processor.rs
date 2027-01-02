@@ -333,7 +333,7 @@ impl ResponseProcessor {
     }
 
     /// Collects every response of a non-streaming generate request and builds one response per
-    /// output, or the error response to send.
+    /// output, returning whether any completion aborted or none arrived, or the error response.
     pub async fn process_non_streaming_generate_response(
         &self,
         execution_result: ExecutionResult,
@@ -342,13 +342,15 @@ impl ResponseProcessor {
         spec: Option<&GenerateResponseSpec>,
         start_time: Instant,
         metrics_endpoint: &'static str,
-    ) -> Result<Vec<GenerateResponse>, axum::response::Response> {
+    ) -> Result<(Vec<GenerateResponse>, bool), axum::response::Response> {
         let started = generation_start(&execution_result);
         let request_logprobs = spec.is_some_and(|spec| spec.return_logprob);
         let input_ids = spec.and_then(|spec| spec.input_ids.as_ref());
         // Collect all responses from the execution result
         let all_responses =
             response_collection::collect_responses(execution_result, request_logprobs).await?;
+        let bad = |c: &ProtoGenerateComplete| matches!(c.finish_reason(), "abort" | "error");
+        let aborted = all_responses.is_empty() || all_responses.iter().any(bad);
 
         // Process each completion
         let mut result_array = Vec::new();
@@ -426,7 +428,7 @@ impl ResponseProcessor {
             output_tokens: u64::from(counts.completion),
             selection: dispatch.selection,
         });
-        Ok(result_array)
+        Ok((result_array, aborted))
     }
 
     pub async fn process_non_streaming_messages_response(

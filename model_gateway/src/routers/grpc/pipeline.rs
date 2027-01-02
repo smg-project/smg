@@ -75,9 +75,7 @@ use crate::{
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
-            attempt_ledger,
-            copies::LiveMirror,
-            json_response, placement,
+            attempt_ledger, json_response, placement,
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
             retry::{is_retryable_response, BackoffCalculator},
@@ -702,19 +700,19 @@ impl RequestPipeline {
                 spec,
                 stamp,
             } = build;
-            let mut mirror = (!ctx.input.follow_up_turn)
-                .then(|| self.stages.worker_selection.policy_registry())
-                .and_then(|p| {
-                    p.copies
-                        .get()?
-                        .copy_grpc(p, &ctx, &plan, self.request_timeout)
-                });
+            use crate::routers::common::copies::LiveMirror;
+            let reg = self.stages.worker_selection.policy_registry();
+            let mut mirror = reg
+                .copies
+                .get()
+                .filter(|_| !ctx.input.follow_up_turn)
+                .and_then(|c| c.copy_grpc(reg, &ctx, &plan, self.request_timeout));
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {
                 Ok(dctx) => dctx,
                 Err(response) => {
-                    LiveMirror::end(&mut mirror, "error");
+                    LiveMirror::end(&mut mirror, false);
                     self.record_error(metrics_endpoint, &model_id, &response);
                     return Err(response);
                 }
@@ -755,7 +753,7 @@ impl RequestPipeline {
                         return Ok(RunOutcome::Early(LiveMirror::attach(mirror.take(), r)));
                     }
                     Ok(None) => {
-                        LiveMirror::end(&mut mirror, "ok");
+                        LiveMirror::end(&mut mirror, !dctx.response.mirror_failed);
                         return Ok(RunOutcome::Final(dctx, start));
                     }
                     Err(response) => self.stages.worker_selection.report_refusal(
@@ -819,7 +817,7 @@ impl RequestPipeline {
                     (!prepared || refused.is_some()) && is_retryable_response(&failure)
                 });
                 let Some(config) = retryable.filter(|_| !last_attempt) else {
-                    LiveMirror::end(&mut mirror, "error");
+                    LiveMirror::end(&mut mirror, false);
                     self.record_error(metrics_endpoint, &dctx.model_id, &failure);
                     if retryable.is_some() {
                         if let Some(endpoint) = metrics_endpoint {
@@ -1144,10 +1142,8 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            if let Some(ResponsesInputs(indices, follow_up)) = responses_inputs {
-                ctx.input.message_index_map = Some(indices);
-                ctx.input.follow_up_turn = follow_up;
-            }
+            (ctx.input.message_index_map, ctx.input.follow_up_turn) =
+                responses_inputs.map_or((None, false), |r| (Some(r.0), r.1));
             self.run(ctx, metrics_endpoint, retry_config)
         };
         match run.await {

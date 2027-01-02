@@ -4738,7 +4738,7 @@ fn grpc_copy_over_narrow_window_uses_published_subset_without_scanning_narrow_wo
 
         let doc: PolicySpec = serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
-            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "profiles": { "p": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" } },
             "bindings": [{
                 "profile": "p",
                 "shadow": { "percent": 100 }
@@ -4865,4 +4865,462 @@ fn grpc_copy_over_narrow_window_uses_published_subset_without_scanning_narrow_wo
         [r#"smg_mirror_dropped_total{binding="0",set="trial",reason="no_worker"} 1"#],
         "{page}"
     );
+}
+
+#[test]
+fn grpc_copy_cold_window_tier_after_refresh_does_not_scan_retained_workers() {
+    use smg_worker::test_support::{count_worker_reads, counting_url_and_metadata_reads};
+
+    use crate::routers::common::copies::tests::free_of;
+
+    for (policy_name, doc_val) in [
+        (
+            "round-robin",
+            json!({
+                "apiVersion": "smg.policy/v1",
+                "profiles": {
+                    "p": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" }
+                },
+                "bindings": [{
+                    "profile": "p",
+                    "shadow": { "percent": 100 }
+                }]
+            }),
+        ),
+        (
+            "consistent-hash",
+            json!({
+                "apiVersion": "smg.policy/v1",
+                "view": { "routing_key": { "sources": [{ "rid": true }] } },
+                "profiles": {
+                    "p": {
+                        "filter": ["healthy", "not-overloaded"],
+                        "score": ["consistent-hash"],
+                        "pick": "best"
+                    }
+                },
+                "bindings": [{
+                    "profile": "p",
+                    "shadow": { "percent": 100 }
+                }]
+            }),
+        ),
+    ] {
+        let page = page_of(async {
+            let (live, s8, s32_a, s32_b) = (
+                GatedScheduler::default(),
+                GatedScheduler::default(),
+                GatedScheduler::default(),
+                GatedScheduler::default(),
+            );
+            let (lp, p8, p32a, p32b) = (
+                spawn_stub(live.clone()).await,
+                spawn_stub(s8.clone()).await,
+                spawn_stub(s32_a.clone()).await,
+                spawn_stub(s32_b.clone()).await,
+            );
+            let registry = Arc::new(WorkerRegistry::new());
+            let mk = |port: u16, ctx_len: u32, shadow: bool| {
+                let mut b = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new(MODEL).with_context_length(ctx_len))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    });
+                if shadow {
+                    b = b.label("smg.ai/shadow", "trial");
+                }
+                Arc::new(b.build()) as Arc<dyn Worker>
+            };
+            let mk_counted = |port: u16, ctx_len: u32| {
+                let (u, m, r) = (
+                    Arc::new(AtomicUsize::new(0)),
+                    Arc::new(AtomicUsize::new(0)),
+                    Arc::new(AtomicUsize::new(0)),
+                );
+                let w = count_worker_reads(
+                    counting_url_and_metadata_reads(
+                        mk(port, ctx_len, true),
+                        Arc::clone(&u),
+                        Arc::clone(&m),
+                    ),
+                    Arc::clone(&r),
+                );
+                (w, (u, m, r))
+            };
+            let (w8, c8) = mk_counted(p8, 8_192);
+            let (w32_a, c32_a) = mk_counted(p32a, 32_768);
+            let (w32_b, c32_b) = mk_counted(p32b, 32_768);
+            registry.register_or_replace(mk(lp, 65_536, false));
+            registry.register_or_replace(Arc::clone(&w8));
+            registry.register_or_replace(w32_a);
+            registry.register_or_replace(w32_b);
+
+            let doc: PolicySpec = serde_json::from_value(doc_val).expect("shadow spec");
+            let stages = StageRegistry::builtin().sending_copies();
+            let copy_stages = StageRegistry::builtin().sending_copies();
+            let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+            let members = Arc::clone(&registry) as Arc<dyn Members>;
+            let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
+            #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
+            tokio::spawn(task);
+            let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+            policies.set_engine(engine);
+            let copied = doc.for_copies().expect("copies doc");
+            let c = Copies::of(
+                copied,
+                Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+                Arc::clone(&registry),
+                None,
+                None,
+            );
+            let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
+            let deps = PipelineDeps::new(
+                Arc::clone(&registry),
+                policies,
+                None,
+                None,
+                Duration::from_secs(60),
+            );
+            let comps = components(Arc::clone(&registry)).await;
+            let h = PipelineHarness {
+                registry: Arc::clone(&registry),
+                deps,
+                comps,
+                copies,
+                live_port: lp,
+                trial_port: p32a,
+            };
+            let reset = |c: &(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)| {
+                c.0.store(0, Ordering::SeqCst);
+                c.1.store(0, Ordering::SeqCst);
+                c.2.store(0, Ordering::SeqCst);
+            };
+            let reads = |c: &(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)| {
+                (
+                    c.0.load(Ordering::SeqCst),
+                    c.1.load(Ordering::SeqCst),
+                    c.2.load(Ordering::SeqCst),
+                )
+            };
+            let total_started = || {
+                s8.started.load(Ordering::SeqCst)
+                    + s32_a.started.load(Ordering::SeqCst)
+                    + s32_b.started.load(Ordering::SeqCst)
+            };
+            let ids_4k = vec![1_u32; 4_000];
+            let ids_12k = vec![1_u32; 12_000];
+
+            // Warm with 4K (12K tier stays cold), refresh cards, warm again with 4K, and assert
+            // cold 12K copies reuse shared snapshot facts and ring without rescanning workers.
+            for phase in ["initial", "after_refresh"] {
+                if phase == "after_refresh" {
+                    assert!(registry.refresh_models(
+                        &w8,
+                        vec![ModelCard::new(MODEL).with_context_length(10_000)],
+                    ));
+                }
+                let before = total_started();
+                assert_eq!(
+                    generate_as(
+                        &h,
+                        MODEL,
+                        json!({ "model": MODEL, "input_ids": ids_4k }),
+                        None,
+                        None,
+                    )
+                    .await,
+                    http::StatusCode::OK
+                );
+                until("4K warm-up copy settled", || {
+                    total_started() == before + 1 && free_of(h.copies, "trial") == (1024, 64 << 20)
+                })
+                .await;
+                if policy_name == "consistent-hash" {
+                    let set_snap = registry
+                        .shadow_sets(MODEL)
+                        .and_then(|s| s.get("trial").cloned())
+                        .expect("trial snapshot");
+                    assert!(
+                        set_snap.hash_ring_is_filled(),
+                        "{phase}: shared shadow snapshot must hold the hash ring"
+                    );
+                }
+
+                reset(&c8);
+                reset(&c32_a);
+                reset(&c32_b);
+                let (a0, b0) = (
+                    s32_a.started.load(Ordering::SeqCst),
+                    s32_b.started.load(Ordering::SeqCst),
+                );
+                let s8_0 = s8.started.load(Ordering::SeqCst);
+                assert_eq!(
+                    generate_as(
+                        &h,
+                        MODEL,
+                        json!({ "model": MODEL, "input_ids": ids_12k }),
+                        None,
+                        None,
+                    )
+                    .await,
+                    http::StatusCode::OK
+                );
+                until("cold 12K copy settled", || {
+                    s32_a.started.load(Ordering::SeqCst) + s32_b.started.load(Ordering::SeqCst)
+                        == a0 + b0 + 1
+                        && free_of(h.copies, "trial") == (1024, 64 << 20)
+                })
+                .await;
+                assert_eq!(s8.started.load(Ordering::SeqCst), s8_0);
+                let unselected_reads = if s32_a.started.load(Ordering::SeqCst) == a0 {
+                    reads(&c32_a)
+                } else {
+                    assert_eq!(s32_b.started.load(Ordering::SeqCst), b0);
+                    reads(&c32_b)
+                };
+                if policy_name == "round-robin" {
+                    assert_eq!(
+                        reads(&c8),
+                        (0, 0, 0),
+                        "{policy_name}/{phase}: cold 12K copy must not read excluded narrow worker"
+                    );
+                } else {
+                    assert_eq!(
+                        (reads(&c8).0, reads(&c8).1),
+                        (0, 0),
+                        "{policy_name}/{phase}: cold 12K copy must not rebuild facts/ring on narrow"
+                    );
+                }
+                assert_eq!(
+                    (unselected_reads.0, unselected_reads.1),
+                    (0, 0),
+                    "{policy_name}/{phase}: cold 12K copy must not rebuild facts/ring on retained unselected 32K"
+                );
+            }
+        });
+        assert!(dropped(&page).is_empty(), "{policy_name}: {page}");
+    }
+}
+
+#[test]
+fn grpc_copy_over_narrow_incompatible_engine_drops_as_other_engine() {
+    use crate::routers::common::copies::tests::free_of;
+
+    let page = page_of(async {
+        let (live, trial) = (GatedScheduler::default(), GatedScheduler::default());
+        let (lp, tp) = (spawn_stub(live).await, spawn_stub(trial).await);
+        let registry = Arc::new(WorkerRegistry::new());
+        let mk = |port: u16, rt: RuntimeType, ctx_len: u32, shadow: bool| {
+            let mut b = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(rt)
+                .model(ModelCard::new(MODEL).with_context_length(ctx_len))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                });
+            if shadow {
+                b = b.label("smg.ai/shadow", "trial");
+            }
+            Arc::new(b.build()) as Arc<dyn Worker>
+        };
+        registry.register_or_replace(mk(lp, RuntimeType::TokenSpeed, 65_536, false));
+        registry.register_or_replace(mk(tp, RuntimeType::Vllm, 8_192, true));
+
+        let doc: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [{
+                "profile": "p",
+                "shadow": { "percent": 100 }
+            }]
+        }))
+        .expect("shadow spec");
+        let stages = StageRegistry::builtin().sending_copies();
+        let copy_stages = StageRegistry::builtin().sending_copies();
+        let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+        let members = Arc::clone(&registry) as Arc<dyn Members>;
+        let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
+        #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
+        tokio::spawn(task);
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        policies.set_engine(engine);
+        let copied = doc.for_copies().expect("copies doc");
+        let c = Copies::of(
+            copied,
+            Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+            Arc::clone(&registry),
+            None,
+            None,
+        );
+        let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            policies,
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let comps = components(Arc::clone(&registry)).await;
+        let h = PipelineHarness {
+            registry,
+            deps,
+            comps,
+            copies,
+            live_port: lp,
+            trial_port: tp,
+        };
+        let ids_12k = vec![1_u32; 12_000];
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "input_ids": ids_12k }),
+                None,
+                None,
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        until("incompatible engine copy dropped", || {
+            free_of(h.copies, "trial") == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert_eq!(
+        dropped(&page),
+        [r#"smg_mirror_dropped_total{binding="0",set="trial",reason="other_engine"} 1"#],
+        "{page}"
+    );
+}
+
+#[test]
+fn grpc_generate_stream_live_midstream_failure_counts_live_error() {
+    use http_body_util::BodyExt as _;
+
+    let page = page_of(async {
+        let live = GatedScheduler {
+            fail_mid_stream: true,
+            ..Default::default()
+        };
+        let trial = GatedScheduler::default();
+        let h = setup_pipeline(live, trial, Duration::from_secs(10)).await;
+        let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("gen");
+        let req: Arc<GenerateRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": MODEL,
+                "text": "hello",
+                "stream": true,
+                "sampling_params": { "max_new_tokens": 4 }
+            }))
+            .expect("gen"),
+        );
+        let resp = p
+            .execute_generate(
+                req,
+                None,
+                MODEL.into(),
+                Arc::clone(&h.comps),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("data: [DONE]"), "body={body}");
+        until("shadow copy settled", || free(h.copies) == (1024, 64 << 20)).await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "error", 1),
+            mirror_answer("shadow", "ok", 1),
+        ],
+        "midstream live gRPC failure must record live outcome=error: {page}"
+    );
+}
+
+#[test]
+fn grpc_generate_aborted_completion_counts_live_error_collected_and_streamed() {
+    use http_body_util::BodyExt as _;
+    use ts::generate_response::Response as GenResp;
+
+    use crate::middleware::edge_body::BodyFailure;
+
+    let abort_frames = || {
+        vec![ts_frame(Some(GenResp::Complete(ts::GenerateComplete {
+            output_ids: vec![42],
+            finish_reason: "abort".to_owned(),
+            completion_tokens: 1,
+            ..Default::default()
+        })))]
+    };
+
+    for stream in [false, true] {
+        let page = page_of(async {
+            let live = GatedScheduler {
+                scripted_frames: Some(abort_frames()),
+                ..Default::default()
+            };
+            let trial = GatedScheduler {
+                scripted_frames: Some(abort_frames()),
+                ..Default::default()
+            };
+            let h = setup_pipeline(live, trial, Duration::from_secs(10)).await;
+            let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("gen");
+            let req: Arc<GenerateRequest> = Arc::new(
+                serde_json::from_value(json!({
+                    "model": MODEL,
+                    "text": "hello",
+                    "stream": stream,
+                    "sampling_params": { "max_new_tokens": 4 }
+                }))
+                .expect("gen"),
+            );
+            let resp = p
+                .execute_generate(
+                    req,
+                    None,
+                    MODEL.into(),
+                    Arc::clone(&h.comps),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            let body_failure = BodyFailure::of(&resp);
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let body = String::from_utf8_lossy(&bytes);
+            assert!(
+                body.contains("\"abort\""),
+                "stream={stream}: client response must keep abort finish_reason: {body}"
+            );
+            assert!(
+                !body_failure.as_ref().is_some_and(BodyFailure::told),
+                "stream={stream}: aborted completion must not flip EdgeBody failure metrics"
+            );
+            until("aborted shadow copy settled", || {
+                free(h.copies) == (1024, 64 << 20)
+            })
+            .await;
+        });
+        assert!(dropped(&page).is_empty(), "stream={stream}: {page}");
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", "error", 1),
+                mirror_answer("shadow", "error", 1),
+            ],
+            "stream={stream}: live abort completion must match shadow outcome=error: {page}"
+        );
+    }
 }
