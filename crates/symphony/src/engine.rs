@@ -242,6 +242,13 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync + Copied {
         true
     }
 
+    /// Whether the opener of another call, met here through a recovery row, ends this call: only
+    /// where nothing but whitespace follows the call's own end, so prose that names the opener
+    /// stays text.
+    fn reopens(&self) -> bool {
+        false
+    }
+
     fn trailing_whitespace(&mut self) -> String {
         String::new()
     }
@@ -680,10 +687,16 @@ impl Engine {
             return header_bytes(moved);
         }
         if let Piece::Marker(index) = piece {
-            let leaves = self.format.next(self.state, index).is_some();
-            if leaves && self.emits() == Emits::Arguments {
-                let terminal = self.format.terminal_text(index).to_string();
-                if !self.call_closes(&terminal) {
+            if let Some(call) = self.call.as_mut() {
+                if self.format.next(self.state, index).is_some() {
+                    let terminal = self.format.terminal_text(index).to_string();
+                    if !call.closes(&terminal) {
+                        self.text(Cow::Owned(terminal), out);
+                        return header_bytes(moved);
+                    }
+                } else if self.format.recovery_next(self.state, index).is_some() && !call.reopens()
+                {
+                    let terminal = self.format.terminal_text(index).to_string();
                     self.text(Cow::Owned(terminal), out);
                     return header_bytes(moved);
                 }
@@ -731,10 +744,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    fn call_closes(&mut self, terminal: &str) -> bool {
-        self.call.as_mut().is_none_or(|call| call.closes(terminal))
     }
 
     fn call_holds_markers(&self) -> bool {
@@ -1478,8 +1487,16 @@ impl Engine {
         } else {
             self.end_stay(out);
         }
-        let taken =
-            self.emits() == Emits::Arguments && self.close_call(Closed::Marker, &terminal, out);
+        let taken = if self.emits() == Emits::Arguments {
+            if self.format.recovery_next(self.state, index).is_some() {
+                self.close_call(Closed::Marker, "", out);
+                false
+            } else {
+                self.close_call(Closed::Marker, &terminal, out)
+            }
+        } else {
+            false
+        };
         let shown = !taken && shows;
         if !taken {
             let text = self.tokens.text(terminal);
@@ -3867,5 +3884,121 @@ mod tests {
             said(&read(xlam().without_reasoning(), &[&handed.content])).calls,
             said(&read(xlam(), &[&bare])).calls
         );
+    }
+
+    #[test]
+    fn default_call_assembler_does_not_reopen_on_a_recovery_row() {
+        let format = Format::new("json_recovery")
+            .terminal("open", "<call>")
+            .terminal("close", "</call>")
+            .state("content", Emits::Content)
+            .state("call", Emits::Arguments)
+            .transition("content", "open", "call")
+            .transition("call", "close", "content")
+            .recovery_transition("call", "open", "call")
+            .calls(CallSyntax::Json);
+        let output = r#"<call>{"name": "f", "arguments": {"s": "a <call> b"}}</call>"#;
+        let events =
+            crate::testing::drive(&mut Engine::new(format, Declared::default()), "", &[output]);
+        assert_eq!(bytes(&events), output);
+        assert_eq!(
+            crate::testing::calls(&events),
+            [("f".to_string(), r#"{"s": "a <call> b"}"#.to_string())]
+        );
+    }
+
+    #[test]
+    fn custom_gemma_table_keeps_its_canonical_closer_and_drops_a_recovery_opener() {
+        let spelling = gemma::Spelling {
+            string: "<|\"|>",
+            null: "null",
+        };
+        let format = Format::new("custom_gemma")
+            .terminal("open", "<call>")
+            .terminal("close", "</call>")
+            .state("content", Emits::Content)
+            .state("call", Emits::Arguments)
+            .transition("content", "open", "call")
+            .transition("call", "close", "content")
+            .recovery_transition("call", "open", "call")
+            .calls(CallSyntax::Gemma(spelling));
+        let clean = crate::testing::drive(
+            &mut Engine::new(format.clone(), Declared::default()),
+            "",
+            &["<call>call:a{}</call>"],
+        );
+        assert_eq!(bytes(&clean), "<call>call:a{}</call>");
+        assert!(clean.iter().any(|event| matches!(
+            event,
+            Event::ToolCallEnd {
+                index: 0,
+                ended: CallEnd::Closed,
+                source,
+            } if source.text == "</call>"
+        )));
+        let dropped_clean: Vec<&str> = clean
+            .iter()
+            .filter_map(|event| match event {
+                Event::Dropped {
+                    text,
+                    why: DropReason::Wrapper,
+                } => Some(&*text.text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dropped_clean, ["<call>"]);
+        let oops = crate::testing::drive(
+            &mut Engine::new(format.clone(), Declared::default()),
+            "",
+            &["<call>oops</call>"],
+        );
+        assert_eq!(bytes(&oops), "<call>oops</call>");
+        assert!(oops.iter().any(|event| matches!(
+            event,
+            Event::Malformed {
+                text,
+                why: MalformedReason::BlockWithoutACompleteCall,
+            } if text.text == "</call>"
+        )));
+        let recovered = crate::testing::drive(
+            &mut Engine::new(format, Declared::default()),
+            "",
+            &["<call>call:a{}<call>call:b{}</call>"],
+        );
+        assert_eq!(bytes(&recovered), "<call>call:a{}<call>call:b{}</call>");
+        assert_eq!(
+            crate::testing::calls(&recovered),
+            [
+                ("a".to_string(), "{}".to_string()),
+                ("b".to_string(), "{}".to_string()),
+            ]
+        );
+        assert!(recovered.iter().any(|event| matches!(
+            event,
+            Event::ToolCallEnd {
+                index: 0,
+                ended: CallEnd::Closed,
+                source,
+            } if source.text.is_empty()
+        )));
+        assert!(recovered.iter().any(|event| matches!(
+            event,
+            Event::ToolCallEnd {
+                index: 1,
+                ended: CallEnd::Closed,
+                source,
+            } if source.text == "</call>"
+        )));
+        let dropped_rec: Vec<&str> = recovered
+            .iter()
+            .filter_map(|event| match event {
+                Event::Dropped {
+                    text,
+                    why: DropReason::Wrapper,
+                } => Some(&*text.text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dropped_rec, ["<call>", "<call>"]);
     }
 }

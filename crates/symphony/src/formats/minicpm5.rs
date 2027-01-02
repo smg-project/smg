@@ -20,6 +20,7 @@ pub fn minicpm5() -> Format {
         .transition("content", "function_open", "function")
         .transition("reasoning", "function_open", "function")
         .transition("function", "function_close", "content")
+        .recovery_transition("function", "function_open", "function")
         .calls(CallSyntax::Attributed(attributed::Tags::MINICPM5))
         .opens_turn("<|im_start|>assistant")
         .with_layout(super::thought_layout("</think>", "\n\n", "\n"))
@@ -34,7 +35,7 @@ mod tests {
     use crate::{
         adapt,
         engine::Engine,
-        event::{DropReason, Event, Events, FinishReason},
+        event::{CallEnd, DropReason, Event, Events, FinishReason},
         input::{EngineFinish, Input},
         parser::Parser,
         testing::{
@@ -297,6 +298,106 @@ mod tests {
             r#"{"artist": "Maroon 5", "duration": 15}"#
         );
         assert!(malformed(&events).is_empty());
+    }
+
+    #[test]
+    fn a_call_left_unclosed_ends_at_the_next_opener_after_its_end() {
+        let missing_close = "<function name=\"spotify_play\"><param name=\"artist\">a</param>\
+            <function name=\"spotify_play\"><param name=\"artist\">b</param></function>";
+        let events = run(PROMPT, &[missing_close]);
+        assert_eq!(bytes(&events), missing_close);
+        assert!(malformed(&events).is_empty());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::ToolCallEnd {
+                index: 0,
+                ended: CallEnd::Closed,
+                source,
+            } if source.text.is_empty()
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::ToolCallEnd {
+                index: 1,
+                ended: CallEnd::Closed,
+                source,
+            } if source.text == "</function>"
+        )));
+        let dropped: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Dropped {
+                    text,
+                    why: DropReason::Wrapper,
+                } => Some(&*text.text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dropped, ["<function name=\"", "<function name=\""]);
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), missing_close);
+        assert_eq!(s.calls.len(), 2);
+        assert_eq!(s.calls[1].1, r#"{"artist": "b"}"#);
+        let cdata_injection = "<function name=\"spotify_play\"><param name=\"artist\">\
+            <![CDATA[x</param><function name=\"spotify_play\"><param name=\"artist\">b]]>\
+            </param></function>";
+        assert_eq!(bytes(&run(PROMPT, &[cdata_injection])), cdata_injection);
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), cdata_injection);
+        assert_eq!((s.calls.len(), s.calls[0].0.as_str()), (1, "spotify_play"));
+        let cdata_double = "<function name=\"spotify_play\"><param name=\"artist\">\
+            <![CDATA[x</param><function name=\"a\"><param name=\"p\">1</param>\
+            <function name=\"b\"><param name=\"q\">2]]></param></function>";
+        assert_eq!(bytes(&run(PROMPT, &[cdata_double])), cdata_double);
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), cdata_double);
+        assert_eq!((s.calls.len(), s.calls[0].0.as_str()), (1, "spotify_play"));
+        let mistyped_cdata_close = "<function name=\"spotify_play\"><param name=\"artist\">\
+            <![CDATA[<div>x</div>>]</param><param name=\"duration\">20</param></function>";
+        let mistyped = run(PROMPT, &[mistyped_cdata_close]);
+        assert_eq!(bytes(&mistyped), mistyped_cdata_close);
+        assert!(malformed(&mistyped).is_empty());
+        assert_eq!(
+            arguments_of(&mistyped, 0),
+            r#"{"artist": "<div>x</div>>]", "duration": 20}"#
+        );
+        let closed_cdata_then_recovery = "<function name=\"spotify_play\"><param name=\"artist\">\
+            <![CDATA[a]]></param><function name=\"spotify_play\"><param name=\"artist\">b\
+            </param></function>";
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), closed_cdata_then_recovery);
+        assert_eq!(s.calls.len(), 2);
+        assert_eq!(s.calls[0].1, r#"{"artist": "a"}"#);
+        assert_eq!(s.calls[1].1, r#"{"artist": "b"}"#);
+        let s = the_same_at_every_cut(
+            |p| run(PROMPT, p),
+            "<function name=\"spotify_play\"><param name=\"artist\"><![CDATA[a <function name=\"x\"> b]]></param></function>",
+        );
+        assert_eq!(s.calls[0].1, r#"{"artist": "a <function name=\"x\"> b"}"#);
+        let s = the_same_at_every_cut(
+            |p| run(PROMPT, p),
+            "<function name=\"spotify_play\"><param name=\"artist\">a <function name=\"x\"> b</param></function>",
+        );
+        assert_eq!(s.calls[0].1, r#"{"artist": "a <function name=\"x\"> b"}"#);
+        for one_call in [
+            "<function name=\"spotify_play\" <function name=\"x\"><param name=\"artist\">b</param></function>",
+            "<function name=\"spotify_play\"><param name=\"a<function name=\"x\">b</param></function>",
+            "<function name=\"spotify_play\"><param name=\"artist\" <function name=\"x\">b</param></function>",
+            "<function name=\"spotify_play\"><param name=\"artist\">a</param> Note: <function name=\"x\"> opens a call.</function>",
+            "<function name=\"spotify_play\"><param name=\"artist\">a</param> <param<function name=\"x\"><param name=\"artist\">b</param></function>",
+        ] {
+            let s = the_same_at_every_cut(|p| run(PROMPT, p), one_call);
+            assert_eq!((s.calls.len(), s.calls[0].0.as_str()), (1, "spotify_play"));
+        }
+        let s = the_same_at_every_cut(
+            |p| run(PROMPT, p),
+            "<function name=\"<function name=\"x\"><param name=\"artist\">b</param></function>",
+        );
+        assert_eq!(
+            (s.calls.len(), s.calls[0].0.as_str()),
+            (1, "<function name=")
+        );
+        let s = the_same_at_every_cut(
+            |p| run(PROMPT, p),
+            "<function name=\"spotify_play\"><param name=\"artist\">a</param>\n<function name=\"spotify_play\"><param name=\"artist\">b</param></function>",
+        );
+        assert_eq!(s.calls.len(), 2);
     }
 
     #[test]
