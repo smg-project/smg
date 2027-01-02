@@ -120,6 +120,7 @@ type Two = [Option<usize>; 2];
 type TC = (Two, (usize, usize), u8);
 type Map = HashMap<usize, usize>;
 type Maps = HashMap<usize, Vec<usize>>;
+type Comp = (Vec<usize>, Vec<(u8, usize)>);
 const TIERS: usize = 12;
 const NO_AMBIG: u8 = TIERS as u8;
 const MAX_CLASH: u8 = 64;
@@ -152,18 +153,58 @@ struct KvMatcher {
     tmp: (HashMap<usize, TC>, Map),
     rev: HashMap<usize, Vec<(u8, usize)>>,
     ambig: HashMap<usize, u8>,
-    comps: Vec<Vec<usize>>,
-    cwatch: HashMap<(u8, usize), Vec<usize>>,
+    comps: Vec<Comp>,
+    cwatch: HashMap<(u8, usize), HashSet<usize>>,
+    free: Vec<usize>,
     visits: usize,
+    enqueues: usize,
+    cwatch_live: usize,
+    cwatch_peak: usize,
 }
 impl KvMatcher {
     fn leaf(&self, t: u8, x: usize) -> bool {
         let f = |c: &(_, TC)| c.1 .0[0].is_some() && c.1 .0[1].is_none() && c.1 .2 < MAX_CLASH;
         self.cells.get(&(x, t)).is_some_and(f)
     }
+    fn add_comp(&mut self, ls: Vec<usize>, ws: Vec<(u8, usize)>) {
+        if ls.is_empty() || ws.is_empty() {
+            return;
+        }
+        let id = self.free.pop().unwrap_or_else(|| {
+            self.comps.push(Default::default());
+            self.comps.len() - 1
+        });
+        let uniq: Vec<_> = ws
+            .into_iter()
+            .filter(|&k| self.cwatch.entry(k).or_default().insert(id))
+            .collect();
+        self.cwatch_live += uniq.len();
+        self.cwatch_peak = self.cwatch_peak.max(self.cwatch_live);
+        self.comps[id] = (ls, uniq);
+    }
     fn wake(&mut self, t: u8, x: usize, out: &mut impl Extend<usize>) {
-        let ids = self.cwatch.remove(&(t, x)).into_iter().flatten();
-        ids.for_each(|id| out.extend(std::mem::take(&mut self.comps[id])));
+        for id in self.cwatch.remove(&(t, x)).into_iter().flatten() {
+            let (ls, ws) = std::mem::take(&mut self.comps[id]);
+            self.cwatch_live -= ws.len();
+            out.extend(ls);
+            self.free.push(id);
+            for k in ws.into_iter().filter(|&k| k != (t, x)) {
+                if self
+                    .cwatch
+                    .get_mut(&k)
+                    .is_some_and(|s| (s.remove(&id), s.is_empty()).1)
+                {
+                    self.cwatch.remove(&k);
+                }
+            }
+        }
+    }
+    fn qpush(u: usize, q: &mut (VecDeque<usize>, HashSet<usize>), v: (&mut usize, &mut usize)) {
+        if q.1.insert(u) {
+            q.0.push_back(u);
+            *v.0 += 1;
+            *v.1 += 1;
+        }
     }
     fn refresh(&mut self, t: u8, x: usize, ls: &mut [Vec<usize>; TIERS], r: &[Row<'_>]) {
         let _ = self.scan(t, x, r, None);
@@ -174,11 +215,14 @@ impl KvMatcher {
         let hi = if o < n { (n + 1).min(NO_AMBIG) } else { o };
         (o..hi).for_each(|k| (ls[k as usize].push(x), self.wake(k, x, &mut ls[k as usize])).0);
         ls[t as usize].extend(self.leaf(t, x).then_some(x));
-        self.wake(t, x, &mut ls[t as usize]);
+        if n >= t {
+            self.wake(t, x, &mut ls[t as usize]);
+        }
     }
     fn push<'a>(&mut self, t: u8, b: &B2, r: &[Row<'a>]) {
         let ne = |p: &Pair| !p[0].is_empty() && !p[1].is_empty();
         let n = |p: &Pair| p[0].len() + p[1].len();
+        let big = |p: &Pair| p[0].len() * p[1].len() > usize::from(MAX_CLASH) * n(p);
         let ps = [(0, 0), (0, 1), (1, 0)].map(|(f, o)| [b[0][f].clone(), b[1][o].clone()]);
         let mk = |p: Pair| (64 * n(&p), 0u8, p);
         let mut work: Vec<_> = ps.into_iter().filter(ne).map(mk).collect();
@@ -200,7 +244,9 @@ impl KvMatcher {
                 for (k, [a, b, s]) in ks {
                     best = best.max((a * b > s).then_some(([a, b] == l, a * b - s, k)));
                 }
-                if let Some((u, _, bk)) = best.filter(|&(u, ..)| if u { uok } else { cap }) {
+                if let Some((u, _, bk)) =
+                    best.filter(|&(u, g, _)| if u { uok } else { cap && g >= sz })
+                {
                     let (mut by, mut hs): (BTreeMap<_, Pair>, Pair) = Default::default();
                     for (s, i) in sides(&p[0], &p[1]) {
                         let w = bk.map_or_else(|| cmodel(&r[i].0), |k| label(&r[i].0, k));
@@ -208,19 +254,34 @@ impl KvMatcher {
                         let _ = w.map(|_| hs[s].push(i));
                     }
                     let no = by.remove(&None).unwrap_or_default();
-                    let mut kids: Vec<_> = by.into_values().filter(ne).collect();
-                    for (a, b) in [(&hs[0], &no[1]), (&no[0], &hs[1]), (&no[0], &no[1])] {
+                    let mut kids: Vec<_> = by.into_values().filter(ne).map(|c| (c, None)).collect();
+                    let by_big = kids.iter().any(|(c, _)| big(c));
+                    for (a, b, cr) in [
+                        (&hs[0], &no[1], no[1].len()),
+                        (&no[0], &hs[1], no[0].len()),
+                        (&no[0], &no[1], 0),
+                    ] {
                         let ok = !a.is_empty() && !b.is_empty();
-                        kids.extend(ok.then(|| [a.clone(), b.clone()]));
+                        kids.extend(
+                            ok.then(|| ([a.clone(), b.clone()], (by_big && cr > 0).then_some(cr))),
+                        );
                     }
+                    let small = u && !kids.iter().any(|(c, _)| big(c));
+                    let wt = |(c, cr): &(Pair, Option<usize>)| {
+                        let ok = big(c) || (small && c[0].len() * c[1].len() > 16);
+                        if ok {
+                            cr.unwrap_or_else(|| n(c))
+                        } else {
+                            0
+                        }
+                    };
                     let (rem, ud2) = (if u { ob } else { ob - sz } as u128, ud + u8::from(u));
-                    let tot = kids.iter().map(n).sum::<usize>().max(1) as u128;
-                    let push = |c| work.push(((rem * n(&c) as u128 / tot) as usize, ud2, c));
-                    kids.into_iter().for_each(push);
+                    let tot = kids.iter().map(wt).sum::<usize>().max(1) as u128;
+                    kids.into_iter()
+                        .for_each(|k| work.push(((rem * wt(&k) as u128 / tot) as usize, ud2, k.0)));
                     continue;
                 }
-                let big = l[0] * l[1] > usize::from(MAX_CLASH) * sz;
-                fl = (u8::from(best.is_none()) << 1) | u8::from(best.is_some() && big);
+                fl = (u8::from(best.is_none()) << 1) | u8::from(best.is_some() && big(&p));
             }
             let (bi, cl) = (self.buckets.len(), &mut self.cells);
             sides(&p[0], &p[1]).for_each(|(_, x)| cl.entry((x, t)).or_default().0.push(bi));
@@ -269,63 +330,96 @@ impl KvMatcher {
         }
         (w, cl >= MAX_CLASH)
     }
-    fn rollback(&mut self, t: u8, r: &[Row<'_>], p: &mut Map, wo: Maps) {
-        let (mut bb, mut own, mut zc): (Maps, Map, HashMap<_, u8>) = Default::default();
+    fn rollback(&mut self, t: u8, r: &[Row<'_>], p: &mut Map, mut wo: Maps) {
+        let mut bb: Maps = HashMap::new();
         for &z in p.keys() {
             let s = usize::from(r[z].1[1].0 .1 > 0);
-            for &b in &self.cells[&(z, t)].0 {
-                bb.entry((b << 1) | s).or_default().push(z);
+            self.cells[&(z, t)]
+                .0
+                .iter()
+                .for_each(|&b| bb.entry((b << 1) | s).or_default().push(z));
+        }
+        let (seeds, mut xw, mut seen_w): (Vec<_>, Maps, HashSet<usize>) = (
+            wo.values().flatten().copied().collect(),
+            HashMap::new(),
+            HashSet::new(),
+        );
+        let mut link_w = HashSet::new();
+        for (&w, xs) in &mut wo {
+            if w != usize::MAX {
+                xs.sort_unstable();
+                xs.dedup();
+                let t0 = self.tmp.0.get(&w).map_or([None; 2], |c| c.0);
+                xs.iter().for_each(|&k| xw.entry(k).or_default().push(w));
+                let it = [t0[0], t0[1]].into_iter().flatten();
+                if xs.len() <= 8 {
+                    link_w.insert(w);
+                    let c0 = self.cells.get(&(w, t)).map_or([None; 2], |c| c.1 .0);
+                    xs.extend(it.chain([c0[0], c0[1]].into_iter().flatten()));
+                } else {
+                    *xs = it.collect();
+                }
             }
         }
-        for &x in wo.values().flatten() {
+        for x in seeds {
             let Some(y) = p.remove(&x) else { continue };
-            let (id, mut ls, mut bq) = (self.comps.len(), Vec::new(), vec![x, y]);
-            let _ = (p.remove(&y), own.extend([(x, id), (y, id)]));
+            let (mut ls, mut ws, mut bq) = (Vec::new(), Vec::new(), vec![x, y]);
+            p.remove(&y);
             while let Some(u) = bq.pop() {
-                let (opp, lf) = (usize::from(r[u].1[0].0 .1 > 0), self.leaf(t, u));
-                self.cwatch.entry((t, u)).or_default().push(id);
-                ls.extend(lf.then_some(u));
+                ws.push((t, u));
+                ls.extend(self.leaf(t, u).then_some(u));
+                for &w in xw.get(&u).into_iter().flatten() {
+                    let link = link_w.contains(&w);
+                    if !link || seen_w.insert(w) {
+                        ws.push((t, w));
+                        ls.extend(self.leaf(t, w).then_some(w));
+                        let ks = if link {
+                            wo.remove(&w)
+                        } else {
+                            wo.get(&w).cloned()
+                        };
+                        for k in ks.into_iter().flatten() {
+                            ws.extend((unpaired(&r[k]).is_some()).then_some((t, k)));
+                            if link {
+                                let _ = p.remove(&k).map(|k2| (p.remove(&k2), bq.extend([k, k2])));
+                            }
+                        }
+                    }
+                }
+                let opp = usize::from(r[u].1[0].0 .1 > 0);
                 for &bi in &self.cells[&(u, t)].0 {
                     let fl = self.buckets[bi].1;
                     if let Some(vs) = bb.get_mut(&((bi << 1) | opp)) {
                         vs.retain(|&z| {
                             self.visits += 1;
                             let Some(&z2) = p.get(&z) else { return false };
-                            let ok = fl & 2 != 0 || !labels_clash(&r[u].0, &r[z].0);
-                            let c = (!ok && fl & 1 != 0).then(|| zc.entry(z).or_default());
-                            let rm = ok || c.is_some_and(|e| (*e += 1, *e >= MAX_CLASH).1);
+                            let rm = fl & 2 != 0 || !labels_clash(&r[u].0, &r[z].0);
                             let _ = rm.then(|| (p.remove(&z), p.remove(&z2), bq.extend([z, z2])));
-                            let _ = rm.then(|| own.extend([(z, id), (z2, id)]));
                             !rm
                         });
                     }
                 }
             }
-            self.comps.push(ls);
-        }
-        for (w, xs) in wo.into_iter().filter(|&(w, _)| w != usize::MAX) {
-            let (w2, lf) = (
-                self.tmp.0.get(&w).map_or([None; 2], |c| c.0),
-                self.leaf(t, w),
-            );
-            for id in xs.into_iter().filter_map(|x| own.get(&x).copied()) {
-                let it = [Some(w), w2[0], w2[1]].into_iter().flatten();
-                it.for_each(|k| self.cwatch.entry((t, k)).or_default().push(id));
-                let _ = lf.then(|| self.comps[id].push(w));
-            }
+            self.add_comp(ls, ws);
         }
     }
-    fn peel_tier(&mut self, t: u8, q: Vec<usize>, r: &[Row<'_>]) -> Vec<(usize, usize)> {
-        let (mut bad, mut tw, mut wo): (HashSet<_>, Maps, Maps) = Default::default();
-        let (mut p, mut chk, mut q) = (Map::new(), Vec::new(), VecDeque::from(q));
+    fn peel_tier(&mut self, t: u8, q_init: Vec<usize>, r: &[Row<'_>]) -> Vec<(usize, usize)> {
+        let (mut bad, mut tw, mut wo): (HashSet<_>, HashMap<usize, HashSet<usize>>, Maps) =
+            Default::default();
+        let (mut p, mut chk, mut woken) = (Map::new(), Vec::new(), Vec::new());
+        let mut q = (VecDeque::new(), HashSet::new());
+        q_init
+            .into_iter()
+            .for_each(|u| Self::qpush(u, &mut q, (&mut self.enqueues, &mut self.visits)));
         loop {
-            while let Some(u) = q.pop_front() {
+            while let Some(u) = q.0.pop_front() {
+                q.1.remove(&u);
                 if p.contains_key(&u) || bad.contains(&u) || unpaired(&r[u]).is_none() {
                     continue;
                 }
                 match self.scan(t, u, r, Some((&p, false))) {
                     ([Some(a), Some(b)], false) => {
-                        let _ = [a, b].map(|k| tw.entry(k).or_default().push(u));
+                        let _ = [a, b].map(|k| tw.entry(k).or_default().insert(u));
                     }
                     ([Some(v), None], false) => {
                         let a = |x| self.ambig.get(&x).is_some_and(|&a| a < t);
@@ -333,19 +427,26 @@ impl KvMatcher {
                         if blk || a(u) || a(v) {
                             bad.insert(u);
                             if (a(v) || bad.contains(&v)) && self.leaf(t, u) {
-                                let id = self.comps.len();
-                                self.cwatch.entry((t, v)).or_default().push(id);
-                                self.comps.push(vec![u]);
+                                self.add_comp(vec![u], vec![(t, v)]);
                             }
                         } else {
                             let _ = (p.insert(u, v), p.insert(v, u), chk.extend([u, v]));
                             for e in [u, v] {
                                 chk.extend(wo.remove(&e).into_iter().flatten());
+                                self.wake(t, e, &mut woken);
                                 let ts = tw.remove(&e).into_iter().flatten();
                                 let wb = self.rev.get(&e).into_iter().flatten();
                                 let wb = wb.filter_map(|&(w, z)| (w == t).then_some(z));
-                                q.extend(wb.chain(ts).filter(|z| !p.contains_key(z)));
-                                self.wake(t, e, &mut q);
+                                wb.chain(ts)
+                                    .chain(woken.drain(..))
+                                    .filter(|z| !p.contains_key(z) && !bad.contains(z))
+                                    .for_each(|z| {
+                                        Self::qpush(
+                                            z,
+                                            &mut q,
+                                            (&mut self.enqueues, &mut self.visits),
+                                        );
+                                    });
                             }
                         }
                     }
@@ -361,8 +462,10 @@ impl KvMatcher {
             let ([w0, _], cap) = self.scan(t, x, r, Some((&p, true)));
             let _ = cap.then(|| wo.entry(usize::MAX).or_default().push(x));
             if let Some(w) = w0.filter(|_| !cap) {
-                let _ = (wo.entry(w).or_default().push(x), self.wake(t, w, &mut q));
-                q.extend((!bad.contains(&w) && !self.tmp.0.contains_key(&w)).then_some(w));
+                wo.entry(w).or_default().push(x);
+                if !bad.contains(&w) && !self.tmp.0.contains_key(&w) {
+                    Self::qpush(w, &mut q, (&mut self.enqueues, &mut self.visits));
+                }
             }
         }
         let _ = (!wo.is_empty()).then(|| self.rollback(t, r, &mut p, wo));
@@ -371,6 +474,10 @@ impl KvMatcher {
     }
 }
 fn pair_kv_rows(r: &mut [Row<'_>]) -> (usize, usize) {
+    let m = solve_kv(r);
+    (m.cells.len(), m.visits)
+}
+fn solve_kv(r: &mut [Row<'_>]) -> KvMatcher {
     let (mut by_mask, mut meta): ([[Vec<usize>; 32]; 2], Vec<_>) = Default::default();
     for (i, row) in r.iter().enumerate() {
         let rk = ["dp_rank", "dp", "engine", "engine_id", "rank"].map(|k| label(&row.0, k));
@@ -423,7 +530,7 @@ fn pair_kv_rows(r: &mut [Row<'_>]) -> (usize, usize) {
         let ws = ws.into_iter().filter(|&(_, u)| unpaired(&r[u]).is_some());
         ws.for_each(|(k, u)| m.refresh(k, u, &mut leaves, r));
     }
-    (m.cells.len(), m.visits)
+    m
 }
 pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
     let (mut agg, mut ctrs) = ([(0.0, 0usize); 3], BTreeMap::<_, [Option<f64>; 4]>::new());
@@ -2873,6 +2980,286 @@ vllm:gpu_cache_usage_perc{z=\"d\"} 0.125
         let snap = vllm(&body).expect("cross-tier cascade pairs all 2n rows");
         assert_eq!(snap.token_usage, 0.875);
         assert_eq!(snap.active_token_usage, None);
+    }
+
+    #[test]
+    fn vllm_proportional_split_budget_reserves_for_splittable_children() {
+        use std::fmt::Write;
+
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let mut body = String::new();
+        for j in 1..=7usize {
+            let z = |m: usize, v: usize| {
+                let mut s = String::new();
+                for k in 1..=7usize {
+                    if k != m || v > 0 {
+                        let val = if k == m { v } else { 0 };
+                        let _ = write!(s, ",z{k}=\"{val}\"");
+                    }
+                }
+                s
+            };
+            for v in 1..=128usize {
+                let zs = z(j, v);
+                let _ = writeln!(
+                    body,
+                    "vllm:kv_cache_usage_perc{{engine=\"0\",pid=\"0\"{zs}}} 0.875\n\
+                     vllm:gpu_cache_usage_perc{{dp_rank=\"0\",engine=\"0\",pod=\"0\"{zs}}} 0.125"
+                );
+            }
+            let zs = z(j, 0);
+            let _ = writeln!(
+                body,
+                "vllm:kv_cache_usage_perc{{engine=\"0\",pid=\"{j}\",pod=\"{j}\"{zs}}} 0.875\n\
+                 vllm:gpu_cache_usage_perc{{dp_rank=\"0\",engine=\"0\",pid=\"{j}\",pod=\"{j}\"{zs}}} 0.125"
+            );
+        }
+        let snap = vllm(&body).expect("all 903 pairs resolve without starving terminal splits");
+        assert_eq!(snap.token_usage, 0.875);
+        assert_eq!(snap.active_token_usage, Some(0.875));
+        assert!(thresholds.is_overloaded(&single_rank(snap)));
+    }
+
+    #[test]
+    fn vllm_rollback_requires_compatible_edges_past_64_clashes() {
+        use std::fmt::Write;
+
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let mut body = String::new();
+        let tags: String = (0..200).map(|t| format!(",tag_{t}=\"v\"")).collect();
+        for i in 0..128usize {
+            let _ = writeln!(
+                body,
+                "vllm:kv_cache_usage_perc{{dp_rank=\"{i}\",engine=\"0\"{tags}}} 0.875\n\
+                 vllm:kv_cache_usage_perc{{dp=\"{i}\"}} 0.875\n\
+                 vllm:gpu_cache_usage_perc{{dp_rank=\"{i}\"}} 0.125\n\
+                 vllm:gpu_cache_usage_perc{{dp=\"{i}\",dp_rank=\"{i}\"}} 0.125"
+            );
+        }
+        for j in 0..200usize {
+            let dp = 128 + j;
+            let _ = writeln!(
+                body,
+                "vllm:kv_cache_usage_perc{{dp=\"{dp}\"}} 0.875\n\
+                 vllm:gpu_cache_usage_perc{{dp=\"{dp}\",engine=\"0\",tag_{j}=\"g\"}} 0.875"
+            );
+        }
+        let _ = writeln!(body, "vllm:kv_cache_usage_perc{{engine=\"0\"}} 0.875");
+        let snap = vllm(&body).expect("incompatible tags do not propagate rollback");
+        assert_eq!(snap.token_usage, 0.875);
+        assert_eq!(snap.active_token_usage, None);
+        assert!(thresholds.is_overloaded(&single_rank(snap)));
+    }
+
+    #[test]
+    fn vllm_fifo_peeling_deduplicates_pending_watchers() {
+        let n = 40usize;
+        let ids: Vec<String> = (0..=n).map(|i| i.to_string()).collect();
+        let mut rows: Vec<Row<'_>> = Vec::with_capacity(4 * n + 1);
+        let mut seq = 0usize;
+        for k in (0..n).rev() {
+            let ks = ids[k].as_str();
+            let kn = ids[k + 1].as_str();
+            rows.push((
+                vec![("dp_rank", ks), ("engine", ks)],
+                [((0.875, 1), seq), ((0.0, 0), 0)],
+            ));
+            seq += 1;
+            rows.push((
+                vec![("dp_rank", kn), ("engine", ks)],
+                [((0.875, 1), seq), ((0.0, 0), 0)],
+            ));
+            seq += 1;
+            rows.push((
+                vec![("dp_rank", ks), ("rank", "0")],
+                [((0.0, 0), 0), ((0.125, 1), seq)],
+            ));
+            seq += 1;
+            rows.push((vec![("engine", ks)], [((0.0, 0), 0), ((0.125, 1), seq)]));
+            seq += 1;
+        }
+        rows.push((vec![("rank", "0")], [((0.875, 1), seq), ((0.0, 0), 0)]));
+        let m = solve_kv(&mut rows);
+        assert!(
+            m.enqueues <= 16 * n && m.visits <= 64 * n,
+            "expected O(N) queue insertions and visits for reversed alternating chain, got enqueues={}, visits={}",
+            m.enqueues,
+            m.visits
+        );
+    }
+
+    #[test]
+    fn vllm_blocked_leaf_retry_survives_validation_wake() {
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let body = "\
+vllm:kv_cache_usage_perc{engine=\"0\",pid=\"x\"} 0.875
+vllm:kv_cache_usage_perc{dp=\"0\",pid=\"y\"} 0.875
+vllm:kv_cache_usage_perc{dp_rank=\"0\",pid=\"z\"} 0.875
+vllm:kv_cache_usage_perc{dp=\"0\",engine_id=\"c\",model_name=\"mc1\",pid=\"c1\"} 0.875
+vllm:kv_cache_usage_perc{dp=\"0\",engine_id=\"c\",model_name=\"mc2\",pid=\"c2\"} 0.875
+vllm:kv_cache_usage_perc{engine_id=\"b\",rank=\"b\",pid=\"b1\"} 0.875
+vllm:kv_cache_usage_perc{engine_id=\"b\",rank=\"b\",pid=\"b2\"} 0.875
+vllm:gpu_cache_usage_perc{engine=\"0\"} 0.125
+vllm:gpu_cache_usage_perc{dp=\"0\",dp_rank=\"0\",engine=\"0\",engine_id=\"c\"} 0.125
+vllm:gpu_cache_usage_perc{dp=\"0\",engine=\"0\",engine_id=\"b\",rank=\"b\"} 0.125
+vllm:gpu_cache_usage_perc{model_name=\"mc1\"} 0.125
+vllm:gpu_cache_usage_perc{model_name=\"mc2\"} 0.125
+vllm:gpu_cache_usage_perc{pid=\"b1\"} 0.125
+vllm:gpu_cache_usage_perc{pid=\"b2\"} 0.125
+";
+        for _ in 0..64 {
+            let snap = vllm(body).expect("blocked leaf z wakes after C and B clear at tiers 10-11");
+            assert_eq!(snap.token_usage, 0.875);
+            assert_eq!(snap.active_token_usage, Some(0.875));
+            assert!(thresholds.is_overloaded(&single_rank(snap)));
+        }
+    }
+
+    #[test]
+    fn vllm_consumed_rollback_component_retires_reverse_watches() {
+        let n = 500usize;
+        let ids: Vec<String> = (0..=2 * n).map(|i| i.to_string()).collect();
+        let models: Vec<String> = (0..=2 * n).map(|i| format!("m{i}")).collect();
+        let mut rows: Vec<Row<'_>> = Vec::with_capacity(4 * n + 3);
+        let mut seq = 0usize;
+        for k in 0..n {
+            let e = 2 * k;
+            let o = e + 1;
+            if k == 0 {
+                rows.push((
+                    vec![("dp_rank", "0"), ("engine", "0"), ("model_name", "m0")],
+                    [((0.875, 1), seq), ((0.0, 0), 0)],
+                ));
+                seq += 1;
+                rows.push((
+                    vec![
+                        ("engine", "0"),
+                        ("engine_id", "0"),
+                        ("model_name", "m0"),
+                        ("rank", "0"),
+                    ],
+                    [((0.0, 0), 0), ((0.125, 1), seq)],
+                ));
+                seq += 1;
+            } else {
+                let prev = e - 1;
+                rows.push((
+                    vec![
+                        ("dp", ids[prev].as_str()),
+                        ("dp_rank", ids[e].as_str()),
+                        ("engine", ids[e].as_str()),
+                        ("model_name", models[prev].as_str()),
+                    ],
+                    [((0.875, 1), seq), ((0.0, 0), 0)],
+                ));
+                seq += 1;
+                rows.push((
+                    vec![
+                        ("dp", ids[prev].as_str()),
+                        ("engine_id", "0"),
+                        ("model_name", models[prev].as_str()),
+                        ("rank", "0"),
+                    ],
+                    [((0.0, 0), 0), ((0.125, 1), seq)],
+                ));
+                seq += 1;
+            }
+            rows.push((
+                vec![
+                    ("dp", ids[o].as_str()),
+                    ("dp_rank", ids[e].as_str()),
+                    ("engine", ids[e].as_str()),
+                    ("model_name", models[o].as_str()),
+                ],
+                [((0.875, 1), seq), ((0.0, 0), 0)],
+            ));
+            seq += 1;
+            rows.push((
+                vec![("dp_rank", ids[e].as_str()), ("engine", ids[e].as_str())],
+                [((0.0, 0), 0), ((0.125, 1), seq)],
+            ));
+            seq += 1;
+        }
+        rows.push((
+            vec![("engine_id", "0"), ("rank", "0")],
+            [((0.875, 1), seq), ((0.0, 0), 0)],
+        ));
+        // Two extra unmatchable modeled leaves pin whether consumed components retire reverse watches.
+        rows.push((
+            vec![
+                ("dp", "ex1"),
+                ("engine_id", "0"),
+                ("model_name", "ex1"),
+                ("rank", "0"),
+            ],
+            [((0.0, 0), 0), ((0.125, 1), seq + 1)],
+        ));
+        rows.push((
+            vec![
+                ("dp", "ex2"),
+                ("engine_id", "0"),
+                ("model_name", "ex2"),
+                ("rank", "0"),
+            ],
+            [((0.0, 0), 0), ((0.125, 1), seq + 2)],
+        ));
+        let m = solve_kv(&mut rows);
+        let cwatch_entries: usize = m.cwatch.values().map(HashSet::len).sum();
+        assert!(
+            m.cwatch_peak <= 8 * n
+                && cwatch_entries <= 8
+                && m.cwatch_live == cwatch_entries
+                && m.comps.len() <= 2 * n,
+            "consumed rollback components leaked reverse registrations: peak={}, live={cwatch_entries}, comps={}",
+            m.cwatch_peak,
+            m.comps.len()
+        );
+    }
+
+    #[test]
+    fn vllm_shared_unmatched_blocker_links_rollback_components() {
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let body = "\
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"0\",model=\"m\"} 0.875
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"1\",model=\"m\",rank=\"0\"} 0.875
+vllm:gpu_cache_usage_perc{dp_rank=\"0\",model=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{engine=\"0\",model=\"m\"} 0.125
+vllm:kv_cache_usage_perc{engine=\"1\",dp_rank=\"1\",model=\"m\"} 0.875
+vllm:kv_cache_usage_perc{engine=\"1\",dp_rank=\"2\",model=\"m\"} 0.875
+vllm:gpu_cache_usage_perc{dp_rank=\"1\",model=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{engine=\"1\",model=\"m\"} 0.125
+vllm:kv_cache_usage_perc{dp_rank=\"1\",dp=\"0\",model=\"m\"} 0.875
+vllm:kv_cache_usage_perc{rank=\"0\"} 0.875
+vllm:gpu_cache_usage_perc{rank=\"0\",model=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{dp=\"0\"} 0.125
+";
+        for _ in 0..64 {
+            let snap =
+                vllm(body).expect("outer rollback components wake when tier 9 clears middle");
+            assert_eq!(snap.token_usage, 0.875);
+            assert_eq!(snap.active_token_usage, Some(0.875));
+            assert!(thresholds.is_overloaded(&single_rank(snap)));
+        }
     }
 }
 
