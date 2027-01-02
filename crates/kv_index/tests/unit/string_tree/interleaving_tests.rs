@@ -309,10 +309,13 @@ fn string_tree_same_shard_dashmap_lock_order_torture_three_threads() {
             };
             assert!(t2_parked, "mode {mode_idx}: evictor did not park on node_b");
 
-            let count_shard_hold = tree
-                .tenant_char_count
-                .get_mut(t_c)
-                .expect("t_c count entry");
+            let count_shard_hold = match tree.tenant_char_count.try_get_mut(t_c) {
+                TryResult::Present(guard) => guard,
+                TryResult::Locked => {
+                    panic!("mode {mode_idx}: count shard already locked while node_b.text is held");
+                }
+                TryResult::Absent => panic!("mode {mode_idx}: t_c count entry missing"),
+            };
             drop(b_text_hold);
 
             let t2_on_count_shard = wait_until(&aborted, || node_b.text.try_write().is_none());
@@ -626,6 +629,8 @@ fn string_tree_match_and_insert_select_boundary_beside_all_eviction_paths() {
                 let _g = AbortUnfinishedGatesOnDrop(&[&at_select, &evict_done]);
                 let out = tree.match_and_insert_with(prompt, |hit| {
                     assert_eq!(hit.matched_char_count, prompt.len());
+                    assert_eq!(hit.tenant.as_ref(), t_old.as_ref());
+                    assert_eq!(hit.matched_tenants, vec![tenant(t_old.as_ref())]);
                     select_fired.store(true, Ordering::Release);
                     at_select.wait();
                     evict_done.wait();
@@ -655,6 +660,8 @@ fn string_tree_match_and_insert_select_boundary_beside_all_eviction_paths() {
         });
 
         assert_eq!(result.matched_char_count, prompt.len());
+        assert_eq!(result.tenant.as_ref(), t_old.as_ref());
+        assert_eq!(result.matched_tenants, vec![tenant(t_old.as_ref())]);
         assert_string_tree_invariants(&tree, &[t_old, t_new.clone()], &[]);
         let after = tree.match_prefix_with_counts(prompt);
         assert_eq!(after.matched_char_count, prompt.len());
@@ -718,7 +725,7 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
             "evictor must hold EvictGuard on base_node at AFTER_EVICT_LEAF_CHECK_HOOK"
         );
 
-        // Park `reader` inside `finish_fast_hit` on `base_node` before eviction detaches it.
+        // Park `reader` inside `finish_fast_hit` on `base_node` before eviction and extension run.
         let reader = scope.spawn(|| {
             let _guard = AbortOnPanic(&aborted);
             let _g = AbortUnfinishedGatesOnDrop(&[&reader_in_hit, &release_reader]);
@@ -776,7 +783,7 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
         evictor.join().expect("evictor thread");
         extender.join().expect("extender thread");
 
-        // Resume `reader` after `base_node` was evicted and `"base_extended"` published.
+        // Resume `reader` after eviction and `"base_extended"` publication complete.
         release_reader.wait();
         let hit = reader.join().expect("reader thread");
         assert_eq!(hit.matched_char_count, "base_extended".len());
@@ -784,7 +791,7 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
         assert_eq!(hit.matched_tenants, vec![tenant(t0.as_ref())]);
         assert!(
             fallback_steps.load(Ordering::Acquire) > 0,
-            "detached base_node must force match_prefix_held fallback"
+            "evicted or extended base_node must force match_prefix_held fallback"
         );
         assert!(
             contended,
@@ -824,6 +831,7 @@ fn string_tree_merge_tree_after_clone_hook_pinned_beside_split_and_evict() {
     let at_mid_merge = Arc::new(SyncGate::new(3));
     let release_merge = Arc::new(SyncGate::new(3));
     let hook_fired = Arc::new(AtomicBool::new(false));
+    let splitter_split_hits = Arc::new(AtomicUsize::new(0));
 
     thread::scope(|scope| {
         let _gates = AbortUnfinishedGatesOnDrop(&[&at_mid_merge, &release_merge]);
@@ -834,7 +842,7 @@ fn string_tree_merge_tree_after_clone_hook_pinned_beside_split_and_evict() {
             let m_r = Arc::clone(&release_merge);
             let fired = Arc::clone(&hook_fired);
             // Pause inside `merge_nodes` after splitting `common_root_` and cloning `gamma`,
-            // overlapping `dest` split/extension and idle eviction with live `merge_nodes`.
+            // overlapping a real destination split and idle eviction with live `merge_nodes`.
             AFTER_CLONE_GRAFT_HOOK.with(|c| {
                 *c.borrow_mut() = Some(Box::new(move || {
                     if !fired.swap(true, Ordering::AcqRel) {
@@ -852,8 +860,16 @@ fn string_tree_merge_tree_after_clone_hook_pinned_beside_split_and_evict() {
 
         let splitter = scope.spawn(|| {
             let _g = AbortUnfinishedGatesOnDrop(&[&at_mid_merge, &release_merge]);
+            let _clear = ClearInterleaveHooksOnDrop;
+            let split_hits = Arc::clone(&splitter_split_hits);
+            BEFORE_SPLIT_PARENT_LINK_HOOK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |_| {
+                    split_hits.fetch_add(1, Ordering::AcqRel);
+                }));
+            });
             at_mid_merge.wait();
-            let _ = dest.match_and_insert("common_root_beta", t_split.as_ref());
+            // `"common_branch"` splits `common_root_` at `"common_"` while `merge_nodes` is mid-graft.
+            let _ = dest.match_and_insert("common_branch", t_split.as_ref());
             let _ = dest.match_and_insert("common_root_alphax", t_split.as_ref());
             release_merge.wait();
         });
@@ -871,10 +887,14 @@ fn string_tree_merge_tree_after_clone_hook_pinned_beside_split_and_evict() {
     });
 
     assert!(hook_fired.load(Ordering::Acquire));
+    assert!(
+        splitter_split_hits.load(Ordering::Acquire) > 0,
+        "splitter must actually split a destination node while merge_nodes is paused"
+    );
     for (expected, owner) in [
         ("common_root_alpha", t_dest.as_ref()),
         ("common_root_alphax", t_split.as_ref()),
-        ("common_root_beta", t_split.as_ref()),
+        ("common_branch", t_split.as_ref()),
         ("common_root_gamma", t_remote.as_ref()),
         ("remote_only_path", t_remote.as_ref()),
     ] {
@@ -904,6 +924,7 @@ fn string_tree_merge_tree_quiesce_waits_for_remote_mutation_without_deadlock() {
     let at_split = Arc::new(SyncGate::new(2));
     let release_split = Arc::new(SyncGate::new(2));
     let split_hook_fired = Arc::new(AtomicBool::new(false));
+    let dest_written = AtomicBool::new(false);
 
     thread::scope(|scope| {
         let _abort = AbortOnPanic(&aborted);
@@ -934,15 +955,18 @@ fn string_tree_merge_tree_quiesce_waits_for_remote_mutation_without_deadlock() {
             let _guard = AbortOnPanic(&aborted);
             dest.merge_tree(&remote);
         });
-        let dest_writer = scope.spawn(|| {
-            let _guard = AbortOnPanic(&aborted);
-            let _ = dest.match_and_insert("dest_concurrent", t_dest.as_ref());
-        });
 
         // Wait until `clone_remote_for_merge` exhausts optimistic retries and blocks on quiesce.
         let waiting = wait_until(&aborted, || {
             remote.quiesce.quiesce_waiters.load(Ordering::Acquire) > 0
         });
+        // Verify `dest` accepts concurrent writes while `merger` is blocked on remote quiesce.
+        let dest_writer = scope.spawn(|| {
+            let _guard = AbortOnPanic(&aborted);
+            let _ = dest.match_and_insert("dest_concurrent", t_dest.as_ref());
+            dest_written.store(true, Ordering::Release);
+        });
+        let dest_completed = wait_until(&aborted, || dest_written.load(Ordering::Acquire));
         release_split.wait();
 
         remote_writer.join().expect("remote writer");
@@ -950,6 +974,10 @@ fn string_tree_merge_tree_quiesce_waits_for_remote_mutation_without_deadlock() {
         dest_writer.join().expect("dest writer");
         assert!(split_hook_fired.load(Ordering::Acquire));
         assert!(waiting, "merge_tree did not enter remote quiesce wait");
+        assert!(
+            dest_completed,
+            "dest_writer did not complete while merger waited on remote quiesce"
+        );
     });
 
     for (expected, owner) in [
