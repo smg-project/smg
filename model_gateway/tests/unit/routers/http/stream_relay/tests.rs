@@ -1049,3 +1049,180 @@ fn an_answer_that_ended_well_has_its_times_recorded_and_no_other() {
         assert_eq!(times_recorded(status, chunks, ends), expected, "case {at}");
     }
 }
+
+#[test]
+fn evicted_stream_relay_drops_without_charging_breaker_or_errors_or_interrupted_usage() {
+    use smg_grand_central::document::PolicySpec;
+
+    use crate::{
+        observability::metrics::{metrics_labels, Metrics},
+        routers::common::{
+            placement::{
+                self,
+                hold::{engine_under, until},
+                PlacementInputs,
+            },
+            snapshot::{RoutingPool, WorkerRegistry},
+        },
+    };
+
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [
+                        { "priority": 0, "size": 4, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+                        { "size": 4, "timeout_ms": 30_000, "can_preempt": true }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("valid preemption spec");
+
+    let rendered = rendered_by(async move {
+        use openai_protocol::model_card::ModelCard;
+        use smg_worker::test_support::no_health_check;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:9")
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new("m")])
+                .build(),
+        );
+        registry.register(Arc::clone(&worker)).expect("register");
+        let relay_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:10")
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new("m")])
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 2,
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        relay_worker.record_circuit_breaker_outcome(false);
+        assert_eq!(relay_worker.circuit_breaker_state(), CircuitState::Closed);
+
+        let policies = engine_registry();
+        policies.set_engine(engine_under(&registry, &spec));
+        tokio::task::yield_now().await;
+
+        let route = "/v1/chat/completions";
+        let (tx, rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(4);
+        let relay_worker_inner = Arc::clone(&relay_worker);
+        let policies_inner = policies.clone();
+        let registry_inner = Arc::clone(&registry);
+
+        let _ = placement::watched(&policies, async move {
+            Metrics::record_router_request(
+                metrics_labels::ROUTER_HTTP,
+                metrics_labels::BACKEND_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                "m",
+                "chat",
+                "true",
+            );
+            let hold = placement::RequestHold::default();
+            let inputs = PlacementInputs {
+                hold: Some(&hold),
+                ..PlacementInputs::default()
+            };
+            let placed = placement::select_single(
+                &registry_inner,
+                &policies_inner,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                || placement::Stated::nothing().of_caller(0, 0),
+            )
+            .expect("victim placed");
+            let wait = placement::take_preemptible();
+            let guard = placed.guard_keeping_end(None);
+            let end = RequestEnd::of(&guard);
+            let target = TenantUsageTarget::new(Arc::from("team-evict"), "m", route, "chat");
+            let usage = StreamUsageObserver::for_readers(
+                Some(target),
+                route,
+                &end,
+                policies_inner.callers(),
+                CachedPart::Stated,
+            );
+            let response = relay_streaming_body(
+                ReceiverStream::new(rx),
+                Relay {
+                    status: StatusCode::OK,
+                    upstream_sse: true,
+                    source: RelaySource::new("m", route, Arc::clone(&relay_worker_inner)),
+                    guard,
+                    end,
+                    headers: HeaderMap::new(),
+                    mode: ChunkMode::Plain,
+                    usage,
+                },
+            );
+            let high_hold = placement::RequestHold::default();
+            let high_inputs = PlacementInputs {
+                hold: Some(&high_hold),
+                ..PlacementInputs::default()
+            };
+            let _ = placement::select_single(
+                &registry_inner,
+                &policies_inner,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                high_inputs,
+                || placement::Stated::nothing().of_caller(0, 100),
+            );
+            let _high_turn = placement::turn(high_hold, &policies_inner);
+            let work = std::pin::pin!(async move { Ok(Some(response)) });
+            let turning = placement::watch_attempt(
+                &policies_inner,
+                "m",
+                RoutingPool::HttpRegular,
+                wait,
+                work,
+            )
+            .await
+            .expect_err("evicted before first byte");
+            drop((turning, placed));
+            Response::new(Body::empty())
+        })
+        .await;
+
+        let _ = tx.send(Err(upstream_error().await)).await;
+        drop(tx);
+        until("relay task exits after eviction", || {
+            Arc::strong_count(&relay_worker) == 1
+        })
+        .await;
+        assert_eq!(relay_worker.circuit_breaker_state(), CircuitState::Closed);
+        relay_worker.record_circuit_breaker_outcome(false);
+        assert_eq!(
+            relay_worker.circuit_breaker_state(),
+            CircuitState::Open,
+            "evicted relay must neither trip the breaker nor reset an existing failure streak"
+        );
+    });
+
+    assert!(
+        !rendered.contains("smg_worker_errors_total{"),
+        "evicted stream relay must not charge worker errors:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains(r#"outcome="interrupted""#),
+        "evicted stream relay must not record interrupted tenant usage:\n{rendered}"
+    );
+}

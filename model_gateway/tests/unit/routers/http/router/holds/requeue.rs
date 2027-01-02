@@ -1,0 +1,1074 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use futures_util::stream;
+use http_body_util::BodyExt;
+use metrics_exporter_prometheus::PrometheusBuilder;
+use openai_protocol::{
+    model_card::ModelCard,
+    transcription::{AudioFile, TranscriptionRequest},
+};
+use serde_json::{json, Value};
+use smg_grand_central::document::PolicySpec;
+use smg_worker::{
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    test_support::no_health_check,
+};
+use tokio::sync::Notify;
+
+use super::{asking, engine_rows, streaming_router_with_registry, until, *};
+use crate::{
+    middleware::{AuthenticatedTenantId, HEADER_X_SMG_PREEMPTED},
+    rate_limit::{RateLimitBackend, RateLimitManager, ReserveOutcome, ReserveRequest},
+    routers::http::token_estimate::UsageSettlement,
+};
+
+#[derive(Default)]
+struct CountingRateLimitBackend {
+    reserve_calls: AtomicUsize,
+    settle_calls: AtomicUsize,
+    close_calls: AtomicUsize,
+    abandon_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl RateLimitBackend for CountingRateLimitBackend {
+    async fn reserve(&self, _request: ReserveRequest<'_>) -> ReserveOutcome {
+        self.reserve_calls.fetch_add(1, Ordering::SeqCst);
+        ReserveOutcome::Admitted
+    }
+
+    async fn settle_success(&self, _request_charge_id: uuid::Uuid, _usage: UsageSettlement) {
+        self.settle_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn close_reserved_only(&self, _request_charge_id: uuid::Uuid) {
+        self.close_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn abandon(&self, _request_charge_id: uuid::Uuid) {
+        self.abandon_calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct DropSignal {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl DropSignal {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CallGate {
+    call: usize,
+    send_first_sse: bool,
+    arrived: Arc<Notify>,
+    release: Arc<Notify>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+const CHAT_JSON: &str = r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#;
+const SSE_FIRST: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n";
+const SSE_USAGE: &str =
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n";
+const SSE_DONE: &str = "data: [DONE]\n\n";
+
+fn preempt_spec(timeout_ms: u64, preemptible: &str) -> PolicySpec {
+    serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [
+                        { "priority": 0, "size": 4, "timeout_ms": timeout_ms, "preemptible": preemptible },
+                        { "size": 4, "timeout_ms": timeout_ms, "can_preempt": true }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("valid preemption spec")
+}
+
+fn interactive_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-smg-priority", HeaderValue::from_static("interactive"));
+    headers
+}
+
+fn caller_meta(name: &str) -> TenantRequestMeta {
+    TenantRequestMeta::new(TenantKey::new(name))
+        .with_extension(AuthenticatedTenantId::new(Arc::from(name)))
+}
+
+fn worker_with_breaker(url: &str, failure_threshold: u32) -> BasicWorker {
+    BasicWorkerBuilder::new(url)
+        .worker_type(WorkerType::Regular)
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold,
+            ..CircuitBreakerConfig::DEFAULT
+        })
+        .models(vec![ModelCard::new("m")])
+        .build()
+}
+
+fn build_requeue_router(
+    url: &str,
+    spec: &PolicySpec,
+    failure_threshold: u32,
+    rl: Option<Arc<CountingRateLimitBackend>>,
+) -> (Arc<Router>, Arc<dyn Worker>) {
+    let worker = worker_with_breaker(url, failure_threshold);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
+    router.retry_config.max_retries = 1;
+    router.max_buffered_request_bytes = 1024;
+    router.tenant_token_metrics_enabled = true;
+    if let Some(backend) = rl {
+        router.rate_limit_manager = Some(Arc::new(RateLimitManager::new(
+            backend as Arc<dyn RateLimitBackend>,
+        )));
+    }
+    let engine = engine_under(&router.worker_registry, spec);
+    router.policy_registry.set_engine(engine);
+    router.policy_registry.single_pool_holds().set_enabled(true);
+    let registered = router
+        .worker_registry
+        .get_by_url(url)
+        .expect("registered worker");
+    (Arc::new(router), registered)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test"
+)]
+async fn spawn_gated_worker(gates: Vec<CallGate>) -> (String, Arc<AtomicUsize>) {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let gates = Arc::new(gates);
+    let seen_chat = Arc::clone(&seen);
+    let gates_chat = Arc::clone(&gates);
+    let chat = move |body: Bytes| {
+        let seen = Arc::clone(&seen_chat);
+        let gates = Arc::clone(&gates_chat);
+        async move {
+            let idx = seen.fetch_add(1, Ordering::SeqCst);
+            let asked: Value = serde_json::from_slice(&body).expect("chat json");
+            let is_stream = asked["stream"] == json!(true);
+            let gate = gates.iter().find(|g| g.call == idx).cloned();
+            if is_stream {
+                let tail = stream::once(async move {
+                    if let Some(g) = gate {
+                        let mut signal = g.cancelled.map(DropSignal::new);
+                        if !g.send_first_sse {
+                            g.arrived.notify_one();
+                        }
+                        g.release.notified().await;
+                        if let Some(s) = signal.as_mut() {
+                            s.disarm();
+                        }
+                        if g.send_first_sse {
+                            return format!("{SSE_USAGE}{SSE_DONE}");
+                        }
+                    }
+                    format!("{SSE_FIRST}{SSE_USAGE}{SSE_DONE}")
+                });
+                let send_first = gates
+                    .iter()
+                    .find(|g| g.call == idx)
+                    .is_some_and(|g| g.send_first_sse);
+                let head_notify = gates
+                    .iter()
+                    .find(|g| g.call == idx && g.send_first_sse)
+                    .map(|g| Arc::clone(&g.arrived));
+                let frames: Box<dyn Stream<Item = Result<String, Infallible>> + Send + Unpin> =
+                    if send_first {
+                        let first = stream::once(async move {
+                            if let Some(n) = head_notify {
+                                n.notify_one();
+                            }
+                            SSE_FIRST.to_owned()
+                        });
+                        Box::new(Box::pin(first.chain(tail).map(Ok::<_, Infallible>)))
+                    } else {
+                        Box::new(Box::pin(tail.map(Ok::<_, Infallible>)))
+                    };
+                (
+                    [(CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(frames),
+                )
+                    .into_response()
+            } else {
+                if let Some(g) = gate {
+                    let mut signal = g.cancelled.map(DropSignal::new);
+                    g.arrived.notify_one();
+                    g.release.notified().await;
+                    if let Some(s) = signal.as_mut() {
+                        s.disarm();
+                    }
+                }
+                ([(CONTENT_TYPE, "application/json")], CHAT_JSON).into_response()
+            }
+        }
+    };
+    let seen_tx = Arc::clone(&seen);
+    let gates_tx = Arc::clone(&gates);
+    let transcribe = move |req: Request<Body>| {
+        let seen = Arc::clone(&seen_tx);
+        let gates = Arc::clone(&gates_tx);
+        async move {
+            let body = to_bytes(req.into_body(), 1024 * 1024)
+                .await
+                .expect("multipart body");
+            let is_stream = String::from_utf8_lossy(&body).contains("name=\"stream\"\r\n\r\ntrue");
+            let idx = seen.fetch_add(1, Ordering::SeqCst);
+            let gate = gates.iter().find(|g| g.call == idx).cloned();
+            if is_stream {
+                let tail = stream::once(async move {
+                    if let Some(g) = gate {
+                        let mut signal = g.cancelled.map(DropSignal::new);
+                        g.arrived.notify_one();
+                        g.release.notified().await;
+                        if let Some(s) = signal.as_mut() {
+                            s.disarm();
+                        }
+                    }
+                    "data: {\"text\":\"hello\"}\n\ndata: [DONE]\n\n"
+                });
+                (
+                    [(CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(tail.map(Ok::<_, Infallible>)),
+                )
+                    .into_response()
+            } else {
+                if let Some(g) = gate {
+                    let mut signal = g.cancelled.map(DropSignal::new);
+                    g.arrived.notify_one();
+                    g.release.notified().await;
+                    if let Some(s) = signal.as_mut() {
+                        s.disarm();
+                    }
+                }
+                ([(CONTENT_TYPE, "application/json")], r#"{"text":"hello"}"#).into_response()
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(chat))
+        .route("/v1/audio/transcriptions", axum::routing::post(transcribe));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback port");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("stub serves");
+    });
+    (format!("http://{addr}"), seen)
+}
+
+#[tokio::test]
+async fn before_first_byte_preempted_http_victim_requeues_and_completes_200_without_charging_breaker(
+) {
+    let spec = preempt_spec(30_000, "before_first_byte");
+    for streaming in [false, true] {
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (url, seen) = spawn_gated_worker(vec![CallGate {
+            call: 0,
+            send_first_sse: false,
+            arrived: Arc::clone(&arrived),
+            release: Arc::clone(&release),
+            cancelled: Some(Arc::clone(&cancelled)),
+        }])
+        .await;
+        let rl = Arc::new(CountingRateLimitBackend::default());
+        let (router, worker) = build_requeue_router(&url, &spec, 1, Some(Arc::clone(&rl)));
+        tokio::task::yield_now().await;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let low_router = Arc::clone(&router);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent victim request driven by this test"
+        )]
+        let low = tokio::spawn(async move {
+            let tenant = caller_meta("low");
+            let work = placement::watched(
+                &low_router.policy_registry,
+                low_router.route_chat(None, &tenant, Arc::new(asking("hello", streaming)), "m"),
+            );
+            let mut work = std::pin::pin!(work);
+            std::future::poll_fn(|cx| {
+                ::metrics::with_local_recorder(&recorder, || work.as_mut().poll(cx))
+            })
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("victim reaches HTTP worker");
+
+        let high_headers = interactive_headers();
+        let high_tenant = caller_meta("high");
+        let high_answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            placement::watched(
+                &router.policy_registry,
+                router.route_chat(
+                    Some(&high_headers),
+                    &high_tenant,
+                    Arc::new(asking("urgent", false)),
+                    "m",
+                ),
+            ),
+        )
+        .await
+        .expect("high completes after preempting HTTP victim");
+        assert_eq!(
+            high_answer.status(),
+            StatusCode::OK,
+            "streaming={streaming}"
+        );
+
+        let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+            .await
+            .expect("requeued HTTP victim completes")
+            .expect("low task");
+        assert_eq!(
+            low_answer.status(),
+            StatusCode::OK,
+            "HTTP victim must requeue and complete 200 (streaming={streaming})"
+        );
+        if streaming {
+            assert_eq!(
+                rl.abandon_calls.load(Ordering::SeqCst),
+                0,
+                "streaming reservation must stay open until body ends"
+            );
+        }
+        let body = low_answer
+            .into_body()
+            .collect()
+            .await
+            .expect("victim body")
+            .to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        if streaming {
+            assert!(text.contains("data: [DONE]"), "{text}");
+        } else {
+            assert!(text.contains("\"choices\""), "{text}");
+        }
+
+        until("evicted upstream HTTP call cancelled", || {
+            cancelled.load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            3,
+            "victim1 + high + victim2 (streaming={streaming})"
+        );
+        assert_eq!(
+            engine_rows(&router, "smg_policy_admission_preempted_total{"),
+            1
+        );
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+        assert_eq!(
+            rl.reserve_calls.load(Ordering::SeqCst),
+            2,
+            "one reservation for low (reused across requeue) + one for high"
+        );
+        if streaming {
+            until("streaming reservation released on body completion", || {
+                rl.abandon_calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            assert_eq!(rl.close_calls.load(Ordering::SeqCst), 0);
+        } else {
+            assert_eq!(rl.settle_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(rl.close_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(rl.abandon_calls.load(Ordering::SeqCst), 0);
+        }
+
+        let rendered = handle.render();
+        assert!(
+            !rendered
+                .lines()
+                .any(|line| line.starts_with("smg_worker_errors_total{")),
+            "preemption must not charge HTTP worker errors (streaming={streaming}):\n{rendered}"
+        );
+        assert!(
+            !rendered.lines().any(|line| {
+                line.starts_with("smg_tenant_token_usage_outcomes_total{")
+                    && line.contains(r#"outcome="interrupted""#)
+            }),
+            "evicted attempt must not record interrupted tenant usage (streaming={streaming}):\n{rendered}"
+        );
+        assert_eq!(
+            router.policy_registry.single_pool_holds().tracked(),
+            (0, 0),
+            "requeued HTTP victim must release SinglePoolHold on completion (streaming={streaming})"
+        );
+        release.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn before_first_byte_preempted_http_transcription_requeues_and_completes_200() {
+    let spec = preempt_spec(30_000, "before_first_byte");
+    for streaming in [false, true] {
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (url, seen) = spawn_gated_worker(vec![CallGate {
+            call: 0,
+            send_first_sse: false,
+            arrived: Arc::clone(&arrived),
+            release: Arc::clone(&release),
+            cancelled: None,
+        }])
+        .await;
+        let (router, worker) = build_requeue_router(&url, &spec, 1, None);
+        tokio::task::yield_now().await;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let low_router = Arc::clone(&router);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent transcription victim driven by this test"
+        )]
+        let low = tokio::spawn(async move {
+            let tenant = caller_meta("low-tx");
+            let req = TranscriptionRequest {
+                model: "m".to_owned(),
+                stream: Some(streaming),
+                ..Default::default()
+            };
+            let audio = AudioFile {
+                bytes: Bytes::from_static(b"RIFF-clip"),
+                file_name: "clip.wav".to_owned(),
+                content_type: Some("audio/wav".to_owned()),
+            };
+            let work = placement::watched(
+                &low_router.policy_registry,
+                low_router.route_audio_transcriptions(None, &tenant, &req, audio, "m"),
+            );
+            let mut work = std::pin::pin!(work);
+            std::future::poll_fn(|cx| {
+                ::metrics::with_local_recorder(&recorder, || work.as_mut().poll(cx))
+            })
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("transcription victim reaches HTTP worker");
+
+        let high_headers = interactive_headers();
+        let high_tenant = caller_meta("high-tx");
+        let high_answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            placement::watched(
+                &router.policy_registry,
+                router.route_chat(
+                    Some(&high_headers),
+                    &high_tenant,
+                    Arc::new(asking("urgent", false)),
+                    "m",
+                ),
+            ),
+        )
+        .await
+        .expect("high completes after preempting transcription victim");
+        assert_eq!(
+            high_answer.status(),
+            StatusCode::OK,
+            "streaming={streaming}"
+        );
+
+        let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+            .await
+            .expect("requeued transcription completes")
+            .expect("low task");
+        assert_eq!(
+            low_answer.status(),
+            StatusCode::OK,
+            "buffered HTTP transcription must requeue and complete 200 (streaming={streaming})"
+        );
+        let body = low_answer
+            .into_body()
+            .collect()
+            .await
+            .expect("transcription body")
+            .to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body).contains("hello"),
+            "streaming={streaming}"
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 3, "streaming={streaming}");
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+        assert!(
+            !handle
+                .render()
+                .lines()
+                .any(|line| line.starts_with("smg_worker_errors_total{")),
+            "transcription preemption must not charge worker errors"
+        );
+        release.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn post_first_byte_http_stream_is_never_preempted_or_requeued() {
+    for mode in ["before_first_byte", "always"] {
+        let spec = preempt_spec(30_000, mode);
+        let sent_first = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (url, seen) = spawn_gated_worker(vec![CallGate {
+            call: 0,
+            send_first_sse: true,
+            arrived: Arc::clone(&sent_first),
+            release: Arc::clone(&release),
+            cancelled: None,
+        }])
+        .await;
+        let (router, _) = build_requeue_router(&url, &spec, 5, None);
+        tokio::task::yield_now().await;
+
+        let low_tenant = caller_meta("low");
+        let low_answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            placement::watched(
+                &router.policy_registry,
+                router.route_chat(None, &low_tenant, Arc::new(asking("hello", true)), "m"),
+            ),
+        )
+        .await
+        .expect("first SSE chunk commits HTTP response");
+        assert_eq!(low_answer.status(), StatusCode::OK, "mode={mode}");
+
+        let high_router = Arc::clone(&router);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent high-priority arrival driven by this test"
+        )]
+        let high = tokio::spawn(async move {
+            let headers = interactive_headers();
+            let tenant = caller_meta("high");
+            placement::watched(
+                &high_router.policy_registry,
+                high_router.route_chat(
+                    Some(&headers),
+                    &tenant,
+                    Arc::new(asking("urgent", false)),
+                    "m",
+                ),
+            )
+            .await
+        });
+
+        until("high waits in queue behind committed stream", || {
+            engine_rows(&router, "smg_policy_admission_held{") == 1
+        })
+        .await;
+        assert_eq!(
+            engine_rows(&router, "smg_policy_admission_preempted_total{"),
+            0,
+            "committed stream must never be evicted (mode={mode})"
+        );
+
+        release.notify_one();
+        let body = low_answer
+            .into_body()
+            .collect()
+            .await
+            .expect("low stream body")
+            .to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("data: [DONE]"));
+
+        let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+            .await
+            .expect("high completes after stream ends")
+            .expect("high task");
+        assert_eq!(high_answer.status(), StatusCode::OK, "mode={mode}");
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "mode={mode}");
+        assert_eq!(
+            engine_rows(&router, "smg_policy_admission_preempted_total{"),
+            0,
+            "mode={mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn requeued_http_victim_client_disconnect_releases_ticket_and_rate_limit() {
+    let spec = preempt_spec(30_000, "before_first_byte");
+    for streaming in [false, true] {
+        let low_arrived = Arc::new(Notify::new());
+        let low_release = Arc::new(Notify::new());
+        let high_arrived = Arc::new(Notify::new());
+        let high_release = Arc::new(Notify::new());
+        let (url, seen) = spawn_gated_worker(vec![
+            CallGate {
+                call: 0,
+                send_first_sse: false,
+                arrived: Arc::clone(&low_arrived),
+                release: Arc::clone(&low_release),
+                cancelled: None,
+            },
+            CallGate {
+                call: 1,
+                send_first_sse: false,
+                arrived: Arc::clone(&high_arrived),
+                release: Arc::clone(&high_release),
+                cancelled: None,
+            },
+        ])
+        .await;
+        let rl = Arc::new(CountingRateLimitBackend::default());
+        let (router, _) = build_requeue_router(&url, &spec, 5, Some(Arc::clone(&rl)));
+        tokio::task::yield_now().await;
+
+        let low_router = Arc::clone(&router);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent victim task aborted to simulate disconnect"
+        )]
+        let low = tokio::spawn(async move {
+            let tenant = caller_meta("low");
+            placement::watched(
+                &low_router.policy_registry,
+                low_router.route_chat(None, &tenant, Arc::new(asking("hello", streaming)), "m"),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), low_arrived.notified())
+            .await
+            .expect("victim reaches worker");
+
+        let high_router = Arc::clone(&router);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent preemptor holding slot while victim waits"
+        )]
+        let high = tokio::spawn(async move {
+            let headers = interactive_headers();
+            let tenant = caller_meta("high");
+            placement::watched(
+                &high_router.policy_registry,
+                high_router.route_chat(
+                    Some(&headers),
+                    &tenant,
+                    Arc::new(asking("urgent", false)),
+                    "m",
+                ),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), high_arrived.notified())
+            .await
+            .expect("high takes freed slot");
+        until("victim waits on put-back ticket", || {
+            engine_rows(&router, "smg_policy_admission_held{") == 1
+        })
+        .await;
+        assert_eq!(
+            router.policy_registry.single_pool_holds().tracked(),
+            (1, 1),
+            "requeued HTTP victim must arm SinglePoolHold while waiting (streaming={streaming})"
+        );
+        assert!(router
+            .policy_registry
+            .single_pool_holds()
+            .has_other("m", RoutingPool::GrpcPipelineRegular));
+        assert_eq!(rl.abandon_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(rl.close_calls.load(Ordering::SeqCst), 0);
+
+        low.abort();
+        assert!(low.await.expect_err("aborted victim").is_cancelled());
+
+        until("put-back ticket released on client disconnect", || {
+            engine_rows(&router, "smg_policy_admission_held{") == 0
+        })
+        .await;
+        assert_eq!(
+            router.policy_registry.single_pool_holds().tracked(),
+            (0, 0),
+            "disconnect must release SinglePoolHold (streaming={streaming})"
+        );
+        until("tenant reservation abandoned on disconnect", || {
+            rl.abandon_calls.load(Ordering::SeqCst) == 1
+        })
+        .await;
+
+        high_release.notify_one();
+        let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+            .await
+            .expect("high completes")
+            .expect("high task");
+        assert_eq!(
+            high_answer.status(),
+            StatusCode::OK,
+            "streaming={streaming}"
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "streaming={streaming}");
+        low_release.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn requeued_http_victim_expires_with_429_when_queue_timeout_elapses() {
+    let spec = preempt_spec(250, "before_first_byte");
+    for streaming in [false, true] {
+        let low_arrived = Arc::new(Notify::new());
+        let low_release = Arc::new(Notify::new());
+        let high_arrived = Arc::new(Notify::new());
+        let high_release = Arc::new(Notify::new());
+        let (url, seen) = spawn_gated_worker(vec![
+            CallGate {
+                call: 0,
+                send_first_sse: false,
+                arrived: Arc::clone(&low_arrived),
+                release: Arc::clone(&low_release),
+                cancelled: None,
+            },
+            CallGate {
+                call: 1,
+                send_first_sse: false,
+                arrived: Arc::clone(&high_arrived),
+                release: Arc::clone(&high_release),
+                cancelled: None,
+            },
+        ])
+        .await;
+        let rl = Arc::new(CountingRateLimitBackend::default());
+        let (router, worker) = build_requeue_router(&url, &spec, 1, Some(Arc::clone(&rl)));
+        tokio::task::yield_now().await;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let low_router = Arc::clone(&router);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent victim task waiting on expiring put-back ticket"
+        )]
+        let low = tokio::spawn(async move {
+            let tenant = caller_meta("low");
+            let work = placement::watched(
+                &low_router.policy_registry,
+                low_router.route_chat(None, &tenant, Arc::new(asking("hello", streaming)), "m"),
+            );
+            let mut work = std::pin::pin!(work);
+            std::future::poll_fn(|cx| {
+                ::metrics::with_local_recorder(&recorder, || work.as_mut().poll(cx))
+            })
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), low_arrived.notified())
+            .await
+            .expect("victim reaches worker");
+
+        let high_router = Arc::clone(&router);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent preemptor holding slot until victim times out"
+        )]
+        let high = tokio::spawn(async move {
+            let headers = interactive_headers();
+            let tenant = caller_meta("high");
+            placement::watched(
+                &high_router.policy_registry,
+                high_router.route_chat(
+                    Some(&headers),
+                    &tenant,
+                    Arc::new(asking("urgent", false)),
+                    "m",
+                ),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), high_arrived.notified())
+            .await
+            .expect("high takes freed slot");
+
+        let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+            .await
+            .expect("requeued victim expires")
+            .expect("low task");
+        assert_eq!(
+            low_answer.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "streaming={streaming}"
+        );
+        assert_eq!(
+            extract_error_code_from_response(&low_answer),
+            placement::HOLD_TIMEOUT_CODE,
+            "streaming={streaming}"
+        );
+        assert!(
+            low_answer.headers().contains_key(RETRY_AFTER),
+            "429 hold timeout must carry Retry-After"
+        );
+        assert_eq!(rl.close_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rl.abandon_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+        assert!(
+            !handle
+                .render()
+                .lines()
+                .any(|line| line.starts_with("smg_worker_errors_total{")),
+            "timeout after eviction must not charge worker errors"
+        );
+
+        high_release.notify_one();
+        let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+            .await
+            .expect("high completes")
+            .expect("high task");
+        assert_eq!(
+            high_answer.status(),
+            StatusCode::OK,
+            "streaming={streaming}"
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "streaming={streaming}");
+        low_release.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn requeued_http_victim_is_not_evicted_a_second_time() {
+    let spec = preempt_spec(30_000, "before_first_byte");
+    let first_arrived = Arc::new(Notify::new());
+    let first_release = Arc::new(Notify::new());
+    let second_arrived = Arc::new(Notify::new());
+    let second_release = Arc::new(Notify::new());
+    let (url, seen) = spawn_gated_worker(vec![
+        CallGate {
+            call: 0,
+            send_first_sse: false,
+            arrived: Arc::clone(&first_arrived),
+            release: Arc::clone(&first_release),
+            cancelled: None,
+        },
+        CallGate {
+            call: 2,
+            send_first_sse: false,
+            arrived: Arc::clone(&second_arrived),
+            release: Arc::clone(&second_release),
+            cancelled: None,
+        },
+    ])
+    .await;
+    let (router, _) = build_requeue_router(&url, &spec, 5, None);
+    tokio::task::yield_now().await;
+
+    let low_router = Arc::clone(&router);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent victim task driven by this test"
+    )]
+    let low = tokio::spawn(async move {
+        let tenant = caller_meta("low");
+        placement::watched(
+            &low_router.policy_registry,
+            low_router.route_chat(None, &tenant, Arc::new(asking("hello", false)), "m"),
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), first_arrived.notified())
+        .await
+        .expect("victim attempt 1 reaches worker");
+
+    let high1_headers = interactive_headers();
+    let high1_tenant = caller_meta("high1");
+    let high1_answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        placement::watched(
+            &router.policy_registry,
+            router.route_chat(
+                Some(&high1_headers),
+                &high1_tenant,
+                Arc::new(asking("urgent-1", false)),
+                "m",
+            ),
+        ),
+    )
+    .await
+    .expect("high1 completes after evicting victim");
+    assert_eq!(high1_answer.status(), StatusCode::OK);
+
+    tokio::time::timeout(Duration::from_secs(5), second_arrived.notified())
+        .await
+        .expect("requeued victim attempt 2 reaches worker");
+
+    let high2_router = Arc::clone(&router);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "second high-priority arrival testing single-requeue bound"
+    )]
+    let high2 = tokio::spawn(async move {
+        let headers = interactive_headers();
+        let tenant = caller_meta("high2");
+        placement::watched(
+            &high2_router.policy_registry,
+            high2_router.route_chat(
+                Some(&headers),
+                &tenant,
+                Arc::new(asking("urgent-2", false)),
+                "m",
+            ),
+        )
+        .await
+    });
+
+    until("high2 waits behind non-preemptible requeued victim", || {
+        engine_rows(&router, "smg_policy_admission_held{") == 1
+    })
+    .await;
+    assert_eq!(
+        engine_rows(&router, "smg_policy_admission_preempted_total{"),
+        1,
+        "requeued victim must never be evicted a second time"
+    );
+
+    second_release.notify_one();
+    let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+        .await
+        .expect("victim attempt 2 completes")
+        .expect("low task");
+    assert_eq!(low_answer.status(), StatusCode::OK);
+
+    let high2_answer = tokio::time::timeout(Duration::from_secs(5), high2)
+        .await
+        .expect("high2 completes after victim")
+        .expect("high2 task");
+    assert_eq!(high2_answer.status(), StatusCode::OK);
+    assert_eq!(seen.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        engine_rows(&router, "smg_policy_admission_preempted_total{"),
+        1
+    );
+    first_release.notify_waiters();
+}
+
+#[tokio::test]
+async fn client_rid_http_victim_returns_503_instead_of_requeueing_while_omitted_rid_requeues() {
+    let spec = preempt_spec(30_000, "before_first_byte");
+    for explicit_rid in [Some("client-fixed-rid"), None] {
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (url, seen) = spawn_gated_worker(vec![CallGate {
+            call: 0,
+            send_first_sse: false,
+            arrived: Arc::clone(&arrived),
+            release: Arc::clone(&release),
+            cancelled: None,
+        }])
+        .await;
+        let (router, _) = build_requeue_router(&url, &spec, 5, None);
+        tokio::task::yield_now().await;
+
+        let low_router = Arc::clone(&router);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent victim request driven by this test"
+        )]
+        let low = tokio::spawn(async move {
+            let tenant = caller_meta("low");
+            let mut req = asking("hello", false);
+            req.rid = explicit_rid.map(str::to_owned);
+            placement::watched(
+                &low_router.policy_registry,
+                low_router.route_chat(None, &tenant, Arc::new(req), "m"),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("victim reaches HTTP worker");
+
+        let high_headers = interactive_headers();
+        let high_tenant = caller_meta("high");
+        let high_answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            placement::watched(
+                &router.policy_registry,
+                router.route_chat(
+                    Some(&high_headers),
+                    &high_tenant,
+                    Arc::new(asking("urgent", false)),
+                    "m",
+                ),
+            ),
+        )
+        .await
+        .expect("high completes after preempting victim");
+        assert_eq!(high_answer.status(), StatusCode::OK);
+
+        let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+            .await
+            .expect("victim resolves")
+            .expect("low task");
+        if explicit_rid.is_some() {
+            assert_eq!(
+                low_answer.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "explicit client rid must return 503 instead of re-queueing"
+            );
+            assert_eq!(
+                extract_error_code_from_response(&low_answer),
+                placement::PREEMPTED_CODE
+            );
+            assert_eq!(
+                low_answer.headers().get(HEADER_X_SMG_PREEMPTED),
+                Some(&HeaderValue::from_static("true"))
+            );
+            assert_eq!(
+                low_answer.headers().get(RETRY_AFTER),
+                Some(&HeaderValue::from_static("1"))
+            );
+            assert_eq!(seen.load(Ordering::SeqCst), 2, "victim1 + high only");
+        } else {
+            assert_eq!(
+                low_answer.status(),
+                StatusCode::OK,
+                "omitted rid must requeue and complete 200"
+            );
+            assert_eq!(seen.load(Ordering::SeqCst), 3, "victim1 + high + victim2");
+        }
+        release.notify_waiters();
+    }
+}

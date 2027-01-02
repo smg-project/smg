@@ -903,6 +903,23 @@ impl Router {
         &self,
         attempt: &TypedAttempt<'_, T>,
     ) -> Response {
+        let mut hold = placement::RequestHold::default();
+        loop {
+            match self.route_typed_attempt(attempt, hold).await {
+                Ok(response) => return response,
+                Err(turning) => match turning.await {
+                    Ok(next) => hold = next,
+                    Err(refusal) => return refusal,
+                },
+            }
+        }
+    }
+
+    async fn route_typed_attempt<T: TenantCharge + serde::Serialize>(
+        &self,
+        attempt: &TypedAttempt<'_, T>,
+        mut hold: placement::RequestHold,
+    ) -> Result<Response, placement::Turning> {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let route_id = attempt.model_id;
         let mut served = route_id;
@@ -917,7 +934,7 @@ impl Router {
                 served = named.map_or(route_id, |worker| worker.model_id());
             }
             match self.carried_handback(attempt, served) {
-                Some(Carried::Answer(answer)) => return answer,
+                Some(Carried::Answer(answer)) => return Ok(answer),
                 Some(Carried::Placed(placed)) => carried_placed = Some(placed),
                 Some(Carried::Reselect) => reselect = true,
                 Some(Carried::Paid(paid)) => paid_admission = Some(paid),
@@ -937,7 +954,6 @@ impl Router {
             self.select_worker_for_attempt(attempt, own, served, None, Reask::Fresh)
         } else {
             let decider = own.decider(&self.policy_registry);
-            let mut hold = placement::RequestHold::default();
             loop {
                 let selected = match &decider {
                     placement::Decider::Here(own) => {
@@ -955,7 +971,7 @@ impl Router {
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
-                    Err(refusal) => return refusal,
+                    Err(refusal) => return Ok(refusal),
                 };
             }
         };
@@ -963,7 +979,18 @@ impl Router {
         let placed = match self.selected_or_refusal(site, route_id, served, attempt.scope, selected)
         {
             Ok(placed) => placed,
-            Err(refusal) => return refusal,
+            Err(refusal) => return Ok(refusal),
+        };
+        let wait = match placement::take_preemptible() {
+            Some(w) if attempt.lease.with_view(|v| v.request.rid().is_some()) => {
+                let mut noop = Context::from_waker(std::task::Waker::noop());
+                if let Some(answer) = placement::poll_preemptible(&w, &mut noop) {
+                    return Ok(answer);
+                }
+                let _ = placement::restore_preemptible(w);
+                None
+            }
+            other => other,
         };
         let worker = placed.worker();
 
@@ -974,34 +1001,51 @@ impl Router {
             attempt.model_id,
             self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
-            return self.report_refusal(site, route_id, shed);
+            return Ok(self.report_refusal(site, route_id, shed));
         }
 
         let mut decision_adapter =
             match Self::decision_adapter_for_attempt(attempt, worker.as_ref()) {
                 Ok(adapter) => adapter,
-                Err(response) => return response,
+                Err(response) => return Ok(response),
             };
 
+        let keep_lease = wait.is_some();
         // The guard drops behind the breaker's charge: the place it gives back wakes a held request.
         let mut g = None;
-        let response = self
-            .dispatch_attempt(attempt, served, &placed, &mut decision_adapter, &mut g)
-            .await;
-
-        let head_success_recorded = head_success_recorded(&response);
-
-        let response = if let Some(adapter) = decision_adapter {
-            adapter
-                .convert_response(response, self.max_payload_size)
-                .await
-        } else {
-            response
+        let mut head_recorded = false;
+        let response = {
+            let work = std::pin::pin!(async {
+                let res = self
+                    .dispatch_attempt(
+                        attempt,
+                        served,
+                        &placed,
+                        &mut decision_adapter,
+                        &mut g,
+                        keep_lease,
+                    )
+                    .await;
+                head_recorded = head_success_recorded(&res);
+                let res = match decision_adapter {
+                    Some(adapter) => adapter.convert_response(res, self.max_payload_size).await,
+                    None => res,
+                };
+                if attempt.is_stream {
+                    Ok(Some(res))
+                } else {
+                    Err(res)
+                }
+            });
+            watch_http_attempt(&self.policy_registry, served, wait, work).await?
         };
+        if keep_lease {
+            attempt.lease.release_dispatch();
+        }
 
         events::RequestReceivedEvent {}.emit();
 
-        self.account_attempt_outcome(attempt, &placed, response, head_success_recorded)
+        Ok(self.account_attempt_outcome(attempt, &placed, response, head_recorded))
     }
 
     fn select_worker_for_attempt<T: TenantCharge>(
@@ -1299,6 +1343,7 @@ impl Router {
         placed: &placement::Placed,
         decision_adapter: &mut Option<SglangDecisionAdapter>,
         load_guard: &mut Option<WorkerLoadGuard>,
+        keep_lease: bool,
     ) -> Response {
         let worker = placed.worker();
         let headers = attempt.headers;
@@ -1341,7 +1386,9 @@ impl Router {
                     let worker = worker.as_ref();
                     self.copy_attempt(copies, attempt, served, worker, &body, &mut source);
                 }
-                lease.release_dispatch();
+                if !keep_lease {
+                    lease.release_dispatch();
+                }
                 if let Some(adapter) = decision_adapter.as_mut() {
                     adapter.release_request();
                 }
@@ -1788,13 +1835,46 @@ impl Router {
         resend: bool,
         moves: bool,
     ) -> Response {
+        let mut hold = placement::RequestHold::default();
+        if !resend {
+            let res = self
+                .transcription_attempt_once(attempt, audio, false, moves, hold)
+                .await;
+            return res.unwrap_or_else(|_| {
+                error::internal_error("empty_attempt", "Attempt returned no response")
+            });
+        }
+        loop {
+            match self
+                .transcription_attempt_once(attempt, audio.borrow(), true, moves, hold)
+                .await
+            {
+                Ok(response) => return response,
+                Err(turning) => match turning.await {
+                    Ok(next) => hold = next,
+                    Err(refusal) => {
+                        attempt.outcome.pre_send_error(&refusal);
+                        return refusal;
+                    }
+                },
+            }
+        }
+    }
+
+    async fn transcription_attempt_once<A: Borrow<AudioFile>>(
+        &self,
+        attempt: &TranscriptionAttempt<'_>,
+        audio: A,
+        resend: bool,
+        moves: bool,
+        mut hold: placement::RequestHold,
+    ) -> Result<Response, placement::Turning> {
         let outcome = attempt.outcome;
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let selected = if own.0.is_none() {
             self.select_transcription_worker_for_attempt(attempt, own, None)
         } else {
             let decider = own.decider(&self.policy_registry);
-            let mut hold = placement::RequestHold::default();
             loop {
                 let selected = match &decider {
                     placement::Decider::Here(own) => {
@@ -1819,9 +1899,10 @@ impl Router {
             Ok(placed) => placed,
             Err(refusal) => {
                 outcome.pre_send_error(&refusal);
-                return refusal;
+                return Ok(refusal);
             }
         };
+        let wait = resend.then(placement::take_preemptible).flatten();
         let worker = placed.worker();
 
         if let Some(resp) = overload::shed_if_worker_overloaded(
@@ -1835,9 +1916,24 @@ impl Router {
                 resp,
             );
             outcome.pre_send_error(&resp);
-            return resp;
+            return Ok(resp);
         }
 
+        let work =
+            std::pin::pin!(self.dispatch_transcription(attempt, audio, resend, moves, &placed));
+        watch_http_attempt(&self.policy_registry, attempt.model_id, wait, work).await
+    }
+
+    async fn dispatch_transcription<A: Borrow<AudioFile>>(
+        &self,
+        attempt: &TranscriptionAttempt<'_>,
+        audio: A,
+        resend: bool,
+        moves: bool,
+        placed: &placement::Placed,
+    ) -> Result<Option<Response>, Response> {
+        let outcome = attempt.outcome;
+        let worker = placed.worker();
         let load_guard =
             placed.guard_keeping_end(self.policy_registry.sticky_header_key(attempt.headers));
 
@@ -1847,7 +1943,7 @@ impl Router {
                 attempt.body,
                 audio,
                 resend,
-                &placed,
+                placed,
                 attempt.route,
                 attempt.canonical_model,
                 outcome,
@@ -1862,7 +1958,7 @@ impl Router {
                 if moves && is_retryable_response(&response) {
                     placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
                 }
-                return response;
+                return Err(response);
             }
         };
 
@@ -1893,7 +1989,7 @@ impl Router {
                 worker_outcome(attempt.ledger, worker.as_ref(), status);
                 placed.ended(status.as_u16(), || worker_answered(&moved));
                 placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
-                return moved;
+                return Err(moved);
             }
             stands = !is_retryable_response(&moved);
         }
@@ -1913,7 +2009,7 @@ impl Router {
             buffer_transcription_response(
                 res,
                 status,
-                &placed,
+                placed,
                 self.max_payload_size,
                 outcome,
                 attempt.ledger,
@@ -1926,8 +2022,12 @@ impl Router {
         {
             mark_non_retryable(&mut response);
         }
-        placement::insert_issued_session(response.headers_mut(), &placed);
-        response
+        placement::insert_issued_session(response.headers_mut(), placed);
+        if attempt.is_stream {
+            Ok(Some(response))
+        } else {
+            Err(response)
+        }
     }
 
     fn select_transcription_worker_for_attempt(
@@ -3206,6 +3306,22 @@ fn worker_error(status: StatusCode) {
     }
 }
 
+async fn watch_http_attempt(
+    policies: &PolicyRegistry,
+    model_id: &str,
+    wait: Option<placement::Preemptible>,
+    work: std::pin::Pin<&mut impl Future<Output = Result<Option<Response>, Response>>>,
+) -> Result<Response, placement::Turning> {
+    match placement::watch_attempt(policies, model_id, RoutingPool::HttpRegular, wait, work).await?
+    {
+        Ok(Some(response)) | Err(response) => Ok(response),
+        Ok(None) => Ok(error::internal_error(
+            "empty_attempt",
+            "Attempt returned no response",
+        )),
+    }
+}
+
 const STREAM_RELAY_BUFFER: usize = 32;
 #[expect(
     clippy::too_many_arguments,
@@ -3243,6 +3359,7 @@ fn relay_transcription_stream(
         loop {
             tokio::select! {
                 chunk = stream.next() => match chunk {
+                    _ if placement::relay_evicted() => break,
                     // hyper's h2 server sends an empty chunk as an empty DATA frame, and h2 >=
                     // 0.4.16 clients close the connection with ENHANCE_YOUR_CALM after 100 of them;
                     // send none.
@@ -3269,6 +3386,9 @@ fn relay_transcription_stream(
                     break;
                 }
             }
+        }
+        if placement::relay_evicted() {
+            return;
         }
         let effective_status = if stream_failed {
             StatusCode::BAD_GATEWAY

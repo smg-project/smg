@@ -540,8 +540,8 @@ The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a qu
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both send `Retry-After` and default to 429.
 A shutdown answers each held request 503 under `server_shutting_down`.
-A request put out ahead of its first data frame re-queues on a `single` binding, over gRPC, unless it names its own `rid`.
-HTTP, `pd-pair`, `epd`, client-`rid`, refused put-back, and controllers answer 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
+A request put out ahead of its first data frame re-queues on a `single` binding over gRPC and buffered HTTP unless it names its own `rid`.
+Streamed HTTP, `pd-pair`, `epd`, client-`rid`, refused put-back, and controllers answer 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
 The gateway refuses a `scheduler` beside its priority scheduler, at start and on a push.
 Under default `--max-concurrent-requests -1`, the outer concurrency bound is disabled process-wide while any bound `scheduler` holds requests.
@@ -856,7 +856,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.
 
 - The standalone SMG gateway and controller read `always` as `before_first_byte`.
-  Before the first data frame, a standalone gateway re-queues on a `single` binding, over gRPC, without a client `rid`.
+  Before the first frame, a standalone gateway re-queues on `single` over gRPC and buffered HTTP without a client `rid`.
   Other paths and refused put-backs hold the 200 head back and answer 503 `policy_preempted`.
 
 - A host that stops watching at the first byte calls `Preemptible::commit` before sending it.

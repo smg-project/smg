@@ -2159,6 +2159,13 @@ pub(crate) fn scope_relay_outcome<F: Future>(future: F) -> impl Future<Output = 
     }
 }
 
+pub(crate) fn relay_evicted() -> bool {
+    use RelayOutcome::{Preempted, Requeued};
+    RELAY_OUTCOME
+        .try_with(|s| matches!(*s.lock(), Requeued | Preempted))
+        .unwrap_or(false)
+}
+
 #[inline(always)]
 fn consenting<'a>(
     engine: &'static InProcess,
