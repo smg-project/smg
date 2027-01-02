@@ -6517,7 +6517,7 @@ const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_kv_transfer_duration_seconds Seconds per completed KV connector transfer.
 # HELP smg_servicer_kv_transfer_expired_total KV-expired requests.
 # HELP smg_servicer_kv_transfer_failures_total Failed KV transfers.
-# HELP smg_servicer_metrics_dropped_total Observations the pressure sampler dropped, by family.
+# HELP smg_servicer_metrics_dropped_total Observations dropped above a pending bound, by family.
 # HELP smg_servicer_metrics_scrape_seconds How long the last scrape took to render.
 # HELP smg_servicer_metrics_scrapes_total Scrapes answered, by HTTP status code.
 # HELP smg_servicer_preemptions_total Engine request preemptions.
@@ -7247,6 +7247,28 @@ async fn step_telemetry_last_seen_values_report_growing_age_ms_on_both_load_path
         assert!(eager_age >= 70, "eager_age={eager_age}");
         assert!(kv_age >= 70, "kv_age={kv_age}");
     }
+    let polled_eager_first = age_of(&polled.loads[0].values, "eager_step").expect("eager_step age");
+    let polled_kv_first =
+        age_of(&polled.loads[0].values, "kv_transfer_latency_ms").expect("kv age");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let polled_later = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads later")
+        .into_inner();
+    let polled_eager_later =
+        age_of(&polled_later.loads[0].values, "eager_step").expect("later eager_step age");
+    let polled_kv_later =
+        age_of(&polled_later.loads[0].values, "kv_transfer_latency_ms").expect("later kv age");
+    assert!(
+        polled_eager_later > polled_eager_first,
+        "GetLoads eager_step age must grow without a new batch: {polled_eager_first} -> {polled_eager_later}"
+    );
+    assert!(
+        polled_kv_later > polled_kv_first,
+        "GetLoads kv_transfer_latency_ms age must grow without a new batch: {polled_kv_first} -> {polled_kv_later}"
+    );
 
     let idle_step = wire_step_with_cudagraph_and_kv(Vec::new(), 0, None, None);
     h.engine_out.send_frames(idle_step).await.unwrap();
@@ -7284,10 +7306,14 @@ async fn step_telemetry_last_seen_values_report_growing_age_ms_on_both_load_path
             .any(|load| load.num_running_reqs == 1)
     })
     .await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
     let pushed_refreshed = h.server.state.rank_load(Some(0)).expect("refreshed");
     let eager_reset = age_of(&pushed_refreshed.values, "eager_step").expect("reset eager_step");
     let kv_kept = age_of(&pushed_refreshed.values, "kv_transfer_latency_ms").expect("kept kv age");
-    assert!(eager_reset < 60, "eager_reset={eager_reset}");
+    assert_eq!(
+        eager_reset, 0,
+        "a busy rank's value age starts at its sample instant"
+    );
     assert!(
         kv_kept >= 140,
         "fail-only kv stats must keep old latency age: {kv_kept}"
@@ -7417,9 +7443,15 @@ async fn kv_transfer_duration_overflow_increments_metrics_dropped_total() {
 
 #[tokio::test]
 async fn eager_steps_prometheus_family_is_absent_until_cudagraph_stats_arrives() {
+    use rmpv::Value;
+
     let mut h = metrics_harness(model_info(), None).await;
     let client = h.server.state.shared.engine().expect("connected");
-    let step1 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, None, None);
+    let kv_only = Value::Map(vec![(
+        Value::from("num_failed_transfers"),
+        Value::Array(vec![Value::from(1u64)]),
+    )]);
+    let step1 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, None, Some(kv_only));
     h.engine_out.send_frames(step1).await.unwrap();
     wait_until(|| {
         client
@@ -7430,6 +7462,14 @@ async fn eager_steps_prometheus_family_is_absent_until_cudagraph_stats_arrives()
     })
     .await;
     let before = scrape(&h.server);
+    assert_eq!(
+        sample(
+            &before,
+            "smg_servicer_kv_transfer_failures_total",
+            "rank=\"0\""
+        ),
+        1.0
+    );
     assert!(
         !before.contains("smg_servicer_eager_steps_total"),
         "eager_steps_total must stay absent before cudagraph_stats arrives"

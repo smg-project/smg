@@ -52,16 +52,16 @@ impl StepTelemetry {
         add(&mut self.kv_transfer_expired, o.kv_transfer_expired);
         self.saw_kv_transfer |= o.saw_kv_transfer;
         self.last_step_eager = o.last_step_eager.or(self.last_step_eager);
-        if o.last_kv_transfer_latency_ms.is_some() {
-            self.last_kv_transfer_latency_ms = o.last_kv_transfer_latency_ms;
-        }
+        self.last_kv_transfer_latency_ms = o
+            .last_kv_transfer_latency_ms
+            .or(self.last_kv_transfer_latency_ms);
     }
 }
 
 impl KvTransferStats {
     /// The stats as the engine sent them: a map of sample lists (a lone number counts as one
     /// sample) or of named connectors' maps; any value but a map reads as empty. Non-finite
-    /// samples are dropped, and `transfer_duration`/`bytes_transferred` stay paired by position
+    /// or negative samples are dropped; `transfer_duration`/`bytes_transferred` stay paired
     /// (an invalid entry in either drops both, and bytes past the last duration are dropped).
     pub fn from_wire(value: &OpaqueValue) -> Self {
         let OpaqueValue::Map(entries) = value else {
@@ -213,12 +213,10 @@ impl KvTransferStats {
                 t.last_kv_transfer_latency_ms = Some((if ms == 0.0 { 0.0 } else { ms }, at));
             }
         }
-        if let Some((out, cap)) = sink {
-            let keep = cap.saturating_sub(out.len()).min(durs.len());
-            out.extend_from_slice(&durs[..keep]);
-            return (durs.len() - keep) as u64;
-        }
-        0
+        let Some((out, cap)) = sink else { return 0 };
+        let keep = cap.saturating_sub(out.len()).min(durs.len());
+        out.extend_from_slice(&durs[..keep]);
+        (durs.len() - keep) as u64
     }
 
     /// One connector's line mirrors the engine frontend's after `KV Transfer metrics: `; the
@@ -313,7 +311,7 @@ fn as_sample(value: &OpaqueValue) -> Option<f64> {
         OpaqueValue::F64(float) => Some(*float),
         _ => None,
     }
-    .filter(|sample| sample.is_finite())
+    .filter(|sample| sample.is_finite() && *sample >= 0.0)
 }
 
 fn mean(samples: &[f64]) -> f64 {
@@ -906,13 +904,40 @@ mod tests {
     #[test]
     fn fold_into_ignores_negative_failure_and_expiration_samples() {
         let wire = KvTransferStats::from_wire(&map(vec![
+            ("transfer_duration", numbers(&[0.01, -0.5, 0.02, 0.03])),
+            (
+                "bytes_transferred",
+                numbers(&[MIB, 9.0 * MIB, -MIB, 3.0 * MIB]),
+            ),
             ("num_failed_transfers", numbers(&[-1.0, 1.0])),
             ("num_failed_handshakes", numbers(&[-3.0, 0.0, 2.0])),
             ("num_kv_expired_reqs", numbers(&[-2.0, 1.0, 1.0])),
+            ("scalar_neg", OpaqueValue::F64(-1.0)),
         ]));
+        assert_eq!(wire.samples("transfer_duration"), Some(&[0.01, 0.03][..]));
+        assert_eq!(
+            wire.samples("bytes_transferred"),
+            Some(&[MIB, 3.0 * MIB][..])
+        );
+        assert_eq!(wire.samples("num_failed_transfers"), Some(&[1.0][..]));
+        assert_eq!(wire.samples("num_failed_handshakes"), Some(&[0.0, 2.0][..]));
+        assert_eq!(wire.samples("num_kv_expired_reqs"), Some(&[1.0, 1.0][..]));
+        assert_eq!(wire.samples("scalar_neg"), None);
         let mut t = StepTelemetry::default();
-        assert_eq!(wire.fold_into(&mut t, Instant::now(), None), 0);
+        let mut durs = Vec::new();
+        assert_eq!(
+            wire.fold_into(&mut t, Instant::now(), Some((&mut durs, 16))),
+            0
+        );
+        assert_eq!(t.kv_transfer_bytes, (4.0 * MIB) as u64);
         assert_eq!(t.kv_transfer_failures, 3);
         assert_eq!(t.kv_transfer_expired, 2);
+        assert_eq!(durs, vec![0.01, 0.03]);
+        assert_eq!(
+            wire.summary(),
+            "Num successful transfers=2, Avg xfer time (ms)=20.0, P90 xfer time (ms)=28.0, \
+             Avg MB per transfer=2.0, Throughput (MB/s)=100.0, Avg number of descriptors=0.0, \
+             Num failed transfers=3, Num KV expired reqs=2"
+        );
     }
 }

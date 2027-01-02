@@ -1342,7 +1342,7 @@ fn describe(registrar: &Registrar) {
     );
     registrar.describe_counter(
         names::METRICS_DROPPED_TOTAL,
-        "Observations the pressure sampler dropped, by family.",
+        "Observations dropped above a pending bound, by family.",
     );
     registrar.describe_histogram(
         names::MEDIA_ITEMS_PER_REQUEST,

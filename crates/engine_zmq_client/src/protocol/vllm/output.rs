@@ -382,7 +382,7 @@ type StatsBeside = (
 );
 
 impl WireSchedulerStats {
-    /// The load and, when the step recorded any, the connector's samples and cache hits.
+    /// The load and, when the step recorded any, connector samples, cache hits, and eager flag.
     fn split(self) -> (SchedulerStats, StatsBeside) {
         let Self {
             num_running_reqs,
