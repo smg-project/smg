@@ -310,15 +310,7 @@ impl NamespaceCrdtEngine for LwwEngine {
             .iter()
             .map(|op| (op.replica_id(), op.timestamp()))
             .collect();
-        {
-            let log = self.log.read();
-            for op in log.operations() {
-                if unseen_ids.is_empty() {
-                    break;
-                }
-                unseen_ids.remove(&(op.replica_id(), op.timestamp()));
-            }
-        }
+        self.log.retain_unseen(&mut unseen_ids);
 
         if unseen_ids.is_empty() {
             return Vec::new();
