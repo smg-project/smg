@@ -2149,3 +2149,142 @@ fn window_only_snapshot_orders_token_bearing_entries_parent_first() {
         "hybrid rank with a group-lane entry must lead over a window-only rank"
     );
 }
+
+#[test]
+fn snapshot_splits_runs_on_block_size_change_for_live_replay_cap_parity() {
+    use kv_index::{ContentHash, GroupKind, SequenceHash, WorkerGroups};
+
+    let device = KvCacheTier::Device;
+    let main_block = |hash: i64| KvBlock {
+        block_hash: hash,
+        token_ids: (0..16u32)
+            .map(|i| (hash as u32).wrapping_mul(32).wrapping_add(i))
+            .collect(),
+        block_size: 16,
+        ..Default::default()
+    };
+    let main_ev = KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks: [10, 20, 30, 40].into_iter().map(main_block).collect(),
+            parent_block_hash: None,
+            tier: Some(device as i32),
+            medium: Some("GPU".to_string()),
+            group_idx: Some(0),
+            kv_cache_spec_kind: Some("full_attention".to_string()),
+            ..Default::default()
+        })),
+    };
+    let win_ev = |parent: Option<i64>, hashes: &[i64], width: i32| KvCacheEvent {
+        event_id: 2,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks: hashes
+                .iter()
+                .map(|&h| KvBlock {
+                    block_hash: h,
+                    token_ids: Vec::new(),
+                    block_size: width,
+                    ..Default::default()
+                })
+                .collect(),
+            parent_block_hash: parent,
+            tier: Some(device as i32),
+            medium: Some("GPU".to_string()),
+            group_idx: Some(1),
+            kv_cache_spec_kind: Some("sliding_window".to_string()),
+            kv_cache_spec_sliding_window: Some(32),
+            ..Default::default()
+        })),
+    };
+
+    let live_events = vec![
+        main_ev,
+        win_ev(None, &[10, 20, 30], 16),
+        win_ev(Some(30), &[40], 32),
+    ];
+    let mut state = LiveState::new();
+    state.apply(&batch(1, None, live_events.clone()));
+
+    let replay_chunks: Vec<_> = SnapshotChunks::at(state.snapshot(), 64, 1.0, 0).collect();
+    // Verify snapshot replay keeps same-width runs coalesced ([20, 30] at 16) and splits on block_size change ([40] at 32).
+    let mut group_runs = Vec::new();
+    for chunk in &replay_chunks {
+        for ev in &chunk.events {
+            if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                if s.group_idx == Some(1) {
+                    let first = s.blocks[0].block_size;
+                    assert!(
+                        s.blocks.iter().all(|b| b.block_size == first),
+                        "replayed group event coalesced mismatched block sizes: {:?}",
+                        s.blocks
+                            .iter()
+                            .map(|b| (b.block_hash, b.block_size))
+                            .collect::<Vec<_>>()
+                    );
+                    group_runs.push((
+                        s.blocks.iter().map(|b| b.block_hash).collect::<Vec<_>>(),
+                        first,
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        group_runs,
+        vec![(vec![10], 16), (vec![20, 30], 16), (vec![40], 32)]
+    );
+
+    // Apply both live events and snapshot replay into the same WorkerGroups (just like gateway
+    // apply_group_stored reading blocks[0].block_size) and verify identical cap depth of 4.
+    let apply_into = |view: &WorkerGroups, events: &[KvCacheEvent]| {
+        for ev in events {
+            match &ev.data {
+                Some(kv_cache_event::Data::Cleared(_)) => view.clear(),
+                Some(kv_cache_event::Data::Stored(s)) if s.group_idx == Some(0) => {
+                    let pairs: Vec<_> = s
+                        .blocks
+                        .iter()
+                        .map(|b| {
+                            (
+                                SequenceHash::from(b.block_hash),
+                                ContentHash(b.block_hash as u64),
+                            )
+                        })
+                        .collect();
+                    view.main_stored(s.parent_block_hash.map(SequenceHash::from), &pairs);
+                }
+                Some(kv_cache_event::Data::Stored(s)) if s.group_idx == Some(1) => {
+                    let width = s.blocks.first().map_or(0, |b| b.block_size.max(0)) as u32;
+                    view.learn(1, Some(GroupKind::SlidingWindow { window: 32 }), width);
+                    let hashes: Vec<_> = s
+                        .blocks
+                        .iter()
+                        .map(|b| SequenceHash::from(b.block_hash))
+                        .collect();
+                    view.group_stored(1, &hashes);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let view = WorkerGroups::new();
+    apply_into(&view, &live_events);
+    let prefixes = kv_index::request_prefix_hashes(&[
+        ContentHash(10),
+        ContentHash(20),
+        ContentHash(30),
+        ContentHash(40),
+    ]);
+    let live_cap = view.cap(&prefixes, 4, 16);
+    assert_eq!(live_cap.depth, 4);
+
+    for chunk in &replay_chunks {
+        apply_into(&view, &chunk.events);
+    }
+    let replay_cap = view.cap(&prefixes, 4, 16);
+    assert_eq!(
+        replay_cap.depth, live_cap.depth,
+        "snapshot replay must preserve live cap depth of 4 blocks (not shrink to 2)"
+    );
+}

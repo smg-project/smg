@@ -334,6 +334,27 @@ fn a_second_copy_needs_a_second_removal_and_a_clear_keeps_the_groups() {
 }
 
 #[test]
+fn the_first_width_after_a_clear_replaces_the_old_one() {
+    let widths = |view: &WorkerGroups| view.groups().iter().map(|g| g.width).collect::<Vec<_>>();
+    let view = state_groups(&[1, 2]);
+    for index in [1, 2] {
+        view.learn(index, None, 32);
+    }
+    view.clear();
+    view.learn(1, Some(GroupKind::State), 0);
+    assert_eq!(widths(&view), [32, 32], "none is named yet");
+    view.learn(1, None, 16);
+    assert_eq!(widths(&view), [16, 32]);
+    view.learn(1, None, 24);
+    view.learn(1, None, 16);
+    view.learn(2, None, 16);
+    assert_eq!(widths(&view), [24, 16], "each group keeps its own bit");
+    view.learn(2, None, 48);
+    view.learn(2, None, 32);
+    assert_eq!(widths(&view), [24, 48], "the widest since the clear");
+}
+
+#[test]
 fn a_later_kind_replaces_an_unknown_one_and_the_mask_is_per_group() {
     let view = view(1, GroupKind::Unknown, 4, &[]);
     view.learn(1, Some(GroupKind::State), 0);
@@ -412,7 +433,7 @@ fn a_group_store_ahead_of_its_main_store_is_placed_when_the_main_store_comes() {
         view.group_stored(2, &[SequenceHash(hash)]);
     }
     assert_eq!(view.pending_blocks(), PENDING_CAP, "the wait is bounded");
-    assert_eq!(view.dropped_blocks(), 8, "the refused blocks are counted");
+    assert_eq!(view.dropped_blocks(), 8, "the dropped blocks are counted");
 }
 
 #[test]
@@ -426,11 +447,11 @@ fn the_restarts_wait_is_bounded() {
         "the cap's worth wait"
     );
     assert_eq!(view.pending_blocks(), PENDING_CAP, "the wait is bounded");
-    assert_eq!(view.dropped_blocks(), 2, "the refused blocks are counted");
+    assert_eq!(view.dropped_blocks(), 2, "the dropped blocks are counted");
     assert_eq!(
         view.waiting(0b1, &signal[..2]),
         2,
-        "a waiting block is re-marked, not refused"
+        "a waiting block is re-marked, not dropped"
     );
     assert_eq!(view.dropped_blocks(), 2);
     drop(view);
@@ -460,6 +481,432 @@ fn the_restarts_wait_is_bounded() {
     assert_eq!(cap.dropped_blocks(), 1);
     assert_eq!(cap.main_stored(None, &[(signal[0], c)]), 1);
     assert_eq!(cap.cap(&root, 1, 16).depth, 1);
+}
+
+#[test]
+fn a_full_wait_takes_the_newest_blocks() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    let others: Vec<SequenceHash> = (0..PENDING_CAP as u64)
+        .map(|at| SequenceHash(at + 5_000))
+        .collect();
+    let view = state_groups(&[1]);
+    assert_eq!(view.waiting(0b10, &others), PENDING_CAP);
+    for round in 1..=3 {
+        assert_eq!(view.group_stored(1, &[hash]), (0, 1));
+        assert_eq!(view.pending_blocks(), PENDING_CAP);
+        assert_eq!(view.main_stored(None, &[(hash, c)]), 1, "round {round}");
+        view.group_removed(1, &[hash]);
+        view.main_removed(&[hash]);
+        assert_eq!(
+            view.dropped_blocks(),
+            1,
+            "round {round} found the slot free"
+        );
+    }
+    assert_eq!(view.main_stored(None, &[(others[0], c)]), 1, "an early one");
+
+    view.clear();
+    assert!(view.inner.read().newest.blocks.is_empty());
+    assert_eq!(view.waiting(0b10, &others), PENDING_CAP);
+    assert_eq!(view.dropped_blocks(), 1);
+}
+
+#[test]
+fn turns_across_u32_max_wrap_keep_order_and_leave_cleanly() {
+    assert_eq!(size_of::<Waiting>(), 8);
+    let others: Vec<SequenceHash> = (0..PENDING_CAP as u64)
+        .map(|at| SequenceHash(at + 5_000))
+        .collect();
+    let (early, late) = others.split_at(PENDING_CAP - NEWEST_CAP);
+    let view = state_groups(&[1]);
+    view.waiting(0b10, early);
+    view.inner.write().newest.turn = u32::MAX - 2;
+    view.waiting(0b10, &[engine(10), engine(11), engine(12), engine(13)]);
+    assert_eq!(view.inner.read().newest.blocks.len(), 4);
+    view.group_removed(1, &[engine(11)]);
+    assert_eq!(view.inner.read().newest.blocks.len(), 3);
+    view.waiting(0b10, &late[..NEWEST_CAP - 2]);
+    assert_eq!(view.pending_blocks(), PENDING_CAP);
+    assert_eq!(view.dropped_blocks(), 1);
+    let inner = view.inner.read();
+    assert!(!inner.pending.contains_key(&engine(10)), "oldest evicted");
+    assert!(inner.pending.contains_key(&engine(12)));
+    assert!(inner.pending.contains_key(&engine(13)));
+}
+
+#[test]
+fn demoted_block_clears_its_turn_before_u32_max_rollover() {
+    let blocks = |from: u64, n: usize| -> Vec<SequenceHash> {
+        (from..from + n as u64).map(SequenceHash).collect()
+    };
+    let early = blocks(1_000, PENDING_CAP - NEWEST_CAP);
+    let late = blocks(5_000_000, NEWEST_CAP);
+    let view = state_groups(&[1]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late);
+    view.group_removed(1, &early[..2]);
+    view.waiting(0b10, &blocks(9_000_000, 2));
+    {
+        let inner = view.inner.read();
+        assert_eq!(inner.pending[&late[0]].turn, 0);
+        assert_eq!(inner.pending[&late[1]].turn, 0);
+    }
+    view.inner.write().newest.turn = u32::MAX;
+    view.waiting(0b10, &[SequenceHash(9_000_002)]);
+    view.group_removed(1, &[late[1]]);
+    assert_eq!(view.inner.read().newest.blocks.get(&2), Some(&late[4]));
+    view.waiting(0b10, &blocks(9_000_003, 2));
+    let inner = view.inner.read();
+    assert!(!inner.pending.contains_key(&late[4]), "late[4] evicted");
+    assert!(inner.pending.contains_key(&late[5]), "late[5] kept");
+}
+
+#[test]
+fn a_full_wait_does_not_wear_out() {
+    let others: Vec<SequenceHash> = (0..PENDING_CAP as u64)
+        .map(|at| SequenceHash(at + 5_000))
+        .collect();
+    let block = |at: usize| (engine(at), ContentHash(100 + at as u64));
+    for named in [false, true] {
+        let view = state_groups(&[1]);
+        view.waiting(0b10, &others);
+        for _ in 0..=NEWEST_CAP {
+            view.group_stored(1, &[engine(0)]);
+            if named {
+                view.main_stored(None, &[block(0)]);
+                view.main_removed(&[engine(0)]);
+            }
+            view.group_removed(1, &[engine(0)]);
+        }
+        assert_eq!(view.dropped_blocks(), 1, "each found the first one's slot");
+        for at in 0..8 {
+            view.group_stored(1, &[engine(at)]);
+        }
+        assert_eq!(view.pending_blocks(), PENDING_CAP);
+        assert_eq!(
+            view.main_stored(None, &[0, 1, 2, 3, 4, 5, 6, 7].map(block)),
+            8
+        );
+    }
+}
+
+#[test]
+fn a_wait_with_free_slots_drops_no_block() {
+    let blocks = |from: u64, n: usize| -> Vec<SequenceHash> {
+        (from..from + n as u64).map(SequenceHash).collect()
+    };
+    let waiting = |view: &WorkerGroups, hashes: &[SequenceHash]| {
+        let inner = view.inner.read();
+        let waits = |hash: &&SequenceHash| inner.pending.contains_key(hash);
+        hashes.iter().filter(waits).count()
+    };
+    let early = blocks(1_000, PENDING_CAP - NEWEST_CAP);
+    let (late, more) = (blocks(5_000_000, NEWEST_CAP), blocks(9_000_000, 1_000));
+    let view = state_groups(&[1]);
+    view.waiting(0b10, &early);
+    assert!(
+        view.inner.read().newest.blocks.is_empty(),
+        "no queue so far"
+    );
+    view.waiting(0b10, &late);
+    view.group_removed(1, &early[..1_000]);
+    assert_eq!(view.waiting(0b10, &more), 1_000);
+    let dropped = (view.dropped_blocks(), waiting(&view, &late));
+    assert_eq!(dropped, (0, NEWEST_CAP));
+    assert_eq!(view.waiting(0b10, &blocks(7_000_000, 1)), 0);
+    assert_eq!(waiting(&view, &late[..1_001]), 1_000);
+    assert_eq!(waiting(&view, &late[1_000..1_001]), 0);
+
+    let (again, others) = (SequenceHash(77), blocks(5_000_000, 100));
+    let view = state_groups(&[1]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &[again]);
+    view.waiting(0b10, &others);
+    view.group_removed(1, &[again]);
+    view.waiting(0b10, &[again]);
+    view.waiting(0b10, &blocks(9_000_000, NEWEST_CAP - 50));
+    let dropped = (view.dropped_blocks(), waiting(&view, &others));
+    assert_eq!(dropped, (51, 49));
+    let left = waiting(&view, &[again]);
+    assert_eq!(left, 1, "it is as new as its last turn");
+}
+
+#[test]
+fn removing_group_bits_reaches_pending_when_named_lacks_the_bit() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    for lingers in [false, true] {
+        let view = state_groups(&[1, 2]);
+        view.main_stored(None, &[(hash, c)]);
+        view.group_stored(1, &[hash]);
+        if lingers {
+            view.group_stored(2, &[hash]);
+            view.main_removed(&[hash]);
+        }
+        view.waiting(0b10, &[hash]);
+        view.group_removed(1, &[hash]);
+        assert_eq!(view.pending_blocks(), 1, "named bit took first removal");
+        view.group_removed(1, &[hash]);
+        assert_eq!(view.pending_blocks(), 0, "pending bit took second removal");
+        if lingers {
+            assert_eq!(view.retained_blocks(), 1, "group 2 still holds it");
+            view.group_removed(2, &[hash]);
+        }
+        assert_eq!(view.retained_blocks(), 0, "lingers={lingers}");
+    }
+    // 2 named copies + 1 waiting bit: named extra copy takes the first removal without touching pending.
+    let view = state_groups(&[1]);
+    view.main_stored(None, &[(hash, c)]);
+    view.group_stored(1, &[hash, hash]);
+    view.waiting(0b10, &[hash]);
+    view.group_removed(1, &[hash]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[hash]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[hash]);
+    assert_eq!(view.pending_blocks(), 0);
+    // Multi-group removal spanning lingering (group 1) and pending (group 2) in one call.
+    let view = state_groups(&[1, 2]);
+    view.main_stored(None, &[(hash, c)]);
+    view.group_stored(1, &[hash]);
+    view.main_removed(&[hash]);
+    view.waiting(0b100, &[hash]);
+    view.removed(0b110, &[hash]);
+    assert_eq!(view.retained_blocks(), 0);
+    assert_eq!(view.pending_blocks(), 0);
+}
+
+#[test]
+fn removing_an_unknown_hash_does_not_allocate_pending() {
+    let view = state_groups(&[1]);
+    assert_eq!(view.inner.read().pending.capacity(), 0);
+    view.group_removed(1, &[engine(0), engine(1)]);
+    assert_eq!(view.inner.read().pending.capacity(), 0);
+}
+
+#[test]
+fn full_wait_merges_existing_oldest_late_entries_before_evicting() {
+    let blocks = |from: u64, n: usize| -> Vec<SequenceHash> {
+        (from..from + n as u64).map(SequenceHash).collect()
+    };
+    let early = blocks(1_000, PENDING_CAP - NEWEST_CAP);
+    let late = blocks(5_000_000, NEWEST_CAP);
+
+    // 1. `waiting(0b01, &[y, x])` at PENDING_CAP: `x` (oldest late holding 0b10) keeps both bits, 1 eviction.
+    let view = state_groups(&[0, 1]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late);
+    let (x, y) = (late[0], SequenceHash(9_000_000));
+    assert_eq!(view.waiting(0b01, &[y, x]), 1);
+    assert_eq!(view.dropped_blocks(), 1, "one new hash costs one eviction");
+    {
+        let inner = view.inner.read();
+        assert_eq!(inner.pending.get(&x).map(|w| w.mask), Some(0b11));
+        assert_eq!(inner.pending.get(&y).map(|w| w.mask), Some(0b01));
+    }
+    assert_eq!(view.main_stored(None, &[(x, ContentHash(1))]), 1);
+    assert_eq!(view.cap(&[SequenceHash(1)], 1, 16).depth, 1);
+
+    // 2. `waiting` at PENDING_CAP - 1: `&[x]` fits without refresh, while `&[y1, y2, x]` overflows room=1.
+    let view = state_groups(&[0, 1]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late[..NEWEST_CAP - 1]);
+    let turn_before = view.inner.read().pending[&x].turn;
+    assert_eq!(view.waiting(0b01, &[x]), 1);
+    assert_eq!(
+        view.inner.read().pending[&x].turn,
+        turn_before,
+        "room >= hashes.len() needs no refresh"
+    );
+    let (y1, y2) = (SequenceHash(9_000_001), SequenceHash(9_000_002));
+    assert_eq!(view.waiting(0b01, &[y1, y2, x]), 2);
+    assert_eq!(view.dropped_blocks(), 1);
+    assert_eq!(
+        view.inner.read().pending.get(&x).map(|w| w.mask),
+        Some(0b11)
+    );
+
+    // 3. `stored(0b01, &[y, x])` at PENDING_CAP preserves oldest late `x` with both bits and 1 eviction,
+    //    and leaves named/lingering hashes' pending turns untouched.
+    let view = state_groups(&[0, 1]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late[..NEWEST_CAP - 1]);
+    let turn_before = view.inner.read().pending[&x].turn;
+    assert_eq!(view.stored(0b01, &[x]), (0, 1));
+    assert_eq!(view.inner.read().pending[&x].turn, turn_before);
+    assert_eq!(view.stored(0b01, &[y1, y2, x]), (0, 3));
+    assert_eq!(view.dropped_blocks(), 1);
+    assert_eq!(
+        view.inner.read().pending.get(&x).map(|w| w.mask),
+        Some(0b11)
+    );
+
+    let view = state_groups(&[0, 1]);
+    let (named_h, ling_h) = (late[0], late[1]);
+    view.main_stored(
+        None,
+        &[(named_h, ContentHash(20)), (ling_h, ContentHash(21))],
+    );
+    view.group_stored(0, &[ling_h]);
+    view.main_removed(&[ling_h]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late);
+    let (t_named, t_ling) = {
+        let inner = view.inner.read();
+        (inner.pending[&named_h].turn, inner.pending[&ling_h].turn)
+    };
+    assert_eq!(view.stored(0b01, &[named_h, ling_h]), (2, 0));
+    {
+        let inner = view.inner.read();
+        assert_eq!(inner.pending[&named_h].turn, t_named);
+        assert_eq!(inner.pending[&ling_h].turn, t_ling);
+    }
+
+    // 4. `restarted()` preserves oldest late `x` across both `by_engine` and `lingering`, and skips
+    //    refresh when room >= named.len() + lingering.len().
+    let view = state_groups(&[0, 1]);
+    let z = SequenceHash(9_000_003);
+    view.main_stored(
+        None,
+        &[
+            (y, ContentHash(10)),
+            (x, ContentHash(11)),
+            (z, ContentHash(12)),
+        ],
+    );
+    view.group_stored(0, &[y, x, z]);
+    view.main_removed(&[z]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late[..NEWEST_CAP - 2]);
+    view.restarted();
+    assert_eq!(view.dropped_blocks(), 0);
+    {
+        let inner = view.inner.read();
+        assert_eq!(inner.pending.get(&x).map(|w| w.mask), Some(0b11));
+        assert_eq!(inner.pending.get(&y).map(|w| w.mask), Some(0b01));
+        assert_eq!(inner.pending.get(&z).map(|w| w.mask), Some(0b01));
+    }
+
+    let view = state_groups(&[0, 1]);
+    view.main_stored(None, &[(x, ContentHash(30))]);
+    view.group_stored(0, &[x]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late[..NEWEST_CAP - 1]);
+    let turn_before = view.inner.read().pending[&x].turn;
+    view.restarted();
+    assert_eq!(view.inner.read().pending[&x].turn, turn_before);
+
+    let view = state_groups(&[0, 1]);
+    view.main_stored(
+        None,
+        &[
+            (y1, ContentHash(40)),
+            (y2, ContentHash(41)),
+            (x, ContentHash(42)),
+        ],
+    );
+    view.group_stored(0, &[y1, y2, x]);
+    view.main_removed(&[y2]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late[..NEWEST_CAP - 1]);
+    view.restarted();
+    assert_eq!(view.dropped_blocks(), 1);
+    {
+        let inner = view.inner.read();
+        assert_eq!(inner.pending.get(&x).map(|w| w.mask), Some(0b11));
+        assert_eq!(inner.pending.get(&y1).map(|w| w.mask), Some(0b01));
+        assert_eq!(inner.pending.get(&y2).map(|w| w.mask), Some(0b01));
+    }
+
+    // `restarted()` with `lingering.is_empty()` at `PENDING_CAP` (`named + 0 > 0` vs `named * 0 == 0`).
+    let view = state_groups(&[0, 1]);
+    view.main_stored(None, &[(y, ContentHash(50)), (x, ContentHash(51))]);
+    view.group_stored(0, &[y, x]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late);
+    view.restarted();
+    assert_eq!(view.dropped_blocks(), 1);
+    {
+        let inner = view.inner.read();
+        assert_eq!(inner.pending.get(&x).map(|w| w.mask), Some(0b11));
+        assert_eq!(inner.pending.get(&y).map(|w| w.mask), Some(0b01));
+    }
+}
+
+#[test]
+fn full_wait_one_new_hash_beside_all_newest_late_entries_costs_one_eviction() {
+    let blocks = |from: u64, n: usize| -> Vec<SequenceHash> {
+        (from..from + n as u64).map(SequenceHash).collect()
+    };
+    let early = blocks(1_000, PENDING_CAP - NEWEST_CAP);
+    let late = blocks(5_000_000, NEWEST_CAP);
+    let y = SequenceHash(9_000_000);
+    let mut batch = Vec::with_capacity(NEWEST_CAP + 1);
+    batch.push(y);
+    batch.extend_from_slice(&late);
+
+    // 1. `waiting(0b01, &[y, X_0..X_{NEWEST_CAP-1}])`: 1 eviction (not domino cascade), returns NEWEST_CAP.
+    let view = state_groups(&[0, 1]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late);
+    assert_eq!(view.waiting(0b01, &batch), NEWEST_CAP);
+    assert_eq!(view.dropped_blocks(), 1);
+    {
+        let inner = view.inner.read();
+        assert_eq!(inner.pending.get(&y).map(|w| w.mask), Some(0b01));
+        assert!(!inner.pending.contains_key(&late[0]), "only oldest evicted");
+        assert!(late[1..]
+            .iter()
+            .all(|h| inner.pending.get(h).map(|w| w.mask) == Some(0b11)));
+    }
+    // Re-merging an already-set bit (0b10) preserves 0b11 (kills `|=` -> `^=`).
+    assert_eq!(view.waiting(0b10, &[late[1]]), 1);
+    assert_eq!(
+        view.inner.read().pending.get(&late[1]).map(|w| w.mask),
+        Some(0b11)
+    );
+
+    // 2. `stored(0b01, &[y, X_0..X_{NEWEST_CAP-1}])`: 1 eviction, X_1.. keep 0b11, y keeps 0b01.
+    let view = state_groups(&[0, 1]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late);
+    assert_eq!(view.stored(0b01, &batch), (0, NEWEST_CAP + 1));
+    assert_eq!(view.dropped_blocks(), 1);
+    {
+        let inner = view.inner.read();
+        assert_eq!(inner.pending.get(&y).map(|w| w.mask), Some(0b01));
+        assert!(!inner.pending.contains_key(&late[0]));
+        assert!(late[1..]
+            .iter()
+            .all(|h| inner.pending.get(h).map(|w| w.mask) == Some(0b11)));
+    }
+
+    // 3. `restarted()` with `y` + all `NEWEST_CAP` late entries in `by_engine`/`lingering` + a mask==0 entry.
+    let view = state_groups(&[0, 1]);
+    let mut main_pairs = Vec::with_capacity(NEWEST_CAP + 2);
+    main_pairs.push((y, ContentHash(9_000_000)));
+    for (idx, &h) in late.iter().enumerate() {
+        main_pairs.push((h, ContentHash(5_000_000 + idx as u64)));
+    }
+    main_pairs.push((SequenceHash(9_999_999), ContentHash(9_999_999)));
+    view.main_stored(None, &main_pairs);
+    view.group_stored(0, &batch);
+    // Move one late entry into `lingering` so both `by_engine` and `lingering` retain-paths run.
+    view.main_removed(&[late[NEWEST_CAP - 1]]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late);
+    view.restarted();
+    assert_eq!(view.dropped_blocks(), 1);
+    {
+        let inner = view.inner.read();
+        assert_eq!(inner.pending.get(&y).map(|w| w.mask), Some(0b01));
+        assert!(!inner.pending.contains_key(&SequenceHash(9_999_999)));
+        assert_eq!(
+            late.iter()
+                .filter(|h| inner.pending.get(h).map(|w| w.mask) == Some(0b11))
+                .count(),
+            NEWEST_CAP - 1
+        );
+    }
 }
 
 #[test]

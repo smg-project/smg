@@ -1414,6 +1414,7 @@ fn stored_events(
                 && units[end].parent() == Some(units[end - 1].hash)
                 && units[end].tier == units[end - 1].tier
                 && units[end].lane == units[end - 1].lane
+                && units[end].block_size == units[end - 1].block_size
                 && Arc::ptr_eq(&units[end].tail, &units[end - 1].tail)
             {
                 end += 1;

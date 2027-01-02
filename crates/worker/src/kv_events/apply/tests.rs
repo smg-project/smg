@@ -2544,3 +2544,84 @@ fn cap_refusal_that_empties_worker_map_refreshes_group_dropped_when_pending_is_f
         "cap-emptied restart must refresh counters.group_dropped immediately"
     );
 }
+
+#[test]
+fn window_main_signal_carries_width_into_learn_before_migration() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    // Learn group 0 from a hash-only window store at width 32 before any full-attention store.
+    let hash_only_w32 = store_event(KvBlocksStored {
+        blocks: vec![KvBlock {
+            block_hash: 1,
+            token_ids: Vec::new(),
+            block_size: 32,
+            ..Default::default()
+        }],
+        group_idx: Some(0),
+        kv_cache_spec_kind: Some("sliding_window".to_string()),
+        kv_cache_spec_sliding_window: Some(32),
+        ..Default::default()
+    });
+    let clear_ev = KvCacheEvent {
+        event_id: 2,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
+    };
+    apply_events(&[hash_only_w32], w1, &indexer, &mut wb);
+    apply_events(&[clear_ev], w1, &indexer, &mut wb);
+
+    // Fill the wait with unrelated group-2 hashes to PENDING_CAP.
+    let view = wb.groups.clone().expect("group view");
+    let pending_cap = 1usize << 20;
+    let filler: Vec<SequenceHash> = (10_000..10_000 + pending_cap as u64)
+        .map(SequenceHash)
+        .collect();
+    assert_eq!(view.waiting(1u16 << 2, &filler), pending_cap);
+
+    // Batch 1: token-bearing window store (group 0, H=42, width 16) arrives as MainSignal.
+    let tokens: Vec<u32> = (1..=16).collect();
+    let window_signal = store_event(KvBlocksStored {
+        blocks: vec![KvBlock {
+            block_hash: 42,
+            token_ids: tokens.clone(),
+            block_size: 16,
+            ..Default::default()
+        }],
+        group_idx: Some(0),
+        kv_cache_spec_kind: Some("sliding_window".to_string()),
+        kv_cache_spec_sliding_window: Some(32),
+        ..Default::default()
+    });
+    apply_events(&[window_signal], w1, &indexer, &mut wb);
+
+    // Batch 2: full-attention store (group 1, H=42, width 16) triggers main_group_shown migration.
+    let full_attn = store_event(KvBlocksStored {
+        blocks: vec![KvBlock {
+            block_hash: 42,
+            token_ids: tokens.clone(),
+            block_size: 16,
+            ..Default::default()
+        }],
+        group_idx: Some(1),
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        ..Default::default()
+    });
+    apply_events(&[full_attn], w1, &indexer, &mut wb);
+
+    let g0 = view
+        .groups()
+        .into_iter()
+        .find(|g| g.index == 0)
+        .expect("group 0");
+    assert_eq!(
+        g0.width, 16,
+        "window signal width must replace stale pre-clear width 32 before migration"
+    );
+    let prefixes = request_prefix_hashes(&compute_request_content_hashes(&tokens, 16));
+    assert_eq!(
+        view.cap(&prefixes, 1, 16).depth,
+        1,
+        "valid one-block hit must not be capped to zero by stale pre-clear width"
+    );
+}
