@@ -121,6 +121,7 @@ struct Writer {
     inserted_prompt: Vec<Option<(usize, usize)>>,
     root_held: Vec<[bool; 2]>,
     clear_epoch: Vec<usize>,
+    epoch_destructive: Vec<bool>,
     inserts: Vec<bool>,
     /// Peer's progress (`done.max(min_step)`) observed before step `s - 1` started (0 for `s == 0` or 1 writer).
     seen_before: Vec<AtomicUsize>,
@@ -139,10 +140,12 @@ impl Writer {
         let mut now: Held = vec![[0; 2]; prompts.len()];
         let mut root_now = [false; 2];
         let mut clears = 0usize;
+        let mut destructive = false;
         let mut held = vec![now.clone()];
         let mut inserted_prompt = vec![None];
         let mut root_held = vec![root_now];
         let mut clear_epoch = vec![clears];
+        let mut epoch_destructive = vec![destructive];
         let mut inserts = vec![false];
         for &step in &script {
             let mut is_insert = false;
@@ -159,12 +162,14 @@ impl Writer {
                 }
                 Step::EvictIdle(cutoff) if cutoff == live_cutoff => {}
                 Step::Remove(w) => {
+                    destructive = true;
                     root_now[w] = false;
                     for row in &mut now {
                         row[w] = 0;
                     }
                 }
                 Step::Evict(w) => {
+                    destructive = true;
                     if multi_writer {
                         root_now[w] = false;
                     }
@@ -173,10 +178,12 @@ impl Writer {
                     }
                 }
                 Step::EvictAll | Step::EvictIdle(_) => {
+                    destructive = true;
                     now.fill([0; 2]);
                 }
                 Step::Clear => {
                     clears += 1;
+                    destructive = false;
                     root_now = [false; 2];
                     now.fill([0; 2]);
                 }
@@ -185,6 +192,7 @@ impl Writer {
             inserted_prompt.push(ins_info);
             root_held.push(root_now);
             clear_epoch.push(clears);
+            epoch_destructive.push(destructive);
             inserts.push(is_insert);
         }
         let seen_before = (0..=script.len()).map(|_| AtomicUsize::new(0)).collect();
@@ -195,6 +203,7 @@ impl Writer {
             inserted_prompt,
             root_held,
             clear_epoch,
+            epoch_destructive,
             inserts,
             seen_before,
             begun: AtomicUsize::new(0),
@@ -405,6 +414,15 @@ impl Floors {
     };
 }
 
+struct EpochSummary {
+    id: usize,
+    shortest: usize,
+    longest: usize,
+    destructive: bool,
+    exact_lens: u64,
+    has_covering_coord: bool,
+}
+
 struct Run {
     tree: TreeKind,
     prompts: Vec<Prompt>,
@@ -423,6 +441,10 @@ impl Run {
         assert!(
             (1..=2).contains(&writers.len()),
             "Run supports 1 or 2 writers"
+        );
+        assert!(
+            prompts.iter().all(|p| p.chars < u64::BITS as usize),
+            "prompt length exceeds u64 bitmask"
         );
         let lcp = prompts
             .iter()
@@ -676,8 +698,7 @@ impl Run {
         let mut empty_root_reachable = false;
         let mut miss_coords: Vec<[usize; 2]> = Vec::new();
         let mut reachable = 0usize;
-        // Per-`Clear`-epoch `(clear_epoch, shortest, longest, allowed_holders)`.
-        let mut epochs: Vec<(usize, usize, usize, u8)> = Vec::new();
+        let mut epochs: Vec<EpochSummary> = Vec::new();
 
         let mut visit = |coords: &[usize]| {
             reachable += 1;
@@ -685,6 +706,7 @@ impl Run {
             let mut mask = 0u8;
             let mut state_root_mask = 0u8;
             let mut clear_epoch = 0usize;
+            let mut coord_destructive = false;
             for (w, &s) in coords.iter().enumerate() {
                 let row = self.writers[w].held[s][p];
                 best = best.max(row[0]).max(row[1]);
@@ -702,6 +724,10 @@ impl Run {
                     state_root_mask |= 1u8 << (w * 2 + 1);
                 }
                 clear_epoch += self.writers[w].clear_epoch[s];
+                coord_destructive |= self.writers[w].epoch_destructive[s];
+            }
+            if self.writers.len() > 1 && clear_epoch > 0 {
+                coord_destructive = true;
             }
             // An inserting writer may attach to existing shared prefixes before publishing its leaf;
             // a zero-length StringTree miss reads root after observing no matching child, so its
@@ -716,6 +742,9 @@ impl Run {
                     let peer_ok = self.writers.len() == 1
                         || coords[1 - w] >= self.writers[w].seen_before[s + 1].load(SeqCst);
                     if peer_ok {
+                        if self.writers[w].clear_epoch[s + 1] == self.writers[w].clear_epoch[s] {
+                            coord_destructive |= self.writers[w].epoch_destructive[s + 1];
+                        }
                         let next_row = self.writers[w].held[s + 1][p];
                         if self.writers[w].inserts[s + 1] {
                             if next_row[0] >= len {
@@ -751,12 +780,23 @@ impl Run {
             shortest = shortest.min(best);
             longest = longest.max(best);
             always_mask &= mask;
-            if let Some(entry) = epochs.iter_mut().find(|e| e.0 == clear_epoch) {
-                entry.1 = entry.1.min(best);
-                entry.2 = entry.2.max(best);
-                entry.3 |= allowed;
+            let covers = (returned_mask & !allowed) == 0;
+            let best_bit = 1u64 << best;
+            if let Some(entry) = epochs.iter_mut().find(|e| e.id == clear_epoch) {
+                entry.shortest = entry.shortest.min(best);
+                entry.longest = entry.longest.max(best);
+                entry.destructive |= coord_destructive;
+                entry.exact_lens |= best_bit;
+                entry.has_covering_coord |= covers;
             } else {
-                epochs.push((clear_epoch, best, best, allowed));
+                epochs.push(EpochSummary {
+                    id: clear_epoch,
+                    shortest: best,
+                    longest: best,
+                    destructive: coord_destructive,
+                    exact_lens: best_bit,
+                    has_covering_coord: covers,
+                });
             }
         };
 
@@ -810,12 +850,17 @@ impl Run {
                 "{len} units of {prompt:?}: reachable {shortest}..={longest}, steps {eff_first:?}..={last:?}"
             ));
         }
-        let same_epoch_ok = epochs.iter().any(|&(_, e_short, e_long, e_allowed)| {
-            e_short <= len && len <= e_long && (returned_mask & !e_allowed) == 0
+        let same_epoch_ok = epochs.iter().any(|e| {
+            let len_ok = if e.destructive {
+                e.shortest <= len && len <= e.longest
+            } else {
+                len < u64::BITS as usize && (e.exact_lens & (1u64 << len)) != 0
+            };
+            len_ok && e.has_covering_coord
         });
         if !same_epoch_ok {
             return Err(format!(
-                "no single Clear epoch covered {len} units / {matched:?} of {prompt:?}, steps {eff_first:?}..={last:?}"
+                "no single Clear epoch covered {len} units and a single-state holder snapshot for {matched:?} of {prompt:?}, steps {eff_first:?}..={last:?}"
             ));
         }
         if len > 0 && (always_mask & !returned_mask) != 0 {
@@ -1230,8 +1275,28 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
         )
         .is_ok());
 
+        // Non-coexisting holders across separate coordinates: insert A, remove A, then
+        // happens-after insert B must accept A alone or B alone but reject [A, B] together.
+        let disjoint = two_w(
+            make,
+            vec![Step::Insert(lam, 0), Step::Remove(0)],
+            vec![Step::Insert(lam, 0)],
+            &[],
+            &[2],
+            false,
+        );
+        let (dj_a, dj_b) = (
+            &disjoint.writers[0].tenants[0],
+            &disjoint.writers[1].tenants[0],
+        );
+        assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_a, &[dj_a, dj_b]).is_err());
+        assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_b, &[dj_a, dj_b]).is_err());
+        assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_a, &[dj_a]).is_ok());
+        assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_b, &[dj_b]).is_ok());
+
         // Same-Clear-epoch non-fabrication: pre-Clear holder cannot pair with post-Clear length
-        // or post-Clear holder across [1]..=[3].
+        // or post-Clear holder, and an empty-start insert-only post-Clear epoch rejects
+        // fabricated intermediate lengths (3 with post-Clear tenant 1).
         let epoch = one_w(
             make,
             vec![Step::Insert(abcq, 0), Step::Clear, Step::Insert(lam, 1)],
@@ -1240,36 +1305,41 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
         let (et0, et1) = (&epoch.writers[0].tenants[0], &epoch.writers[0].tenants[1]);
         assert!(val(&epoch, lam, &[1], &[3], 5, et0, &[et0]).is_err());
         assert!(val(&epoch, lam, &[1], &[3], 3, et0, &[et0, et1]).is_err());
+        assert!(val(&epoch, lam, &[1], &[3], 3, et1, &[et1]).is_err());
         assert!(val(&epoch, lam, &[1], &[3], 3, et0, &[et0]).is_ok());
         assert!(val(&epoch, lam, &[1], &[3], 0, &empty, &[]).is_ok());
         assert!(val(&epoch, lam, &[1], &[3], 5, et1, &[et1]).is_ok());
 
-        // Monotonic insert-only floors: immediate publication, per-tenant LCP retention,
-        // zero-LCP writer step floor into `eff_first`, and `peer_progress` into `seen_before`.
+        // Monotonic insert-only floors: partial-prefix length floor (without advancing min_step
+        // past step 0), per-tenant LCP retention (omitting newly inserted tenant 1), zero-LCP
+        // writer step floor into `eff_first`, and `peer_progress` into `seen_before`.
         let imm = one_w(make, vec![Step::Insert(phi, 0)], true);
         let im_t0 = &imm.writers[0].tenants[0];
-        let r1_floors = imm.floors(phi);
-        let r1_hit = (5, im_t0.clone(), vec![im_t0.clone()]);
-        imm.record_monotonic(phi, &r1_hit);
+        let r1_floors = imm.floors(sigma);
+        let r1_hit = (3, im_t0.clone(), vec![im_t0.clone()]);
+        assert!(imm
+            .validate(phi, &[0], &[1], Floors::ZERO, &(0, empty.clone(), vec![]))
+            .is_ok());
+        imm.record_monotonic(sigma, &r1_hit);
         let r2_floors = imm.floors(phi);
+        assert_eq!((r2_floors.len, r2_floors.by_writer), (3, [0, 0]));
         assert!(imm
             .validate(phi, &[0], &[1], r2_floors, &(0, empty.clone(), vec![]))
             .is_err());
-        assert!(imm.validate(phi, &[0], &[1], r1_floors, &r1_hit).is_ok());
+        assert!(imm.validate(sigma, &[0], &[1], r1_floors, &r1_hit).is_ok());
 
         let mono = one_w(make, vec![Step::Insert(phi, 0), Step::Insert(lam, 1)], true);
         let (mn0, mn1) = (&mono.writers[0].tenants[0], &mono.writers[0].tenants[1]);
         let pair_hit = (3, mn1.clone(), vec![mn1.clone(), mn0.clone()]);
+        let drop_new = (3, mn0.clone(), vec![mn0.clone()]);
+        assert!(mono
+            .validate(sigma, &[1], &[2], Floors::ZERO, &drop_new)
+            .is_ok());
         mono.record_monotonic(sigma, &pair_hit);
         let m_floors = mono.floors(sigma);
+        assert_eq!(m_floors.by_writer, [1, 0]);
         assert!(mono
-            .validate(
-                sigma,
-                &[1],
-                &[2],
-                m_floors,
-                &(3, mn1.clone(), vec![mn1.clone()])
-            )
+            .validate(sigma, &[1], &[2], m_floors, &drop_new)
             .is_err());
         assert!(mono
             .validate(sigma, &[1], &[2], m_floors, &pair_hit)

@@ -501,18 +501,27 @@ fn sampling_params_direct_deserialize_covers_all_fields_duplicates_and_sequences
 
 #[test]
 fn sampling_params_direct_validate_preserves_ranges_nan_and_schema_precedence() {
-    let mut nan_ok = SamplingParams {
+    let nan_all = SamplingParams {
         temperature: Some(f32::NAN),
+        top_p: Some(f32::NAN),
         frequency_penalty: Some(f32::NAN),
         presence_penalty: Some(f32::NAN),
         repetition_penalty: Some(f32::NAN),
         min_p: Some(f32::NAN),
         ..SamplingParams::default()
     };
-    assert!(nan_ok.validate().is_ok());
-    assert!(nan_ok.validate_with_args(()).is_ok());
-    nan_ok.top_p = Some(f32::NAN);
-    assert!(nan_ok.validate().is_err());
+    let nan_errs = nan_all.validate().unwrap_err();
+    assert!(nan_all.validate_with_args(()).is_err());
+    for key in [
+        "temperature",
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "min_p",
+    ] {
+        assert!(nan_errs.field_errors().contains_key(key), "missing {key}");
+    }
 
     let multi: SamplingParams = serde_json::from_value(json!({
         "temperature": -0.1,
