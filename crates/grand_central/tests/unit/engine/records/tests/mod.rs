@@ -12,6 +12,12 @@ use super::*;
 fn take_on_path_conversions() -> (usize, usize) {
     ON_PATH_WORK.replace((0, 0))
 }
+
+impl PoolRecords {
+    pub(crate) fn reported_is(&self, loads: &Arc<LoadSnapshot>) -> bool {
+        self.reported_snapshot.load(Ordering::Acquire) == Arc::as_ptr(loads) as usize
+    }
+}
 use crate::{
     document::spec::{
         Assignment, BoundedLoadParams, Capacity, ConsistentHashParams, FilterSpec, FilterStage,

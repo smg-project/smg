@@ -321,6 +321,7 @@ pub(crate) struct PoolMembers {
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
     listed: AtomicU64,
+    tracked_seq: AtomicU64,
 }
 
 const LABELLED_UNSAID: u8 = 0;
@@ -418,11 +419,6 @@ impl PoolMembers {
     #[must_use]
     pub fn conversions(&self) -> u64 {
         self.records.get().map_or(0, PoolRecords::conversions)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reported_is(&self, loads: &Arc<LoadSnapshot>) -> bool {
-        self.records.get().is_some_and(|r| r.reported_is(loads))
     }
 
     /// Every wire mode the list's workers registered with, gathered on first use.
@@ -1434,13 +1430,15 @@ impl InProcess {
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
             listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
+            tracked_seq: AtomicU64::new(0),
         }
     }
 }
 
 type List = Arc<lists::Made>;
-type Tracked = (Vec<(Weak<lists::Made>, u64)>, Weak<LoadSnapshot>, u64);
-type Seen<'a> = Option<(u64, &'a Arc<LoadSnapshot>)>;
+type Cut = Option<(Weak<LoadSnapshot>, u64)>;
+type Tracked = (Vec<(Weak<lists::Made>, u64)>, Weak<LoadSnapshot>, u64, Cut);
+type Step<'a> = Option<(Option<u64>, &'a Arc<LoadSnapshot>)>;
 type Staged = (List, StagedRows);
 pub(crate) struct StagedLoads(Option<(Arc<LoadSnapshot>, u64, u64)>, Vec<Staged>);
 
@@ -1454,6 +1452,7 @@ impl InProcess {
                 }
                 t.2 += 1;
                 let s = t.2;
+                made.members.tracked_seq.store(s, Ordering::Release);
                 t.0.push((Arc::downgrade(made), s));
             }
         }
@@ -1461,7 +1460,11 @@ impl InProcess {
 
     pub(super) fn preconvert_member(&self, members: &PoolMembers) {
         if let (false, Some(r)) = (members.workers().is_empty(), members.records.get()) {
-            let last = self.tracked.lock().1.upgrade();
+            let s = members.tracked_seq.load(Ordering::Acquire);
+            let last = match &*self.tracked.lock() {
+                (_, c, _, Some((i, k))) if s > *k => i.upgrade().or_else(|| c.upgrade()),
+                t => t.1.upgrade(),
+            };
             if let Some(loads) = last {
                 let at = (&self.clock, self.clock.micros(Instant::now()));
                 let _ = self.held(|| r.preconvert((members.workers(), &loads), at));
@@ -1469,15 +1472,13 @@ impl InProcess {
         }
     }
 
-    fn collect_tracked(&self, min: u64, after: Seen<'_>) -> (bool, [Vec<List>; 2], u64) {
+    fn collect_tracked(&self, step: Step<'_>) -> (Option<u64>, [Vec<List>; 2], u64) {
         let (mut live, mut retired, mut stale, mut prev) = (Vec::new(), Vec::new(), None, None);
         let (mut t, doc) = (self.tracked.lock(), self.document.load());
-        let (wants, at, seen) = (doc.wants_preconvert(), min.max(doc.applied), t.2);
-        if !wants {
-            stale = Some((mem::take(&mut t.0), mem::take(&mut t.1)));
-        } else if min == 0 || min >= doc.applied {
-            let from = after.map_or(0, |(s, _)| s);
-            if after.is_none() || seen > from {
+        let (app, seen) = (doc.wants_preconvert().then_some(doc.applied), t.2);
+        if let Some(at) = app {
+            let from = step.map_or(0, |(s, _)| s.unwrap_or(u64::MAX));
+            if step.is_none() || seen > from {
                 t.0.retain(|(w, s)| {
                     if *s <= from {
                         return w.strong_count() > 0;
@@ -1489,13 +1490,16 @@ impl InProcess {
                     })
                 });
             }
-            if let Some((_, loads)) = after.filter(|_| live.is_empty()) {
-                prev = Some(mem::replace(&mut t.1, Arc::downgrade(loads)));
-            }
+            prev = step.map(|(s, l)| match s {
+                Some(_) => (Weak::new(), t.3.replace((Arc::downgrade(l), seen))),
+                None => (mem::replace(&mut t.1, Arc::downgrade(l)), t.3.take()),
+            });
+        } else {
+            stale = Some((mem::take(&mut t.0), mem::take(&mut t.1), t.3.take()));
         }
         drop(t);
         drop((stale, prev));
-        (wants, [live, retired], seen)
+        (app, [live, retired], seen)
     }
 
     fn stage(&self, live: Vec<List>, loads: &Arc<LoadSnapshot>, at: u64) -> Vec<Staged> {
@@ -1509,33 +1513,39 @@ impl InProcess {
     }
 
     pub(crate) fn stage_preconvert(&self, loads: &Arc<LoadSnapshot>, now: Instant) -> StagedLoads {
-        let (wants, [live, retired], seen) = self.collect_tracked(0, None);
-        drop(retired);
+        let (app, [live, _], seen) = self.collect_tracked(None);
         let at = self.clock.micros(now);
-        let head = wants.then(|| (Arc::clone(loads), seen, at));
+        let head = app.map(|_| (Arc::clone(loads), seen, at));
         StagedLoads(head, self.stage(live, loads, at))
     }
 
-    pub(crate) fn publish_staged(&self, StagedLoads(head, mut entries): StagedLoads) {
-        if let Some((loads, mut seen, at)) = head {
-            while let (true, [extra, ret], n) = self.collect_tracked(0, Some((seen, &loads))) {
-                drop(ret);
-                if extra.is_empty() {
-                    for (m, b) in entries {
-                        if let Some(r) = m.members.records.get() {
-                            r.publish_preconvert(&loads, b);
-                        }
-                    }
-                    return;
-                }
-                seen = n;
-                entries.extend(self.stage(extra, &loads, at));
+    pub(crate) fn finish_staged(&self, StagedLoads(head, entries): &mut StagedLoads) {
+        if let Some((loads, seen, at)) = head.as_ref() {
+            if let (Some(app), [extra, _], _) = self.collect_tracked(Some((Some(*seen), loads))) {
+                entries.retain(|(m, _)| m.under >= app);
+                entries.extend(self.stage(extra, loads, *at));
+            } else {
+                (*head, *entries) = (None, Vec::new());
             }
         }
     }
 
+    pub(crate) fn publish_staged(&self, StagedLoads(head, entries): StagedLoads) {
+        if let Some((loads, _, _)) = head {
+            let app = self.document.load().applied;
+            for (m, b) in entries {
+                if let (true, Some(r)) = (m.under >= app, m.members.records.get()) {
+                    r.publish_preconvert(&loads, b);
+                }
+            }
+            let _ = self.collect_tracked(Some((None, &loads)));
+        }
+    }
+
     pub(crate) fn preconvert_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
-        self.publish_staged(self.stage_preconvert(loads, now));
+        let mut staged = self.stage_preconvert(loads, now);
+        self.finish_staged(&mut staged);
+        self.publish_staged(staged);
     }
 
     #[must_use]

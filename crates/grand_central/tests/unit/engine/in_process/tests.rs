@@ -27,6 +27,12 @@ impl InProcess {
     }
 }
 
+impl PoolMembers {
+    pub(crate) fn reported_is(&self, loads: &Arc<LoadSnapshot>) -> bool {
+        self.records.get().is_some_and(|r| r.reported_is(loads))
+    }
+}
+
 thread_local! {
     static KEEPING_ADMITTED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }

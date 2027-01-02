@@ -861,7 +861,7 @@ impl InProcess {
         let wakes = push.applied(&*self.document.load_full(), Instant::now());
         self.spec_applied();
         drop(held);
-        let _ = clear_tracked.then(|| self.collect_tracked(0, None));
+        let _ = clear_tracked.then(|| self.collect_tracked(None));
         drop(wakes);
         Ok(())
     }

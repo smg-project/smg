@@ -7403,9 +7403,7 @@ impl Engine {
         #[cfg(feature = "in-process")]
         let window = (profiles.iter().flat_map(|p| &p.filters)).any(|f| reads_running_window(&**f));
         #[cfg(feature = "in-process")]
-        let preconvert_loads = profile_needs
-            .iter()
-            .zip(&marks)
+        let preconvert_loads = (profile_needs.iter().zip(&marks))
             .any(|(n, m)| n.signal_cells || (n.loads && m.ahead() != Marks::DRAWS_FIRST));
         Self {
             #[cfg(feature = "in-process")]

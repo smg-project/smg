@@ -137,6 +137,8 @@ pub(crate) async fn tell_engine(
                 }
             }
             () = tokio::task::yield_now(), if retry => {
+                #[cfg(test)]
+                tests::before_retry(&store);
                 retry = !told.tell_keepers((&store, &objects, &gens), &newest, Vec::new(), true);
             }
             _ = stop.wait_for(|stop| *stop) => break,

@@ -766,7 +766,6 @@ pub(super) fn stated_signals<'c>(
 
 type ListLoads<'a> = (&'a [Arc<dyn Worker>], &'a Arc<LoadSnapshot>);
 type ClockAt<'a> = (&'a DecisionClock, u64);
-
 #[cfg(any(test, feature = "in-process"))]
 pub(crate) struct StagedRows(Arc<Reported>);
 
@@ -1349,11 +1348,6 @@ impl PoolRecords {
         self.converting.lock()
     }
 
-    #[cfg(test)]
-    pub(crate) fn reported_is(&self, loads: &Arc<LoadSnapshot>) -> bool {
-        self.reported_snapshot.load(Ordering::Acquire) == Arc::as_ptr(loads) as usize
-    }
-
     pub(crate) fn facts<'a>(&'a self, live: &Live<'a>, reported: bool) -> PoolFacts<'a> {
         PoolFacts {
             pool_size: self.fixed.len() as u32,
@@ -1780,28 +1774,6 @@ impl PoolRecords {
         (rows.as_mut_slice(), self.facts(live, reported))
     }
 
-    #[cfg(any(test, feature = "in-process"))]
-    pub(crate) fn build_preconvert(&self, p: ListLoads<'_>, at: ClockAt<'_>) -> Option<StagedRows> {
-        let (held, (c, now)) = (self.reported.load(), at);
-        let cur = held.as_deref();
-        let skip = self.fixed.is_empty()
-            || cur.is_some_and(|r| r.is_of(p.1) || r.outlasts(p.1, now, true));
-        let since = cur.map_or(now, |r| now.max(r.since_micros));
-        (!skip).then(|| StagedRows(self.build_reported(p, (c, since))))
-    }
-
-    #[cfg(any(test, feature = "in-process"))]
-    pub(crate) fn publish_preconvert(&self, loads: &Arc<LoadSnapshot>, built: StagedRows) {
-        let _ = self.publish(loads, built.0, true);
-    }
-
-    #[cfg(any(test, feature = "in-process"))]
-    pub(crate) fn preconvert(&self, pair: ListLoads<'_>, at: ClockAt<'_>) {
-        if let Some(built) = self.build_preconvert(pair, at) {
-            self.publish_preconvert(pair.1, built);
-        }
-    }
-
     /// The claim is never waited for: a decision that finds it taken converts nothing and writes
     /// its own records from its own snapshot. A decision the rows outlast converts nothing.
     #[inline(never)]
@@ -2060,6 +2032,28 @@ impl PoolRecords {
         let mut own = CELLS.with(Cell::take);
         self.write_cells(workers, loads, live.clock, &mut own);
         Some(HeldCells(Cells::Own(own)))
+    }
+}
+
+#[cfg(any(test, feature = "in-process"))]
+impl PoolRecords {
+    pub(crate) fn build_preconvert(&self, p: ListLoads<'_>, at: ClockAt<'_>) -> Option<StagedRows> {
+        let (held, (c, now)) = (self.reported.load(), at);
+        let cur = held.as_deref();
+        let skip = self.fixed.is_empty()
+            || cur.is_some_and(|r| r.is_of(p.1) || r.outlasts(p.1, now, true));
+        let since = cur.map_or(now, |r| now.max(r.since_micros));
+        (!skip).then(|| StagedRows(self.build_reported(p, (c, since))))
+    }
+
+    pub(crate) fn publish_preconvert(&self, loads: &Arc<LoadSnapshot>, built: StagedRows) {
+        let _ = self.publish(loads, built.0, true);
+    }
+
+    pub(crate) fn preconvert(&self, p: ListLoads<'_>, at: ClockAt<'_>) {
+        if let Some(b) = self.build_preconvert(p, at) {
+            self.publish_preconvert(p.1, b);
+        }
     }
 }
 

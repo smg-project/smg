@@ -1961,6 +1961,7 @@ type BeforeKeepHook = Arc<dyn Fn(&StoreSnapshot, &Arc<LoadSnapshot>, bool) + Sen
 static BEFORE_TELL: Mutex<Vec<(WorkerId, BeforeTellHook)>> = Mutex::new(Vec::new());
 static DEFERRED_HOOKS: Mutex<Vec<(usize, DeferredHook)>> = Mutex::new(Vec::new());
 static BEFORE_DRAIN: Mutex<Vec<(usize, DeferredHook)>> = Mutex::new(Vec::new());
+static BEFORE_RETRY: Mutex<Vec<(usize, DeferredHook)>> = Mutex::new(Vec::new());
 static BEFORE_KEEP: Mutex<Vec<(usize, BeforeKeepHook)>> = Mutex::new(Vec::new());
 
 fn on_before_tell_load(id: WorkerId, hook: impl FnOnce() + Send + 'static) {
@@ -2008,6 +2009,25 @@ pub(super) fn before_drain_events(store: &MemoryStore) {
     let key = std::ptr::from_ref(store).addr();
     let hook = {
         let mut hooks = BEFORE_DRAIN.lock();
+        hooks
+            .iter()
+            .position(|(target, _)| *target == key)
+            .map(|idx| hooks.remove(idx).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+fn on_before_retry(store: &MemoryStore, hook: impl FnOnce() + Send + 'static) {
+    let key = std::ptr::from_ref(store).addr();
+    BEFORE_RETRY.lock().push((key, Box::new(hook)));
+}
+
+pub(super) fn before_retry(store: &MemoryStore) {
+    let key = std::ptr::from_ref(store).addr();
+    let hook = {
+        let mut hooks = BEFORE_RETRY.lock();
         hooks
             .iter()
             .position(|(target, _)| *target == key)
@@ -3883,7 +3903,8 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         "membership-event branch must not publish new rows ahead of keeper delivery"
     );
 
-    // Branch 2a: synchronize on the actual retry arm before queuing the replacement snapshot.
+    // Branch 2a: force the retry arm to run with a replacement already queued on raw_tx.
+    let raw_tx = Arc::new(raw_tx);
     for round in 34..=37u64 {
         let burst_marker = round * 2;
         let race_marker = round * 2 + 1;
@@ -3892,7 +3913,7 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         let before = convs_of();
         for pass in 0..8usize {
             let (h_store, h_objects) = (Arc::clone(&store), Arc::clone(&objects));
-            let url = format!("http://aux-sync-{round}-{pass}:8000");
+            let url = format!("http://aux-retry-first-{round}-{pass}:8000");
             on_before_drain_events(&store, move || {
                 let _ = written_ready(
                     &h_store,
@@ -3909,57 +3930,46 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
                 );
             });
         }
+        let (tx_retry, snap_retry) = (Arc::clone(&raw_tx), Arc::clone(&race_snap));
+        on_before_retry(&store, move || {
+            tx_retry.send_replace(snap_retry);
+        });
         raw_tx.send_replace(Arc::clone(&burst_snap));
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            dec_rx.wait_for(|s| Arc::ptr_eq(s, &burst_snap)),
-        )
-        .await
-        .expect("burst snapshot passed initial send")
-        .expect("open");
-        let _ = wait_kept(&mut kept_rx, burst_marker).await;
-        assert_eq!(
-            convs_of(),
-            before + 1,
-            "sync retry round {round} must commit burst snapshot on the retry arm"
-        );
-        assert_eq!(
-            not_ready_at_keep.load(Ordering::Relaxed),
-            0,
-            "sync retry round {round} must publish burst rows before keep_loads_if_reads"
-        );
-        let _ = ON_PATH_WORK.replace((0, 0));
-        let _ = pick_on(&store, &store.snapshot(), &objects);
-        assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
-
-        raw_tx.send_replace(Arc::clone(&race_snap));
         tokio::time::timeout(
             Duration::from_secs(5),
             dec_rx.wait_for(|s| Arc::ptr_eq(s, &race_snap)),
         )
         .await
-        .expect("replacement snapshot published")
+        .expect("replacement snapshot published after retry")
         .expect("open");
-        let _ = wait_kept(&mut kept_rx, race_marker).await;
+        let saw = wait_kept(&mut kept_rx, race_marker).await;
+        assert_eq!(
+            saw,
+            vec![burst_marker, race_marker],
+            "retry arm must replay burst snapshot before replacement arrives on round {round}"
+        );
         assert_eq!(convs_of(), before + 2);
         assert_eq!(
             not_ready_at_keep.load(Ordering::Relaxed),
             0,
-            "replacement round {round} must publish rows before keep_loads_if_reads"
+            "retry-first round {round} must publish rows before keep_loads_if_reads"
         );
+        let _ = ON_PATH_WORK.replace((0, 0));
+        let _ = pick_on(&store, &store.snapshot(), &objects);
+        assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
     }
 
-    // Branch 2b: retry (yield_now) after an 8-pass revision burst races a fresh LoadSnapshot.
-    let mut retry_wins = 0usize;
-    let mut direct_wins = 0usize;
-    for round in 38..=69u64 {
+    // Branch 2b: queue the replacement during the 8th drain hook so channel.changed() wins ahead of yield_now().
+    for round in 38..=41u64 {
         let burst_marker = round * 2;
         let race_marker = round * 2 + 1;
         let burst_snap = snap_at(burst_marker);
         let race_snap = snap_at(race_marker);
+        let before = convs_of();
         for pass in 0..8usize {
             let (h_store, h_objects) = (Arc::clone(&store), Arc::clone(&objects));
-            let url = format!("http://aux-retry-{round}-{pass}:8000");
+            let url = format!("http://aux-direct-first-{round}-{pass}:8000");
+            let queued = (pass == 7).then(|| (Arc::clone(&raw_tx), Arc::clone(&race_snap)));
             on_before_drain_events(&store, move || {
                 let _ = written_ready(
                     &h_store,
@@ -3974,49 +3984,39 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
                         ..WorkerFacts::default()
                     },
                 );
+                if let Some((tx, snap)) = queued {
+                    tx.send_replace(snap);
+                }
             });
         }
         raw_tx.send_replace(Arc::clone(&burst_snap));
-        // Wait for tell_engine to finish send(&burst_snap) and poll yield_now() once in select!.
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            dec_rx.wait_for(|s| Arc::ptr_eq(s, &burst_snap)),
-        )
-        .await
-        .expect("burst snapshot passed send before retry race")
-        .expect("open");
-        // Queue replacement while yield_now() is already armed so both select! arms race.
-        raw_tx.send_replace(Arc::clone(&race_snap));
         tokio::time::timeout(
             Duration::from_secs(5),
             dec_rx.wait_for(|s| Arc::ptr_eq(s, &race_snap)),
         )
         .await
-        .expect("retry round snapshot published")
+        .expect("direct replacement snapshot published")
         .expect("open");
         let saw = wait_kept(&mut kept_rx, race_marker).await;
-        if saw.contains(&burst_marker) {
-            retry_wins += 1;
-        } else {
-            direct_wins += 1;
-        }
+        assert_eq!(
+            saw,
+            vec![race_marker],
+            "direct replacement ahead of retry must keep only replacement on round {round}"
+        );
+        assert_eq!(convs_of(), before + 1);
         assert_eq!(
             not_ready_at_keep.load(Ordering::Relaxed),
             0,
-            "retry round {round} must publish converted rows before keep_loads_if_reads"
+            "direct-first round {round} must publish converted rows before keep_loads_if_reads"
         );
         let _ = ON_PATH_WORK.replace((0, 0));
         let _ = pick_on(&store, &store.snapshot(), &objects);
         assert_eq!(
             ON_PATH_WORK.replace((0, 0)),
             (0, 0),
-            "retry round {round} kept snapshot must incur zero on-path work"
+            "direct-first round {round} kept snapshot must incur zero on-path work"
         );
     }
-    assert!(
-        retry_wins > 0 && direct_wins > 0,
-        "retry race must exercise both retry ({retry_wins}) and direct replacement ({direct_wins})"
-    );
     assert_eq!(
         premature.load(Ordering::Relaxed),
         0,
@@ -5426,4 +5426,293 @@ bindings:
     assert_eq!(decide_on(pw.copies_world().expect("copies"), &p2), pl_t0);
     assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
     plain_mon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_mirror_catchup_keeps_warmed_main_decisions_on_prior_snapshot_rows() {
+    use std::sync::{atomic::AtomicU8, mpsc};
+
+    use smg_worker::{
+        load::monitor::WorkerMonitor,
+        test_support::{panicking_reads_with, ready_worker, PANIC_URL},
+        worker::NamedValue,
+    };
+
+    use crate::{
+        document::spec::{AcrossRanks, PolicySpec, SignalSpec},
+        engine::{in_process::lists::PublishedList, records::ON_PATH_WORK},
+        service::controller::{
+            decision_slots::{
+                tests::{frame_for, holder, taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            warm_lists,
+            wire::Checked,
+        },
+        stages::StageRegistry,
+    };
+
+    struct HeldSample(i32, f64);
+    impl LoadRecord for HeldSample {
+        fn age(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn telemetry(&self) -> LoadTelemetry {
+            LoadTelemetry::all()
+        }
+        fn fields(&self) -> SchedulerLoadSnapshot {
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_uncached_tokens: self.0,
+                values: vec![NamedValue {
+                    name: "held".into(),
+                    unit: "tokens".into(),
+                    value: self.1,
+                    age_ms: None,
+                }],
+                ..Default::default()
+            }
+        }
+        fn values_sent(&self) -> usize {
+            1
+        }
+        fn engine_silence(&self) -> Option<Duration> {
+            None
+        }
+        fn reports_every_step(&self) -> bool {
+            false
+        }
+        fn prefill_pending(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let mut doc: PolicySpec = serde_yaml::from_str(
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  p:
+    filter:
+      - has-room:
+          used: { signal.held: 1 }
+          capacity_per_worker: 1000
+    score:
+      - least-load: { weight: 8 }
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: p
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("valid spec");
+    doc.generation = 1;
+    doc.signals.insert(
+        "held".into(),
+        SignalSpec {
+            unit: "tokens".into(),
+            max_age_ms: None,
+            across_ranks: AcrossRanks::default(),
+        },
+    );
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates"))
+        .expect("apply spec");
+    let snap = store.snapshot();
+    assert!(!snap.spec().engine().keeps_loads());
+    assert!(!snap
+        .copies_world()
+        .expect("copies")
+        .spec()
+        .engine()
+        .keeps_loads());
+
+    let [live, t0, t1] = lane_workers(&store, &objects);
+    let live_obj = objects.object_of(live).expect("live obj");
+    let t0_obj = objects.object_of(t0).expect("t0 obj");
+    let t1_obj = objects.object_of(t1).expect("t1 obj");
+    warm_lists::warm_all(&store, &objects);
+
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(objects.registry()),
+        Arc::new(SilentSink),
+        60,
+        false,
+        false,
+    ));
+    let (raw_tx, raw_rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (dec_tx, mut dec_rx) = watch::channel(Arc::clone(&raw_rx.borrow()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(tell_engine(
+        Arc::clone(&store),
+        Arc::clone(&objects),
+        LoadFeed(raw_rx, Some(dec_tx)),
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let decide_on = |world: &StoreSnapshot, loads: &Arc<LoadSnapshot>| {
+        let req = Checked::new(frame_for("m", 1, 1)).expect("frame");
+        let now = Instant::now();
+        let taken = taken_at(&req, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let (d, _) =
+            frame_decision::decide(&store, world, &objects, &taken, &mut frames, loads, &own)
+                .expect("decide");
+        d.pick().expect("pick").targets.first().expect("target").id
+    };
+
+    let base = Instant::now();
+    monitor.apply_pushed_load(&live_obj, 0, &HeldSample(10, 10.0), base);
+    monitor.apply_pushed_load(&t0_obj, 0, &HeldSample(900_000, 10.0), base);
+    monitor.apply_pushed_load(&t1_obj, 0, &HeldSample(0, 10.0), base);
+    monitor.flush_pushed_for_test();
+    let snap_a = monitor.load_snapshot();
+    raw_tx.send_replace(Arc::clone(&snap_a));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        dec_rx.wait_for(|s| Arc::ptr_eq(s, &snap_a)),
+    )
+    .await
+    .expect("snap A published")
+    .expect("channel open");
+
+    let w = store.snapshot();
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(decide_on(&w, &snap_a), live);
+    assert_eq!(decide_on(w.copies_world().expect("copies"), &snap_a), t1);
+    assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
+
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let stage_mask = Arc::new(AtomicU8::new(0));
+    let late_mask = Arc::new(AtomicU8::new(0));
+    let gate = Arc::new(Mutex::new((Some(paused_tx), Some(resume_rx))));
+    let (g_late, lm_late) = (Arc::clone(&gate), Arc::clone(&late_mask));
+    let late_mirror = Arc::new(PublishedList::new(
+        vec![panicking_reads_with(
+            ready_worker("http://late-mirror:8000", "other"),
+            Arc::clone(&late_mask),
+            Arc::new(move || {
+                lm_late.store(0, Ordering::Release);
+                let (tx, rx) = {
+                    let mut g = g_late.lock();
+                    (g.0.take(), g.1.take())
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = rx {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }),
+        )]
+        .into(),
+    ));
+    let (st_probe, sm_probe, lm_probe, late_probe) = (
+        Arc::clone(&store),
+        Arc::clone(&stage_mask),
+        Arc::clone(&late_mask),
+        Arc::clone(&late_mirror),
+    );
+    let stage_probe = PublishedList::new(
+        vec![panicking_reads_with(
+            ready_worker("http://stage-mirror:8000", "other"),
+            Arc::clone(&stage_mask),
+            Arc::new(move || {
+                sm_probe.store(0, Ordering::Release);
+                st_probe.deciding(|w| {
+                    let _ = w
+                        .copies_world()
+                        .expect("copies")
+                        .front()
+                        .members_of(late_probe.lent());
+                });
+                lm_probe.store(PANIC_URL, Ordering::Release);
+            }),
+        )]
+        .into(),
+    );
+    store.deciding(|w| {
+        let _ = w
+            .copies_world()
+            .expect("copies")
+            .front()
+            .members_of(stage_probe.lent());
+    });
+    stage_mask.store(PANIC_URL, Ordering::Release);
+
+    let later = base + Duration::from_millis(10);
+    monitor.apply_pushed_load(&live_obj, 0, &HeldSample(20, 20.0), later);
+    monitor.apply_pushed_load(&t0_obj, 0, &HeldSample(0, 20.0), later);
+    monitor.apply_pushed_load(&t1_obj, 0, &HeldSample(900_000, 20.0), later);
+    monitor.flush_pushed_for_test();
+    let snap_b = monitor.load_snapshot();
+    assert!(snap_b.cursor().is_after(snap_a.cursor()));
+    raw_tx.send_replace(Arc::clone(&snap_b));
+
+    paused_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("late mirror catch-up conversion must pause");
+
+    let current = Arc::clone(&dec_rx.borrow());
+    let _ = ON_PATH_WORK.replace((0, 0));
+    let main_pick = decide_on(&w, &current);
+    let main_work = ON_PATH_WORK.replace((0, 0));
+    let copies_pick_paused = decide_on(w.copies_world().expect("copies"), &current);
+    let copies_work = ON_PATH_WORK.replace((0, 0));
+    let _ = resume_tx.send(());
+
+    assert!(
+        Arc::ptr_eq(&current, &snap_a),
+        "decider channel must still expose A while mirror catch-up is paused"
+    );
+    assert_eq!(main_pick, live);
+    assert_eq!(
+        main_work,
+        (0, 0),
+        "paused mirror catch-up must not force warmed main signal-reading decision to rescan workers"
+    );
+    assert_eq!(copies_pick_paused, t1);
+    assert_eq!(
+        copies_work,
+        (0, 0),
+        "paused mirror catch-up must keep warmed mirror list on prior snapshot A"
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        dec_rx.wait_for(|s| Arc::ptr_eq(s, &snap_b)),
+    )
+    .await
+    .expect("snap B published")
+    .expect("channel open");
+
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(decide_on(&w, &dec_rx.borrow().clone()), live);
+    assert_eq!(
+        decide_on(w.copies_world().expect("copies"), &dec_rx.borrow().clone()),
+        t0
+    );
+    assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
+
+    monitor.stop().await;
+    stop_tx.send_replace(true);
+    task.join_next()
+        .await
+        .expect("one task")
+        .expect("tell_engine stopped cleanly");
 }

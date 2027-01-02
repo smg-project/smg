@@ -144,9 +144,7 @@ impl ListCell {
                     members: make(live),
                     next: Self::default(),
                 });
-                if let Some(engine) = track {
-                    engine.track_list(&made);
-                }
+                let _ = track.map(|engine| engine.track_list(&made));
                 made
             });
             if filled && warn {

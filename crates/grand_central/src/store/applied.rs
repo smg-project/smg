@@ -290,10 +290,13 @@ impl Applied {
         keeps: Option<bool>,
         mut after: impl FnMut(bool),
     ) {
-        let staged = [Some(self), self.copies.as_deref()].map(|a| {
+        let mut staged = [Some(self), self.copies.as_deref()].map(|a| {
             a.filter(|a| keeps != Some(!a.spec.engine().keeps_loads()))
                 .map(|a| (a, a.engine.stage_preconvert(loads, now)))
         });
+        for (a, s) in staged.iter_mut().flatten() {
+            a.engine.finish_staged(s);
+        }
         for (i, item) in staged.into_iter().enumerate() {
             if let Some((a, s)) = item {
                 a.engine.publish_staged(s);

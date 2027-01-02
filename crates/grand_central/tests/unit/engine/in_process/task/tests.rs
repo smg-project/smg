@@ -1086,7 +1086,8 @@ async fn preconvert_loads_covers_named_override_documents_and_drops_retired_outs
     .expect("spec 2 validates");
     engine.apply(spec2).expect("apply gen 2");
     let doc2 = engine.in_force();
-    let (_, [live, retired], _) = engine.collect_tracked(doc2.applied, None);
+    let (app, [live, retired], _) = engine.collect_tracked(None);
+    assert_eq!(app, Some(doc2.applied));
     assert!(engine.tracked.try_lock().is_some());
     assert!(
         live.is_empty(),
@@ -1373,9 +1374,9 @@ async fn list_warmed_between_stage_preconvert_and_publish_staged_gets_incoming_s
         1
     );
 
-    let staged = engine.stage_preconvert(&snap_b, t0 + Duration::from_millis(10));
+    let mut staged = engine.stage_preconvert(&snap_b, t0 + Duration::from_millis(10));
 
-    // Warm a brand-new list between stage_preconvert and publish_staged while t.1 still points to A.
+    // Warm a brand-new list between stage_preconvert and finish_staged while t.1 still points to A.
     let _ = engine.under(&engine.in_force()).warm_members(list_b.lent());
     assert!(engine.members_of(list_b.lent()).reported_is(&snap_a));
     let _ = ON_PATH_WORK.replace((0, 0));
@@ -1389,6 +1390,7 @@ async fn list_warmed_between_stage_preconvert_and_publish_staged_gets_incoming_s
         "intervening warm must still serve prior snapshot A before publish_staged"
     );
 
+    engine.finish_staged(&mut staged);
     engine.publish_staged(staged);
 
     assert!(engine.members_of(list_b.lent()).reported_is(&snap_b));
@@ -1416,4 +1418,183 @@ async fn list_warmed_between_stage_preconvert_and_publish_staged_gets_incoming_s
         3
     );
     assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn catchup_bounds_registrations_and_later_warmers_prepare_incoming_snapshot() {
+    use std::sync::{atomic::AtomicU8, OnceLock};
+
+    use parking_lot::Mutex;
+    use smg_worker::{
+        common_proto::EngineLoad,
+        test_support::{
+            panicking_reads_with, LoadReaders, WorkerMonitor, WorkerRegistry, PANIC_URL,
+        },
+    };
+
+    use crate::engine::records::ON_PATH_WORK;
+
+    let engine = preset("least_load");
+    let workers = pool(4);
+    let reg = Arc::new(WorkerRegistry::new());
+    for w in workers.iter() {
+        reg.register(Arc::clone(w)).expect("register");
+    }
+    let mon = Arc::new(WorkerMonitor::new(
+        reg,
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let t0 = Instant::now();
+    let push = |short: usize, dt_ms: u64| {
+        for (i, w) in workers.iter().enumerate() {
+            mon.apply_pushed_load(
+                w,
+                0,
+                &EngineLoad {
+                    waiting_requests: if i == short { 0 } else { 90_000 },
+                    ..EngineLoad::default()
+                },
+                t0 + Duration::from_millis(dt_ms),
+            );
+        }
+        mon.flush_pushed_for_test();
+        mon.load_snapshot()
+    };
+    let snap_a = push(1, 0);
+    let snap_b = push(3, 10);
+    mon.stop().await;
+    assert!(snap_b.cursor().is_after(snap_a.cursor()));
+
+    let list_0 = Arc::new(PublishedList::new(Arc::clone(&workers)));
+    let mid_warmed = Arc::new(PublishedList::new(Arc::clone(&workers)));
+    let late_warmed = Arc::new(PublishedList::new(Arc::clone(&workers)));
+    let stage_mask = Arc::new(AtomicU8::new(0));
+    let churn_mask = Arc::new(AtomicU8::new(0));
+    let catchup_passes = Arc::new(AtomicUsize::new(0));
+    let list0_stayed_a = Arc::new(AtomicBool::new(false));
+    let kept_lists: Arc<Mutex<Vec<PublishedList>>> = Arc::new(Mutex::new(Vec::new()));
+    type Workers = Arc<[Arc<dyn Worker>]>;
+    let churn_pool_cell: Arc<OnceLock<Workers>> = Arc::new(OnceLock::new());
+
+    let (c_eng, c_mask, c_passes, c_kept, c_pool, c_late, c_l0, c_stayed, c_snap_a) = (
+        Arc::clone(&engine),
+        Arc::clone(&churn_mask),
+        Arc::clone(&catchup_passes),
+        Arc::clone(&kept_lists),
+        Arc::clone(&churn_pool_cell),
+        Arc::clone(&late_warmed),
+        Arc::clone(&list_0),
+        Arc::clone(&list0_stayed_a),
+        Arc::clone(&snap_a),
+    );
+    let churn_worker = panicking_reads_with(
+        ready_worker("http://churn-0:8000", MODEL),
+        Arc::clone(&churn_mask),
+        Arc::new(move || {
+            let pass = c_passes.fetch_add(1, Ordering::AcqRel) + 1;
+            if pass == 1 {
+                let _ = c_eng.under(&c_eng.in_force()).warm_members(c_late.lent());
+                let _ = c_eng.under(&c_eng.in_force()).warm_members(c_l0.lent());
+                c_stayed.store(
+                    c_eng.members_of(c_l0.lent()).reported_is(&c_snap_a),
+                    Ordering::Release,
+                );
+            }
+            if pass < 8 {
+                let next = PublishedList::new(Arc::clone(c_pool.get().expect("churn pool")));
+                c_mask.store(0, Ordering::Release);
+                let _ = c_eng.members_of(next.lent());
+                c_mask.store(PANIC_URL, Ordering::Release);
+                c_kept.lock().push(next);
+            }
+        }),
+    );
+    let churn_pool: Arc<[Arc<dyn Worker>]> = vec![churn_worker].into();
+    let _ = churn_pool_cell.set(Arc::clone(&churn_pool));
+
+    let (s_eng, s_mask, s_cmask, s_mid, s_kept, s_cpool) = (
+        Arc::clone(&engine),
+        Arc::clone(&stage_mask),
+        Arc::clone(&churn_mask),
+        Arc::clone(&mid_warmed),
+        Arc::clone(&kept_lists),
+        Arc::clone(&churn_pool),
+    );
+    let stage_probe = PublishedList::new(
+        vec![panicking_reads_with(
+            ready_worker("http://stage-probe:8000", MODEL),
+            Arc::clone(&stage_mask),
+            Arc::new(move || {
+                s_mask.store(0, Ordering::Release);
+                let _ = s_eng.under(&s_eng.in_force()).warm_members(s_mid.lent());
+                let first_churn = PublishedList::new(Arc::clone(&s_cpool));
+                let _ = s_eng.members_of(first_churn.lent());
+                s_cmask.store(PANIC_URL, Ordering::Release);
+                s_kept.lock().push(first_churn);
+            }),
+        )]
+        .into(),
+    );
+
+    engine.preconvert_loads(&snap_a, t0);
+    let _ = engine.under(&engine.in_force()).warm_members(list_0.lent());
+    let _ = engine.members_of(stage_probe.lent());
+    assert!(engine.members_of(list_0.lent()).reported_is(&snap_a));
+
+    stage_mask.store(PANIC_URL, Ordering::Release);
+    engine.preconvert_loads(&snap_b, t0 + Duration::from_millis(10));
+
+    assert_eq!(
+        catchup_passes.load(Ordering::Acquire),
+        1,
+        "catch-up must bound to one pass past the registration cutoff"
+    );
+    assert!(
+        list0_stayed_a.load(Ordering::Acquire),
+        "re-warming a pre-cutoff list during catch-up must keep prior snapshot A"
+    );
+    for (name, list) in [
+        ("list_0", &list_0),
+        ("mid_warmed", &mid_warmed),
+        ("late_warmed", &late_warmed),
+    ] {
+        assert!(
+            engine.members_of(list.lent()).reported_is(&snap_b),
+            "{name} must hold incoming snapshot B rows after publication"
+        );
+        let _ = ON_PATH_WORK.replace((0, 0));
+        assert_eq!(
+            picked(&engine, &asks(10, list, Some(Arc::clone(&snap_b)))),
+            3
+        );
+        assert_eq!(
+            ON_PATH_WORK.replace((0, 0)),
+            (0, 0),
+            "{name} must incur zero on-path work on B"
+        );
+    }
+
+    let reload_engine = preset("least_load");
+    reload_engine.preconvert_loads(&snap_a, t0);
+    let gen1_list = PublishedList::new(Arc::clone(&workers));
+    let _ = reload_engine
+        .under(&reload_engine.in_force())
+        .warm_members(gen1_list.lent());
+    let mut staged_reload = reload_engine.stage_preconvert(&snap_b, t0 + Duration::from_millis(10));
+    assert_eq!(staged_reload.1.len(), 1);
+    let weak_gen1 = Arc::downgrade(&staged_reload.1[0].0);
+    reload_engine
+        .apply(stock("least_load", 2))
+        .expect("reload least_load gen 2");
+    drop(gen1_list);
+    reload_engine.finish_staged(&mut staged_reload);
+    assert_eq!(
+        weak_gen1.strong_count(),
+        0,
+        "finish_staged must drop superseded generation entries instead of retaining them"
+    );
+    reload_engine.publish_staged(staged_reload);
 }
