@@ -3890,4 +3890,141 @@ mod unread_prompt_tests {
             1
         );
     }
+
+    #[tokio::test]
+    async fn http_local_unread_prices_dark_reported_and_multi_model_pools() {
+        use smg_worker::runtime::PoolRoutingSummary;
+
+        use crate::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                records::{self, DecisionClock, Live, PoolRecords},
+                view::{Constraints, Phase},
+            },
+        };
+
+        let http_w = |url: &str, model: &str| -> Arc<dyn Worker> {
+            let w = BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new(model))
+                .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
+        };
+        let workers = vec![
+            http_w("http://la:8000", "http-m"),
+            http_w("http://lb:8000", "http-m"),
+            http_w("http://lc:8000", "http-m"),
+        ];
+        let rt_a = workers[0].runtime_state().expect("rt_a");
+        workers[0].increment_load();
+        workers[1].increment_load();
+        workers[1].increment_load();
+        workers[2].increment_load();
+        workers[2].increment_load();
+        workers[2].increment_load();
+
+        let other_workers = vec![
+            http_w("http://oa:8000", "other-http-m"),
+            http_w("http://ob:8000", "other-http-m"),
+        ];
+        other_workers[0].increment_load();
+        other_workers[1].increment_load();
+        other_workers[1].increment_load();
+
+        let mut doc = PolicySpec::preset("least_load").expect("preset");
+        doc.generation = 1;
+        let spec = AppliedSpec::validate(&doc).expect("valid");
+        let clock = DecisionClock::new();
+        let summary = PoolRoutingSummary::from_workers(&workers).expect("summary");
+        let mut pool = PoolRecords::new(&workers, &spec, &clock);
+        pool.set_summary(&summary);
+        let pair_workers = workers[..2].to_vec();
+        let pair_summary = PoolRoutingSummary::from_workers(&pair_workers).expect("pair summary");
+        let mut pair_pool = PoolRecords::new(&pair_workers, &spec, &clock);
+        pair_pool.set_summary(&pair_summary);
+        let other_summary =
+            PoolRoutingSummary::from_workers(&other_workers).expect("other summary");
+        let mut other_pool = PoolRecords::new(&other_workers, &spec, &clock);
+        other_pool.set_summary(&other_summary);
+        let cx = Constraints::default();
+        let decide_in = |p: &PoolRecords,
+                         ws: &[Arc<dyn Worker>],
+                         model: &'static str,
+                         loads: Option<&Arc<LoadSnapshot>>| {
+            let live = Live::at(spec.engine(), &clock, Instant::now(), loads, None);
+            let mut facts = RequestFacts {
+                model,
+                phase: Phase::Single,
+                seed: 7,
+                ..RequestFacts::default()
+            };
+            records::decide(spec.engine(), p, ws, &live, &mut facts, &cx)
+                .pick()
+                .expect("pick")
+                .targets
+                .as_slice()[0]
+                .position
+        };
+
+        // Dark 3-worker and 2-worker HTTP pools: 30k unread on A redirects to B; release restores A.
+        let g = rt_a.hold_unread_tokens(30_000).expect("guard");
+        assert!(summary.has_unread());
+        assert!(!other_summary.has_unread());
+        assert_eq!(decide_in(&pool, &workers, "http-m", None), 1);
+        assert_eq!(decide_in(&pair_pool, &pair_workers, "http-m", None), 1);
+        assert_eq!(
+            decide_in(&other_pool, &other_workers, "other-http-m", None),
+            0
+        );
+        g.release();
+        assert!(!summary.has_unread());
+        assert_eq!(decide_in(&pool, &workers, "http-m", None), 0);
+        assert_eq!(decide_in(&pair_pool, &pair_workers, "http-m", None), 0);
+
+        // Reported HTTP pools (LoadReportSource::Poll, no prefill_pending_tokens): 30k on A redirects to B.
+        let poll_report = |running: i32| WorkerLoadResponse {
+            dp_rank_count: 1,
+            source: LoadReportSource::Poll,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: running,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let poll_snap = Arc::new(LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (workers[0].url().to_owned(), poll_report(1)),
+                (workers[1].url().to_owned(), poll_report(2)),
+                (workers[2].url().to_owned(), poll_report(3)),
+            ],
+            |url| workers.iter().find(|w| w.url() == url).cloned(),
+        ));
+        let gp = rt_a.hold_unread_tokens(30_000).expect("poll guard");
+        assert_eq!(decide_in(&pool, &workers, "http-m", Some(&poll_snap)), 1);
+        assert_eq!(
+            decide_in(&pair_pool, &pair_workers, "http-m", Some(&poll_snap)),
+            1
+        );
+        gp.release();
+        assert_eq!(decide_in(&pool, &workers, "http-m", Some(&poll_snap)), 0);
+        assert_eq!(
+            decide_in(&pair_pool, &pair_workers, "http-m", Some(&poll_snap)),
+            0
+        );
+
+        // Multi-model coexistence: gRPC pushed snapshot on another model still allows HTTP local unread.
+        let fx_g = UnreadFixture::new_for_model("grpc-m", &[Some(20_000), Some(0)], &[1, 3]);
+        let g_snap = fx_g.snap();
+        let g1 = rt_a.hold_unread_tokens(u32::MAX).expect("g1");
+        let g2 = rt_a.hold_unread_tokens(u32::MAX).expect("g2");
+        assert_eq!(rt_a.unread_tokens(), u32::MAX);
+        assert_eq!(decide_in(&pool, &workers, "http-m", Some(&g_snap)), 1);
+        drop((g1, g2));
+        assert_eq!(rt_a.unread_tokens(), 0);
+        assert!(!summary.has_unread());
+        assert_eq!(decide_in(&pool, &workers, "http-m", Some(&g_snap)), 0);
+    }
 }

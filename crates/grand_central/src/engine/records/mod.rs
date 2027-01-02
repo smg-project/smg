@@ -211,9 +211,8 @@ thread_local! {
 
 macro_rules! with_unread {
     ($live:expr, ($engine:expr, $pool:expr, $workers:expr), $facts:expr, $draw:literal, |$f:ident| $body:expr) => {
-        if let Some(loads) = $live.unread_loads($pool) {
-            $live
-                .with_unread_cold::<$draw, _>(($engine, $pool, $workers), loads, $facts, |$f| $body)
+        if $live.has_unread($pool) {
+            $live.with_unread_cold::<$draw, _>(($engine, $pool, $workers), $facts, |$f| $body)
         } else {
             let $f = $facts;
             $body
@@ -255,8 +254,19 @@ impl<'a> Live<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn unread_loads(&self, pool: &PoolRecords) -> Option<&'a Arc<LoadSnapshot>> {
-        self.loads.filter(|l| pool.regular && l.has_unread())
+    pub(crate) fn has_unread(&self, pool: &PoolRecords) -> bool {
+        if !pool.regular {
+            return false;
+        }
+        if let Some(loads) = self.loads {
+            if loads.has_unread() {
+                return true;
+            }
+        }
+        if let Some(summary) = &pool.summary {
+            return summary.has_unread();
+        }
+        false
     }
 
     #[cold]
@@ -264,28 +274,51 @@ impl<'a> Live<'a> {
     pub(crate) fn with_unread_cold<const DRAW: bool, R>(
         &self,
         (engine, pool, workers): (&Engine, &PoolRecords, &[Arc<dyn Worker>]),
-        loads: &Arc<LoadSnapshot>,
         facts: &mut RequestFacts<'_>,
         run: impl FnOnce(&mut RequestFacts<'_>) -> R,
     ) -> R {
         use super::view::UnreadView;
-        let needed = !workers.is_empty() && engine.needs_for_phase(Phase::Single).loads;
-        if !needed || !loads.has_unread_for_model(facts.model) {
+        if workers.is_empty() || !engine.needs_for_phase(Phase::Single).loads {
             return run(facts);
         }
-        let held = pool.reported.load();
-        let hit = held.as_deref().filter(|r| r.is_of(loads));
-        let made = (!DRAW && hit.is_none())
-            .then(|| pool.convert(workers, loads, self, &held))
-            .flatten();
-        let (unread, covered) = match hit.or(made.as_deref()) {
-            Some(r) if r.unread.is_empty() => return run(facts),
-            Some(r) => (UnreadView::Joined(&r.unread), r.unread_covered),
-            None if pool.states.is_empty() => return run(facts),
-            None => {
-                let raw = UnreadView::Drawn(loads.unread_table(), &pool.states, workers);
-                (raw, false)
+        let local = || {
+            pool.local_unread_on()
+                .then_some((UnreadView::Local(&pool.states), true))
+        };
+        let held;
+        let made;
+        let pushed = self
+            .loads
+            .filter(|l| l.has_unread() && l.has_unread_for_model(facts.model));
+        let chosen = match pushed {
+            Some(loads) => {
+                held = pool.reported.load();
+                let hit = held.as_deref().filter(|r| r.is_of(loads));
+                made = (!DRAW && hit.is_none())
+                    .then(|| pool.convert(workers, loads, self, &held))
+                    .flatten();
+                match hit.or(made.as_deref()) {
+                    Some(r) if r.unread.is_empty() => local(),
+                    Some(r) => Some((UnreadView::Joined(&r.unread), r.unread_covered)),
+                    None if pool.states.is_empty() => None,
+                    None if pool.local_unread_on()
+                        && pool
+                            .fixed
+                            .iter()
+                            .all(|row| row.wire_modes == WireModes::HTTP) =>
+                    {
+                        local()
+                    }
+                    None => Some((
+                        UnreadView::Drawn(loads.unread_table(), &pool.states, workers),
+                        false,
+                    )),
+                }
             }
+            None => local(),
+        };
+        let Some((unread, covered)) = chosen else {
+            return run(facts);
         };
         let view = DecodeKv {
             covered,
@@ -1093,6 +1126,13 @@ impl PoolRecords {
 
     pub(crate) fn regular(&self) -> bool {
         self.regular
+    }
+
+    #[inline(always)]
+    pub(crate) fn local_unread_on(&self) -> bool {
+        self.summary
+            .as_deref()
+            .is_some_and(PoolRoutingSummary::has_unread)
     }
 
     /// Each worker's id, by its place in the list: the one its program stated ([`FixedFacts::id`]),

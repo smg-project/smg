@@ -210,7 +210,7 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 
 - The wait is estimated from queued and running token work, the drain rate and active KV pressure.
 
-- With no reports the scorer uses the counts of requests in flight.
+- With no reports the scorer uses the counts of requests in flight, plus any gateway-local unread prompt tokens on HTTP `single` workers.
 
 - A pushed gRPC or direct-ZMQ report can also state the prompt tokens of every request that has no output yet (`prefill_pending_tokens`).
   An engine's queue leaves out the prompts that it is reading; this figure does not.
@@ -225,6 +225,9 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 
 - Those tokens are whole prompts, their cached part too, so no other stage reads them.
   To score by the queue's tokens alone, use `least-cost` over `load.waiting_uncached_tokens`.
+
+- An HTTP `single` worker without pushed `prefill_pending_tokens` credits its gateway-local prompt tokens until the first response byte or drop.
+  That keeps long HTTP prompts from colliding before the first load report or between load polls without penalizing decode after the first byte.
 
 - It reads its sends from the profile's tally of sends.
   `StageBuild::dispatch_credit` hands a registered scorer that tally, and the `sent.` terms of `least-cost` read it.

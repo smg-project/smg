@@ -1271,6 +1271,7 @@ pub(crate) enum UnreadView<'a> {
         &'a [std::sync::Arc<WorkerRuntime>],
         &'a [std::sync::Arc<dyn Worker>],
     ),
+    Local(&'a [std::sync::Arc<WorkerRuntime>]),
 }
 
 /// Worker-owned pages borrowed once for the decision. The slot on each
@@ -1592,7 +1593,7 @@ impl<'a> RequestFacts<'a> {
         self.decode_kv.filter(|v| !v.pages.is_empty())
     }
 
-    /// Eligible `(prefill_pending_tokens, observe_lead_ms)` for single-worker `c` in O(1).
+    /// Eligible pushed or gateway-local `(unread_tokens, observe_lead_ms)` for single-worker `c` in O(1).
     #[inline(always)]
     pub(crate) fn unread_at(&self, c: &Candidate) -> Option<(u32, u8)> {
         #[cfg(feature = "in-process")]
@@ -1601,11 +1602,29 @@ impl<'a> RequestFacts<'a> {
             return match self.decode_kv?.unread? {
                 UnreadView::Joined(rows) => rows.get(at).copied().flatten(),
                 UnreadView::Drawn(t, s, w) => t.get(s.get(at)?.load_key(), w.get(at)?.as_ref()),
+                UnreadView::Local(states) => c
+                    .wire_modes
+                    .contains(WireModes::HTTP)
+                    .then(|| (states.get(at).map_or(0, |s| s.unread_tokens()), 0)),
             };
         }
         #[cfg(not(feature = "in-process"))]
         let _ = (self, c);
         None
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_local_unread(&self) -> bool {
+        #[cfg(feature = "in-process")]
+        return matches!(
+            self.decode_kv.and_then(|v| v.unread),
+            Some(UnreadView::Local(_))
+        );
+        #[cfg(not(feature = "in-process"))]
+        {
+            let _ = self;
+            false
+        }
     }
 }
 

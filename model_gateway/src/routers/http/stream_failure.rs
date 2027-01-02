@@ -7,7 +7,8 @@ use axum::{http::StatusCode, response::Response};
 use bytes::Bytes;
 use serde_json::json;
 use smg_external_router::retry::{is_request_timeout, REQUEST_TIMEOUT_CODE};
-use smg_worker::identity::basic::Worker;
+use smg_grand_central::engine::TEXT_BYTES_PER_TOKEN;
+use smg_worker::{identity::basic::Worker, runtime::UnreadTokensGuard};
 use tracing::warn;
 
 use super::{super::common::copies::LiveMirror, answer_times::AnswerTimes, usage::ReportedUsage};
@@ -125,6 +126,7 @@ pub(crate) struct RelaySource {
     pub(crate) mirror: Option<LiveMirror>,
     /// The request's ID where its answer writes a log line, which then needs the answer's usage.
     pub(crate) logged_id: Option<String>,
+    unread_credit: Option<UnreadTokensGuard>,
 }
 
 impl RelaySource {
@@ -164,6 +166,21 @@ impl RelaySource {
             times: None,
             mirror: None,
             logged_id: None,
+            unread_credit: None,
+        }
+    }
+
+    pub(crate) fn hold_unread(&mut self, tokens: u32) {
+        if tokens != 0 {
+            if let Some(rt) = self.worker.runtime_state() {
+                self.unread_credit = rt.hold_unread_tokens(tokens);
+            }
+        }
+    }
+
+    pub(crate) fn release_unread_credit(&self) {
+        if let Some(credit) = &self.unread_credit {
+            credit.release();
         }
     }
 
@@ -284,6 +301,14 @@ impl RelaySource {
         framed.extend_from_slice(&event);
         Bytes::from(framed)
     }
+}
+
+pub(crate) fn prompt_unread_tokens(t: Option<&[u32]>, text: Option<&str>, bytes: usize) -> u32 {
+    if let Some(tokens) = t.filter(|ids| !ids.is_empty()) {
+        return u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+    }
+    let len = text.filter(|s| !s.is_empty()).map_or(bytes, str::len);
+    u32::try_from(len / TEXT_BYTES_PER_TOKEN as usize).unwrap_or(u32::MAX)
 }
 
 pub(crate) fn on_frame_boundary(tail: &[u8]) -> bool {

@@ -327,6 +327,7 @@ impl LeastLoad {
                 peer_baseline = 0.0;
             }
         }
+        let local_unread = facts.has_local_unread();
         for (slot, &i) in out.iter_mut().zip(kept) {
             if *slot == PENDING {
                 let c = &candidates[i as usize];
@@ -342,6 +343,15 @@ impl LeastLoad {
                     fleet_has_loads,
                     peer_baseline,
                 );
+                if local_unread {
+                    let u = facts.unread_at(c).map_or(0, |(t, _)| t) as f32;
+                    let share = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+                    *slot = if fleet_has_loads {
+                        *slot + u / Self::safe_drain(rate)
+                    } else {
+                        (u + *slot * share) / Self::safe_drain(rate)
+                    };
+                }
             }
         }
     }
@@ -412,13 +422,16 @@ impl LeastLoad {
         active: Option<(u32, u32)>,
         unread: Option<(u32, u8)>,
     ) -> Result<f32, f32> {
-        if let Some(u) = unread.filter(|_| ESTIMATES) {
-            if let Some((since, at)) = entry.filter(|(s, at)| s.reaches(*at)) {
-                if let Some(owed) = self.reached(facts, (c, r), since, at, Some(u)) {
-                    return Err(owed);
+        if ESTIMATES {
+            if let Some(u) = unread {
+                if let Some((since, at)) = entry.filter(|(s, at)| s.reaches(*at)) {
+                    if let Some(owed) = self.reached(facts, (c, r), since, at, Some(u)) {
+                        return Err(owed);
+                    }
                 }
+                let entry = entry.filter(|_| !facts.has_local_unread());
+                return Ok(self.unread_owed((c, r), facts.in_flight(c), entry, u, mean));
             }
-            return Ok(self.unread_owed((c, r), facts.in_flight(c), entry, u, mean));
         }
         let sent = if active.is_some() {
             entry.map_or_else(SentCredit::default, |(since, at)| since.sent_through(at))
@@ -471,7 +484,8 @@ impl LeastLoad {
         };
         let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
         if let Some(u) = unread {
-            return Some(self.unread_owed((c, &less), in_flight, Some((since, at)), u, mean));
+            let entry = (!facts.has_local_unread()).then_some((since, at));
+            return Some(self.unread_owed((c, &less), in_flight, entry, u, mean));
         }
         Some(self.owed_row(&less, in_flight, sent, mean, None))
     }
@@ -727,6 +741,18 @@ impl LeastLoad {
         self.reported_pair_with::<true>(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
     }
 
+    #[inline(never)]
+    fn owed_pair_plain(
+        &self,
+        facts: &RequestFacts<'_>,
+        sends: &impl ReportedSends,
+        (c, r): (&Candidate, &LoadRow),
+    ) -> f32 {
+        let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+        self.owed_for::<false>(facts, (c, r), sends.entry(c), running_mean, None, None)
+            .unwrap_or_else(|owed| owed)
+    }
+
     #[inline(always)]
     fn reported_pair_with<const ESTIMATES: bool>(
         &self,
@@ -749,25 +775,34 @@ impl LeastLoad {
                 self.default_throughput
             }
         };
-        let (u0, u1) = ESTIMATES
-            .then(|| facts.unread_at(c0).zip(facts.unread_at(c1)))
-            .flatten()
-            .unzip();
-        let owed = |c: &Candidate, r, active_tokens: Option<u32>, u: Option<(u32, u8)>| {
-            let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-            self.owed_for::<ESTIMATES>(
-                facts,
-                (c, r),
-                sends.entry(c),
-                running_mean,
-                active_tokens.map(|tokens| (tokens, pool_mean)),
-                u,
+        let (w0, w1) = if ESTIMATES {
+            let (u0, u1) = match (facts.unread_at(c0), facts.unread_at(c1)) {
+                (a, b) if facts.has_local_unread() || (a.is_some() && b.is_some()) => (a, b),
+                _ => (None, None),
+            };
+            let owed = |c: &Candidate, r, active_tokens: Option<u32>, u: Option<(u32, u8)>| {
+                let running_mean =
+                    self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+                self.owed_for::<true>(
+                    facts,
+                    (c, r),
+                    sends.entry(c),
+                    running_mean,
+                    active_tokens.map(|tokens| (tokens, pool_mean)),
+                    u,
+                )
+                .unwrap_or_else(|owed| owed)
+            };
+            (owed(c0, r0, a0, u0), owed(c1, r1, a1, u1))
+        } else {
+            (
+                self.owed_pair_plain(facts, sends, (c0, r0)),
+                self.owed_pair_plain(facts, sends, (c1, r1)),
             )
-            .unwrap_or_else(|owed| owed)
         };
         Self::normalize_pair(
-            self.wait_of(r0, owed(c0, r0, a0, u0), drain(c0, s0, s1)),
-            self.wait_of(r1, owed(c1, r1, a1, u1), drain(c1, s1, s0)),
+            self.wait_of(r0, w0, drain(c0, s0, s1)),
+            self.wait_of(r1, w1, drain(c1, s1, s0)),
             o0,
             o1,
         )
@@ -926,7 +961,7 @@ impl Scorer for LeastLoad {
         if let (&[i0, i1], [o0, o1]) = (kept, &mut *out) {
             let pair = (&candidates[i0 as usize], &candidates[i1 as usize]);
             match (pair.0.load.as_ref(), pair.1.load.as_ref()) {
-                (None, None) => {
+                (None, None) if !facts.has_local_unread() => {
                     return Self::normalize_pair(
                         facts.in_flight(pair.0) as f32,
                         facts.in_flight(pair.1) as f32,
