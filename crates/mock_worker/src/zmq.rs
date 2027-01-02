@@ -4790,25 +4790,28 @@ mod tests {
             endpoint("in.sock"),
             endpoint("out.sock"),
         );
-        let bootstrap_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let bootstrap_port = kv_zmq::alloc_non_ephemeral_port(1);
         let index: u16 = 219;
         let mut cfg = test_config();
         cfg.role = Some(Role::Prefill);
         cfg.grpc_count = 2;
         cfg.bootstrap_base_port = Some(bootstrap_port - 2 - index);
+        let (rank_fut, rank_errs) =
+            with_captured_errors(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
         #[expect(
             clippy::disallowed_methods,
             reason = "serve loops until the test drops its handles"
         )]
-        let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
+        let mut rank = tokio::spawn(rank_fut);
 
-        let transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
-            .await
-            .expect("frontend handshake");
+        let transport = handshake_watching_rank(
+            &mut rank,
+            &rank_errs,
+            connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10)),
+            "frontend handshake",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
         let client = EngineCoreClient::new(transport);
         let ready = &client.engines()[0].ready_response;
         assert_eq!(ready.disaggregation_role(), Some("prefill"));
