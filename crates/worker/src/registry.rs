@@ -52,6 +52,7 @@ use crate::{
 
 mod alias_claims;
 pub mod event;
+mod peers;
 mod pool;
 pub(crate) mod snapshot;
 #[cfg(feature = "workflow")]
@@ -1754,7 +1755,7 @@ impl<G: Generation> WorkerRegistry<G> {
         .unwrap_or_default()
     }
 
-    pub fn registered_models(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[Arc<str>]>> {
+    pub(crate) fn registered_models(&self, worker: &Arc<dyn Worker>) -> Option<Arc<[Arc<str>]>> {
         let entry = self
             .worker_registered_models
             .get(&Arc::as_ptr(worker).addr())?;
@@ -1766,7 +1767,7 @@ impl<G: Generation> WorkerRegistry<G> {
         &self,
         worker: &Arc<dyn Worker>,
         model_ids: impl IntoIterator<Item = &'a str>,
-    ) -> Arc<[Arc<str>]> {
+    ) {
         let ptr = Arc::as_ptr(worker).addr();
         let models: Arc<[Arc<str>]> = model_ids
             .into_iter()
@@ -1774,8 +1775,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .map(Arc::from)
             .collect();
         self.worker_registered_models
-            .insert(ptr, (Arc::downgrade(worker), Arc::clone(&models)));
-        models
+            .insert(ptr, (Arc::downgrade(worker), models));
     }
 
     fn forget_registered_models(&self, worker: &Arc<dyn Worker>) {
@@ -3224,8 +3224,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // Before the worker becomes visible: with no origin it would read as mesh-imported, and a
         // load publish that sees the handle must find all of its models.
         self.worker_origins.insert(worker_id.clone(), origin);
-        let registered =
-            self.record_registered_models(&worker, model_ids.iter().map(String::as_str));
+        self.record_registered_models(&worker, model_ids.iter().map(String::as_str));
         // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
         // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
@@ -3240,8 +3239,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.forget_registered_models(old);
             }
         }
-        let peer = Some((&worker, registered, !model_ids.is_empty()));
-        self.peers.write().update(left.as_ref(), peer);
+        self.peers.write().update(left.as_ref(), Some(&worker));
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.after_worker_insert);
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
@@ -5161,242 +5159,8 @@ mod overload_edge {
                     self.forget_registered_models(old);
                 }
             }
-            let next = entering.as_ref().and_then(|w| {
-                self.registered_models(w)
-                    .map(|m| (w, m, shadow_set(w.as_ref()).is_none()))
-            });
-            self.peers.write().update(left.as_ref(), next);
+            self.peers.write().update(left.as_ref(), entering.as_ref());
             (left, update)
-        }
-    }
-}
-
-mod peers {
-    use Ordering::Relaxed;
-
-    use super::*;
-
-    const FAST: usize = 2;
-    const REPAIR: usize = 16;
-    const FALLBACK: usize = 14;
-    const MISS_CAP: usize = 32;
-    type W = Arc<dyn Worker>;
-    type Models = Arc<[Arc<str>]>;
-    type Key = (WorkerType, Option<u64>, u8);
-    type Bucket = (Vec<W>, FxHashMap<usize, usize>, Arc<AtomicUsize>);
-    type ByModel = FxHashMap<Arc<str>, FxHashMap<Key, Bucket>>;
-    type ByWorker = FxHashMap<usize, (Key, Models)>;
-    type Cursor = (usize, Option<Arc<AtomicUsize>>, u8, usize, usize);
-    type Out = (Vec<Cursor>, Vec<W>, Vec<(usize, Option<usize>, usize)>);
-
-    fn ptr(w: &W) -> usize {
-        Arc::as_ptr(w).cast::<()>().addr()
-    }
-
-    fn edit(b: &mut Bucket, worker: Option<&W>, p: usize) -> bool {
-        if let Some(w) = worker {
-            b.1.entry(p).or_insert_with(|| {
-                b.0.push(Arc::clone(w));
-                b.0.len() - 1
-            });
-        } else if let Some(at) = b.1.remove(&p) {
-            b.0.swap_remove(at);
-            if let Some(m) = b.0.get(at) {
-                b.1.insert(ptr(m), at);
-            }
-        }
-        b.0.is_empty()
-    }
-
-    /// Live non-shadow peer buckets keyed by model (`""` = fleet) and `(role, scope, wire)`.
-    #[derive(Debug, Default)]
-    pub(super) struct PeerSnapshot(pub(super) u64, ByModel, ByWorker);
-
-    impl PeerSnapshot {
-        pub(super) fn update(&mut self, old: Option<&W>, new: Option<(&W, Models, bool)>) {
-            old.into_iter().for_each(|o| self.remove(ptr(o)));
-            let Some((w, models, live)) = new else { return };
-            let (p, (scope, wires)) = (ptr(w), w.peer_scope());
-            self.remove(p);
-            if !live {
-                return;
-            }
-            let key = (*w.worker_type(), scope, wires & 7);
-            for m in [Arc::from("")].into_iter().chain(models.iter().cloned()) {
-                let b = self.1.entry(m).or_default().entry(key).or_default();
-                edit(b, Some(w), p);
-            }
-            self.2.insert(p, (key, models));
-            self.0 = self.0.wrapping_add(1);
-        }
-
-        fn remove(&mut self, p: usize) {
-            let Some((key, models)) = self.2.remove(&p) else {
-                return;
-            };
-            for m in [""].into_iter().chain(models.iter().map(AsRef::as_ref)) {
-                if let Some(by_k) = self.1.get_mut(m) {
-                    if by_k.get_mut(&key).is_some_and(|b| edit(b, None, p)) {
-                        by_k.remove(&key);
-                    }
-                    if by_k.is_empty() {
-                        self.1.remove(m);
-                    }
-                }
-            }
-            self.0 = self.0.wrapping_add(1);
-        }
-
-        fn probe(
-            &self,
-            (k, m, lc): (usize, &str, Option<&[AtomicUsize; 16]>),
-            (role, gw, need, skip): (WorkerType, u64, u8, &[usize]),
-            mut rep: Option<(&FxHashSet<usize>, &mut usize)>,
-            accept: &mut impl FnMut(&W) -> bool,
-            (cs, ws, ms): &mut Out,
-        ) -> bool {
-            let Some(by_k) = self.1.get(m) else {
-                return false;
-            };
-            let (need, mut bs) = (need & 7, Vec::new());
-            for (fi, s) in [None, Some(gw)].into_iter().enumerate() {
-                for w in (need..8).filter(|&w| w & need == need) {
-                    let b = by_k
-                        .get(&(role, s, w))
-                        .filter(|b| rep.is_none() || b.0.len() > FAST);
-                    if let Some(b) = b {
-                        bs.push(((fi * 8 + usize::from(w)) as u8, b));
-                    }
-                }
-            }
-            let n_w = bs.iter().filter(|(_, b)| b.0.len() > FAST).count();
-            let per = (REPAIR / n_w.max(1)).max(1);
-            for (bit, b) in bs {
-                let (len, wide) = (b.0.len(), b.0.len() > FAST);
-                let base = usize::from(wide)
-                    * (lc.map_or(&*b.2, |x| &x[usize::from(bit)]).load(Relaxed) % len);
-                let (start, n) = match rep {
-                    Some(_) => ((base + FAST) % len, per.min(len - FAST)),
-                    None => (base, FAST.min(len)),
-                };
-                let ci = wide.then(|| {
-                    cs.push((k, lc.is_none().then(|| Arc::clone(&b.2)), bit, base, 0));
-                    cs.len() - 1
-                });
-                let mut stepped = 0;
-                for i in 0..n {
-                    if rep.as_ref().is_some_and(|(_, c)| **c == 0) {
-                        break;
-                    }
-                    stepped += 1;
-                    let (at, w) = ((start + i) % len, &b.0[(start + i) % len]);
-                    let p = ptr(w);
-                    if skip.contains(&p) {
-                        continue;
-                    }
-                    if !rep.as_ref().is_some_and(|(r, _)| r.contains(&p)) && accept(w) {
-                        ws.push(Arc::clone(w));
-                        ms.push((k, ci, at));
-                    } else if let Some((_, cap)) = &mut rep {
-                        **cap = cap.saturating_sub(1);
-                    }
-                }
-                if let Some(i) = ci {
-                    cs[i].4 = (start + stepped) % len;
-                }
-            }
-            n_w > 0
-        }
-    }
-
-    impl<G: Generation> WorkerRegistry<G> {
-        /// Bounded two-pass lookup of standing unvetoed peers covering `list` and each live
-        /// registered model of a multi-model worker, dropping the peer lock before `resolve` and `vetoed`.
-        pub fn standing_peers<T: Copy + Eq>(
-            &self,
-            (cur, list, model, gw, need): (&W, &[W], &str, u64, u8),
-            (skip, (list_b, list_fb)): (&[usize], &([AtomicUsize; 16], AtomicUsize)),
-            mut accept: impl FnMut(&W, bool) -> bool,
-            resolve: impl Fn(&[W]) -> Vec<Option<T>>,
-            vetoed: impl Fn(T) -> bool,
-        ) -> Option<Vec<T>> {
-            if list.len() <= 1 {
-                return None;
-            }
-            let canon = (model != UNKNOWN_MODEL_ID).then(|| {
-                self.resolve_model_alias(model)
-                    .or_else(|| cur.canonical_model_id(model).map(Arc::from))
-            });
-            let list_m = canon.as_ref().map_or("", |c| c.as_deref().unwrap_or(model));
-            let reg = self.registered_models(cur);
-            let ms = reg.as_deref().filter(|m| m.len() > 1).unwrap_or(&[]);
-            let mut slots = vec![(None, false); 1 + ms.len()];
-            let (spec, mut rej, mut gen0) = (
-                (*cur.worker_type(), gw, need, skip),
-                FxHashSet::default(),
-                0,
-            );
-            for repair in [false, true] {
-                let (mut out, mut upto, mut k0) = (Out::default(), slots.len(), 0);
-                {
-                    let peers = self.peers.read();
-                    if repair && peers.0 != gen0 {
-                        return None;
-                    }
-                    gen0 = peers.0;
-                    let mut caps = [REPAIR, MISS_CAP];
-                    for (k, slot) in slots.iter_mut().enumerate().filter(|(_, s)| s.0.is_none()) {
-                        let before = out.1.len();
-                        let m = if k == 0 { list_m } else { ms[k - 1].as_ref() };
-                        let rep = repair.then_some((&rej, &mut caps[usize::from(k > 0)]));
-                        let tgt = (k, m, (k == 0).then_some(list_b));
-                        slot.1 = peers.probe(tgt, spec, rep, &mut |w| accept(w, k == 0), &mut out);
-                        if k == 0 {
-                            k0 = out.1.len();
-                        } else if out.1.len() == before && (repair || !slot.1) {
-                            upto = k + 1;
-                            break;
-                        }
-                    }
-                }
-                let (cs, mut ws, mut meta) = out;
-                if repair && slots[0].0.is_none() {
-                    let len = list.len();
-                    let s = (len > FALLBACK).then(|| list_fb.fetch_add(FALLBACK, Relaxed) % len);
-                    for o in (0..FALLBACK.min(len)).map(|i| &list[(s.unwrap_or(0) + i) % len]) {
-                        let p = ptr(o);
-                        let new = !skip.contains(&p) && !rej.contains(&p);
-                        if new && ws[..k0].iter().all(|w| ptr(w) != p) && accept(o, false) {
-                            ws.push(Arc::clone(o));
-                            meta.push((0, None, 0));
-                        }
-                    }
-                }
-                let (ids, mut won) = (resolve(&ws), vec![None; upto]);
-                for ((w, &(k, ci, at)), id) in ws.iter().zip(&meta).zip(ids) {
-                    if slots[k].0.is_some() {
-                        continue;
-                    }
-                    match id.filter(|&id| (k == 0 || self.is_current_handle(w)) && !vetoed(id)) {
-                        Some(id) => (slots[k].0, won[k]) = (Some(id), ci.map(|i| (i, at))),
-                        None => _ = rej.insert(ptr(w)),
-                    }
-                }
-                for (ci, (k, arc, bit, base, end)) in cs.into_iter().enumerate() {
-                    let next = won[k].filter(|&(w, _)| w == ci).map_or(end, |(_, at)| at);
-                    if (slots[k].0.is_some() || repair) && next != base {
-                        let cur = arc.as_deref().unwrap_or_else(|| &list_b[usize::from(bit)]);
-                        cur.store(next, Relaxed);
-                    }
-                }
-                if let Some(beside) = slots.iter().map(|s| s.0).collect::<Option<Vec<_>>>() {
-                    return Some(beside);
-                }
-                if !repair && slots[1..upto].iter().any(|&(a, w)| a.is_none() && !w) {
-                    return None;
-                }
-            }
-            None
         }
     }
 }

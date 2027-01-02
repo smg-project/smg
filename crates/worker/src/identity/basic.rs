@@ -187,7 +187,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// The worker's connection mode: HTTP, gRPC or ZMQ.
     fn connection_mode(&self) -> &ConnectionMode;
 
-    /// Opaque `(gateway_scope, wire_mask)` peer bucket key.
+    /// Standing-peer bucket key: the one gateway that dials this worker (`None` for any) and its
+    /// wire bits; `WorkerRegistry::standing_peers` matches every superset of a refused worker's.
     fn peer_scope(&self) -> (Option<u64>, u8) {
         (None, 1 << (*self.connection_mode() as u8))
     }

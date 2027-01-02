@@ -8821,7 +8821,7 @@ fn peer_snapshot_tracks_live_membership_only_after_registry_write() {
     let skip = [Arc::as_ptr(&w0).cast::<()>().addr()];
     let find = || {
         reg.standing_peers(
-            (&w0, &list, "m-a", 0, 1),
+            (&w0, &list, "m-a", 0),
             (&skip, &cursors),
             |w, _| w.is_healthy(),
             |ws| {
@@ -8854,4 +8854,215 @@ fn peer_snapshot_tracks_live_membership_only_after_registry_write() {
     assert_eq!(find(), None);
     assert!(reg.remove(&id_s).is_some());
     assert!(reg.remove(&id0).is_some());
+}
+
+#[test]
+fn standing_peers_declines_veto_when_refused_handle_is_unregistered() {
+    let make = |url: &str, models: &[&str]| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(
+                    models
+                        .iter()
+                        .map(|m| ModelCard::new(*m))
+                        .collect::<Vec<_>>(),
+                )
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let reg = WorkerRegistry::new();
+    let w0 = make("http://peer-unreg-0:8080", &["m-a", "m-b"]);
+    let p1 = make("http://peer-unreg-1:8080", &["m-a"]);
+    let id0 = reg.register(Arc::clone(&w0)).expect("register w0");
+    let id1 = reg.register(Arc::clone(&p1)).expect("register p1");
+    let w0_unreg = make("http://peer-unreg-0:8080", &["m-a", "m-b"]);
+
+    let cursors: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&p1)]);
+    let skip = [
+        Arc::as_ptr(&w0).cast::<()>().addr(),
+        Arc::as_ptr(&w0_unreg).cast::<()>().addr(),
+    ];
+    let beside = reg.standing_peers(
+        (&w0_unreg, &list, "m-a", 0),
+        (&skip, &cursors),
+        |w, _| w.is_healthy(),
+        |ws| {
+            ws.iter()
+                .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                .collect()
+        },
+        |_| false,
+    );
+    assert_eq!(
+        beside, None,
+        "unregistered replacement handle must decline veto rather than skipping secondary models"
+    );
+    assert!(reg.remove(&id1).is_some());
+    assert!(reg.remove(&id0).is_some());
+}
+
+#[test]
+fn single_model_fallback_requires_live_peer_snapshot_membership() {
+    let make = |url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("m-a")])
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let reg = WorkerRegistry::new();
+    let w0 = make("http://peer-single-0:8080");
+    let id0 = reg.register(Arc::clone(&w0)).expect("register w0");
+    let w1 = make("http://peer-single-1:8080");
+
+    let (reached_rx, resume_tx) = reg.arm_before_worker_insert_pause();
+    let cursors: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let skip = [Arc::as_ptr(&w0).cast::<()>().addr()];
+    let find = || {
+        reg.standing_peers(
+            (&w0, &list, "m-a", 0),
+            (&skip, &cursors),
+            |w, _| w.is_healthy(),
+            |ws| {
+                ws.iter()
+                    .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                    .collect()
+            },
+            |_| false,
+        )
+    };
+    let id1 = std::thread::scope(|s| {
+        let h = s.spawn(|| reg.register(Arc::clone(&w1)));
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("pause before workers.insert");
+        assert_eq!(
+            find(),
+            None,
+            "single-model fallback must not return a worker before PeerSnapshot records it"
+        );
+        resume_tx.send(()).expect("resume");
+        h.join().expect("join").expect("register w1")
+    });
+    let p1 = Arc::as_ptr(&w1).cast::<()>().addr();
+    assert_eq!(find(), Some(vec![p1]));
+    assert!(reg.remove(&id1).is_some());
+    assert!(reg.remove(&id0).is_some());
+}
+
+#[test]
+fn concurrent_repairs_never_skip_an_eligible_peer_across_the_window() {
+    let make = |url: &str, models: &[&str], ready: bool| -> Arc<dyn Worker> {
+        let w = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(
+                    models
+                        .iter()
+                        .map(|m| ModelCard::new(*m))
+                        .collect::<Vec<_>>(),
+                )
+                .health_config(no_health_check())
+                .build(),
+        );
+        if !ready {
+            w.set_status(WorkerStatus::NotReady);
+        }
+        w
+    };
+    let reg = WorkerRegistry::new();
+    let p_a = make("http://peer-conc-a:8080", &["m-a"], true);
+    let _ = reg.register(Arc::clone(&p_a)).expect("register p_a");
+    let w_b0 = make("http://peer-conc-b0:8080", &["m-b"], true);
+    let _ = reg.register(Arc::clone(&w_b0)).expect("register w_b0");
+    let w_ref = make("http://peer-conc-ref:8080", &["m-a", "m-b"], true);
+    let _ = reg.register(Arc::clone(&w_ref)).expect("register w_ref");
+    for i in 2..18 {
+        let u = make(&format!("http://peer-conc-u{i}:8080"), &["m-b"], false);
+        let _ = reg.register(u).expect("register u");
+    }
+    let w_e18 = make("http://peer-conc-e18:8080", &["m-b"], true);
+    let _ = reg.register(Arc::clone(&w_e18)).expect("register e18");
+    for i in 19..36 {
+        let u = make(&format!("http://peer-conc-u{i}:8080"), &["m-b"], false);
+        let _ = reg.register(u).expect("register u");
+    }
+
+    let p_b0 = Arc::as_ptr(&w_b0).cast::<()>().addr();
+    let p_e18 = Arc::as_ptr(&w_e18).cast::<()>().addr();
+    let skip = [Arc::as_ptr(&w_ref).cast::<()>().addr()];
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_ref), Arc::clone(&p_a)]);
+    let cursors1: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let cursors2: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    use std::sync::mpsc;
+    let (p1_tx, p1_rx) = mpsc::channel();
+    let (p2_tx, p2_rx) = mpsc::channel();
+
+    std::thread::scope(|s| {
+        let (reg_r, w_ref_r, list_r, skip_r, c1_r) = (&reg, &w_ref, &list, &skip, &cursors1);
+        let h1 = s.spawn(move || {
+            let paused = std::cell::Cell::new(false);
+            reg_r.standing_peers(
+                (w_ref_r, list_r, "m-a", 0),
+                (skip_r, c1_r),
+                |w, _| w.is_healthy(),
+                |ws| {
+                    ws.iter()
+                        .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                        .collect()
+                },
+                |id| {
+                    if id == p_b0 {
+                        if !paused.replace(true) {
+                            p1_tx.send(()).expect("signal pass 1 done");
+                            p2_rx
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .expect("wait for thread 2 repair");
+                        }
+                        return true;
+                    }
+                    false
+                },
+            )
+        });
+        p1_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("thread 1 reached vetoed");
+        let r2 = reg.standing_peers(
+            (&w_ref, &list, "m-a", 0),
+            (&skip, &cursors2),
+            |w, _| w.is_healthy(),
+            |ws| {
+                ws.iter()
+                    .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                    .collect()
+            },
+            |id| id == p_b0,
+        );
+        assert_eq!(r2, None);
+        p2_tx.send(()).expect("resume thread 1");
+        assert_eq!(h1.join().expect("join thread 1"), None);
+    });
+
+    let found = reg.standing_peers(
+        (&w_ref, &list, "m-a", 0),
+        (&skip, &cursors2),
+        |w, _| w.is_healthy(),
+        |ws| {
+            ws.iter()
+                .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                .collect()
+        },
+        |id| id == p_b0,
+    );
+    assert!(
+        found.as_ref().is_some_and(|ids| ids.contains(&p_e18)),
+        "concurrent repairs must not skip eligible peer at index 18: {found:?}"
+    );
 }

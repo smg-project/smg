@@ -1732,9 +1732,9 @@ async fn wildcard_role_lists_never_interfere_with_each_others_peer_cursors() {
 
 #[tokio::test(start_paused = true)]
 async fn a_multi_model_worker_with_distinct_vetoed_peers_repairs_linearly() {
-    let mut peer = Peer::new(66);
+    let mut peer = Peer::new(10);
     peer.read_hello().await;
-    let secondary = 64usize;
+    let secondary = 7usize;
     let total = 2 + 2 * secondary;
     let host = Host::serving(preset("round_robin"), total, &peer, |at| match at {
         0 => std::iter::once(MODEL.to_owned())
@@ -1773,7 +1773,7 @@ async fn a_multi_model_worker_with_distinct_vetoed_peers_repairs_linearly() {
     let left = veto_said(&mut peer, host.rows[0]).await;
     assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
     assert!(
-        probes <= 2 * (secondary + 1) + 5,
+        probes <= 32,
         "repair across {secondary} models with distinct vetoed peers scanned {probes} candidates"
     );
 }
@@ -1782,7 +1782,7 @@ async fn a_multi_model_worker_with_distinct_vetoed_peers_repairs_linearly() {
 async fn a_multi_model_worker_peer_lookup_stays_linear_without_per_model_list_rescanning() {
     let mut peer = Peer::new(1);
     peer.read_hello().await;
-    let secondary = 64usize;
+    let secondary = 7usize;
     let host = Host::serving(preset("round_robin"), secondary + 1, &peer, |at| {
         if at == 0 {
             std::iter::once(MODEL.to_owned())
@@ -1804,8 +1804,210 @@ async fn a_multi_model_worker_peer_lookup_stays_linear_without_per_model_list_re
     let left = veto_said(&mut peer, host.rows[0]).await;
     assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
     assert!(
-        probes <= secondary + 5,
+        probes <= 16,
         "multi-model lookup scanned {probes} candidates for {} models",
+        secondary + 1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_registered_with_unknown_and_a_named_model_requires_a_named_peer_on_wildcard() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::serving(preset("round_robin"), 2, &peer, |at| {
+        if at == 0 {
+            vec![UNKNOWN_MODEL_ID.to_owned(), MODEL.to_owned()]
+        } else {
+            vec![SECOND_MODEL.to_owned()]
+        }
+    });
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+
+    let req = |id, list| PlaceRequest {
+        request_id: Some(id),
+        ..PlaceRequest::of(UNKNOWN_MODEL_ID, WorkerLists::Single(list))
+    };
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host
+        .asked(&mut peer, &req("\u{1}", host.list.lent()), told)
+        .await;
+    let mut placement = asked
+        .place(&req("\u{1}", host.list.lent()))
+        .expect("B peer holds");
+    placement.sent(Side::Single);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("wildcard refusal on [unknown, A] with only a B peer must not veto A's sole worker");
+    };
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+
+    let key = "http://worker-2:8000".to_owned();
+    let facts = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        models: vec![UNKNOWN_MODEL_ID.to_owned(), MODEL.to_owned()],
+        dp_size: 1,
+        wire_modes: WireModes::HTTP,
+        reachable_from: Reachability::Any,
+        ..WorkerFacts::default()
+    };
+    let Some(crate::store::MembershipChange::Registered { id: row2 }) =
+        host.objects.upsert(&host.store, facts, Registrant::Control)
+    else {
+        panic!("upsert w2");
+    };
+    let w2 = host
+        .objects
+        .registry()
+        .get(&host.objects.object(row2).expect("id 2"))
+        .expect("w2");
+    w2.set_status(WorkerStatus::Ready);
+
+    let full_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[0]),
+        Arc::clone(&host.workers[1]),
+        Arc::clone(&w2),
+    ]));
+    let told = pick_of(&[host.rows[0], row2]);
+    let (_, asked) = host
+        .asked(&mut peer, &req("\u{2}", full_list.lent()), told)
+        .await;
+    let mut placement = asked
+        .place(&req("\u{2}", full_list.lent()))
+        .expect("twin holds");
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn winning_one_wire_bucket_leaves_other_wire_bucket_cursors_unchanged() {
+    let both = WireModes::HTTP.union(WireModes::GRPC);
+    let third = "model-c";
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let models = |at: usize| match at {
+        0 => vec![MODEL.to_owned(), SECOND_MODEL.to_owned()],
+        1..=19 => vec![SECOND_MODEL.to_owned()],
+        20 => vec![MODEL.to_owned()],
+        21 => vec![SECOND_MODEL.to_owned(), third.to_owned()],
+        _ => vec![SECOND_MODEL.to_owned()],
+    };
+    let reach = |at: usize| {
+        if at <= 20 {
+            (both, Reachability::Any)
+        } else {
+            (WireModes::HTTP, Reachability::Any)
+        }
+    };
+    let host = Host::reached(preset("round_robin"), 23, &peer, models, reach);
+    for at in (1..18).chain([19]) {
+        host.workers[at].set_status(WorkerStatus::NotReady);
+    }
+    trip(&host.workers[0]);
+    trip(&host.workers[21]);
+
+    let a_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[0]),
+        Arc::clone(&host.workers[20]),
+    ]));
+    let b_list = PublishedList::new(Arc::from([
+        Arc::clone(&host.workers[21]),
+        Arc::clone(&host.workers[22]),
+    ]));
+
+    let mut found = None;
+    for _ in 0..4 {
+        found = host.objects.standing_peers(
+            (host.rows[0], host.workers[0].as_ref(), a_list.lent(), MODEL),
+            GatewayId::LOCAL,
+            |_| false,
+        );
+        if found.is_some() {
+            break;
+        }
+        assert_eq!(
+            host.objects.standing_peers(
+                (
+                    host.rows[21],
+                    host.workers[21].as_ref(),
+                    b_list.lent(),
+                    SECOND_MODEL
+                ),
+                GatewayId::LOCAL,
+                |_| false,
+            ),
+            None
+        );
+    }
+    assert!(
+        found
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&host.rows[18])),
+        "HTTP-only B+C checks must not reset dual-wire B cursor past eligible peer 18: {found:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_high_model_count_worker_stays_o1_via_full_set_twin_and_declines_unbounded_distinct_coverage(
+) {
+    let secondary = 64usize;
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::serving(preset("round_robin"), secondary + 1, &peer, |at| {
+        if at == 0 {
+            std::iter::once(MODEL.to_owned())
+                .chain((0..secondary).map(|k| format!("sec-{k}")))
+                .collect()
+        } else {
+            vec![MODEL.to_owned(), format!("sec-{}", at - 1)]
+        }
+    });
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+
+    let told = pick_of(&[host.rows[0], host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&host.request()).expect("A peer holds");
+    let probes = PEER_PROBES.take();
+    placement.sent(Side::Single);
+    assert!(
+        probes <= 32,
+        "unbounded distinct coverage across {secondary} models must stay O(1): {probes} probes"
+    );
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("distinct coverage past model cap must decline veto rather than scanning O(N)");
+    };
+
+    let mut peer2 = Peer::new(1);
+    peer2.read_hello().await;
+    let full: Vec<String> = std::iter::once(MODEL.to_owned())
+        .chain((0..secondary).map(|k| format!("sec-{k}")))
+        .collect();
+    let host2 = Host::serving(preset("round_robin"), secondary + 2, &peer2, |at| {
+        if at <= 1 {
+            full.clone()
+        } else {
+            vec![MODEL.to_owned(), format!("sec-{}", at - 2)]
+        }
+    });
+    host2.link.say_breaker_vetoes();
+    trip(&host2.workers[0]);
+
+    let told = pick_of(&[host2.rows[0], host2.rows[1]]);
+    let (_, asked) = host2.asked(&mut peer2, &host2.request(), told).await;
+    PEER_PROBES.set(0);
+    let mut placement = asked.place(&host2.request()).expect("twin holds");
+    let twin_probes = PEER_PROBES.take();
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer2, host2.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    assert!(
+        twin_probes <= 4,
+        "full-set twin across {} models must validate in O(1): {twin_probes} probes",
         secondary + 1
     );
 }

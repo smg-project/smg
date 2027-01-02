@@ -1093,19 +1093,14 @@ impl<G: Generation> Objects<G> {
     }
 
     #[cfg(feature = "follower")]
-    /// Returns standing unvetoed peers covering `list` and each live registered model of the same
-    /// role, reading membership from the registry and scoping list cursors to `list`.
+    /// Returns standing unvetoed peers covering `list` and a multi-model worker's registered models.
     pub(crate) fn standing_peers(
         &self,
         (row, worker, list, model): (WorkerId, &dyn Worker, LentList<'_>, &str),
         gw: GatewayId,
         vetoed: impl Fn(WorkerId) -> bool,
     ) -> Option<Vec<WorkerId>> {
-        let (refused, cur) = {
-            let h = self.held.read();
-            let l = &h.objects.get(&row)?.1;
-            (Reach::of(&l.remainder), Arc::clone(&l.object))
-        };
+        let cur = Arc::clone(&self.held.read().objects.get(&row)?.1.object);
         let skip = [std::ptr::from_ref(worker).addr(), place_of(&cur)];
         let ok = |w: &Arc<dyn Worker>, on_list: bool| {
             #[cfg(test)]
@@ -1114,16 +1109,11 @@ impl<G: Generation> Objects<G> {
         };
         let res = |ws: &[Arc<dyn Worker>]| {
             let h = self.held.read();
-            ws.iter()
-                .map(|w| {
-                    let &id = h.by_object.get(&place_of(w)).filter(|&&i| i != row)?;
-                    let r = Reach::of(&h.objects.get(&id)?.1.remainder);
-                    r.stands_in_for(refused, gw).then_some(id)
-                })
-                .collect()
+            let id = |w: &_| h.by_object.get(&place_of(w)).copied().filter(|&i| i != row);
+            ws.iter().map(id).collect()
         };
-        let q = (&cur, &**list.workers, model, gw.0, refused.wires.bits());
         let cs = list.cell.places(list.workers).peer_cursors();
+        let q = (&cur, &**list.workers, model, gw.0);
         self.registry
             .standing_peers(q, (&skip, cs), ok, res, vetoed)
     }
