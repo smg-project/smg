@@ -1,20 +1,25 @@
-use Ordering::Relaxed;
-
-use super::*;
+use super::{Ordering::Relaxed, *};
 
 const FAST: usize = 2;
 const REPAIR: usize = 16;
 const FALLBACK: usize = 14;
 const MODEL_CAP: usize = 8;
-const BUDGET: usize = 48;
 type W = Arc<dyn Worker>;
 type Ms = Arc<[Arc<str>]>;
 type Key = (WorkerType, Option<u64>, u8);
 type Bucket = (Vec<W>, FxHashMap<usize, usize>, Arc<AtomicUsize>);
-type Map = FxHashMap<Ms, FxHashMap<Key, Bucket>>;
-type Rep<'a> = Option<(&'a FxHashSet<usize>, &'a FxHashMap<(usize, u8), usize>)>;
+type Map = FxHashMap<Set, FxHashMap<Key, Bucket>>;
+type Workers = FxHashMap<usize, (Key, Ms, Option<u64>)>;
+type Bases = FxHashMap<(usize, u8), (usize, usize)>;
 type Curs = Vec<(usize, Option<Arc<AtomicUsize>>, u8, usize, usize)>;
 type Out = (Curs, Vec<W>, Vec<(usize, Option<usize>, usize)>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Set {
+    Fleet,
+    Model(Arc<str>),
+    Twin(u64),
+}
 
 fn ptr(w: &W) -> usize {
     Arc::as_ptr(w).cast::<()>().addr()
@@ -35,109 +40,107 @@ fn edit(b: &mut Bucket, w: Option<&W>, p: usize) -> bool {
     b.0.is_empty()
 }
 
-/// Live non-shadow peer buckets keyed by `[]` (fleet), `[m]`, full set, and `(role, scope, wire)`.
+/// Live non-shadow peer buckets keyed by fleet, model, interned full set, and `(role, scope, wire)`.
 #[derive(Debug, Default)]
-pub(super) struct PeerSnapshot(pub(super) u64, Map, FxHashMap<usize, (Key, Ms)>);
+pub(super) struct PeerSnapshot(pub(super) u64, Map, Workers, FxHashMap<Ms, u64>);
 
-impl PeerSnapshot {
-    fn apply(&mut self, key: Key, ms: &Ms, w: Option<&W>, p: usize) {
-        let ks = [Arc::from([])]
-            .into_iter()
-            .chain(ms.iter().map(|m| Arc::from([Arc::clone(m)])))
-            .chain((ms.len() > MODEL_CAP).then(|| Arc::clone(ms)));
-        for k in ks {
-            if w.is_some() {
-                edit(self.1.entry(k).or_default().entry(key).or_default(), w, p);
-            } else if self.1.get_mut(&k).is_some_and(|m| {
-                if m.get_mut(&key).is_some_and(|b| edit(b, None, p)) {
-                    m.remove(&key);
-                }
-                m.is_empty()
-            }) {
-                self.1.remove(&k);
+pub(super) fn update<'a>(
+    lock: &parking_lot::RwLock<PeerSnapshot>,
+    (old, new): (Option<&W>, Option<&W>),
+    models: impl IntoIterator<Item = &'a String>,
+) {
+    let s = &mut *lock.write();
+    for p in old.into_iter().chain(new).map(ptr) {
+        if let Some((key, ms, twin)) = s.2.remove(&p) {
+            apply(s, key, &ms, twin, None, p);
+            if twin.is_some_and(|id| !s.1.contains_key(&Set::Twin(id))) {
+                s.3.remove(&ms);
             }
         }
-        self.0 = self.0.wrapping_add(1);
     }
+    let Some(w) = new else { return };
+    let mut ms: Vec<Arc<str>> = models.into_iter().map(|m| Arc::from(m.as_str())).collect();
+    if !ms.is_empty() {
+        ms.sort_unstable();
+        let (p, (scope, wires)) = (ptr(w), w.peer_scope());
+        let (ms, key): (Ms, Key) = (Arc::from(ms), (*w.worker_type(), scope, wires & 7));
+        let twin = (ms.len() > MODEL_CAP).then(|| *s.3.entry(Arc::clone(&ms)).or_insert(s.0));
+        apply(s, key, &ms, twin, Some(w), p);
+        s.2.insert(p, (key, ms, twin));
+    }
+}
 
-    pub(super) fn update(&mut self, old: Option<&W>, new: Option<&W>) {
-        for p in old.into_iter().chain(new).map(ptr) {
-            if let Some((key, ms)) = self.2.remove(&p) {
-                self.apply(key, &ms, None, p);
+fn apply(s: &mut PeerSnapshot, key: Key, ms: &Ms, twin: Option<u64>, w: Option<&W>, p: usize) {
+    let ks = [Set::Fleet]
+        .into_iter()
+        .chain(ms.iter().map(|m| Set::Model(Arc::clone(m))))
+        .chain(twin.map(Set::Twin));
+    for k in ks {
+        if w.is_some() {
+            edit(s.1.entry(k).or_default().entry(key).or_default(), w, p);
+        } else if s.1.get_mut(&k).is_some_and(|m| {
+            if m.get_mut(&key).is_some_and(|b| edit(b, None, p)) {
+                m.remove(&key);
             }
-        }
-        let Some(w) = new else { return };
-        let raw = registration_models(w).0;
-        let mut ms: Vec<_> = raw
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .map(Arc::from)
-            .collect();
-        if !ms.is_empty() {
-            ms.sort_unstable();
-            let (p, (scope, wires)) = (ptr(w), w.peer_scope());
-            let (ms, key): (Ms, Key) = (Arc::from(ms), (*w.worker_type(), scope, wires & 7));
-            self.apply(key, &ms, Some(w), p);
-            self.2.insert(p, (key, ms));
+            m.is_empty()
+        }) {
+            s.1.remove(&k);
         }
     }
+    s.0 = s.0.wrapping_add(1);
+}
 
-    fn probe(
-        &self,
-        (ks, k, lc, cap): (&[Arc<str>], usize, Option<&[AtomicUsize; 16]>, usize),
-        (role, gw, need, skip): (WorkerType, u64, u8, &[usize]),
-        (rep, bud): (Rep<'_>, &mut usize),
-        accept: &mut impl FnMut(&W) -> bool,
-        (cs, ws, ms): &mut Out,
-    ) -> bool {
-        let Some(by_k) = self.1.get(ks) else {
-            return false;
-        };
-        let mut bs = Vec::new();
-        for (fi, s) in [None, Some(gw)].into_iter().enumerate() {
+fn probe(
+    snap: &PeerSnapshot,
+    (set, k, lc, cap): (&Set, usize, Option<&[AtomicUsize; 16]>, usize),
+    (role, gw, need, skip): (WorkerType, u64, u8, &[usize]),
+    (rep, bases, (cs, ws, ms)): (Option<&FxHashSet<usize>>, &mut Bases, &mut Out),
+    accept: &mut impl FnMut(&W, bool) -> bool,
+) -> bool {
+    let mut bs = Vec::new();
+    if let Some(by_k) = snap.1.get(set) {
+        for (fi, s) in [(0u8, None), (8, Some(gw))] {
             for w in (need..8).filter(|&w| w & need == need) {
-                let b = by_k
-                    .get(&(role, s, w))
-                    .filter(|b| rep.is_none() || b.0.len() > FAST);
-                bs.extend(b.map(|b| ((fi * 8 + usize::from(w)) as u8, b)));
-            }
-        }
-        let n_w = bs.iter().filter(|(_, b)| b.0.len() > FAST).count();
-        let per = (cap / n_w.max(1)).max(1);
-        for (bit, b) in bs {
-            let (len, wide) = (b.0.len(), b.0.len() > FAST);
-            let raw = match (wide, rep) {
-                (false, _) => Some(0),
-                (true, None) => Some(lc.map_or(&*b.2, |x| &x[usize::from(bit)]).load(Relaxed)),
-                (true, Some((_, xs))) => xs.get(&(k, bit)).copied(),
-            };
-            if let Some(raw) = raw {
-                let base = usize::from(wide) * (raw % len);
-                let (start, n) = rep.map_or_else(
-                    || (base, FAST.min(len)),
-                    |_| ((base + FAST) % len, per.min(len - FAST)),
-                );
-                let (ci, mut s) = (wide.then_some(cs.len()), 0);
-                while s < n && *bud > 0 {
-                    let (at, w) = ((start + s) % len, &b.0[(start + s) % len]);
-                    let p = ptr(w);
-                    s += 1;
-                    if !skip.contains(&p) {
-                        *bud -= 1;
-                        if !rep.is_some_and(|(r, _)| r.contains(&p)) && accept(w) {
-                            ws.push(Arc::clone(w));
-                            ms.push((k, ci, at));
-                        }
-                    }
-                }
-                if wide {
-                    let a = lc.is_none().then(|| Arc::clone(&b.2));
-                    cs.push((k, a, bit, raw, (start + s) % len));
+                let st = rep.map_or(Some((0, 0)), |_| bases.get(&(k, fi + w)).copied());
+                if let (Some(b), Some((r, d))) = (by_k.get(&(role, s, w)), st) {
+                    bs.push((fi + w, b, r, d));
                 }
             }
         }
-        n_w > 0
     }
+    let per = (cap / bs.len().max(1)).max(1);
+    let (mut more, mut got, mut bud) = (false, false, MODEL_CAP);
+    for (bit, b, mut raw, done) in bs {
+        let (len, wide) = (b.0.len(), b.0.len() > 1);
+        if rep.is_none() && wide {
+            raw = lc.map_or(&*b.2, |x| &x[usize::from(bit)]).load(Relaxed);
+        }
+        let start = (raw % len + done) % len;
+        let n = if rep.is_none() { FAST } else { per }.min(len - done);
+        let (ci, mut s) = (wide.then_some(cs.len()), 0);
+        while s < n && (rep.is_some() || (!got && bud > 0)) {
+            let at = (start + s) % len;
+            let (w, p) = (&b.0[at], ptr(&b.0[at]));
+            s += 1;
+            if !skip.contains(&p) {
+                bud = bud.saturating_sub(1);
+                if !rep.is_some_and(|r| r.contains(&p)) && accept(w, k == 0) {
+                    ws.push(Arc::clone(w));
+                    ms.push((k, ci, at));
+                    got = true;
+                }
+            }
+        }
+        if rep.is_none() && s < len {
+            bases.insert((k, bit), (raw, s));
+            more = true;
+        }
+        if wide && s > 0 {
+            let a = lc.is_none().then(|| Arc::clone(&b.2));
+            cs.push((k, a, bit, raw, (start + s) % len));
+        }
+    }
+    more
 }
 
 impl<G: Generation> WorkerRegistry<G> {
@@ -157,14 +160,17 @@ impl<G: Generation> WorkerRegistry<G> {
                 .or_else(|| cur.canonical_model_id(model).map(Arc::from))
                 .unwrap_or_else(|| Arc::from(model))
         });
+        let mut sets = vec![list_m.map_or(Set::Fleet, Set::Model)];
         let mut guard = Some(self.peers.read());
-        let (gen0, (role, _, need), models) = guard
-            .as_ref()
-            .and_then(|p| p.2.get(&ptr(cur)).map(|(k, m)| (p.0, *k, Arc::clone(m))))?;
-        let twin = models.len() > MODEL_CAP;
-        let extra = usize::from(models.len() > 1) * if twin { 1 } else { models.len() };
-        let (spec, mut slots) = ((role, gw, need, skip), vec![(None, false); 1 + extra]);
-        let (mut bases, mut rej, mut bud) = (FxHashMap::default(), FxHashSet::default(), BUDGET);
+        let p = guard.as_ref()?;
+        let (gen0, (k, m, t)) = (p.0, p.2.get(&ptr(cur))?);
+        let (role, _, need) = *k;
+        sets.extend(t.map(Set::Twin));
+        if t.is_none() && m.len() > 1 {
+            sets.extend(m.iter().cloned().map(Set::Model));
+        }
+        let (spec, mut slots) = ((role, gw, need, skip), vec![(None, false); sets.len()]);
+        let (mut bases, mut rej) = (FxHashMap::default(), FxHashSet::default());
         for repair in [false, true] {
             let (mut out, mut upto) = (Out::default(), slots.len());
             {
@@ -173,16 +179,10 @@ impl<G: Generation> WorkerRegistry<G> {
                 let rem = slots[1..].iter().filter(|s| s.0.is_none()).count();
                 let mc = (REPAIR * 2 / rem.max(1)).clamp(1, REPAIR);
                 for (k, slot) in slots.iter_mut().enumerate().filter(|(_, s)| s.0.is_none()) {
-                    let before = out.1.len();
-                    let ks: &[Arc<str>] = match (k, twin) {
-                        (0, _) => list_m.as_slice(),
-                        (_, true) => &models,
-                        _ => &models[k - 1..k],
-                    };
                     let (lc, cap) = ((k == 0).then_some(lb), if k == 0 { REPAIR } else { mc });
-                    let rep = (repair.then_some((&rej, &bases)), &mut bud);
-                    let mut acc = |w: &W| accept(w, k == 0);
-                    slot.1 = p.probe((ks, k, lc, cap), spec, rep, &mut acc, &mut out);
+                    let (before, st) =
+                        (out.1.len(), (repair.then_some(&rej), &mut bases, &mut out));
+                    slot.1 = probe(&p, (&sets[k], k, lc, cap), spec, st, &mut accept);
                     if k == 0 && repair {
                         let (len, k0, fb) = (list.len(), out.1.len(), FALLBACK);
                         let mut s = 0;
@@ -192,15 +192,13 @@ impl<G: Generation> WorkerRegistry<G> {
                         let fit = |k: Key| (k.1.is_none() || k.1 == Some(gw)) && k.2 & need == need;
                         for o in (0..fb.min(len)).map(|i| &list[(s + i) % len]) {
                             let q = ptr(o);
-                            let dup = skip.contains(&q)
-                                || rej.contains(&q)
-                                || out.1[..k0].iter().any(|w| ptr(w) == q);
-                            if bud > 0 && !dup && p.2.get(&q).is_some_and(|&(k, _)| fit(k)) {
-                                bud -= 1;
-                                if accept(o, false) {
-                                    out.1.push(Arc::clone(o));
-                                    out.2.push((0, None, 0));
-                                }
+                            let ok = !skip.contains(&q)
+                                && !rej.contains(&q)
+                                && !out.1[..k0].iter().any(|w| ptr(w) == q)
+                                && p.2.get(&q).is_some_and(|&(k, _, _)| fit(k));
+                            if ok && accept(o, false) {
+                                out.1.push(Arc::clone(o));
+                                out.2.push((0, None, 0));
                             }
                         }
                     } else if k > 0 && out.1.len() == before && (repair || !slot.1) {
@@ -210,7 +208,6 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
             let (cs, ws, meta) = out;
-            (!repair).then(|| bases.extend(cs.iter().map(|&(k, _, b, r, _)| ((k, b), r))));
             let ids = if ws.is_empty() { vec![] } else { resolve(&ws) };
             let mut won = vec![None; upto];
             for ((w, &(k, ci, at)), id) in ws.iter().zip(&meta).zip(ids) {
@@ -234,12 +231,138 @@ impl<G: Generation> WorkerRegistry<G> {
                     let _ = cur.compare_exchange(raw, next, Relaxed, Relaxed);
                 }
             }
-            drop(p);
             if let Some(beside) = slots.iter().map(|s| s.0).collect::<Option<Vec<_>>>() {
                 return Some(beside);
             }
             (repair || slots[1..upto].iter().all(|&(a, w)| a.is_some() || w)).then_some(())?;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model_card::ModelCard,
+        test_support::{no_health_check, BasicWorkerBuilder, WorkerRegistry},
+    };
+
+    #[test]
+    fn high_model_count_peer_snapshot_interns_full_model_set_to_fixed_size_id() {
+        let make = |url: &str, models: &[String]| -> W {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .models(
+                        models
+                            .iter()
+                            .map(|m| ModelCard::new(m.as_str()))
+                            .collect::<Vec<_>>(),
+                    )
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let reg = WorkerRegistry::new();
+        let models_fwd: Vec<String> = (0..65).map(|i| format!("m-{i:02}")).collect();
+        let models_rev: Vec<String> = models_fwd.iter().rev().cloned().collect();
+        let mut models_diff = models_fwd.clone();
+        models_diff[64] = "m-other".to_owned();
+
+        let w0 = make("http://peer-intern-0:8080", &models_fwd);
+        let w1 = make("http://peer-intern-1:8080", &models_rev);
+        let w2 = make("http://peer-intern-2:8080", &models_diff);
+        let id0 = reg.register(Arc::clone(&w0)).expect("register w0");
+        let id1 = reg.register(Arc::clone(&w1)).expect("register w1");
+        let id2 = reg.register(Arc::clone(&w2)).expect("register w2");
+
+        let (p0, p1, p2) = (ptr(&w0), ptr(&w1), ptr(&w2));
+        {
+            let snap = reg.peers.read();
+            let t0 = snap.2[&p0].2.expect("w0 interned set id");
+            let t1 = snap.2[&p1].2.expect("w1 interned set id");
+            let t2 = snap.2[&p2].2.expect("w2 interned set id");
+            assert_eq!(t0, t1, "twins with reordered models must share one u64 id");
+            assert_ne!(t0, t2, "distinct model sets must get distinct u64 ids");
+            assert!(snap.1.contains_key(&Set::Twin(t0)));
+            assert!(snap.1.contains_key(&Set::Twin(t2)));
+            assert_eq!(snap.3.len(), 2);
+        }
+
+        let list: Arc<[W]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1), Arc::clone(&w2)]);
+        let cursors: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+        let res0 = reg.standing_peers(
+            (&w0, &list, "m-00", 0),
+            (&[p0], &cursors),
+            |w, _| w.is_healthy(),
+            |ws| ws.iter().map(|w| Some(ptr(w))).collect(),
+            |_| false,
+        );
+        assert_eq!(res0, Some(vec![p1, p1]));
+
+        let res2 = reg.standing_peers(
+            (&w2, &list, "m-00", 0),
+            (&[p2], &cursors),
+            |w, _| w.is_healthy(),
+            |ws| ws.iter().map(|w| Some(ptr(w))).collect(),
+            |_| false,
+        );
+        assert_eq!(res2, None);
+
+        assert!(reg.remove(&id0).is_some());
+        assert_eq!(reg.peers.read().3.len(), 2);
+        assert!(reg.remove(&id1).is_some());
+        assert_eq!(reg.peers.read().3.len(), 1);
+        assert!(reg.remove(&id2).is_some());
+        assert!(reg.peers.read().3.is_empty());
+    }
+
+    #[test]
+    fn unprobed_wide_bucket_cursor_is_not_advanced() {
+        let gw = 7u64;
+        let models: Vec<String> = (0..6).map(|i| format!("m{i}")).collect();
+        let make = |url: &str, scope: (Option<u64>, u8)| -> W {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .models(
+                        models
+                            .iter()
+                            .map(|m| ModelCard::new(m.as_str()))
+                            .collect::<Vec<_>>(),
+                    )
+                    .peer_scope(scope)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let reg = WorkerRegistry::new();
+        let w0 = make("http://bud-d-0:8080", (None, 1));
+        let w1 = make("http://bud-d-1:8080", (None, 1));
+        let _ = reg.register(Arc::clone(&w0)).expect("register w0");
+        let _ = reg.register(Arc::clone(&w1)).expect("register w1");
+        for i in 0..4 {
+            let p = make(&format!("http://bud-d-g-{i}:8080"), (None, 3));
+            let _ = reg.register(p).expect("register wide");
+        }
+        let key_wide = (WorkerType::Regular, None, 3);
+        let wide_cur = Arc::clone(&reg.peers.read().1[&Set::Model(Arc::from("m1"))][&key_wide].2);
+        wide_cur.store(1, Relaxed);
+        let list: Arc<[W]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+        let cursors: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+        let res = reg.standing_peers(
+            (&w0, &list, "m0", gw),
+            (&[ptr(&w0)], &cursors),
+            |w, _| w.is_healthy(),
+            |ws| ws.iter().map(|w| Some(ptr(w))).collect(),
+            |_| false,
+        );
+        assert_eq!(res.as_ref().map(Vec::len), Some(7));
+        assert_eq!(
+            wide_cur.load(Relaxed),
+            1,
+            "unprobed wide bucket cursor must remain untouched"
+        );
     }
 }

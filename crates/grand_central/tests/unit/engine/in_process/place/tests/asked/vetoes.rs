@@ -1885,7 +1885,7 @@ async fn a_worker_registered_with_unknown_and_a_named_model_requires_a_named_pee
 #[tokio::test(start_paused = true)]
 async fn winning_one_wire_bucket_leaves_other_wire_bucket_cursors_unchanged() {
     let both = WireModes::HTTP.union(WireModes::GRPC);
-    let third = "model-c";
+    let third = "third-model";
     let mut peer = Peer::new(1);
     peer.read_hello().await;
     let models = |at: usize| match at {
@@ -1928,6 +1928,7 @@ async fn winning_one_wire_bucket_leaves_other_wire_bucket_cursors_unchanged() {
         if found.is_some() {
             break;
         }
+        PEER_PROBES.set(0);
         assert_eq!(
             host.objects.standing_peers(
                 (
@@ -1940,6 +1941,11 @@ async fn winning_one_wire_bucket_leaves_other_wire_bucket_cursors_unchanged() {
                 |_| false,
             ),
             None
+        );
+        let probes = PEER_PROBES.take();
+        assert!(
+            probes >= 2,
+            "intervening HTTP-only lookup must reach second-model bucket, not exit on third model first: {probes} probes"
         );
     }
     assert!(

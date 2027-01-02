@@ -2266,6 +2266,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let new_models: HashSet<String> = new_model_ids.into_iter().collect();
         let (left, mut update) =
             self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, prepare);
+        peers::update(&self.peers, (left.as_ref(), Some(&new_worker)), &new_models);
         self.note_entering(&mut update, new_worker.as_ref(), left.is_some());
 
         Metrics::worker_replaced(old_worker.url(), Arc::downgrade(&old_worker));
@@ -2951,6 +2952,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             });
         if let Some(worker) = removed {
+            peers::update(&self.peers, (Some(&worker), None), None);
             #[cfg(test)]
             self.pause_at_hook(|h| &mut h.after_worker_leave);
             // Retire the URL's series while the URL still maps to this id, so a same-URL
@@ -3239,7 +3241,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 self.forget_registered_models(old);
             }
         }
-        self.peers.write().update(left.as_ref(), Some(&worker));
+        peers::update(&self.peers, (left.as_ref(), Some(&worker)), &model_ids);
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.after_worker_insert);
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
@@ -5159,7 +5161,6 @@ mod overload_edge {
                     self.forget_registered_models(old);
                 }
             }
-            self.peers.write().update(left.as_ref(), entering.as_ref());
             (left, update)
         }
     }
