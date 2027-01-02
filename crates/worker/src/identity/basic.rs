@@ -195,7 +195,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         0
     }
 
-    /// Raise the revision to at least `floor`; a worker whose revision is always `0` ignores it.
+    /// Raise the revision to at least `floor`; a worker whose revision stays `0` ignores it and
+    /// cannot be installed by a carry replacement (`replace` or `replace_claiming_local`).
     fn raise_revision_to(&self, _floor: u64) {}
 
     /// Epochs reported during metadata discovery, as the registration advertises them: current only
@@ -1858,6 +1859,18 @@ pub(crate) fn worker_runtime(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> 
             .downcast_ref::<BasicWorker>()
             .map(BasicWorker::shared_runtime)
     })
+}
+
+pub(crate) fn is_basic_worker(worker: &dyn Worker) -> bool {
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|basic| {
+            std::ptr::eq(
+                std::ptr::from_ref(worker).cast::<()>(),
+                std::ptr::from_ref(basic).cast::<()>(),
+            )
+        })
 }
 
 #[async_trait]

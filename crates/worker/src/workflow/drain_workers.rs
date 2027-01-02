@@ -364,7 +364,8 @@ mod tests {
                 self.inner.status()
             }
             fn revision(&self) -> u64 {
-                if let Some(hook) = self.on_revision_read.lock().unwrap().take() {
+                let hook = self.on_revision_read.lock().unwrap().take();
+                if let Some(hook) = hook {
                     hook();
                 }
                 self.inner.revision()
@@ -1346,6 +1347,7 @@ mod tests {
         connection::engine::EngineConnection,
         health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
         identity::{basic::ConnectionMode, error::WorkerResult, metadata::WorkerMetadata},
+        registry::RemoteWorkerState,
         runtime::WorkerRuntime,
         workflow::RemoveFromWorkerRegistryStep,
     };
@@ -1872,5 +1874,263 @@ mod tests {
             StepResult::Success
         );
         assert!(registry.get(&id).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_non_adopting_registration_after_mesh_claim_never_reuses_predecessor_public_revision()
+    {
+        let make_non_adopting =
+            |url: &str, expose_basic: bool, own_rev: Option<u64>| -> Arc<dyn Worker> {
+                Arc::new(NonAdoptingWorker {
+                    inner: build_worker(url, 0, WorkerStatus::Ready),
+                    allow_status_write: true,
+                    expose_runtime: true,
+                    expose_basic,
+                    fixed_zero_revision: false,
+                    own_revision: own_rev.map(AtomicU64::new),
+                })
+            };
+
+        let url = "http://mesh-claim-floor:8000";
+        let host = make_host(&[]);
+        let registry = Arc::clone(&host.worker_registry);
+        registry.on_remote_worker_state(&RemoteWorkerState {
+            worker_id: "mesh-w1".to_string(),
+            model_id: "llama".to_string(),
+            url: url.to_string(),
+            health: true,
+            version: 1,
+            spec: vec![],
+        });
+        let id = registry.get_id_by_url(url).expect("mesh worker imported");
+        assert!(registry.replace_claiming_local(&id, make_non_adopting(url, false, Some(0)), 0));
+        let claimed = registry.get(&id).expect("claimed worker stands");
+        assert_eq!(claimed.revision(), 2);
+
+        let mut stale_ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&claimed)],
+            HashMap::from([(id.as_str().to_string(), Some(2))]),
+        );
+        assert_eq!(
+            registry.register_or_replace_clearing_drain(make_non_adopting(url, false, None)),
+            id
+        );
+        assert_eq!(
+            registry.get(&id).expect("registration stands").revision(),
+            3,
+            "non-adopting registration must advance past predecessor public revision 2"
+        );
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut stale_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            registry.get(&id).is_some(),
+            "stale rev-2 removal must not delete newer non-adopting registration"
+        );
+        assert!(stale_ctx.data.removed_workers.is_empty());
+
+        for (case, expose_basic, adopting_next) in [
+            ("diverged-to-non-adopting", false, false),
+            ("diverged-to-adopting-basic", true, true),
+        ] {
+            let div_url = format!("http://diverged-floor-{case}:8000");
+            let pred = make_non_adopting(&div_url, expose_basic, Some(5));
+            let div_host = make_host(&[Arc::clone(&pred)]);
+            let div_reg = Arc::clone(&div_host.worker_registry);
+            let div_id = div_reg.get_id_by_url(&div_url).expect("pred registered");
+            assert_eq!(div_reg.get(&div_id).unwrap().revision(), 5);
+
+            let mut div_stale = make_pinned_context(
+                Arc::clone(&div_host),
+                vec![Arc::clone(&pred)],
+                HashMap::from([(div_id.as_str().to_string(), Some(5))]),
+            );
+            let replacement = if adopting_next {
+                build_worker(&div_url, 0, WorkerStatus::Ready)
+            } else {
+                make_non_adopting(&div_url, false, None)
+            };
+            assert_eq!(
+                div_reg.register_or_replace_clearing_drain(replacement),
+                div_id
+            );
+            assert_eq!(
+                div_reg.get(&div_id).expect("replacement stands").revision(),
+                6,
+                "{case}: registration must advance past predecessor public revision 5"
+            );
+            assert_eq!(
+                RemoveFromWorkerRegistryStep
+                    .execute(&mut div_stale)
+                    .await
+                    .unwrap(),
+                StepResult::Success
+            );
+            assert!(
+                div_reg.get(&div_id).is_some(),
+                "{case}: stale rev-5 removal must not delete newer registration"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn draining_runtimeless_carries_cannot_lose_original_drain_mark_and_strand_worker() {
+        let url = "http://runtimeless-drain-strand:8000";
+        let make_runtimeless = || -> Arc<dyn Worker> {
+            Arc::new(NonAdoptingWorker {
+                inner: build_worker(url, 10, WorkerStatus::Ready),
+                allow_status_write: true,
+                expose_runtime: false,
+                expose_basic: false,
+                fixed_zero_revision: false,
+                own_revision: Some(AtomicU64::new(0)),
+            })
+        };
+
+        let w0 = make_runtimeless();
+        let host = make_host(&[Arc::clone(&w0)]);
+        let registry = Arc::clone(&host.worker_registry);
+        let id = registry.get_id_by_url(url).expect("w0 registered");
+
+        let mut pin0_ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&w0)],
+            HashMap::from([(id.as_str().to_string(), Some(0))]),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only spawn awaited via the JoinHandle below"
+        )]
+        let drain_handle = tokio::spawn(async move {
+            let res = DrainWorkersStep.execute(&mut pin0_ctx).await;
+            (res, pin0_ctx)
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
+        assert!(!drain_handle.is_finished());
+
+        let first_carry = registry.replace(&id, make_runtimeless());
+        let claim_carry = registry.replace_claiming_local(&id, make_runtimeless(), 0);
+        let second_carry = registry.replace(&id, build_worker(url, 10, WorkerStatus::Ready));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (res, mut pin0_ctx) = drain_handle.await.unwrap();
+        assert_eq!(res.unwrap(), StepResult::Success);
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut pin0_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            registry.get(&id).is_none(),
+            "pin-0 removal must not strand a draining runtimeless worker after carries"
+        );
+        assert_eq!(pin0_ctx.data.removed_workers.len(), 1);
+        assert!(
+            !first_carry,
+            "draining runtimeless carry cannot retain original drain mark and must be rejected"
+        );
+        assert!(
+            !claim_carry,
+            "draining runtimeless replace_claiming_local must be rejected"
+        );
+        assert!(
+            !second_carry,
+            "runtimeless-to-runtime carry must be rejected without verifiable runtime parity"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_carry_sharing_a_hidden_predecessor_runtime_cannot_mutate_live_revision() {
+        let url = "http://hidden-rt-alias:8000";
+        let shared = build_worker(url, 0, WorkerStatus::Ready);
+        let old_worker: Arc<dyn Worker> = Arc::new(NonAdoptingWorker {
+            inner: Arc::clone(&shared),
+            allow_status_write: true,
+            expose_runtime: false,
+            expose_basic: false,
+            fixed_zero_revision: false,
+            own_revision: None,
+        });
+        let host = make_host(&[Arc::clone(&old_worker)]);
+        let registry = Arc::clone(&host.worker_registry);
+        let id = registry.get_id_by_url(url).expect("old registered");
+        assert_eq!(registry.get(&id).unwrap().revision(), 0);
+
+        let bad_candidate = || -> Arc<dyn Worker> {
+            Arc::new(NonAdoptingWorker {
+                inner: Arc::clone(&shared),
+                allow_status_write: true,
+                expose_runtime: true,
+                expose_basic: false,
+                fixed_zero_revision: true,
+                own_revision: None,
+            })
+        };
+        assert!(!registry.replace(&id, bad_candidate()));
+        assert_eq!(
+            registry.get(&id).unwrap().revision(),
+            0,
+            "rejected replace must not mutate live worker revision"
+        );
+        assert_eq!(
+            shared.revision(),
+            0,
+            "rejected replace must not mutate shared inner runtime revision"
+        );
+        assert!(!registry.replace_claiming_local(&id, bad_candidate(), 0));
+        assert_eq!(
+            registry.get(&id).unwrap().revision(),
+            0,
+            "rejected replace_claiming_local must not mutate live worker revision"
+        );
+
+        let mut pin0_ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&old_worker)],
+            HashMap::from([(id.as_str().to_string(), Some(0))]),
+        );
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut pin0_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            registry.get(&id).is_none(),
+            "rev-0 pin must still match and remove the unmutated live worker"
+        );
+
+        for expose_basic in [false, true] {
+            let alias_url = format!("http://same-rt-alias-{expose_basic}:8000");
+            let base = build_worker(&alias_url, 0, WorkerStatus::Ready);
+            let alias_host = make_host(&[Arc::clone(&base)]);
+            let alias_reg = Arc::clone(&alias_host.worker_registry);
+            let alias_id = alias_reg
+                .get_id_by_url(&alias_url)
+                .expect("base registered");
+            let fixed_zero_alias: Arc<dyn Worker> = Arc::new(NonAdoptingWorker {
+                inner: Arc::clone(&base),
+                allow_status_write: true,
+                expose_runtime: true,
+                expose_basic,
+                fixed_zero_revision: true,
+                own_revision: None,
+            });
+            assert!(
+                !alias_reg.replace(&alias_id, fixed_zero_alias),
+                "expose_basic={expose_basic}: fixed-zero wrapper sharing live runtime must be rejected"
+            );
+            assert_eq!(alias_reg.get(&alias_id).unwrap().revision(), 0);
+        }
     }
 }

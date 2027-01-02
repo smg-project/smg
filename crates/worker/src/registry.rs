@@ -35,7 +35,7 @@ use crate::{
     connection::engine::EngineConnector,
     health::{circuit_breaker::CircuitState, liveness},
     identity::{
-        basic::{worker_runtime, ConnectionMode, RuntimeType, Worker, WorkerType},
+        basic::{is_basic_worker, worker_runtime, ConnectionMode, RuntimeType, Worker, WorkerType},
         endpoint::Endpoint,
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
@@ -2063,15 +2063,17 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Replace the worker under `worker_id` with `new_worker` at the same URL; `false` when it is
-    /// gone, the URL differs, or `new_worker` cannot preserve revision monotonicity or a `Draining`
-    /// predecessor's status and drain mark.
+    /// gone, the URL differs, runtime state cannot be preserved or verified independent,
+    /// `new_worker` cannot raise its revision past the predecessor's, or it cannot hold a
+    /// `Draining` predecessor's status and drain mark.
     pub fn replace(&self, worker_id: &WorkerId, new_worker: Arc<dyn Worker>) -> bool {
         self.replace_inner(worker_id, new_worker, None, None, None)
     }
 
     /// Replace an existing worker and claim local ownership of its URL; `false` when it is gone,
-    /// its revision is not `expected_revision`, or `new_worker` cannot preserve revision
-    /// monotonicity or a `Draining` predecessor's status and drain mark.
+    /// its revision is not `expected_revision`, runtime state cannot be preserved or verified
+    /// independent, `new_worker` cannot raise its revision past the predecessor's, or it cannot
+    /// hold a `Draining` predecessor's status and drain mark.
     pub fn replace_claiming_local(
         &self,
         worker_id: &WorkerId,
@@ -2202,50 +2204,66 @@ impl<G: Generation> WorkerRegistry<G> {
         let old_runtime = worker_runtime(old_worker.as_ref());
         let new_runtime = worker_runtime(new_worker.as_ref());
         let old_drained_at = old_runtime.as_ref().map(|rt| rt.drained_at());
+        let old_revision = old_worker
+            .revision()
+            .max(old_runtime.as_ref().map_or(0, |rt| rt.revision()));
+        let next_revision = old_revision.saturating_add(1);
         // A Carry keeps registration_generation, so it must preserve revision monotonicity,
         // runtime drain-mark tracking, and Draining status before touching registry state.
         let preserve_drain =
             replacement == Replacement::Carry && old_worker.status() == WorkerStatus::Draining;
-        let mut carry_old_revision = None;
         if replacement == Replacement::Carry {
-            let old_revision = old_worker.revision();
-            let next_revision = old_revision.saturating_add(1);
-            carry_old_revision = Some(old_revision);
-            let same_runtime = old_runtime
-                .as_ref()
-                .zip(new_runtime.as_ref())
-                .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
-            let reject_carry = if same_runtime {
-                if new_worker.revision() < old_revision {
-                    Some("replacement did not preserve revision monotonicity")
-                } else if preserve_drain && new_worker.status() != WorkerStatus::Draining {
-                    Some("replacement did not preserve Draining status")
-                } else {
-                    None
-                }
-            } else if old_runtime.is_some() && new_runtime.is_none() {
-                Some("replacement cannot preserve runtime drain mark")
-            } else {
-                if let Some(rt) = &new_runtime {
-                    rt.raise_revision_to(next_revision);
-                }
-                new_worker.raise_revision_to(next_revision);
-                if new_worker.revision() < next_revision {
-                    Some("replacement did not preserve revision monotonicity")
-                } else if preserve_drain {
-                    if new_worker.status() != WorkerStatus::Draining {
-                        new_worker.set_status(WorkerStatus::Draining);
-                    }
-                    if new_worker.status() == WorkerStatus::Draining {
-                        if let Some(rt) = &new_runtime {
-                            rt.set_drained_at(old_drained_at.unwrap_or(old_revision));
-                        }
-                        None
-                    } else {
+            let reject_carry = match (&old_runtime, &new_runtime) {
+                (Some(old_rt), Some(new_rt)) if Arc::ptr_eq(old_rt, new_rt) => {
+                    if !is_basic_worker(new_worker.as_ref()) {
+                        Some("replacement shares predecessor runtime state")
+                    } else if new_worker.revision() < old_revision {
+                        Some("replacement did not preserve revision monotonicity")
+                    } else if preserve_drain && new_worker.status() != WorkerStatus::Draining {
                         Some("replacement did not preserve Draining status")
+                    } else {
+                        None
                     }
+                }
+                (Some(_), None) => Some(if preserve_drain {
+                    "replacement cannot preserve runtime drain mark"
                 } else {
-                    None
+                    "replacement exposes no runtime state"
+                }),
+                (None, Some(_)) => {
+                    Some("predecessor exposes no runtime state to verify independent replacement")
+                }
+                (None, None) if preserve_drain => {
+                    Some("replacement cannot preserve runtime drain mark")
+                }
+                (Some(_), Some(new_rt)) => {
+                    new_rt.raise_revision_to(next_revision);
+                    new_worker.raise_revision_to(next_revision);
+                    if new_worker.revision() < next_revision {
+                        Some("replacement did not preserve revision monotonicity")
+                    } else if preserve_drain {
+                        if new_worker.status() != WorkerStatus::Draining {
+                            new_worker.set_status(WorkerStatus::Draining);
+                        }
+                        if new_worker.status() == WorkerStatus::Draining {
+                            if let Some(mark) = old_drained_at {
+                                new_rt.set_drained_at(mark);
+                            }
+                            None
+                        } else {
+                            Some("replacement did not preserve Draining status")
+                        }
+                    } else {
+                        None
+                    }
+                }
+                (None, None) => {
+                    new_worker.raise_revision_to(next_revision);
+                    if new_worker.revision() < next_revision {
+                        Some("replacement did not preserve revision monotonicity")
+                    } else {
+                        None
+                    }
                 }
             };
             if let Some(reason) = reject_carry {
@@ -2280,16 +2298,21 @@ impl<G: Generation> WorkerRegistry<G> {
                     .entry(worker_id.clone())
                     .or_default() += 1;
             }
-            if !new_worker.inherit_shared_state_from(&*old_worker) {
+            if new_worker.inherit_shared_state_from(&*old_worker) {
+                if let Some(rt) =
+                    worker_runtime(new_worker.as_ref()).filter(|rt| rt.revision() < next_revision)
+                {
+                    rt.raise_revision_to(next_revision);
+                }
+                if new_worker.revision() < next_revision {
+                    new_worker.raise_revision_to(next_revision);
+                }
+            } else {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
                     "replace() did not preserve shared mutable worker state"
                 );
-                let next_revision = carry_old_revision
-                    .or_else(|| old_runtime.as_ref().map(|rt| rt.revision()))
-                    .unwrap_or_else(|| old_worker.revision())
-                    .saturating_add(1);
                 if let Some(rt) = &new_runtime {
                     rt.raise_revision_to(next_revision);
                 }
@@ -2316,10 +2339,10 @@ impl<G: Generation> WorkerRegistry<G> {
                 if new_worker.status() != WorkerStatus::Draining {
                     set_status(WorkerStatus::Draining);
                 }
-                if let Some(rt) = worker_runtime(new_worker.as_ref()) {
-                    rt.set_drained_at(
-                        old_drained_at.unwrap_or_else(|| carry_old_revision.unwrap_or(0)),
-                    );
+                if let (Some(mark), Some(rt)) =
+                    (old_drained_at, worker_runtime(new_worker.as_ref()))
+                {
+                    rt.set_drained_at(mark);
                 }
             }
             match status_policy {
@@ -2484,7 +2507,11 @@ impl<G: Generation> WorkerRegistry<G> {
             // The revision is raised past the record's version before the `Replaced` event, since
             // the shared runtime's revision restarts at zero with the process.
             if let Some((_, record)) = self.import_records.remove(worker_id) {
-                new_worker.raise_revision_to(record.version + 1);
+                let floor = record.version.saturating_add(1);
+                if let Some(rt) = worker_runtime(new_worker.as_ref()) {
+                    rt.raise_revision_to(floor);
+                }
+                new_worker.raise_revision_to(floor);
             }
         }
         if let Some(record) = import {

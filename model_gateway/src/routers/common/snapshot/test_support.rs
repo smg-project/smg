@@ -105,6 +105,12 @@ impl Worker for CountedWorker {
     fn status(&self) -> WorkerStatus {
         self.inner.status()
     }
+    fn revision(&self) -> u64 {
+        self.inner.revision()
+    }
+    fn raise_revision_to(&self, floor: u64) {
+        self.inner.raise_revision_to(floor);
+    }
     fn set_status(&self, status: WorkerStatus) {
         self.inner.set_status(status);
     }
