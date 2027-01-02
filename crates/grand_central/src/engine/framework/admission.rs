@@ -1267,6 +1267,7 @@ thread_local! {
     static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
     static IN_FLIGHT_DECREMENT_SUPPRESSED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static AHEAD_RESTORED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) struct DecrementObserverGuard(usize);
@@ -1698,6 +1699,7 @@ impl AheadState {
                     // The booking ended inside the release: its unit leaves.
                     load.unsent_in_flight.fetch_sub(1, SeqCst);
                 }
+                (!ended).then(|| AHEAD_RESTORED.with(|r| r.set(true)));
                 ended
             } else {
                 decrement();
@@ -2291,8 +2293,8 @@ impl Held {
                     if track && at < rooms.len() {
                         rooms[at][level] = load_limits.room_of(over, held, added);
                     }
-                    let reopen_at_cap = rule.reads_sends() && preempt & (1 << level) != 0;
-                    let back = if reopen_at_cap { over } else { back };
+                    let back = [back, over]
+                        [usize::from(rule.reads_sends() && preempt & (1 << level) != 0)];
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
@@ -5374,6 +5376,7 @@ pub(crate) use tests::{
     at_the_room_step, clear_set_step,
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
+    look::at_the_evict,
     on_set_step,
 };
 

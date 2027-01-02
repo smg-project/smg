@@ -29,9 +29,9 @@ use crate::{
     engine::{
         decision::LimitAmount,
         framework::admission::{
-            at_the_ahead_join, at_the_ahead_release, at_the_in_flight_read, at_the_put_out_look,
-            at_the_unobservable_recheck, booked::tests::charged as kept_charged_words,
-            on_worker_load, LoadLimits,
+            at_the_ahead_join, at_the_ahead_release, at_the_evict, at_the_in_flight_read,
+            at_the_put_out_look, at_the_unobservable_recheck,
+            booked::tests::charged as kept_charged_words, on_worker_load, LoadLimits,
         },
         in_process::{
             single::tests::lending,
@@ -1302,6 +1302,159 @@ async fn past_guard_ahead_preserves_rearm_for_unsent_in_flight_victim() {
         Poll::Ready(Turn::Now),
         "dropping unsent victim itself must rearm and wake t2 at 1/3 above 25% mark"
     );
+}
+
+#[tokio::test]
+async fn last_sent_guard_dropping_between_put_out_and_evict_arm_wakes_ticket() {
+    let spec = random_spec(
+        1,
+        json!({
+            "single": [{
+                "limit": 2,
+                "reopen_at_percent": 25,
+                "metrics": [{ "name": "candidate.in_flight" }]
+            }]
+        }),
+        4,
+    );
+    let engine = counting_hosted(&putting_out(spec));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let filler = placed_guard(
+        place(-100, None)
+            .map(Placement::kept)
+            .expect("filler places"),
+    );
+    let (victim, preempted) = engine.preemptible(|| place(-100, None).map(Placement::kept));
+    let g_victim = placed_guard(victim.expect("victim places"));
+    let preempted = preempted.expect("victim is listed");
+    engine.reported(&zero_load_snapshot(&list), Instant::now());
+
+    let (go_tx, go_rx) = mpsc::channel();
+    let (restated_tx, restated_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let dropper = thread::spawn(move || {
+        go_rx.recv().expect("go signal");
+        let sent = Arc::new(AtomicBool::new(false));
+        let tx = restated_tx;
+        let _hook = on_worker_load(move |w| {
+            if w.load() == 1 && !sent.swap(true, Ordering::SeqCst) {
+                let _ = tx.send(());
+            }
+        });
+        drop(g_victim);
+        let _ = done_tx.send(());
+    });
+    at_the_evict(move || {
+        go_tx.send(()).expect("trigger victim guard drop");
+        restated_rx.recv().expect("guard drop reached restate");
+        let _ = done_rx.recv_timeout(Duration::from_millis(25));
+    });
+
+    let Err(Unplaced::Held(ticket1)) = place(-5, None) else {
+        panic!("expected high-priority arrival to wait and evict");
+    };
+    dropper.join().expect("dropper thread panicked");
+
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(pin!(preempted.preempted()).poll(&mut noop_cx).is_ready());
+    let mut turn1 = pin!(engine.turn(ticket1));
+    assert_eq!(
+        turn1.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "last sent guard dropping right after PUT_OUT must reopen at 1/2 and wake ticket1"
+    );
+    assert!(
+        !room_is_owed(engine),
+        "completed handoff must leave no owed turn"
+    );
+    drop((filler, preempted));
+}
+
+#[tokio::test]
+async fn concurrent_unsent_guard_ahead_releases_rearm_when_unit_freed() {
+    #[derive(Debug)]
+    struct BarrierSink(Arc<Barrier>);
+    impl RequestCompletionSink for BarrierSink {
+        fn request_completed(&self, _worker: &dyn Worker) {
+            self.0.wait();
+        }
+    }
+
+    let spec = random_spec(
+        1,
+        json!({
+            "single": [{
+                "limit": 3,
+                "reopen_at_percent": 25,
+                "metrics": [{ "name": "candidate.in_flight" }]
+            }]
+        }),
+        4,
+    );
+    let engine = counting_hosted(&putting_out(spec));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let filler = placed_guard(
+        place(-100, None)
+            .map(Placement::kept)
+            .expect("filler places"),
+    );
+    let (victim, preempted) = engine.preemptible(|| place(-100, None).map(Placement::kept));
+    let victim = victim.expect("unsent victim places");
+    let preempted = preempted.expect("victim listed");
+    let g1 = victim.guard_ahead(None);
+    let g2 = victim.guard_ahead(None);
+    engine.reported(&zero_load_snapshot(&list), Instant::now());
+
+    let Err(Unplaced::Held(ticket1)) = place(-5, None) else {
+        panic!("expected ticket1 to wait at 3/3");
+    };
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(pin!(preempted.preempted()).poll(&mut noop_cx).is_ready());
+    let mut turn1 = pin!(engine.turn(ticket1));
+    drop(filler);
+    assert_eq!(turn1.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+    let _g_hi1 = placed_guard(place(-5, Some(ticket1)).expect("ticket1 refills 3/3"));
+
+    let Err(Unplaced::Held(ticket2)) = place(-5, None) else {
+        panic!("expected ticket2 to wait at 3/3");
+    };
+    let mut turn2 = pin!(engine.turn(ticket2));
+    assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+
+    let barrier = Arc::new(Barrier::new(2));
+    list[0].set_completion_sink(Some(Arc::new(BarrierSink(barrier))));
+    let t1 = thread::spawn(move || drop(g1));
+    let t2 = thread::spawn(move || drop(g2));
+    t1.join().expect("g1 drop thread");
+    t2.join().expect("g2 drop thread");
+    list[0].set_completion_sink(None);
+
+    assert_eq!(
+        turn2.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "one of two concurrent unsent guard_ahead drops freed an in-flight unit and must wake ticket2 at 2/3"
+    );
+    drop((victim, preempted, _g_hi1));
 }
 
 #[tokio::test]

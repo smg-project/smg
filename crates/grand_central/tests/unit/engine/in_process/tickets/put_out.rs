@@ -2337,3 +2337,599 @@ fn deferred_sized_reopened_wake_arms_promoted_head_to_seek() {
         assert_eq!(stands(&tickets, expected_promoted), None);
     }
 }
+
+#[test]
+fn first_fit_filing_consumes_deferred_reopen_and_arms_promoted_head() {
+    struct Spec<'a> {
+        pool: Pool,
+        tickets: &'a Tickets,
+        cancel_first: Cell<Option<u64>>,
+        calls: Cell<usize>,
+    }
+
+    struct RoomRef<'a> {
+        spec: &'a Spec<'a>,
+        now: Instant,
+    }
+
+    impl Room for RoomRef<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.spec.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.spec.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.spec.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.spec.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.spec.pool.turn_stands(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.spec.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.spec.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.spec.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.spec.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.spec.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.spec.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.spec.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.spec.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.spec.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.pool.ended(band, end, waited);
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
+            let n = self.spec.calls.get() + 1;
+            self.spec.calls.set(n);
+            if n == 1 {
+                if let Some(id) = self.spec.cancel_first.take() {
+                    assert!(self.spec.tickets.give_up(id, self.spec, self.now));
+                }
+                self.spec.pool.free.set(1);
+                return PutOut::Reopened(Some(-100));
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.spec.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.spec.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.spec.pool.owing()
+        }
+    }
+
+    impl Rooms for Spec<'_> {
+        type Room<'a>
+            = RoomRef<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            (admission == ADMISSION && model == MODEL).then_some(RoomRef {
+                spec: self,
+                now: Instant::now(),
+            })
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    let entries = || {
+        BandEntries::of([
+            BandTerms {
+                bands: (-10, -1),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::FirstFit,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -11),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::FirstFit,
+                limit_percent: 100,
+            },
+        ])
+        .putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ])
+    };
+
+    for unrelated_before_upkeep in [false, true] {
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let spec = Spec {
+            pool: Pool {
+                entries: entries(),
+                terms: Terms {
+                    queue_size: 8,
+                    ..TERMS
+                },
+                ..Pool::with_room(0)
+            },
+            tickets: &tickets,
+            cancel_first: Cell::new(None),
+            calls: Cell::new(0),
+        };
+        spec.pool.unbooking.set(true);
+        let t1 = held(tickets.admit(&asked(-5, 1), &spec.pool, &spec, now));
+        let t2 = held(tickets.admit(&asked(-5, 2), &spec.pool, &spec, now));
+        let t3 = held(tickets.admit(&asked(-5, 3), &spec.pool, &spec, now));
+        spec.pool.unbooking.set(false);
+        spec.cancel_first.set(Some(t1));
+        let room = RoomRef { spec: &spec, now };
+        tickets.seek_deferred_on(t1, spec.number(), &room, now);
+        assert_eq!(spec.calls.get(), 1);
+        assert_eq!(stands(&tickets, t2), None);
+
+        let t4 = held(tickets.admit(&asked(-5, 4), &spec.pool, &spec, now));
+        assert_eq!(
+            stands(&tickets, t2),
+            Some(Wait::Now),
+            "first-fit filing pass turns t2 using the reopened slot"
+        );
+        if unrelated_before_upkeep {
+            spec.pool.free.set(2);
+        }
+        tickets.wake_deferred_orders(&spec, now);
+        if unrelated_before_upkeep {
+            assert_eq!(stands(&tickets, t3), Some(Wait::Now));
+            assert_eq!(stands(&tickets, t4), None);
+            assert_eq!(
+                spec.calls.get(),
+                1,
+                "consumed reopen marker must not arm t4 when t3 takes unrelated capacity"
+            );
+        } else {
+            assert_eq!(
+                spec.calls.get(),
+                2,
+                "first-fit filing pass turning t2 must arm promoted t3 to seek on upkeep"
+            );
+            assert_eq!(stands(&tickets, t3), None);
+            assert_eq!(stands(&tickets, t4), None);
+        }
+    }
+}
+
+#[test]
+fn canceled_order_discards_deferred_reopen_marker_for_later_order() {
+    struct Spec<'a> {
+        pool: Pool,
+        tickets: &'a Tickets,
+        cancel_in_seek: Cell<Option<u64>>,
+        calls: Cell<usize>,
+    }
+
+    struct RoomRef<'a> {
+        spec: &'a Spec<'a>,
+        now: Instant,
+    }
+
+    impl Room for RoomRef<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.spec.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.spec.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.spec.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.spec.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.spec.pool.turn_stands(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.spec.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.spec.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.spec.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.spec.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.spec.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.spec.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.spec.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.spec.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.spec.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.pool.ended(band, end, waited);
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
+            let n = self.spec.calls.get() + 1;
+            self.spec.calls.set(n);
+            if n == 1 {
+                if let Some(id) = self.spec.cancel_in_seek.take() {
+                    assert!(self.spec.tickets.give_up(id, self.spec, self.now));
+                }
+                return PutOut::Reopened(Some(-100));
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.spec.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.spec.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.spec.pool.owing()
+        }
+    }
+
+    impl Rooms for Spec<'_> {
+        type Room<'a>
+            = RoomRef<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            (admission == ADMISSION && model == MODEL).then_some(RoomRef {
+                spec: self,
+                now: Instant::now(),
+            })
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    let entries = || {
+        BandEntries::of([
+            BandTerms {
+                bands: (-10, -1),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::FirstFit,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -11),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::FirstFit,
+                limit_percent: 100,
+            },
+        ])
+        .putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ])
+    };
+
+    for cancel_after_record in [false, true] {
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let spec = Spec {
+            pool: Pool {
+                entries: entries(),
+                terms: Terms {
+                    queue_size: 8,
+                    ..TERMS
+                },
+                ..Pool::with_room(0)
+            },
+            tickets: &tickets,
+            cancel_in_seek: Cell::new(None),
+            calls: Cell::new(0),
+        };
+        spec.pool.unbooking.set(true);
+        let t1 = held(tickets.admit(&asked(-5, 1), &spec.pool, &spec, now));
+        let t2 =
+            cancel_after_record.then(|| held(tickets.admit(&asked(-5, 2), &spec.pool, &spec, now)));
+        spec.pool.unbooking.set(false);
+        spec.cancel_in_seek.set(Some(t1));
+        let room = RoomRef { spec: &spec, now };
+        tickets.seek_deferred_on(t1, spec.number(), &room, now);
+        assert_eq!(spec.calls.get(), 1);
+        if let Some(t2) = t2 {
+            assert!(tickets.give_up(t2, &spec, now));
+        }
+        tickets.wake_deferred_orders(&spec, now);
+
+        spec.pool.unbooking.set(true);
+        let n1 = held(tickets.admit(&asked(-5, 10), &spec.pool, &spec, now));
+        let n2 = held(tickets.admit(&asked(-5, 11), &spec.pool, &spec, now));
+        spec.pool.unbooking.set(false);
+        spec.pool.free.set(1);
+        tickets.reported(&spec, now);
+        assert_eq!(stands(&tickets, n1), Some(Wait::Now));
+        assert_eq!(stands(&tickets, n2), None);
+        assert_eq!(
+            spec.calls.get(),
+            1,
+            "cancel_after_record={cancel_after_record}: canceled order must not leave a reopen marker for a later order"
+        );
+    }
+}
+
+#[test]
+fn overflowing_deferred_sized_reopens_does_not_arm_unrelated_order() {
+    struct Entry {
+        pool: Pool,
+        cancel_first: Cell<Option<u64>>,
+        calls: Cell<usize>,
+    }
+
+    struct MultiSpec<'a> {
+        entries: FxHashMap<String, Entry>,
+        tickets: &'a Tickets,
+    }
+
+    struct MultiRoom<'a> {
+        spec: &'a MultiSpec<'a>,
+        entry: &'a Entry,
+        now: Instant,
+    }
+
+    impl Room for MultiRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.entry.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.entry.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.entry.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.entry.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.entry.pool.turn_stands(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.entry.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.entry.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.entry.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.entry.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.entry.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.entry.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.entry.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.entry.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.entry.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.entry.pool.ended(band, end, waited);
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
+            let n = self.entry.calls.get() + 1;
+            self.entry.calls.set(n);
+            if n == 1 {
+                if let Some(id) = self.entry.cancel_first.take() {
+                    assert!(self.spec.tickets.give_up(id, self.spec, self.now));
+                }
+                self.entry.pool.free.set(1);
+                return PutOut::Reopened(Some(-100));
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.entry.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.entry.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.entry.pool.owing()
+        }
+    }
+
+    impl Rooms for MultiSpec<'_> {
+        type Room<'a>
+            = MultiRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            (admission == ADMISSION)
+                .then(|| self.entries.get(model))
+                .flatten()
+                .map(|entry| MultiRoom {
+                    spec: self,
+                    entry,
+                    now: Instant::now(),
+                })
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    let make_pool = |order: QueueOrder| Pool {
+        entries: BandEntries::of([
+            BandTerms {
+                bands: (-10, -1),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 512,
+                queue_order: order,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -11),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 512,
+                queue_order: order,
+                limit_percent: 100,
+            },
+        ])
+        .putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]),
+        terms: Terms {
+            queue_size: 512,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let count = OWED_ORDERS_CAP + 1;
+    let mut entries = FxHashMap::default();
+    for i in 0..count {
+        entries.insert(
+            format!("m-{i}"),
+            Entry {
+                pool: make_pool(QueueOrder::FirstFit),
+                cancel_first: Cell::new(None),
+                calls: Cell::new(0),
+            },
+        );
+    }
+    entries.insert(
+        "other".to_owned(),
+        Entry {
+            pool: make_pool(QueueOrder::Fifo),
+            cancel_first: Cell::new(None),
+            calls: Cell::new(0),
+        },
+    );
+    let spec = MultiSpec {
+        entries,
+        tickets: &tickets,
+    };
+
+    let ask_on = |model: &'static str, seed: u64| Asked {
+        model,
+        ..asked(-5, seed)
+    };
+    let mut expected_woken = Vec::with_capacity(count);
+    for i in 0..count {
+        let model = format!("m-{i}");
+        let entry = &spec.entries[&model];
+        entry.pool.unbooking.set(true);
+        let a1 = Asked {
+            model: &model,
+            ..asked(-5, (i as u64) * 3 + 1)
+        };
+        let a2 = Asked {
+            model: &model,
+            ..asked(-5, (i as u64) * 3 + 2)
+        };
+        let a3 = Asked {
+            model: &model,
+            ..asked(-5, (i as u64) * 3 + 3)
+        };
+        let t1 = held(tickets.admit(&a1, &entry.pool, &spec, now));
+        let t2 = held(tickets.admit(&a2, &entry.pool, &spec, now));
+        let _t3 = held(tickets.admit(&a3, &entry.pool, &spec, now));
+        entry.pool.unbooking.set(false);
+        entry.cancel_first.set(Some(t1));
+        let room = MultiRoom {
+            spec: &spec,
+            entry,
+            now,
+        };
+        tickets.seek_deferred_on(t1, spec.number(), &room, now);
+        assert_eq!(entry.calls.get(), 1);
+        expected_woken.push((model, t2));
+    }
+
+    let other = &spec.entries["other"];
+    other.pool.unbooking.set(true);
+    let h1 = held(tickets.admit(&ask_on("other", 10_001), &other.pool, &spec, now));
+    let h2 = held(tickets.admit(&ask_on("other", 10_002), &other.pool, &spec, now));
+    other.pool.unbooking.set(false);
+
+    other.pool.free.set(1);
+    tickets.woken(&spec, now);
+    assert_eq!(stands(&tickets, h1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, h2), None);
+    assert_eq!(
+        other.calls.get(),
+        0,
+        "overflowing 65 pending sized reopens must not arm unrelated order promoted head h2"
+    );
+
+    tickets.wake_deferred_orders(&spec, now);
+    for (model, t2) in &expected_woken {
+        assert_eq!(
+            stands(&tickets, *t2),
+            Some(Wait::Now),
+            "{model}: deferred reopen must still wake t2 after overflow"
+        );
+        assert_eq!(
+            spec.entries[model].calls.get(),
+            2,
+            "{model}: deferred reopen must still arm promoted t3 after overflow"
+        );
+    }
+    assert_eq!(
+        other.calls.get(),
+        0,
+        "unrelated order must still have zero evictions after upkeep wake"
+    );
+}

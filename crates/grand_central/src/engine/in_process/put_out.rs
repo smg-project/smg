@@ -964,6 +964,7 @@ pub(crate) struct GuardHold {
     target: Target,
     lease: u64,
     released: bool,
+    restored: bool,
 }
 
 impl GuardHold {
@@ -986,6 +987,7 @@ impl GuardHold {
             },
             lease,
             released: false,
+            restored: false,
         }
     }
 
@@ -1017,13 +1019,16 @@ impl GuardKept for GuardHold {
         // Suppress `WorkerRuntime`'s load-decrement observer while `worker.decrement_load()` runs,
         // so `GuardHold::drop` does the handoff or restate without handing a slot twice.
         let _suppress = suppress_in_flight_decrement(self.door.in_flight_wake_id());
-        decrement();
+        self.restored = LoadLimits::take_ahead_restored(decrement);
     }
 }
 
 impl Drop for GuardHold {
     fn drop(&mut self) {
         self.before_release();
+        if self.restored {
+            return;
+        }
         self.door
             .listed_guard_dropped(&self.room, &self.listed, &self.target);
     }

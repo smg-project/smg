@@ -56,7 +56,7 @@ impl List {
         serves: impl Fn(&Listed) -> bool,
         holds: impl FnOnce(&Listed) -> bool,
     ) -> Option<Arc<Listed>> {
-        self.put_out_with(floor, by, |l| u8::from(serves(l)) * 2, holds, |_| {})
+        self.put_out_with(floor, by, |l| u8::from(serves(l)) * 2, holds, None)
     }
 }
 

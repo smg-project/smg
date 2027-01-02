@@ -952,7 +952,7 @@ struct Told {
     orders: Arc<Notify>,
     owed: OwedOrders,
     owed_all: bool,
-    open: (OwedOrders, u64),
+    open: OwedOrders,
     stale_rooms: StaleRooms,
     stale_all: bool,
     booked_turns: usize,
@@ -990,17 +990,15 @@ impl Told {
     }
 
     fn open_head(&self, o: &Order) -> Option<Key> {
-        (self.open.1 != 0 || !self.open.0.is_empty()).then(|| o.first().copied())?
+        (!self.open.is_empty()).then(|| o.first().copied())?
     }
 
     #[cold]
     fn arm(&mut self, ts: &mut FxHashMap<u64, Ticket>, o: &Order, p: Key, u: (u64, bool)) -> bool {
-        let (mv, g) = (o.first() != Some(&p), u.0.wrapping_add(1));
-        if let Some(t) = ts.get(&p.1).filter(|_| mv || u.1) {
-            let h = self.open.1 == g || self.open.0.remove(&(t.admission.clone(), t.model.clone()));
-            (mv && h).then(|| File::arm_promoted(ts, o, Some(p), u.0));
-        }
-        mv
+        let mv = o.first() != Some(&p);
+        let t = ts.get(&p.1).filter(|_| mv || u.1);
+        let a = t.is_some_and(|t| self.open.remove(&(t.admission.clone(), t.model.clone()))) && mv;
+        a.then(|| File::arm_promoted(ts, o, Some(p), u.0)).is_some()
     }
 
     fn take_deferred(&mut self) -> Option<OwedOrders> {
@@ -1507,6 +1505,7 @@ impl File {
         if remove_held {
             Self::drop_empty_held(&mut self.held, &mut self.spare_held, admission);
         }
+        self.prune_open();
     }
 
     fn clear_retained_if_idle(&mut self) {
@@ -1534,6 +1533,13 @@ impl File {
         if self.held.is_empty() && self.held.capacity() > HELD_SHRINK_CAP {
             self.held.shrink_to_fit();
         }
+        self.prune_open();
+    }
+
+    fn prune_open(&mut self) {
+        let o = &mut self.turned.open;
+        o.retain(|(a, m)| self.held.get(a).is_some_and(|h| h.orders.contains_key(m)));
+        (o.is_empty() && o.capacity() > OWED_ORDERS_CAP).then(|| o.shrink_to_fit());
     }
 
     /// Nothing happens unless `lent` is the spec in force: a booking on an older spec's room would
@@ -1899,6 +1905,8 @@ impl File {
                 Self::tell(&mut file.turned, ticket, head_id);
                 order.leave(&(head_band, head_id), ticket);
                 held.waiting = held.waiting.saturating_sub(1);
+                let (k, u, o) = ((head_band, head_id), (file.under, false), &mut file.turned);
+                (!o.open.is_empty()).then(|| o.arm(&mut file.tickets, order, k, u));
                 Some(())
             })
             .flatten()
@@ -1974,6 +1982,7 @@ impl File {
             if lent == file.under {
                 if let Some(held) = file.held.get_mut(asked.admission) {
                     if let Some(order) = held.orders.get_mut(asked.model) {
+                        let (p, u) = (file.turned.open_head(order), (file.under, false));
                         let files = (&mut file.tickets, &mut file.turned);
                         let waiting = (&mut *order, &mut held.waiting);
                         pass = Self::starved_for::<false>(
@@ -1982,6 +1991,7 @@ impl File {
                             (room, now),
                             Some((band, bypass)),
                         );
+                        let _ = p.is_some_and(|p| file.turned.arm(&mut file.tickets, order, p, u));
                         deferred |= pass.deferred;
                     }
                 }
@@ -2586,6 +2596,7 @@ impl File {
             return;
         }
         // Only this pass moves `held.waiting` under the file lock; stay inside `band`.
+        let (p, u) = (self.turned.open_head(order), (self.under, false));
         let before = held.waiting;
         let waiting = (&mut *order, &mut held.waiting);
         if !Self::chosen(&mut self.tickets, &mut self.turned, waiting, room, now)
@@ -2601,6 +2612,8 @@ impl File {
                 Some(band),
             );
         }
+        p.is_some_and(|p| self.turned.arm(&mut self.tickets, order, p, u))
+            .then(|| self.turned.defer_order(order, &self.tickets));
         if held.waiting != before && order.first().is_some_and(|at| at.0 != Reverse(band)) {
             self.turned.defer_order(order, &self.tickets);
         }
@@ -2916,6 +2929,7 @@ impl File {
             }
             true
         });
+        self.prune_open();
     }
 
     fn wake_all<'a, R: Rooms>(
@@ -2951,7 +2965,6 @@ impl File {
             None
         };
         let under = locked.under;
-        let off = wake.off_path();
         let mut emptied = false;
         let mut to_refresh = Vec::new();
         let scan = (rooms, only.as_ref());
@@ -2973,7 +2986,7 @@ impl File {
                 let p = told.open_head(order);
                 let passes = room.entries().passes();
                 Self::wake_order(tickets, told, (order, waiting), &room, passes, now);
-                let _ = p.is_some_and(|p| told.arm(tickets, order, p, (under, off)));
+                let _ = p.is_some_and(|p| told.arm(tickets, order, p, (under, wake.off_path())));
                 if !stale_all {
                     if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
                         deferred.push(DeferredSeek(id, under, room));
@@ -3044,10 +3057,10 @@ impl File {
                 locked.wake(&adm, &model, &room, room.entries().passes(), under, now);
                 let id = locked.deferred_for(&adm, &model, &room, under, now);
                 deferred.extend(id.map(|id| DeferredSeek(id, under, room)));
-                off.then(|| locked.turned.open.0.remove(&(adm, model)));
+                wake.off_path()
+                    .then(|| locked.turned.open.remove(&(adm, model)));
             }
         }
-        off.then(|| locked.turned.open.1 = 0);
         deferred
     }
 
@@ -3914,11 +3927,9 @@ impl Tickets {
                     if matches!(o, PutOut::Reopened(_)) {
                         let mut file = self.file.lock();
                         if !scan_open && room.entries().sizes_tickets() {
-                            if file.under == lent {
+                            if file.under == lent && file.order_has_waiting(&adm, &m) {
                                 file.turned.defer_key(&adm, &m);
-                                let r = &mut file.turned.open;
-                                (r.1 == 0 && r.0.insert((adm, m)) && r.0.len() > OWED_ORDERS_CAP)
-                                    .then(|| *r = (OwedOrders::default(), lent.wrapping_add(1)));
+                                file.turned.open.insert((adm, m));
                             }
                             return;
                         }
@@ -3928,10 +3939,10 @@ impl Tickets {
                         let next = file.deferred_for(&adm, &m, room, lent, now);
                         drop(file);
                         let Some(n) = next else { return };
-                        let next = self.file.lock().claim_deferred_seek(n, lent, room, now);
-                        let Some(s) = next else { return };
-                        (id, seeker) = (n, s);
-                        continue;
+                        if let Some(s) = self.file.lock().claim_deferred_seek(n, lent, room, now) {
+                            (id, seeker) = (n, s);
+                            continue;
+                        }
                     }
                     return;
                 }
@@ -4698,7 +4709,7 @@ impl Tickets {
     fn applied(locked: &mut FileLock<'_>, rooms: &impl Rooms, now: Instant) {
         let file = &mut **locked;
         (rooms.number() > file.under).then(|| file.turned.take_stale());
-        (rooms.number() > file.under).then(|| file.turned.open = Default::default());
+        (rooms.number() > file.under).then(|| file.turned.open.clear());
         file.under = file.under.max(rooms.number());
         let mut moves: FxHashMap<(Arc<str>, Arc<str>), Vec<Move>> = FxHashMap::default();
         for (&id, ticket) in &mut file.tickets {
@@ -4757,6 +4768,7 @@ impl Tickets {
             }
             true
         });
+        file.prune_open();
         for ((admission, model), moves) in moves {
             let held = file.held.get_mut(&admission);
             let order = held.and_then(|held| held.orders.get_mut(&model));

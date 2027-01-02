@@ -29,6 +29,7 @@ use crate::{
 thread_local! {
     static AT_THE_LOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     static AT_THE_REOPEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_EVICT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn run_the_look_step() {
@@ -41,6 +42,16 @@ pub(crate) fn run_the_reopen_step() {
     if let Some(step) = AT_THE_REOPEN.with(RefCell::take) {
         step();
     }
+}
+
+pub(crate) fn run_the_evict_step() {
+    if let Some(step) = AT_THE_EVICT.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(crate) fn at_the_evict(step: impl FnOnce() + 'static) {
+    AT_THE_EVICT.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(crate) fn at_the_reopen(step: impl FnOnce() + 'static) {
