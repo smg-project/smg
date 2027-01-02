@@ -1235,10 +1235,16 @@ SMG_TOKENSPEED_SERVICER_IMPL=python python -m smg_grpc_servicer.tokenspeed --mod
 
 Without `--kv-events-config`, the servicer turns TokenSpeed's ZMQ KV-event
 publisher on by itself, under either implementation, before the engine is
-built, at a port found free on the host rather than TokenSpeed's fixed default,
-so `SubscribeKvEvents` relays the events a cache-aware router routes by and
-workers that share a host do not collide; an explicit configuration is kept as
-given, its endpoint and off included, and `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0`
+built, at a free `dp_size`-wide port block on the host (kept clear of `--port`,
+`--grpc-port`, `--disaggregation-bootstrap-port`, `--peer-prefix-port`,
+`--metrics-port`, `--servicer-metrics-port`, leader `--dist-init-addr`, and the
+handshake port) rather than TokenSpeed's fixed default, so `SubscribeKvEvents`
+relays the events a cache-aware router routes by and workers that share a host
+do not collide; an explicit configuration is kept as given (and rejected with
+exit code 2 before startup if a fixed TCP `endpoint` or `replay_endpoint`
+range `[base, base + dp_size)` exceeds 65535, overlaps the other endpoint, or
+collides with any reserved launch port; non-TCP/IPC and port-0 endpoints are
+left untouched), and `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0`
 leaves the publisher off. An encode worker (`--disaggregation-mode encode`) has
 no KV cache and is left as given. TokenSpeed's KV-event publisher requires a
 continuous full-history cache group (matching `validate_kv_events_cache_groups`):
@@ -1287,11 +1293,12 @@ that lists no encode request fails the start by name, and the Python servicer
 serves the role on either. `SubscribeKvEvents` relays
 TokenSpeed's ZMQ KV-event publisher, which the servicer turns on by itself, on
 this path as on the Python one, when the launcher is given no
-`--kv-events-config`, at a port found free on the host rather than
-TokenSpeed's fixed default (an explicit one is kept as given, its endpoint
-included; `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0` leaves the publisher off;
-layouts without a full-history cache group, or Full + State on older engines,
-leave it off, as above).
+`--kv-events-config`, at a free `dp_size`-wide port block on the host clear of
+reserved launch ports rather than TokenSpeed's fixed default (an explicit one
+is kept as given when its TCP rank range does not collide with reserved launch
+ports or its replay range; `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0` leaves the
+publisher off; layouts without a full-history cache group, or Full + State on
+older engines, leave it off, as above).
 Tuning:
 `SMG_TOKENSPEED_SERVICER_HANDSHAKE_PORT` (default: a
 free port), `SMG_TOKENSPEED_SERVICER_DRAIN_SECS` (default 30: the most a shutdown signal
