@@ -14,7 +14,11 @@ use crate::document::spec::{
     PeerReadSpec, ProfileNames, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
-use crate::engine::{sticky_sessions::SessionTable, Refusals};
+use crate::engine::{
+    framework::{slot, Profile, PHASES},
+    sticky_sessions::SessionTable,
+    Refusals,
+};
 #[cfg(feature = "in-process")]
 use crate::sync_barrier::SyncBox;
 use crate::{
@@ -39,6 +43,16 @@ struct BuiltFrom {
     view: ViewSpec,
     signals: BTreeMap<String, SignalSpec>,
     plugins: BTreeMap<String, NamedPlugin>,
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnorderingScorer {
+    pub(crate) binding: u32,
+    pub(crate) phase: Phase,
+    pub(crate) profile: u16,
+    pub(crate) scorer: &'static str,
+    pub(crate) by_override: bool,
 }
 
 #[cfg(feature = "in-process")]
@@ -124,6 +138,8 @@ pub struct AppliedSpec {
     #[cfg(feature = "in-process")]
     keyless_rings: Box<[u32]>,
     #[cfg(feature = "in-process")]
+    unordering_scorers: Box<[UnorderingScorer]>,
+    #[cfg(feature = "in-process")]
     unreached_preemptible: Box<[Box<str>]>,
     #[cfg(feature = "in-process")]
     held_under: u64,
@@ -207,20 +223,12 @@ impl AppliedSpec {
                 let Some(shadow) = &b.shadow else {
                     continue;
                 };
-                let what = if shadow.labels.is_empty() {
-                    "a `shadow` with no `labels`"
-                } else if b.profile.as_ref().is_some_and(|p| {
-                    p.names()
-                        .any(|n| built.engine().keeper_profile_names().any(|k| k == n))
-                }) {
-                    "a `shadow` whose profile has a stage that keeps worker load reports"
-                } else {
-                    continue;
-                };
-                return Err(SpecError::NotInBuild {
-                    path: format!("bindings[{at}].shadow"),
-                    what,
-                });
+                if shadow.labels.is_empty() {
+                    return Err(SpecError::NotInBuild {
+                        path: format!("bindings[{at}].shadow"),
+                        what: "a `shadow` with no `labels`",
+                    });
+                }
             }
             let copies = Some(SyncBox::new(built));
             Self { copies, ..spec }
@@ -289,6 +297,8 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             keyless_rings: keyless_rings(document, &key_sources),
             #[cfg(feature = "in-process")]
+            unordering_scorers: Box::default(),
+            #[cfg(feature = "in-process")]
             unreached_preemptible: document.unreached_preemptible(),
             #[cfg(feature = "in-process")]
             held_under: 0,
@@ -343,6 +353,7 @@ impl AppliedSpec {
             }
         }
         self.named = named.into_boxed_slice();
+        self.unordering_scorers = unordering_scorers(document, &self.engine, &self.named);
         self
     }
 
@@ -373,6 +384,8 @@ impl AppliedSpec {
             names_key_source: false,
             #[cfg(feature = "in-process")]
             keyless_rings: Box::default(),
+            #[cfg(feature = "in-process")]
+            unordering_scorers: Box::default(),
             #[cfg(feature = "in-process")]
             unreached_preemptible: Box::default(),
             #[cfg(feature = "in-process")]
@@ -705,6 +718,12 @@ impl AppliedSpec {
         &self.keyless_rings
     }
 
+    /// Bindings and sides whose scorer returns `false` from `Scorer::orders_at` for that phase.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn unordering_scorers(&self) -> &[UnorderingScorer] {
+        &self.unordering_scorers
+    }
+
     #[cfg(feature = "in-process")]
     pub(crate) fn unreached_preemptible(&self) -> &[Box<str>] {
         &self.unreached_preemptible
@@ -895,6 +914,109 @@ fn keyless_rings(document: &PolicySpec, key_sources: &[Option<KeySources>]) -> B
     places
         .filter_map(|(at, _)| u32::try_from(at).ok())
         .collect()
+}
+
+#[cfg(feature = "in-process")]
+fn unordering_scorers(
+    document: &PolicySpec,
+    engine: &Engine,
+    named: &[NamedProfile],
+) -> Box<[UnorderingScorer]> {
+    let profiles = engine.profiles();
+    let inert = |p: &Arc<Profile>| {
+        p.scorers
+            .iter()
+            .any(|s| PHASES.iter().any(|&phase| !s.scorer.orders_at(phase)))
+    };
+    if document.is_for_copies() || !profiles.iter().any(inert) {
+        return Box::default();
+    }
+    let mut scratch = Vec::new();
+    let mut by_name = BTreeMap::new();
+    for (idx, p) in profiles.iter().enumerate() {
+        let Ok(idx) = u16::try_from(idx) else { break };
+        if !inert(p) {
+            continue;
+        }
+        let per_phase: [Box<[&'static str]>; 4] = PHASES.map(|phase| {
+            scratch.clear();
+            scratch.extend(
+                p.scorers
+                    .iter()
+                    .filter(|s| !s.scorer.orders_at(phase))
+                    .map(|s| s.scorer.name()),
+            );
+            scratch.sort_unstable();
+            scratch.dedup();
+            scratch.as_slice().into()
+        });
+        by_name.insert(p.name.as_str(), (idx, per_phase));
+    }
+    let mut places = Vec::new();
+    let side_phase = |side: &str| PHASES.into_iter().find(|phase| phase.name() == side);
+    let mut mark = |binding: u32, phase: Phase, name: &str, by_override: bool| {
+        let Some((profile, per_phase)) = by_name.get(name) else {
+            return;
+        };
+        for &scorer in &per_phase[slot(phase)] {
+            places.push(UnorderingScorer {
+                binding,
+                phase,
+                profile: *profile,
+                scorer,
+                by_override,
+            });
+        }
+    };
+    if document.bindings.is_empty() {
+        if let Some(p) = profiles.first() {
+            mark(0, Phase::Single, &p.name, false);
+        }
+    }
+    for (at, b) in document.bindings.iter().enumerate() {
+        let Ok(at) = u32::try_from(at) else { break };
+        for names in b.profile.iter().chain(b.canary.iter().map(|c| &c.profile)) {
+            if let Some(n) = names.one() {
+                mark(at, Phase::Single, n, false);
+            }
+            for (p, n) in names.sides().filter_map(|(s, n)| Some((side_phase(s)?, n))) {
+                mark(at, p, n, false);
+            }
+        }
+        match &b.compare {
+            Some(ShadowSpec::Profile(n)) => mark(at, Phase::Single, n, false),
+            Some(ShadowSpec::Sides(sides)) => {
+                for (p, n) in sides.iter().filter_map(|(s, n)| Some((side_phase(s)?, n))) {
+                    mark(at, p, n, false);
+                }
+            }
+            None => {}
+        }
+        let first = named.partition_point(|e| e.binding < at);
+        let phases: &[Phase] = if b.plan.unwrap_or_default() == PlanName::Single {
+            &[Phase::Single]
+        } else {
+            &[Phase::Prefill, Phase::Decode]
+        };
+        for entry in named[first..].iter().take_while(|e| e.binding == at) {
+            if entry.spec.is_some() {
+                phases.iter().for_each(|&p| mark(at, p, &entry.name, true));
+            }
+        }
+    }
+    places.sort_unstable_by_key(|h| {
+        (
+            h.binding,
+            h.phase.name(),
+            h.profile,
+            h.scorer,
+            h.by_override,
+        )
+    });
+    places.dedup_by(|a, b| {
+        (a.binding, a.phase, a.profile, a.scorer) == (b.binding, b.phase, b.profile, b.scorer)
+    });
+    places.into_boxed_slice()
 }
 
 #[cfg(test)]

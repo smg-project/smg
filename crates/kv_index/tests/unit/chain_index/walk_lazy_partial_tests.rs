@@ -322,6 +322,9 @@ fn walk_from_allows_reentrant_lookups_inside_hash_of_callback() {
         p.store(1, &run_a[..2], None);
         p.store(2, &run_a[..5], None);
         p.store(3, &run_a[..8], None);
+        let mut ext_a = run_a.clone();
+        ext_a.push(blocks_for(27, 10, 1)[0]);
+        p.store(4, &ext_a, None);
 
         let w_hi = intern - 1;
         p.store(w_hi, &run_b, None);
@@ -814,5 +817,275 @@ fn walk_from_versionless_hop0_coverage_growth_reports_new_worker() {
             vec![(128, expected)],
             "early_exit={early_exit}: versionless whole-run coverage growth dropped worker 128"
         );
+    }
+}
+
+#[test]
+fn matched_blocks_unrolled_matches_and_mismatches_every_offset() {
+    use std::cell::Cell;
+
+    let mut p = Pair::new(64, 4);
+    let run = blocks_for(80, 0, 25);
+    p.store(0, &run, None);
+    let full = hashes_of(&run);
+
+    for len in 1..=full.len() {
+        let calls = Cell::new(0usize);
+        let mut scores = BTreeMap::new();
+        p.index.score_into(
+            &full[..len],
+            |h| {
+                calls.set(calls.get() + 1);
+                h.0
+            },
+            false,
+            |w, s| {
+                scores.insert(w, s);
+            },
+        );
+        assert_eq!(scores.get(&0).copied(), Some(len as u32), "len={len}");
+        assert_eq!(calls.get(), len + 1, "hash_of calls len={len}");
+    }
+
+    for mismatch in 1..full.len() {
+        let mut req = full.clone();
+        req[mismatch] = ContentHash(req[mismatch].0 ^ 0xdead_beef);
+        let calls = Cell::new(0usize);
+        let mut scores = BTreeMap::new();
+        p.index.score_into(
+            &req,
+            |h| {
+                calls.set(calls.get() + 1);
+                h.0
+            },
+            false,
+            |w, s| {
+                scores.insert(w, s);
+            },
+        );
+        assert_eq!(
+            scores,
+            p.reference.find_matches(&req),
+            "mismatch={mismatch}"
+        );
+        assert_eq!(
+            calls.get(),
+            mismatch + 2,
+            "early stop at mismatch={mismatch}"
+        );
+    }
+
+    let mut scores = BTreeMap::new();
+    let (run_id, generation) = p.index.head_entry(full[0].0).expect("head");
+    let mut wrong_first = full.clone();
+    wrong_first[0] = ContentHash(wrong_first[0].0 ^ 1);
+    let calls = Cell::new(0usize);
+    p.index.score_from(
+        (run_id, generation),
+        &wrong_first,
+        |h| {
+            calls.set(calls.get() + 1);
+            h.0
+        },
+        false,
+        |w, s| {
+            scores.insert(w, s);
+        },
+    );
+    assert!(scores.is_empty());
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn walk_from_skips_hashing_past_leaf_run_and_probes_branching_run() {
+    use std::cell::Cell;
+
+    let mut leaf = Pair::new(64, 4);
+    let base = blocks_for(81, 0, 10);
+    leaf.store(0, &base, None);
+    let trailing = ContentHash(0x5555_aaaa_1234_5678);
+    let mut req = hashes_of(&base);
+    req.push(trailing);
+
+    let saw_trailing = Cell::new(false);
+    let mut got = BTreeMap::new();
+    leaf.index.score_into(
+        &req,
+        |h| {
+            if *h == trailing {
+                saw_trailing.set(true);
+            }
+            h.0
+        },
+        false,
+        |w, s| {
+            got.insert(w, s);
+        },
+    );
+    assert!(!saw_trailing.get(), "leaf run must not hash trailing block");
+    assert_eq!(got, leaf.reference.find_matches(&req));
+
+    let mut ext = base.clone();
+    ext.push(blocks_for(82, 10, 1)[0]);
+    leaf.store(1, &ext, None);
+    let saw_trailing = Cell::new(false);
+    let mut got = BTreeMap::new();
+    leaf.index.score_into(
+        &req,
+        |h| {
+            if *h == trailing {
+                saw_trailing.set(true);
+            }
+            h.0
+        },
+        false,
+        |w, s| {
+            got.insert(w, s);
+        },
+    );
+    assert!(
+        saw_trailing.get(),
+        "branching run must probe trailing block"
+    );
+    assert_eq!(got, leaf.reference.find_matches(&req));
+}
+
+#[test]
+fn walk_from_exact_widths_multi_hop_and_retries() {
+    use std::cell::Cell;
+
+    for (max_w, intern) in [(64usize, 64u32), (128, 128), (256, 192)] {
+        let mut p = Pair::new(max_w, intern);
+        let c0 = blocks_for(83, 0, 27);
+        let w_last = intern - 1;
+        p.store(0, &c0[..9], None);
+        p.store(1, &c0[..18], None);
+        p.store(w_last, &c0, None);
+        if intern > 64 {
+            p.store(64, &c0[..18], None);
+        }
+        let mut branch = c0[..9].to_vec();
+        branch.extend_from_slice(&blocks_for(84, 9, 4));
+        p.store(2, &branch, None);
+
+        for cut in [1usize, 9, 10, 18, 19, 27] {
+            let req = hashes_of(&c0[..cut]);
+            let want = p.reference.find_matches(&req);
+            for early_exit in [false, true] {
+                let expected: BTreeMap<u32, u32> = if early_exit {
+                    want.keys().map(|&w| (w, 1)).collect()
+                } else {
+                    want.clone()
+                };
+                let mut got_si = BTreeMap::new();
+                p.index.score_into(
+                    &req,
+                    |h| h.0,
+                    early_exit,
+                    |w, s| {
+                        assert!(got_si.insert(w, s).is_none());
+                    },
+                );
+                assert_eq!(got_si, expected, "score_into intern={intern} cut={cut}");
+                let got_fm: BTreeMap<u32, u32> = p
+                    .index
+                    .find_matches(&req, early_exit)
+                    .scores
+                    .into_iter()
+                    .collect();
+                assert_eq!(got_fm, expected, "find_matches intern={intern} cut={cut}");
+            }
+            let within = [u64::MAX; MAX_WORDS];
+            let mut kept = Vec::new();
+            p.index
+                .deepest_into(&req, |h| h.0, &within, MAX_WORDS * 64, |_| 0, &mut kept);
+            let got_dp: BTreeMap<u32, u32> = kept.into_iter().collect();
+            assert_eq!(got_dp, want, "deepest_into intern={intern} cut={cut}");
+        }
+    }
+
+    let index = ChainIndex::with_max_workers(256);
+    for w in 0..64 {
+        assert_eq!(index.intern_worker(&format!("w{w}")), Ok(w));
+    }
+    let run = blocks_for(85, 0, 4);
+    let prompt = hashes_of(&run);
+    let mut map0 = ChainBlockMap::default();
+    index
+        .apply_stored(0, &run, None, &mut map0)
+        .expect("seed worker 0");
+    assert_eq!(index.coverage_words(), 1);
+    let triggered = Cell::new(false);
+    let mut got = Vec::new();
+    let walked = index.score_into(
+        &prompt,
+        |h| {
+            if *h == prompt[1] && !triggered.replace(true) {
+                let mut map1 = ChainBlockMap::default();
+                index
+                    .apply_stored(1, &run[..2], None, &mut map1)
+                    .expect("same-width version bump");
+            }
+            h.0
+        },
+        false,
+        |w, s| got.push((w, s)),
+    );
+    assert_eq!(walked, 1);
+    got.sort_unstable();
+    assert_eq!(got, vec![(0, 4), (1, 2)]);
+}
+
+#[test]
+fn head_entry_single_table_and_root_seqlock() {
+    let index = ChainIndex::with_max_workers(64);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let mut map0 = ChainBlockMap::default();
+    let mut map1 = ChainBlockMap::default();
+    let a = blocks_for(86, 0, 4);
+    let (shard, _) = index.root_for_key(a[0].content_hash.0);
+    let b = (87u64..)
+        .map(|seed| blocks_for(seed, 0, 4))
+        .find(|cand| {
+            cand[0].content_hash != a[0].content_hash
+                && index.root_for_key(cand[0].content_hash.0).0 == shard
+        })
+        .expect("same-shard peer");
+    let absent = ContentHash(0x1111_2222_3333_4444);
+
+    assert_eq!(index.head_entry(a[0].content_hash.0), None);
+    index.apply_stored(w0, &a, None, &mut map0).expect("a");
+    let root = &index.roots[shard as usize].run.run;
+    assert_eq!(root.children.load(Ordering::Relaxed), NONE);
+    let entry_a = index.head_entry(a[0].content_hash.0).expect("single a");
+    assert_eq!(index.head_entry(absent.0), None);
+
+    index.apply_stored(w1, &b, None, &mut map1).expect("b");
+    assert_ne!(root.children.load(Ordering::Relaxed), NONE);
+    assert_eq!(index.head_entry(a[0].content_hash.0), Some(entry_a));
+    assert!(index.head_entry(b[0].content_hash.0).is_some());
+    assert_eq!(index.head_entry(absent.0), None);
+
+    #[cfg(not(miri))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let entered = AtomicBool::new(false);
+        root.begin_update();
+        let res = std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                entered.store(true, Ordering::Release);
+                index.head_entry(a[0].content_hash.0)
+            });
+            while !entered.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            for _ in 0..8 {
+                std::thread::yield_now();
+            }
+            root.end_update();
+            h.join().expect("reader")
+        });
+        assert_eq!(res, Some(entry_a));
     }
 }

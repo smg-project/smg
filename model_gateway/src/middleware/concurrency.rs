@@ -36,6 +36,7 @@ use super::{
     ADMISSION_QUEUE_TIMEOUT_STATUS, SHED_RETRY_AFTER_SECS,
 };
 use crate::{
+    config::RouterConfig,
     observability::metrics::{metrics_labels, Metrics},
     routers::{common::snapshot::WorkerRegistry, error::create_error},
     server::AppState,
@@ -59,15 +60,16 @@ pub(crate) struct AutoAdmissionBound {
 
 impl AutoAdmissionBound {
     pub(crate) fn new(bucket: Arc<TokenBucket>, fallback: usize) -> Arc<Self> {
+        let spec_holds = bucket.is_bypassed();
         Arc::new(Self {
             bucket,
             fallback,
             state: Mutex::new(BoundInputs {
                 window_sum: None,
                 gateways: NonZeroU32::MIN,
-                spec_holds: false,
+                spec_holds,
                 labeled_pools: false,
-                applied: fallback,
+                applied: if spec_holds { 0 } else { fallback },
             }),
             capacity: OnceLock::new(),
         })
@@ -99,7 +101,8 @@ impl AutoAdmissionBound {
             let mut s = self.state.lock();
             mutate(&mut s);
             let next = match s.window_sum {
-                Some(sum) if !s.spec_holds && !s.labeled_pools && sum > 0 => usize::try_from(
+                _ if s.spec_holds => 0,
+                Some(sum) if !s.labeled_pools && sum > 0 => usize::try_from(
                     ((u128::from(sum) * 9) / (10 * u128::from(s.gateways.get()))).max(1),
                 )
                 .unwrap_or(usize::MAX),
@@ -109,7 +112,8 @@ impl AutoAdmissionBound {
                 return;
             }
             let old = std::mem::replace(&mut s.applied, next);
-            self.bucket.set_capacity(next);
+            let cap = if next == 0 { self.fallback } else { next };
+            let _ = self.bucket.set_bound(cap, Some(next == 0));
             Metrics::set_admission_inflight_limit(next);
             (
                 old,
@@ -212,10 +216,39 @@ impl AdmissionQueue {
             queue_timeout,
         }
     }
+
+    /// Build the admission queue from `config` when rate limiting and queuing are enabled.
+    pub fn for_config(config: &RouterConfig, rate_limited: bool) -> Option<Arc<Self>> {
+        if !rate_limited {
+            return None;
+        }
+        let queue_size = config.effective_queue_size();
+        (queue_size > 0).then(|| {
+            Arc::new(Self::new(
+                queue_size,
+                Duration::from_secs(config.queue_timeout_secs),
+            ))
+        })
+    }
+
+    /// Log the active legacy admission queue state once `AdmissionMode::Legacy` is selected.
+    pub fn log_state(queue: Option<&Self>) {
+        match queue {
+            Some(q) => info!(
+                "Admission queue enabled (size: {}, timeout: {}s)",
+                q.slots.available_permits(),
+                q.queue_timeout.as_secs()
+            ),
+            None => info!(
+                "Admission queue disabled (queue_size = 0): requests past the in-flight bound are rejected at once"
+            ),
+        }
+    }
 }
 
 /// Takes a token from the rate-limit bucket for each request, queueing or shedding the request when
-/// the bucket is empty; with no bucket configured, requests pass through.
+/// the bucket is empty; with no bucket configured, or bypassed beside a scheduler with no rate
+/// limit, requests pass through.
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
     app_state: Option<Arc<AppState>>,
@@ -274,6 +307,11 @@ where
                 inner: self.inner.call(request),
             };
         };
+        if token_bucket.is_fully_bypassed() {
+            return ConcurrencyLimitFuture::Through {
+                inner: self.inner.call(request),
+            };
+        }
         if let Ok(permit) = TokenPermit::try_acquire(Arc::clone(token_bucket), 1.0) {
             debug!("Acquired token immediately");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);

@@ -180,7 +180,7 @@ impl Blocks {
     }
 
     /// An id of the leading term in a claimed block is settled: the count is read before the byte,
-    /// the reverse of a claim's writes.
+    /// the reverse of a claim, and the term is checked again behind it as in [`Self::file_of`].
     pub(super) fn settled(&self, lease: LeaseId, files: usize) -> Option<usize> {
         let (term, block) = (Self::term_of(lease), Self::block_of(lease));
         if files <= 1 {
@@ -195,7 +195,16 @@ impl Blocks {
             cmp::Ordering::Equal => {
                 let claimed = u64::from(block) < word & (KEPT - 1);
                 let named = self.files.get(usize::from(block)).filter(|_| claimed);
-                named.map(|named| Self::among(named.load(Ordering::Acquire).into(), files))
+                named.map(|named| {
+                    #[cfg(test)]
+                    tests::settled_rise::on_read();
+                    let file = named.load(Ordering::Acquire);
+                    if self.claimed.load(Ordering::Acquire) >> u32::BITS == term {
+                        Self::among(u16::from(file), files)
+                    } else {
+                        self.file_of(lease, files)
+                    }
+                })
             }
             cmp::Ordering::Greater => None,
         };
