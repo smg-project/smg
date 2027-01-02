@@ -17,11 +17,11 @@ use super::{
 };
 use crate::{
     config::types::RouterConfig,
+    engine_host::lent_trees::EngineCaches,
     kv_events::{
         event_monitor::{bench_support::IndexFeed, KvEventMonitor},
         index_backend::KvIndex,
     },
-    policies::EngineCaches,
     routers::common::place_request::PROFILE_HEADER,
     tenant::TenantKey,
 };

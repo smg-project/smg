@@ -46,7 +46,7 @@ pub struct KvEventMonitor {
     /// on drop, so a task owning the last monitor reference would join itself.
     pub(crate) indexers: Arc<DashMap<String, Arc<KvIndex>>>,
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
-    collector: KvEventCollector<IndexHost>,
+    collector: crate::sync_barrier::SyncBox<KvEventCollector<IndexHost>>,
     sink: Arc<IndexSink>,
     stats_task: parking_lot::Mutex<Option<PeriodicTask>>,
 }
@@ -193,7 +193,7 @@ impl KvEventMonitor {
         Self {
             indexers,
             block_sizes,
-            collector: KvEventCollector::new(host),
+            collector: crate::sync_barrier::SyncBox::new(KvEventCollector::new(host)),
             sink,
             stats_task: parking_lot::Mutex::new(None),
         }

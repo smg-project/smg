@@ -11,7 +11,7 @@ use crate::{
     calls::{CallFailure, RankReply},
     config::RlConfig,
     router,
-    testing::{test_client, worker, zmq_worker, FakeCalls, FakeEngine, FakeView},
+    testing::{capture_warnings, test_client, worker, zmq_worker, FakeCalls, FakeEngine, FakeView},
 };
 
 fn state(workers: Vec<RlWorkerInfo>, timeout_secs: u64) -> Arc<RlState> {
@@ -450,6 +450,364 @@ async fn a_worker_without_a_control_app_is_driven_over_its_engine_connection() {
     assert_eq!(
         flushed.seen()[0],
         ("flush_cache".to_string(), None, Duration::from_secs(7))
+    );
+}
+
+#[tokio::test]
+async fn multi_rank_engine_connection_partial_flush_clears_only_succeeded_dp_ranks() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+
+    use async_trait::async_trait;
+
+    use crate::{calls::RlControlCalls, view::RlWorkerView};
+
+    #[derive(Debug)]
+    struct RankCalls {
+        answer: Result<Vec<RankReply>, CallFailure>,
+        ok_ranks: Vec<Option<usize>>,
+    }
+
+    #[async_trait]
+    impl RlControlCalls for RankCalls {
+        async fn call(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            self.answer.clone()
+        }
+
+        async fn call_ranks(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: Duration,
+            ok: &mut Option<Vec<Option<usize>>>,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            *ok = Some(self.ok_ranks.clone());
+            self.answer.clone()
+        }
+    }
+
+    struct CountingView {
+        workers: Vec<RlWorkerInfo>,
+        list_calls: Arc<AtomicUsize>,
+    }
+
+    impl RlWorkerView for CountingView {
+        fn list(&self) -> Vec<RlWorkerInfo> {
+            self.list_calls.fetch_add(1, Ordering::Relaxed);
+            self.workers.clone()
+        }
+
+        fn get(&self, id: &str) -> Option<RlWorkerInfo> {
+            self.workers.iter().find(|w| w.id == id).cloned()
+        }
+
+        fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+            self.workers
+                .iter()
+                .filter(|w| w.is_dp_aware && w.base_url == base_url)
+                .map(|w| w.url.clone())
+                .collect()
+        }
+    }
+
+    let make_dp = |calls: Arc<dyn RlControlCalls>| -> Vec<RlWorkerInfo> {
+        ["0", "1"]
+            .into_iter()
+            .map(|r| {
+                let mut w = worker(
+                    &format!("r{r}"),
+                    &format!("ipc:///tmp/ts.ipc@{r}"),
+                    RuntimeType::TokenSpeed,
+                );
+                w.connection_mode = ConnectionMode::Zmq;
+                w.control_url = None;
+                w.control_calls = Some(Arc::clone(&calls));
+                w
+            })
+            .collect()
+    };
+
+    let run = |workers: Vec<RlWorkerInfo>, uri: &str, body: &str| {
+        let uri = uri.to_string();
+        let body = body.to_string();
+        async move {
+            let list_calls = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+            let st = Arc::new(RlState::new(
+                Arc::new(CountingView {
+                    workers,
+                    list_calls: Arc::clone(&list_calls),
+                }),
+                RlConfig {
+                    enabled: true,
+                    control_timeout_secs: 5,
+                    fanout_concurrency: 4,
+                },
+            ));
+            let s = Arc::clone(&seen);
+            st.set_cache_flush_hook(Arc::new(move |mut urls| {
+                let s = Arc::clone(&s);
+                Box::pin(async move {
+                    urls.sort();
+                    s.lock().unwrap().push(urls);
+                    Ok(())
+                })
+            }));
+            let resp = router::<()>(st)
+                .oneshot(
+                    Request::post(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let flushed = seen.lock().unwrap().clone();
+            (resp.status(), flushed, list_calls.load(Ordering::Relaxed))
+        }
+    };
+
+    let partial = Arc::new(RankCalls {
+        answer: Ok(vec![
+            RankReply {
+                success: true,
+                message: String::new(),
+            },
+            RankReply {
+                success: false,
+                message: "busy".to_string(),
+            },
+        ]),
+        ok_ranks: vec![Some(0)],
+    });
+    let (status, flushed, lists) = run(
+        make_dp(partial.clone()),
+        "/workers/r1/engine/flush_cache",
+        "{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(flushed, vec![vec!["ipc:///tmp/ts.ipc@0"]]);
+    assert_eq!(lists, 0, "partial flush must use keyed dp_rank_urls");
+
+    let (status, flushed, _) = run(
+        make_dp(partial.clone()),
+        "/engine/flush_cache?selector=engine%3Dtokenspeed",
+        "{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(flushed, vec![vec!["ipc:///tmp/ts.ipc@0"]]);
+
+    let (status, flushed, _) = run(
+        make_dp(partial.clone()),
+        "/workers/r0/engine/update_weights_from_disk",
+        r#"{"flush_cache":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(flushed.is_empty());
+
+    let mut unranked = worker("u0", "ipc:///tmp/u.ipc", RuntimeType::TokenSpeed);
+    unranked.connection_mode = ConnectionMode::Zmq;
+    unranked.control_url = None;
+    unranked.control_calls = Some(partial);
+    let (status, flushed, _) = run(vec![unranked], "/workers/u0/engine/flush_cache", "{}").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(flushed, vec![vec!["ipc:///tmp/u.ipc"]]);
+
+    let all_refused = Arc::new(RankCalls {
+        answer: Ok(vec![
+            RankReply {
+                success: false,
+                message: "busy 0".to_string(),
+            },
+            RankReply {
+                success: false,
+                message: "busy 1".to_string(),
+            },
+        ]),
+        ok_ranks: vec![],
+    });
+    let (status, flushed, _) =
+        run(make_dp(all_refused), "/workers/r0/engine/flush_cache", "{}").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        flushed.is_empty(),
+        "all-refused flush must not clear any rank"
+    );
+
+    let timed_out = Arc::new(RankCalls {
+        answer: Err(CallFailure::Timeout),
+        ok_ranks: vec![Some(0)],
+    });
+    let (status, flushed, lists) =
+        run(make_dp(timed_out), "/workers/r0/engine/flush_cache", "{}").await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        flushed,
+        vec![vec!["ipc:///tmp/ts.ipc@0", "ipc:///tmp/ts.ipc@1"]],
+        "timeout conservatively clears both confirmed and timed-out ranks"
+    );
+    assert_eq!(lists, 0);
+
+    // Unattributed confirmation on a DP-aware worker keeps the guard armed to clear all ranks.
+    let unattributed = Arc::new(RankCalls {
+        answer: Ok(vec![
+            RankReply {
+                success: true,
+                message: String::new(),
+            },
+            RankReply {
+                success: false,
+                message: "busy".to_string(),
+            },
+        ]),
+        ok_ranks: vec![None],
+    });
+    let (status, flushed, lists) = run(
+        make_dp(unattributed),
+        "/workers/r0/engine/flush_cache",
+        "{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        flushed,
+        vec![vec!["ipc:///tmp/ts.ipc@0", "ipc:///tmp/ts.ipc@1"]],
+        "unattributed confirmation must conservatively clear all DP ranks"
+    );
+    assert_eq!(lists, 0);
+
+    // Default RlControlCalls::call_ranks (call-only impl) must still conservatively clear partial
+    // flushes for both DP-aware and unranked workers.
+    let default_partial = FakeCalls::answering(Ok(vec![
+        RankReply {
+            success: true,
+            message: String::new(),
+        },
+        RankReply {
+            success: false,
+            message: "busy".to_string(),
+        },
+    ]));
+    let (status, flushed, _) = run(
+        make_dp(default_partial.clone()),
+        "/workers/r0/engine/flush_cache",
+        "{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        flushed,
+        vec![vec!["ipc:///tmp/ts.ipc@0", "ipc:///tmp/ts.ipc@1"]],
+        "default call_ranks must preserve partial flush cleanup on DP group"
+    );
+    let mut unranked_default = worker("ud0", "ipc:///tmp/ud.ipc", RuntimeType::TokenSpeed);
+    unranked_default.connection_mode = ConnectionMode::Zmq;
+    unranked_default.control_url = None;
+    unranked_default.control_calls = Some(default_partial);
+    let (status, flushed, _) = run(
+        vec![unranked_default],
+        "/workers/ud0/engine/flush_cache",
+        "{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        flushed,
+        vec![vec!["ipc:///tmp/ud.ipc"]],
+        "default call_ranks must preserve partial flush cleanup on unranked worker"
+    );
+}
+
+#[test]
+fn partial_flush_cleanup_warning_names_confirmed_dp_rank() {
+    use async_trait::async_trait;
+
+    use crate::calls::RlControlCalls;
+
+    #[derive(Debug)]
+    struct Rank0Ok;
+    #[async_trait]
+    impl RlControlCalls for Rank0Ok {
+        async fn call(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            Ok(vec![
+                RankReply {
+                    success: true,
+                    message: String::new(),
+                },
+                RankReply {
+                    success: false,
+                    message: "busy".to_string(),
+                },
+            ])
+        }
+
+        async fn call_ranks(
+            &self,
+            m: &str,
+            b: Option<Value>,
+            t: Duration,
+            ok: &mut Option<Vec<Option<usize>>>,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            *ok = Some(vec![Some(0)]);
+            self.call(m, b, t).await
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let calls: Arc<dyn RlControlCalls> = Arc::new(Rank0Ok);
+    let workers: Vec<RlWorkerInfo> = ["0", "1"]
+        .into_iter()
+        .map(|r| {
+            let mut w = worker(
+                &format!("r{r}"),
+                &format!("ipc:///tmp/ts.ipc@{r}"),
+                RuntimeType::TokenSpeed,
+            );
+            w.connection_mode = ConnectionMode::Zmq;
+            w.control_url = None;
+            w.control_calls = Some(Arc::clone(&calls));
+            w
+        })
+        .collect();
+    let st = state(workers, 5);
+    st.set_cache_flush_hook(Arc::new(|_| {
+        Box::pin(async { Err("cleanup boom".to_string()) })
+    }));
+    let joined = capture_warnings(|| {
+        rt.block_on(async {
+            let resp = router::<()>(st)
+                .oneshot(
+                    Request::post("/workers/r1/engine/flush_cache")
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        });
+    });
+    assert!(
+        joined.contains("r1@rank0") && !joined.contains("ipc://"),
+        "cleanup failure warning must identify confirmed rank without leaking URL: {joined}"
     );
 }
 
@@ -1253,4 +1611,551 @@ fn single_worker_cancel_outside_runtime_and_after_worker_removal_still_flushes()
         1,
         "pre-dispatch rejection after worker removal must not flush"
     );
+}
+
+#[test]
+fn flushes_cache_covers_release_sleep_and_reset_rules() {
+    let cases = [
+        (Method::POST, "release_memory_occupation", None, "", true),
+        (Method::POST, "release_memory_occupation", None, "{}", true),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":null}"#,
+            true,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":[]}"#,
+            true,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":["kv_cache"]}"#,
+            true,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"extra":{"nested":[1,2]},"tags":["weights","kv_cache"]}"#,
+            true,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":["weights"],"tags":["kv_cache"]}"#,
+            true,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":123,"tags":["kv_cache"]}"#,
+            true,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":["weights"]}"#,
+            false,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":["weights","cuda_graph"]}"#,
+            false,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":["kv_cache"],"tags":["weights"]}"#,
+            false,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":"kv_cache"}"#,
+            false,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":123}"#,
+            false,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            "[1,2]",
+            false,
+        ),
+        (
+            Method::POST,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":["kv_cache"]} junk"#,
+            false,
+        ),
+        (Method::GET, "release_memory_occupation", None, "", true),
+        (
+            Method::GET,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":["kv_cache"]}"#,
+            true,
+        ),
+        (
+            Method::GET,
+            "release_memory_occupation",
+            None,
+            r#"{"tags":["weights"]}"#,
+            false,
+        ),
+        (Method::POST, "sleep", None, "", true),
+        (Method::POST, "sleep", Some("foo=bar"), "", true),
+        (Method::POST, "sleep", Some("level=1"), "", true),
+        (Method::POST, "sleep", Some("level=2"), "", true),
+        (Method::POST, "sleep", Some("level=%31"), "", true),
+        (Method::POST, "sleep", Some("level=+1"), "", true),
+        (Method::POST, "sleep", Some("level=%2B2"), "", true),
+        (Method::POST, "sleep", Some("level=01"), "", true),
+        (Method::POST, "sleep", Some("level=0&level=2"), "", true),
+        (Method::POST, "sleep", Some("%6Cevel=1"), "", true),
+        (Method::POST, "sleep", Some("level=0"), "", false),
+        (Method::POST, "sleep", Some("level=3"), "", false),
+        (Method::POST, "sleep", Some("level=-1"), "", false),
+        (Method::POST, "sleep", Some("level="), "", false),
+        (Method::POST, "sleep", Some("level"), "", false),
+        (Method::POST, "sleep", Some("level=abc"), "", false),
+        (Method::POST, "sleep", Some("level=1.0"), "", false),
+        (Method::POST, "sleep", Some("level=1&level=0"), "", false),
+        (Method::POST, "sleep", Some("%6Cevel=0"), "", false),
+        (Method::GET, "sleep", Some("level=1"), "", false),
+        (Method::POST, "reset_prefix_cache", None, "", true),
+        (
+            Method::POST,
+            "reset_prefix_cache",
+            Some("reset_running_requests=true&reset_connector=true"),
+            "",
+            true,
+        ),
+        (Method::GET, "reset_prefix_cache", None, "", false),
+        (Method::POST, "reset_prefix_cache/extra", None, "", false),
+        (Method::POST, "resume_memory_occupation", None, "{}", false),
+        (Method::POST, "wake_up", None, "", false),
+        (Method::GET, "flush_cache", None, "", true),
+    ];
+    for (method, path, query, body, want) in cases {
+        let req = ProxyRequest::from_parts(
+            method.clone(),
+            path,
+            query,
+            &HeaderMap::new(),
+            Bytes::from_static(body.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(
+            flushes_cache(&req),
+            want,
+            "{method} /{path}?{query:?} body={body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_routes_flush_across_http_grpc_and_zmq_and_skip_refusals_and_pre_dispatch() {
+    let ok_http = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let err_500 = FakeEngine::start(StatusCode::INTERNAL_SERVER_ERROR, json!({"e": 1}), 0).await;
+    let body_false = FakeEngine::start(StatusCode::OK, json!({"success": false}), 0).await;
+
+    let mut g0 = worker("g0", "grpc://g:30000@0", RuntimeType::Vllm);
+    (g0.connection_mode, g0.control_url) = (ConnectionMode::Grpc, Some(ok_http.url.clone()));
+    let mut g1 = worker("g1", "grpc://g:30000@1", RuntimeType::Vllm);
+    (g1.connection_mode, g1.control_url) = (ConnectionMode::Grpc, Some(ok_http.url.clone()));
+    let mut g_no_ctl = worker("g-no-ctl", "grpc://no-ctl:30000", RuntimeType::Vllm);
+    (g_no_ctl.connection_mode, g_no_ctl.control_url) = (ConnectionMode::Grpc, None);
+
+    let z_ok_calls = FakeCalls::succeeding(1);
+    let zmq_ok = zmq_worker("z-ok", z_ok_calls.clone());
+    let zmq_refused = zmq_worker(
+        "z-refused",
+        FakeCalls::answering(Ok(vec![
+            RankReply {
+                success: false,
+                message: "rank 0 busy".to_string(),
+            },
+            RankReply {
+                success: false,
+                message: "rank 1 busy".to_string(),
+            },
+        ])),
+    );
+    let z_mix_calls = FakeCalls::answering(Ok(vec![
+        RankReply {
+            success: true,
+            message: String::new(),
+        },
+        RankReply {
+            success: false,
+            message: "rank 1 busy".to_string(),
+        },
+    ]));
+    let mut zmq_mix_0 = worker(
+        "z-mix-0",
+        "ipc:///tmp/smg-zmq/z-mix@0",
+        RuntimeType::TokenSpeed,
+    );
+    (zmq_mix_0.connection_mode, zmq_mix_0.control_url) = (ConnectionMode::Zmq, None);
+    zmq_mix_0.control_calls = Some(z_mix_calls.clone());
+    let mut zmq_mix_1 = worker(
+        "z-mix-1",
+        "ipc:///tmp/smg-zmq/z-mix@1",
+        RuntimeType::TokenSpeed,
+    );
+    (zmq_mix_1.connection_mode, zmq_mix_1.control_url) = (ConnectionMode::Zmq, None);
+    zmq_mix_1.control_calls = Some(z_mix_calls);
+    let zmq_unsup = zmq_worker(
+        "z-unsup",
+        FakeCalls::answering(Err(CallFailure::Unsupported("no control".to_string()))),
+    );
+    let dead_http = worker("dead", "http://127.0.0.1:9", RuntimeType::Vllm);
+
+    let (hook, seen, _notify) = recording_hook();
+    let st = state(
+        vec![
+            worker("h-ok", &ok_http.url, RuntimeType::Vllm),
+            worker("h-500", &err_500.url, RuntimeType::Sglang),
+            worker("h-false", &body_false.url, RuntimeType::Sglang),
+            g0,
+            g1,
+            g_no_ctl,
+            zmq_ok,
+            zmq_refused,
+            zmq_mix_0,
+            zmq_mix_1,
+            zmq_unsup,
+            dead_http,
+        ],
+        5,
+    );
+    st.set_cache_flush_hook(hook);
+    let app = router::<()>(st);
+
+    for (uri, method, body, expected_status) in [
+        (
+            "/workers/missing/engine/reset_prefix_cache",
+            Method::POST,
+            "",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/workers/g-no-ctl/engine/sleep?level=1",
+            Method::POST,
+            "",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/workers/z-ok/engine/release_memory_occupation",
+            Method::GET,
+            "",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/workers/z-ok/engine/sleep?level=0",
+            Method::POST,
+            "",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/workers/z-ok/engine/sleep?level=2",
+            Method::POST,
+            "",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/workers/z-ok/engine/release_memory_occupation",
+            Method::POST,
+            "[1,2]",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/workers/z-refused/engine/release_memory_occupation",
+            Method::POST,
+            r#"{"tags":["kv_cache"]}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/workers/z-unsup/engine/release_memory_occupation",
+            Method::POST,
+            "{}",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/workers/h-500/engine/release_memory_occupation",
+            Method::POST,
+            "{}",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "/workers/h-false/engine/release_memory_occupation",
+            Method::POST,
+            r#"{"tags":["kv_cache"]}"#,
+            StatusCode::OK,
+        ),
+        (
+            "/workers/dead/engine/sleep?level=2",
+            Method::POST,
+            "",
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "/workers/h-ok/engine/release_memory_occupation",
+            Method::POST,
+            r#"{"tags":["weights"]}"#,
+            StatusCode::OK,
+        ),
+        (
+            "/workers/h-ok/engine/release_memory_occupation",
+            Method::GET,
+            r#"{"tags":["weights"]}"#,
+            StatusCode::OK,
+        ),
+        (
+            "/workers/h-ok/engine/sleep?level=0",
+            Method::POST,
+            "",
+            StatusCode::OK,
+        ),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected_status, "{uri}");
+    }
+    drain_runtime_tasks().await;
+    assert!(
+        z_ok_calls.seen().is_empty(),
+        "rejected ZMQ GET, invalid body, and sleep?level=* must not dispatch: {:?}",
+        z_ok_calls.seen()
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "refusals, pre-dispatch errors, weights-only release, and sleep level=0 must not flush: {:?}",
+        *seen.lock().unwrap()
+    );
+
+    for (method, uri, body, expected_status, want_urls) in [
+        (
+            Method::POST,
+            "/workers/h-ok/engine/sleep?level=1",
+            "",
+            StatusCode::OK,
+            vec![ok_http.url.clone()],
+        ),
+        (
+            Method::POST,
+            "/workers/h-ok/engine/reset_prefix_cache",
+            "",
+            StatusCode::OK,
+            vec![ok_http.url.clone()],
+        ),
+        (
+            Method::GET,
+            "/workers/h-ok/engine/release_memory_occupation",
+            r#"{"tags":["kv_cache"]}"#,
+            StatusCode::OK,
+            vec![ok_http.url.clone()],
+        ),
+        (
+            Method::POST,
+            "/workers/g0/engine/release_memory_occupation",
+            r#"{"tags":["kv_cache"]}"#,
+            StatusCode::OK,
+            vec![
+                "grpc://g:30000@0".to_string(),
+                "grpc://g:30000@1".to_string(),
+            ],
+        ),
+        (
+            Method::POST,
+            "/workers/z-ok/engine/release_memory_occupation",
+            "",
+            StatusCode::OK,
+            vec!["ipc:///tmp/smg-zmq/z-ok".to_string()],
+        ),
+        (
+            Method::POST,
+            "/workers/z-ok/engine/sleep",
+            "",
+            StatusCode::OK,
+            vec!["ipc:///tmp/smg-zmq/z-ok".to_string()],
+        ),
+        (
+            Method::POST,
+            "/workers/z-mix-0/engine/release_memory_occupation",
+            r#"{"tags":["kv_cache"]}"#,
+            StatusCode::BAD_REQUEST,
+            vec![
+                "ipc:///tmp/smg-zmq/z-mix@0".to_string(),
+                "ipc:///tmp/smg-zmq/z-mix@1".to_string(),
+            ],
+        ),
+    ] {
+        let before = seen.lock().unwrap().len();
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected_status, "{method} {uri}");
+        if expected_status == StatusCode::BAD_REQUEST {
+            let payload = json_body(resp).await;
+            assert_eq!(payload["status"], 400);
+            assert_eq!(payload["body"]["success"], false);
+            assert_eq!(payload["body"]["message"], "rank 1 busy");
+        }
+        drain_runtime_tasks().await;
+        let batches = seen.lock().unwrap();
+        assert_eq!(batches.len(), before + 1, "{method} {uri} must flush once");
+        assert_eq!(batches[before], want_urls, "{method} {uri}");
+    }
+    let dispatched: Vec<(String, Option<Value>)> = z_ok_calls
+        .seen()
+        .into_iter()
+        .map(|(m, b, _)| (m, b))
+        .collect();
+    assert_eq!(
+        dispatched,
+        vec![
+            ("release_memory_occupation".to_string(), None),
+            ("sleep".to_string(), None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_routes_inflight_cancel_flushes_matching_and_skips_non_flushing() {
+    use tokio::sync::Notify;
+
+    let (park_url, arrived) = start_parking_http().await;
+    let zmq_started = Arc::new(Notify::new());
+    let mut zmq = worker(
+        "z-park",
+        "ipc:///tmp/smg-zmq/z-park",
+        RuntimeType::TokenSpeed,
+    );
+    (zmq.connection_mode, zmq.control_url) = (ConnectionMode::Zmq, None);
+    zmq.control_calls = Some(Arc::new(ParkControlCall {
+        started: Arc::clone(&zmq_started),
+    }));
+    let mut grpc = worker("g-park", "grpc://g-park:30000", RuntimeType::Sglang);
+    (grpc.connection_mode, grpc.control_url) = (ConnectionMode::Grpc, Some(park_url.clone()));
+
+    let (hook, seen, notify) = recording_hook();
+    let st = state(
+        vec![worker("h-park", &park_url, RuntimeType::Vllm), grpc, zmq],
+        5,
+    );
+    st.set_cache_flush_hook(hook);
+    let app = router::<()>(st);
+
+    for (uri, body) in [
+        (
+            "/workers/h-park/engine/release_memory_occupation",
+            r#"{"tags":["weights"]}"#,
+        ),
+        ("/workers/h-park/engine/sleep?level=0", ""),
+    ] {
+        let mut fut = Box::pin(
+            app.clone().oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            ),
+        );
+        tokio::select! {
+            _ = &mut fut => panic!("parking request must stay pending for {uri}"),
+            () = arrived.notified() => {}
+        }
+        drop(fut);
+    }
+    drain_runtime_tasks().await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "cancelled non-flushing lifecycle calls must not flush: {:?}",
+        *seen.lock().unwrap()
+    );
+
+    for (idx, (uri, body, want_url, is_zmq)) in [
+        (
+            "/workers/h-park/engine/sleep?level=2",
+            "",
+            park_url.clone(),
+            false,
+        ),
+        (
+            "/workers/h-park/engine/reset_prefix_cache",
+            "",
+            park_url,
+            false,
+        ),
+        (
+            "/workers/g-park/engine/release_memory_occupation",
+            "{}",
+            "grpc://g-park:30000".to_string(),
+            false,
+        ),
+        (
+            "/workers/z-park/engine/release_memory_occupation",
+            r#"{"tags":["kv_cache"]}"#,
+            "ipc:///tmp/smg-zmq/z-park".to_string(),
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut fut = Box::pin(
+            app.clone().oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            ),
+        );
+        let gate = if is_zmq { &zmq_started } else { &arrived };
+        tokio::select! {
+            _ = &mut fut => panic!("parking request must stay pending for {uri}"),
+            () = gate.notified() => {}
+        }
+        drop(fut);
+        wait_for_flush_count(
+            &seen,
+            &notify,
+            idx + 1,
+            "cancelled in-flight lifecycle call must schedule cache cleanup",
+        )
+        .await;
+        assert_eq!(seen.lock().unwrap()[idx], vec![want_url], "{uri}");
+    }
 }

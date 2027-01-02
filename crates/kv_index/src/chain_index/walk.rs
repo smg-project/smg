@@ -74,16 +74,21 @@ impl ChainIndex {
         walked
     }
 
-    #[inline(never)]
+    #[inline]
     pub(crate) fn head_entry(&self, first: u64) -> Option<(u32, u32)> {
         let (shard, key) = self.root_for_key(first);
         let root = &self.roots[shard as usize].run;
         loop {
-            let (window, version) = root.run.snapshot();
-            let found = if window.children == NONE {
+            let version = root.run.version.load(Ordering::Acquire);
+            if version & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let children = root.run.children.load(Ordering::Relaxed);
+            let found = if children == NONE {
                 root.find_single(key)
             } else {
-                self.arena.table_find(window.children, key)
+                self.arena.table_find(children, key)
             };
             if root.run.confirm(version) {
                 return found;
@@ -119,10 +124,23 @@ impl ChainIndex {
         // Only the words that can carry a holder, not the whole ceiling: reading and sweeping the
         // rest for every run visited would cost most of a lookup in a small fleet.
         let mut words = self.coverage_words();
-        if let 0..=2 = words {
-            if let Some(walked) = self.walk_from_sized::<2, _, _>(
+        if let 1 = words {
+            if let Some(walked) = self.walk_from_sized::<1, true, _, _>(
                 entry,
-                words,
+                1,
+                content_hashes,
+                &hash_of,
+                early_exit,
+                holders,
+            ) {
+                return walked;
+            }
+            words = self.coverage_words();
+        }
+        if let 2 = words {
+            if let Some(walked) = self.walk_from_sized::<2, true, _, _>(
+                entry,
+                2,
                 content_hashes,
                 &hash_of,
                 early_exit,
@@ -131,25 +149,38 @@ impl ChainIndex {
                 return walked;
             }
             // `None` returns only from a first hop before any `holders` method runs, so
-            // restarting at `MAX_WORDS` never double-reports.
+            // restarting at a wider width never double-reports.
             words = self.coverage_words();
         }
+        self.walk_from_wide(entry, words, content_hashes, &hash_of, early_exit, holders)
+    }
+
+    #[inline(never)]
+    fn walk_from_wide<T, H: Holders>(
+        &self,
+        entry: (u32, u32),
+        words: usize,
+        content_hashes: &[T],
+        hash_of: impl Fn(&T) -> u64,
+        early_exit: bool,
+        holders: &mut H,
+    ) -> usize {
         // Never `None`: `coverage_words()` is capped at `MAX_WORDS` (`max_workers` is clamped).
-        self.walk_from_sized::<MAX_WORDS, _, _>(
+        self.walk_from_sized::<MAX_WORDS, false, _, _>(
             entry,
             words,
             content_hashes,
-            &hash_of,
+            hash_of,
             early_exit,
             holders,
         )
         .unwrap_or(0)
     }
 
-    fn walk_from_sized<const W: usize, T, H: Holders>(
+    fn walk_from_sized<const W: usize, const EXACT: bool, T, H: Holders>(
         &self,
         entry: (u32, u32),
-        mut words: usize,
+        mut dyn_words: usize,
         content_hashes: &[T],
         hash_of: impl Fn(&T) -> u64,
         early_exit: bool,
@@ -158,25 +189,23 @@ impl ChainIndex {
         let (mut run_id, mut expected) = entry;
         let mut alive = [0u64; W];
         let mut held = [0u64; W];
+        let mut rest = content_hashes;
         let mut position = 0usize;
         let mut walked = 0usize;
         loop {
+            let words = if EXACT { W } else { dyn_words };
             let (run, coverage) = self.slab.run_and_coverage(run_id);
             let (window, version) = run.snapshot();
             if (version >> 32) as u32 != expected {
                 break;
             }
-            let len = window.len as usize;
-            let available = len.min(content_hashes.len() - position);
-            let matched = self.matched_blocks(
-                window.block + window.base,
-                &content_hashes[position..position + available],
-                &hash_of,
-            );
-            let next = if position + matched < content_hashes.len() {
+            let available = (window.len as usize).min(rest.len());
+            let matched =
+                self.matched_blocks(window.block + window.base, &rest[..available], &hash_of);
+            let next = if window.children != NONE && matched < rest.len() {
                 self.arena.table_find(
                     window.children,
-                    self.child_key(matched, hash_of(&content_hashes[position + matched])),
+                    self.child_key(matched, hash_of(&rest[matched])),
                 )
             } else {
                 None
@@ -209,10 +238,10 @@ impl ChainIndex {
             };
             let Some(early_done) = confirmed else {
                 if position == 0 {
-                    words = self.coverage_words();
-                    if words > W {
+                    if EXACT {
                         return None;
                     }
+                    dyn_words = self.coverage_words();
                 }
                 continue;
             };
@@ -252,8 +281,21 @@ impl ChainIndex {
                     }
                 }
             }
-            let mut any = 0u64;
-            if position > 0 {
+            if position == 0 {
+                if next.is_none() {
+                    holders.words(&held[..words], matched as u32);
+                    return Some(walked);
+                }
+                let mut any = 0u64;
+                for (dst, &kept) in alive[..words].iter_mut().zip(&held[..words]) {
+                    *dst = kept;
+                    any |= kept;
+                }
+                if any == 0 {
+                    return Some(walked);
+                }
+            } else {
+                let mut any = 0u64;
                 for (index, word) in alive[..words].iter_mut().enumerate() {
                     let kept = *word & held[index];
                     let dropped = *word & !kept;
@@ -263,25 +305,24 @@ impl ChainIndex {
                         holders.word(index, dropped, position as u32);
                     }
                 }
-            } else {
-                for (index, word) in alive[..words].iter_mut().enumerate() {
-                    let kept = held[index];
-                    *word = kept;
-                    any |= kept;
+                if any == 0 {
+                    return Some(walked);
                 }
             }
-            if any == 0 {
-                return Some(walked);
-            }
-            position += matched;
             match next {
                 Some((child, generation)) => {
+                    position += matched;
+                    rest = &rest[matched..];
                     run_id = child;
                     expected = generation;
                 }
-                None => break,
+                None => {
+                    holders.words(&alive[..words], (position + matched) as u32);
+                    return Some(walked);
+                }
             }
         }
+        let words = if EXACT { W } else { dyn_words };
         emit(&alive[..words], position as u32, holders);
         Some(walked)
     }
@@ -290,11 +331,37 @@ impl ChainIndex {
     /// what else needs a register.
     #[inline(never)]
     fn matched_blocks<T>(&self, at: u32, contents: &[T], hash_of: impl Fn(&T) -> u64) -> usize {
-        contents
-            .iter()
-            .zip(self.arena.words(at, contents.len()))
-            .take_while(|(content, slot)| hash_of(content) == slot.load(Ordering::Relaxed))
-            .count()
+        let start = at as usize;
+        let Some(chunk) = self
+            .arena
+            .dir
+            .get(start >> WORD_CHUNK_BITS)
+            .and_then(OnceLock::get)
+        else {
+            return 0;
+        };
+        let Some(slots) = chunk.get(start & (WORD_CHUNK - 1)..) else {
+            return 0;
+        };
+        let len = contents.len().min(slots.len());
+        let (c_chunks, c_rem) = contents[..len].as_chunks::<8>();
+        let (s_chunks, s_rem) = slots[..len].as_chunks::<8>();
+        let mut matched = 0;
+        for (c, s) in c_chunks.iter().zip(s_chunks) {
+            for (offset, (content, slot)) in c.iter().zip(s).enumerate() {
+                if hash_of(content) != slot.load(Ordering::Relaxed) {
+                    return matched + offset;
+                }
+            }
+            matched += 8;
+        }
+        for (content, slot) in c_rem.iter().zip(s_rem) {
+            if hash_of(content) != slot.load(Ordering::Relaxed) {
+                break;
+            }
+            matched += 1;
+        }
+        matched
     }
 
     #[inline(always)]

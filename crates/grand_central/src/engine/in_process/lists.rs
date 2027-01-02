@@ -34,10 +34,10 @@ pub struct ListCell(
 impl fmt::Debug for ListCell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut under = Vec::new();
-        let mut cell = self;
-        while let Some(made) = cell.0.get() {
+        let mut next = self.0.get();
+        while let Some(made) = next {
             under.push(made.under);
-            cell = &made.next;
+            next = made.next.get().map(|n| &**n);
         }
         let mut shown = f.debug_struct("ListCell");
         shown.field("values", &under.len()).field("under", &under);
@@ -45,15 +45,12 @@ impl fmt::Debug for ListCell {
     }
 }
 
-impl Drop for ListCell {
+impl Drop for Made {
     /// The values fall one behind the other, not nested, so a long chain takes no deeper a stack.
     fn drop(&mut self) {
-        let mut next = self.0.take();
-        while let Some(made) = next {
-            if made.next.0.get().is_none() {
-                break;
-            }
-            next = Arc::into_inner(made).and_then(|mut m| m.next.0.take());
+        let mut next = self.next.take();
+        while let Some(mut made) = next.and_then(|n| Arc::into_inner(n.into_inner())) {
+            next = made.next.take();
         }
     }
 }
@@ -129,40 +126,57 @@ impl ListCell {
         track: Option<&InProcess>,
         make: impl Fn(Option<&OnceLock<Arc<()>>>) -> PoolMembers,
     ) -> &'a PoolMembers {
-        let mut cell = self;
-        let mut live: Option<&OnceLock<Arc<()>>> = None;
-        let mut older = 0usize;
-        let mut warned = false;
+        let wrap = |m| {
+            let m = Arc::new(m);
+            let _ = track.map(|e| e.track_list(&m));
+            m
+        };
+        let first = self.0.get_or_init(|| {
+            wrap(Made {
+                under: number,
+                warned: false,
+                members: make(None),
+                next: OnceLock::new(),
+            })
+        });
+        if first.under == number {
+            return &first.members;
+        }
+        debug_assert!(
+            Arc::ptr_eq(first.members.workers(), workers),
+            "a cell is lent with the list it stands beside"
+        );
+        let live = Some(&first.members.live);
+        let mut older = usize::from(first.under < base);
+        let mut warned = first.warned;
+        let mut made: &Made = first;
         loop {
             let mut filled = false;
             let warn = !warned && older >= CHAIN_WARN_DEPTH;
-            let made = cell.0.get_or_init(|| {
+            let next = made.next.get_or_init(|| {
                 filled = true;
-                let made = Arc::new(Made {
+                crate::sync_barrier::SyncBox::new(wrap(Made {
                     under: number,
                     warned: warn,
                     members: make(live),
-                    next: Self::default(),
-                });
-                let _ = track.map(|engine| engine.track_list(&made));
-                made
+                    next: OnceLock::new(),
+                }))
             });
             if filled && warn {
                 warn_chain_growth(older);
             }
-            if made.under == number {
-                return &made.members;
+            if next.under == number {
+                return &next.members;
             }
             debug_assert!(
-                Arc::ptr_eq(made.members.workers(), workers),
+                Arc::ptr_eq(next.members.workers(), workers),
                 "a cell is lent with the list it stands beside"
             );
-            live.get_or_insert(&made.members.live);
-            warned |= made.warned;
-            if made.under < base {
+            warned |= next.warned;
+            if next.under < base {
                 older += 1;
             }
-            cell = &made.next;
+            made = next;
         }
     }
 }
@@ -245,7 +259,7 @@ pub(super) struct Made {
     pub(super) under: u64,
     warned: bool,
     pub(super) members: PoolMembers,
-    next: ListCell,
+    next: OnceLock<crate::sync_barrier::SyncBox<Arc<Made>>>,
 }
 
 #[cfg(feature = "follower")]
@@ -488,12 +502,13 @@ impl InProcess {
     #[doc(hidden)]
     #[must_use]
     pub fn conversions(&self, lent: LentList<'_>) -> u64 {
-        let (number, mut cell) = (self.applied(), lent.cell);
-        while let Some(made) = cell.0.get() {
+        let number = self.applied();
+        let mut next = lent.cell.0.get();
+        while let Some(made) = next {
             if made.under == number {
                 return made.members.conversions();
             }
-            cell = &made.next;
+            next = made.next.get().map(|n| &**n);
         }
         0
     }

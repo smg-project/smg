@@ -136,6 +136,9 @@ pub(super) fn server_info(state: &State) -> ts::GetServerInfoResponse {
         if let Some((endpoints, identity)) = client.and_then(ZmqEngineClient::peer_prefix) {
             report("peer_prefix_endpoints", endpoints.into());
             report("peer_prefix_identity", identity.into());
+        } else if client.is_some_and(handshake_reported_peer_prefix) {
+            scheduler_info.fields.remove("peer_prefix_endpoints");
+            scheduler_info.fields.remove("peer_prefix_identity");
         }
         insert_capacity(
             &mut scheduler_info,
@@ -143,6 +146,9 @@ pub(super) fn server_info(state: &State) -> ts::GetServerInfoResponse {
             ready.block_size,
             state.shared.running_window(model.max_running_requests),
         );
+    } else {
+        scheduler_info.fields.remove("peer_prefix_endpoints");
+        scheduler_info.fields.remove("peer_prefix_identity");
     }
     let version = state
         .shared
@@ -158,6 +164,13 @@ pub(super) fn server_info(state: &State) -> ts::GetServerInfoResponse {
         start_time: Some(Timestamp::from(state.shared.started_at)),
         constrained_decoding: model.constrained_decoding.clone(),
     }
+}
+
+fn handshake_reported_peer_prefix(client: &ZmqEngineClient) -> bool {
+    client.engines().iter().any(|engine| {
+        engine.ready_response.peer_prefix_endpoint.is_some()
+            || engine.ready_response.peer_prefix_identity.is_some()
+    })
 }
 
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsResponse, Status> {

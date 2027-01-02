@@ -24,7 +24,7 @@ use crate::{
             ShadowRows, Stood, CANARIES, SHADOWS,
         },
         sticky_sessions::SessionVerdict,
-        view::fingerprint,
+        view::{fingerprint, Phase},
     },
     names::{numbered, ProfileCollapses},
     stages::Lifecycle,
@@ -99,7 +99,7 @@ struct Named {
     binding: u32,
     name: Box<str>,
     number: Option<NonZeroU16>,
-    document: Option<InForce>,
+    document: Option<crate::sync_barrier::SyncBox<InForce>>,
 }
 
 pub(super) type Nameable<'d> = (Option<&'d InForce>, Option<NonZeroU16>);
@@ -198,6 +198,41 @@ impl InForce {
         );
     }
 
+    fn warn_of_unordering_scorers(spec: &AppliedSpec) {
+        let profiles = spec.engine().profiles();
+        let mut bucket = Vec::new();
+        let mut other = Vec::new();
+        for hit in spec.unordering_scorers() {
+            let Some(profile) = profiles.get(usize::from(hit.profile)) else {
+                continue;
+            };
+            let (at, side, profile) = (hit.binding, hit.phase.name(), profile.name.as_str());
+            let tag = if hit.by_override { ", override" } else { "" };
+            if hit.scorer == "bucket" && hit.phase != Phase::Prefill {
+                bucket.push(format!("{at} ({side}{tag}, profile {profile})"));
+            } else {
+                let scorer = hit.scorer;
+                other.push(format!(
+                    "{at} ({side}{tag}, profile {profile}, scorer {scorer})"
+                ));
+            }
+        }
+        if !bucket.is_empty() {
+            warn!(
+                generation = spec.generation(),
+                bindings = %bucket.join(", "),
+                "a non-prefill binding or side can run a `bucket` scorer, which only scores `prefill` and returns `0.0` for every worker outside `prefill` (degrading to random routing when it is the sole scorer under `best`)"
+            );
+        }
+        if !other.is_empty() {
+            warn!(
+                generation = spec.generation(),
+                bindings = %other.join(", "),
+                "a binding or side can run a scorer whose `orders_at` is false for that phase, so it returns an equal score for every worker on that side (degrading to random routing when it is the sole scorer under `best`)"
+            );
+        }
+    }
+
     fn warn_of_unclaimed_priorities(spec: &AppliedSpec) {
         let unclaimed: Vec<String> = spec
             .engine()
@@ -292,9 +327,13 @@ impl InForce {
             binding: named.binding,
             number: numbered(&named.name),
             name: named.name,
-            document: named
-                .spec
-                .map(|spec| Self::build(spec, Some(thread_keeps_under), collapses)),
+            document: named.spec.map(|spec| {
+                crate::sync_barrier::SyncBox::new(Self::build(
+                    spec.into_inner(),
+                    Some(thread_keeps_under),
+                    collapses,
+                ))
+            }),
         });
         let named = named.collect();
         let samples = spec.engine().explain_sample() != 0;
@@ -415,7 +454,7 @@ impl InForce {
             self.tells_own = self.tells_in_line;
         }
         let named = self.named.iter_mut();
-        for named in named.filter_map(|named| named.document.as_mut()) {
+        for named in named.filter_map(|named| named.document.as_deref_mut()) {
             if named.pair_beside == PairBeside::Holds || named.settles || named.lists {
                 named.tells_in_line = apart(named.spec.generation());
             }
@@ -474,7 +513,7 @@ impl InForce {
     ) -> Result<Option<Nameable<'_>>, NoSuchProfile> {
         let by_name = |named: &Named| named.name.as_bytes().cmp(name);
         let found = self.nameable(binding, |allowed| allowed.binary_search_by(by_name).ok())?;
-        Ok(found.map(|named| (named.document.as_ref(), named.number)))
+        Ok(found.map(|named| (named.document.as_deref(), named.number)))
     }
 
     pub(super) fn kept(
@@ -484,7 +523,7 @@ impl InForce {
     ) -> Result<Option<&Self>, NoSuchProfile> {
         let by_number = |named: &Named| named.number == Some(number);
         let found = self.nameable(binding, |allowed| allowed.iter().position(by_number))?;
-        Ok(found.and_then(|named| named.document.as_ref()))
+        Ok(found.and_then(|named| named.document.as_deref()))
     }
 
     #[cfg(feature = "follower")]
@@ -525,7 +564,7 @@ impl InForce {
     fn named_documents(&self) -> impl Iterator<Item = &Self> {
         self.named
             .iter()
-            .filter_map(|named| named.document.as_ref())
+            .filter_map(|named| named.document.as_deref())
     }
 
     #[inline]
@@ -734,6 +773,7 @@ impl InProcess {
     pub fn warn_of_start(spec: &AppliedSpec) {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
+        InForce::warn_of_unordering_scorers(spec);
         InForce::warn_of_pairs_behind_singles(spec);
         InForce::warn_of_hidden_bindings(spec);
         InForce::warn_of_unclaimed_priorities(spec);

@@ -6697,7 +6697,7 @@ struct Entry {
 
 const PAIR_SIDES: [Phase; 2] = [Phase::Decode, Phase::Encode];
 
-const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+pub(crate) const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
 
 pub(crate) const fn slot(phase: Phase) -> usize {
     match phase {

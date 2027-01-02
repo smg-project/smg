@@ -5,6 +5,11 @@ https://huggingface.co/zai-org/GLM-5.3-Flash/blob/46a050b/chat_template.jinja
 (GLM-5.3 license). They are kept locally to verify the native renderer and
 the media reminder behavior without network access.
 
+`chat_template_flash_v2.jinja` is the unmodified template from
+https://huggingface.co/zai-org/GLM-5.3-Flash/blob/eb9eb208/chat_template.jinja
+(MIT license; byte-equal at `91b69215804f2d2036a8867f6ce44848e278dcda`), used to
+pin named-macro inlining parity.
+
 The 73 input cases in `render_fixtures.json` come from [vLLM PR #62424](https://github.com/vllm-project/vllm/pull/62424),
 commit `4d2f212130553e3c9c1f71684487ec06ee2b9fb4` (Apache-2.0).
 

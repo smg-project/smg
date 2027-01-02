@@ -1,0 +1,1995 @@
+"""Tests for TokenSpeed servicer start defaults (``SMG_TOKENSPEED_SERVICER_DEFAULTS``)."""
+
+from __future__ import annotations
+
+import _thread
+import asyncio
+import dataclasses
+import enum
+import gc
+import importlib.util
+import inspect
+import json
+import logging
+import pickle
+import signal
+import sys
+import threading
+import time
+import weakref
+from contextlib import suppress
+from pathlib import Path
+from types import MethodType, ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from smg_grpc_servicer import rust_lifecycle
+from smg_grpc_servicer.tokenspeed import rust
+
+
+class _DisaggMode(enum.Enum):
+    NULL = "null"
+    PREFILL = "prefill"
+    DECODE = "decode"
+    ENCODE = "encode"
+
+
+@dataclasses.dataclass
+class _ServerArgs:
+    """Stand-in for TokenSpeed's mutable ``ServerArgs`` dataclass."""
+
+    model: str = "org/m"
+    tokenizer: str | None = None
+    served_model_name: str | None = "served"
+    host: str = "127.0.0.1"
+    port: int = 50051
+    max_num_seqs: int | None = 160
+    preferred_sampling_params: str | None = None
+    kv_events_config: str | None = None
+    mapping: SimpleNamespace = dataclasses.field(
+        default_factory=lambda: SimpleNamespace(
+            attn=SimpleNamespace(dp_size=1, has_dp=False), rank=None
+        )
+    )
+    enable_memory_saver: bool = False
+    zmq_msgpack: bool = False
+    skip_tokenizer_init: bool = False
+    hf_token: str | None = None
+    data_parallel_address: str = "127.0.0.1"
+    data_parallel_rpc_port: int = 30500
+    zmq_engine_index: int = 0
+    disaggregation_mode: object = "null"
+    disaggregation_bootstrap_port: int = 8998
+    disaggregation_transfer_backend: str = "mooncake"
+    nnodes: int | None = 1
+    node_rank: int = 0
+    prefill_attempt_interval: int | None = None
+    prefill_any_attempt_interval: int | None = None
+    prefill_single_round: bool = False
+    prefill_decode_interval: object = 0
+
+
+@dataclasses.dataclass(slots=True)
+class _SlottedServerArgs:
+    """Stand-in for a mutable slotted ``ServerArgs`` refusing private attributes."""
+
+    model: str = "org/m"
+    disaggregation_mode: str = "null"
+    prefill_decode_interval: int = 0
+
+
+@dataclasses.dataclass(slots=True)
+class _SlottedValidatingArgs:
+    """Stand-in for a slotted ``ServerArgs`` carrying a custom ``validate_prefill_delay``."""
+
+    disaggregation_mode: str = "null"
+    prefill_decode_interval: object = 0
+    validate_prefill_delay: object = None
+
+
+@dataclasses.dataclass
+class _NullableIntervalArgs(_ServerArgs):
+    """Stand-in for a TokenSpeed ``ServerArgs`` whose field default is ``None``."""
+
+    prefill_decode_interval: object = None
+
+
+@dataclasses.dataclass
+class _NonZeroDefaultIntervalArgs(_ServerArgs):
+    """Stand-in for a future TokenSpeed ``ServerArgs`` with a non-zero engine default."""
+
+    prefill_decode_interval: object = 3
+
+
+@dataclasses.dataclass
+class _LegacyServerArgs:
+    """Stand-in for an older TokenSpeed ``ServerArgs`` lacking ``prefill_decode_interval``."""
+
+    model: str = "org/m"
+    host: str = "127.0.0.1"
+    port: int = 50051
+    disaggregation_mode: str = "null"
+
+
+@dataclasses.dataclass(frozen=True)
+class _FrozenServerArgs:
+    """Stand-in for a read-only ``ServerArgs`` refusing attribute mutation."""
+
+    model: str = "org/m"
+    disaggregation_mode: str = "null"
+    prefill_decode_interval: int = 0
+
+
+def _mod(name: str, **attrs) -> ModuleType:
+    module = ModuleType(name)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    return module
+
+
+def _stub_servicer_helpers(monkeypatch) -> None:
+    class _Servicer:
+        @staticmethod
+        def _static_supported_modalities(_model_config, _hf_config):
+            return []
+
+    def make_json_serializable(obj):
+        if obj is None or isinstance(obj, (bool, int, float, str)):
+            return obj
+        if isinstance(obj, dict):
+            return {str(k): make_json_serializable(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [make_json_serializable(v) for v in obj]
+        return str(obj)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "smg_grpc_servicer.tokenspeed.servicer",
+        _mod(
+            "smg_grpc_servicer.tokenspeed.servicer",
+            TokenSpeedSchedulerServicer=_Servicer,
+            _make_json_serializable=make_json_serializable,
+            _shm_namespace_id=lambda: "boot:1",
+        ),
+    )
+
+
+def _run_cli(monkeypatch, argv: list[str], args: object, *, serve_rust_cb, serve_grpc_cb=None):
+    def prepare_server_args(_rest):
+        return args
+
+    for name, attrs in (
+        ("tokenspeed", {}),
+        ("tokenspeed.runtime", {}),
+        ("tokenspeed.runtime.utils", {}),
+        (
+            "tokenspeed.runtime.utils.server_args",
+            {"prepare_server_args": prepare_server_args, "ServerArgs": type(args)},
+        ),
+        (
+            "smg_grpc_servicer.tokenspeed.server",
+            {"serve_grpc": serve_grpc_cb or (lambda _a: asyncio.sleep(0))},
+        ),
+    ):
+        monkeypatch.setitem(sys.modules, name, _mod(name, **attrs))
+
+    path = Path(rust.__file__).with_name("__main__.py")
+    spec = importlib.util.spec_from_file_location("test_tokenspeed_defaults_main", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "serve_rust", serve_rust_cb)
+    monkeypatch.setattr(module, "uvloop", None)
+    module.main(argv)
+
+
+def _serve_rust_recording(monkeypatch, tmp_path, args: object) -> dict:
+    recorded: dict = {}
+
+    class FakeServer:
+        def __init__(self, **kwargs):
+            self.address = kwargs["bind_address"]
+            self.running = True
+            self.last_error = None
+            self.engine_ready = True
+            recorded["server_kwargs"] = kwargs
+
+        def set_serving(self, _serving: bool) -> None:
+            pass
+
+        def stop(self, _timeout: float) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "smg", _mod("smg"))
+    monkeypatch.setitem(
+        sys.modules,
+        "smg.servicer",
+        _mod(
+            "smg.servicer",
+            TokenSpeedGrpcServer=FakeServer,
+            init_servicer_tracing=lambda: None,
+        ),
+    )
+    _stub_servicer_helpers(monkeypatch)
+    monkeypatch.setattr(
+        rust,
+        "_model_config",
+        lambda _a: SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="qwen3",
+                architectures=["Qwen3ForCausalLM"],
+                eos_token_id=2,
+                pad_token_id=0,
+                bos_token_id=1,
+            ),
+            hf_text_config=None,
+            context_len=4096,
+            vocab_size=1024,
+            dtype="torch.bfloat16",
+        ),
+    )
+    monkeypatch.setattr(rust, "default_kv_events_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(rust, "tokenizer_dir_for", lambda _a: str(tmp_path))
+    monkeypatch.setattr(rust, "prefill_bootstrap_server_is_the_launchers", lambda _a: False)
+    monkeypatch.setattr(rust, "kv_bootstrap_server", lambda _a: None)
+    monkeypatch.setattr(rust_lifecycle, "free_port", lambda exclude=(): 24321)
+    monkeypatch.setattr(rust_lifecycle, "default_socket_dir", lambda: str(tmp_path / "sockets"))
+    monkeypatch.setenv(rust.WARMUP_ENV, "off")
+    monkeypatch.delenv(rust.HANDSHAKE_PORT_ENV, raising=False)
+
+    def fake_launch(headless):
+        recorded["headless"] = headless
+        return SimpleNamespace(poll=lambda: 0, terminate=lambda: None, kill_descendants=lambda: 0)
+
+    async def fake_supervise(_server, _engine, **_kwargs):
+        return 0
+
+    monkeypatch.setattr(rust, "launch_scheduler_ranks", fake_launch)
+    monkeypatch.setattr(rust_lifecycle, "supervise", fake_supervise)
+
+    assert asyncio.run(rust.serve_rust(args)) == 0
+    return recorded
+
+
+async def _run_python_serve_grpc(monkeypatch, args: object) -> list:
+    launched: list = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_launch_engine(server_args):
+        launched.append(server_args.prefill_decode_interval)
+        raise _Stop
+
+    scheduler_pb2 = SimpleNamespace(
+        DESCRIPTOR=SimpleNamespace(
+            services_by_name={"TokenSpeedScheduler": SimpleNamespace(full_name="test.Scheduler")}
+        ),
+        GenerateResponse=object,
+    )
+    stubs = {
+        "grpc": _mod("grpc", aio=SimpleNamespace()),
+        "grpc_health": _mod("grpc_health"),
+        "grpc_health.v1": _mod("grpc_health.v1", health_pb2_grpc=SimpleNamespace()),
+        "grpc_reflection": _mod("grpc_reflection"),
+        "grpc_reflection.v1alpha": _mod("grpc_reflection.v1alpha", reflection=SimpleNamespace()),
+        "smg_grpc_proto": _mod("smg_grpc_proto", tokenspeed_scheduler_pb2_grpc=SimpleNamespace()),
+        "smg_grpc_proto.generated": _mod(
+            "smg_grpc_proto.generated", tokenspeed_scheduler_pb2=scheduler_pb2
+        ),
+        "tokenspeed": _mod("tokenspeed"),
+        "tokenspeed.runtime": _mod("tokenspeed.runtime"),
+        "tokenspeed.runtime.utils": _mod("tokenspeed.runtime.utils"),
+        "tokenspeed.runtime.utils.server_args": _mod(
+            "tokenspeed.runtime.utils.server_args", ServerArgs=type(args)
+        ),
+        "smg_grpc_servicer.tokenspeed.health_servicer": _mod(
+            "smg_grpc_servicer.tokenspeed.health_servicer", TokenSpeedHealthServicer=object
+        ),
+        "smg_grpc_servicer.tokenspeed.scheduler_launcher": _mod(
+            "smg_grpc_servicer.tokenspeed.scheduler_launcher", launch_engine=fake_launch_engine
+        ),
+        "smg_grpc_servicer.tokenspeed.servicer": _mod(
+            "smg_grpc_servicer.tokenspeed.servicer", TokenSpeedSchedulerServicer=object
+        ),
+    }
+    for name, module in stubs.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    path = Path(rust.__file__).with_name("server.py")
+    spec = importlib.util.spec_from_file_location("test_tokenspeed_defaults_server", path)
+    assert spec is not None and spec.loader is not None
+    server_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server_mod)
+    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        server_mod,
+        "EngineProcessWatch",
+        lambda _cb: SimpleNamespace(
+            start=Mock(), stop=Mock(), freeze=Mock(), terminate_seen=Mock()
+        ),
+    )
+
+    with pytest.raises(_Stop):
+        await server_mod.serve_grpc(args)
+    return launched
+
+
+def test_plain_tokenspeed_applies_interval_2_advertises_launches_and_logs_once(
+    monkeypatch, tmp_path, caplog
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        recorded = _serve_rust_recording(monkeypatch, tmp_path, args)
+        # Re-running prepare on the same args is idempotent and logs no duplicate line.
+        rust.TokenSpeedLauncher().prepare(args)
+
+    assert args.prefill_decode_interval == 2
+    advertised = json.loads(recorded["server_kwargs"]["server_args_json"])
+    assert advertised["prefill_decode_interval"] == 2
+    assert "_smg_start_defaults_decided" not in advertised
+    assert "_smg_prefill_decode_interval_stated" not in advertised
+    assert recorded["headless"].prefill_decode_interval == 2
+    # Spawned headless children receive pickled ServerArgs with the defaulted value intact.
+    assert pickle.loads(pickle.dumps(recorded["headless"])).prefill_decode_interval == 2
+
+    lines = [r.message for r in caplog.records if "Start default:" in r.message]
+    assert len(lines) == 1
+    assert "--prefill-decode-interval 2" in lines[0]
+    assert "--prefill-decode-interval 0" in lines[0]
+    assert "SMG_TOKENSPEED_SERVICER_DEFAULTS=off" in lines[0]
+
+
+@pytest.mark.parametrize(
+    ("mode", "args_cls", "init_kwargs", "cli_argv"),
+    [
+        ("null", _ServerArgs, {}, ["--model", "org/m"]),
+        ("NULL", _ServerArgs, {}, ["--model", "org/m"]),
+        (None, _ServerArgs, {}, ["--model", "org/m"]),
+        ("", _ServerArgs, {}, ["--model", "org/m"]),
+        (_DisaggMode.NULL, _ServerArgs, {}, ["--model", "org/m"]),
+        ("null", _NullableIntervalArgs, {}, ["--model", "org/m"]),
+        ("null", _NullableIntervalArgs, {}, None),
+        ("null", _ServerArgs, {"prefill_decode_interval": None}, None),
+    ],
+)
+def test_plain_variants_and_none_default_get_interval_2(
+    mode, args_cls, init_kwargs, cli_argv, caplog
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = args_cls(disaggregation_mode=mode, **init_kwargs)
+    if cli_argv is not None:
+        start_defaults.remember_cli_argv(args, cli_argv)
+    with caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {"prefill_decode_interval": 2}
+    assert args.prefill_decode_interval == 2
+    assert len([r for r in caplog.records if "Start default:" in r.message]) == 1
+
+
+@pytest.mark.parametrize(
+    ("argv", "raw_interval", "want"),
+    [
+        (["--model", "org/m"], 0, 2),
+        (["--model", "org/m", "--prefill-decode-interval", "0", "--hf-token", "secret"], 0, 0),
+        (["--model", "org/m", "--prefill-decode-interval=0"], 0, 0),
+        (["--model", "org/m", "--prefill_decode_interval", "0"], 0, 0),
+        (["--model", "org/m", "--prefill_decode_interval=0"], 0, 0),
+        (["--model", "org/m", "--prefill-decode-interval", "1"], 1, 1),
+        (["--model", "org/m", "--prefill-decode-interval", "4"], 4, 4),
+        # Tokens after `--` are not options; unrelated prefix flags are not a match.
+        (["--model", "org/m", "--", "--prefill-decode-interval", "0"], 0, 2),
+        (["--model", "org/m", "--prefill-decode-interval-extra", "0"], 0, 2),
+    ],
+)
+def test_cli_explicit_interval_never_overridden_and_secrets_not_stored(
+    monkeypatch, argv, raw_interval, want
+):
+    args = _ServerArgs(prefill_decode_interval=raw_interval)
+
+    async def fake_serve_rust(parsed):
+        rust.TokenSpeedLauncher().prepare(parsed)
+        return 0
+
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, argv, args, serve_rust_cb=fake_serve_rust)
+    assert exc.value.code == 0
+    assert args.prefill_decode_interval == want
+    assert "secret" not in repr(vars(args))
+
+
+def test_direct_serve_rust_and_apply_preserve_zero_without_cli_omission_proof(
+    monkeypatch, tmp_path, caplog
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs(prefill_decode_interval=0)
+    with caplog.at_level(logging.INFO):
+        recorded = _serve_rust_recording(monkeypatch, tmp_path, args)
+
+    assert args.prefill_decode_interval == 0
+    assert json.loads(recorded["server_kwargs"]["server_args_json"])["prefill_decode_interval"] == 0
+    assert recorded["headless"].prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+    py_args = _ServerArgs(prefill_decode_interval=0)
+    assert asyncio.run(_run_python_serve_grpc(monkeypatch, py_args)) == [0]
+    assert py_args.prefill_decode_interval == 0
+
+    direct = _ServerArgs(prefill_decode_interval=0)
+    assert start_defaults.apply_start_defaults(direct) == {}
+    assert direct.prefill_decode_interval == 0
+
+
+@pytest.mark.parametrize(
+    ("argv", "want"),
+    [
+        (["--model", "org/m", "--prefill-decode-interval", "0"], 0),
+        (["--model", "org/m", "--prefill-decode-interval=0"], 0),
+        (["--model", "org/m"], 2),
+    ],
+)
+def test_slotted_dataclass_cli_provenance_preserves_explicit_zero_and_defaults_omitted(
+    monkeypatch, argv, want
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _SlottedServerArgs(prefill_decode_interval=0)
+
+    async def fake_serve_rust(parsed):
+        rust.TokenSpeedLauncher().prepare(parsed)
+        return 0
+
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, argv, args, serve_rust_cb=fake_serve_rust)
+    assert exc.value.code == 0
+    assert args.prefill_decode_interval == want
+    assert start_defaults._LAUNCH_STATE.get() == ()
+
+    direct = _SlottedServerArgs(prefill_decode_interval=0)
+    assert start_defaults.apply_start_defaults(direct) == {}
+    assert direct.prefill_decode_interval == 0
+
+
+@pytest.mark.parametrize(
+    ("args_factory", "want"),
+    [
+        (lambda: _ServerArgs(prefill_decode_interval=1), 1),
+        (lambda: _ServerArgs(prefill_decode_interval=4), 4),
+        (lambda: _ServerArgs(prefill_decode_interval=-1), -1),
+        # Explicit 0 on a dataclass whose own field default is None or non-zero.
+        (lambda: _NullableIntervalArgs(prefill_decode_interval=0), 0),
+        (lambda: _NonZeroDefaultIntervalArgs(prefill_decode_interval=0), 0),
+    ],
+)
+def test_server_args_explicit_values_never_overridden(args_factory, want, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = args_factory()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {}
+    assert args.prefill_decode_interval == want
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"disaggregation_mode": "prefill"},
+        {"disaggregation_mode": "decode"},
+        {"disaggregation_mode": "encode"},
+        {"disaggregation_mode": "PREFILL"},
+        {"disaggregation_mode": " Decode "},
+        {"disaggregation_mode": _DisaggMode.PREFILL},
+        {"disaggregation_mode": _DisaggMode.DECODE},
+        {"disaggregation_mode": _DisaggMode.ENCODE},
+        {"disaggregation_mode": "hybrid_pd"},
+        {"encoder_only": True},
+        {"is_embedding": True},
+    ],
+)
+def test_disaggregated_pd_and_non_generation_modes_skip_default(overrides, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = SimpleNamespace(
+        **{"disaggregation_mode": "null", "prefill_decode_interval": 0, **overrides}
+    )
+    with start_defaults.launch_context(args, ["--model", "org/m"]), caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {}
+    assert args.prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"prefill_attempt_interval": 4, "prefill_any_attempt_interval": 8},
+        {"prefill_attempt_interval": 4},
+        {"prefill_any_attempt_interval": 8},
+        {"prefill_single_round": True},
+    ],
+)
+def test_prefill_delay_gate_skips_default(overrides, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs(**overrides)
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {}
+    assert args.prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("initial", [0, None])
+def test_validate_prefill_delay_rejection_rolls_back_default(initial, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    @dataclasses.dataclass
+    class _ValidatingArgs(_ServerArgs):
+        calls: int = 0
+
+        def validate_prefill_delay(self) -> None:
+            self.calls += 1
+            if self.prefill_decode_interval:
+                raise ValueError("--prefill-decode-interval cannot be combined with gate")
+
+    args = _ValidatingArgs(prefill_decode_interval=initial)
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+        # Explicitly handled ValueError marks the decision complete; retry does not revalidate.
+        retry = start_defaults.apply_start_defaults(args)
+
+    assert applied == {}
+    assert retry == {}
+    assert args.calls == 1
+    assert args.prefill_decode_interval == initial
+    assert not any("Start default:" in r.message for r in caplog.records)
+    assert (
+        len(
+            [
+                r
+                for r in caplog.records
+                if "Skipping start default --prefill-decode-interval 2" in r.message
+            ]
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("initial", [0, None])
+def test_validate_prefill_delay_runtime_error_restores_and_retries(initial, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    @dataclasses.dataclass
+    class _FlakyValidatingArgs(_ServerArgs):
+        failures_left: int = 2
+        calls: int = 0
+
+        def validate_prefill_delay(self) -> None:
+            self.calls += 1
+            if self.failures_left > 0:
+                self.failures_left -= 1
+                raise RuntimeError("transient validation error")
+
+    args = _FlakyValidatingArgs(prefill_decode_interval=initial)
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(RuntimeError, match="transient validation error"):
+            start_defaults.apply_start_defaults(args)
+        assert args.prefill_decode_interval == initial
+        assert args.calls == 1
+
+        # Second call must retry and revalidate rather than returning with an unvalidated value.
+        with pytest.raises(RuntimeError, match="transient validation error"):
+            start_defaults.apply_start_defaults(args)
+        assert args.prefill_decode_interval == initial
+        assert args.calls == 2
+        assert not any("Start default:" in r.message for r in caplog.records)
+
+        # Once validation succeeds, the default applies and subsequent calls become idempotent.
+        assert start_defaults.apply_start_defaults(args) == {"prefill_decode_interval": 2}
+        assert args.prefill_decode_interval == 2
+        assert args.calls == 3
+        assert start_defaults.apply_start_defaults(args) == {}
+        assert args.calls == 3
+
+
+def test_non_weakref_idempotency_survives_many_intervening_preparations(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    state = start_defaults.StartDefaultsState()
+    args = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "off"}, state=state
+        )
+        == {}
+    )
+    assert args.prefill_decode_interval is None
+
+    # 70 intervening preparations sharing state neither evict earlier entries nor leak globally.
+    for _ in range(70):
+        assert start_defaults.apply_start_defaults(
+            SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None),
+            state=state,
+        ) == {"prefill_decode_interval": 2}
+
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
+        )
+        == {}
+    )
+    assert args.prefill_decode_interval is None
+    assert set(vars(args)) == {"disaggregation_mode", "prefill_decode_interval"}
+    assert start_defaults._LAUNCH_STATE.get() == ()
+
+    # 70 simultaneously live SimpleNamespace objects in the same state keep the decision intact.
+    live_others = [
+        SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None) for _ in range(70)
+    ]
+    for other in live_others:
+        assert start_defaults.apply_start_defaults(other, state=state) == {
+            "prefill_decode_interval": 2
+        }
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
+        )
+        == {}
+    )
+    assert args.prefill_decode_interval is None
+    live_others.clear()
+
+    # Unscoped CLI provenance and slotted idempotency survive 70 intervening preparations.
+    remembered = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=0)
+    slotted = _SlottedServerArgs(prefill_decode_interval=0)
+    start_defaults.remember_cli_argv(remembered, ["--model", "org/m"], state=state)
+    start_defaults.remember_cli_argv(slotted, ["--model", "org/m"], state=state)
+    assert (
+        start_defaults.apply_start_defaults(
+            slotted, environ={start_defaults.START_DEFAULTS_ENV: "off"}, state=state
+        )
+        == {}
+    )
+    for _ in range(70):
+        other_slot = _SlottedServerArgs(prefill_decode_interval=0)
+        with start_defaults.launch_context(other_slot, ["--model", "org/m"], state=state):
+            assert start_defaults.apply_start_defaults(other_slot, state=state) == {
+                "prefill_decode_interval": 2
+            }
+    assert len(state._entries) == 213
+    assert start_defaults.apply_start_defaults(remembered, state=state) == {
+        "prefill_decode_interval": 2
+    }
+    assert remembered.prefill_decode_interval == 2
+    # Re-record omitted CLI flag before retrying so losing the cached decision would apply 2.
+    start_defaults.remember_cli_argv(slotted, ["--model", "org/m"], state=state)
+    assert (
+        start_defaults.apply_start_defaults(
+            slotted, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
+        )
+        == {}
+    )
+    assert slotted.prefill_decode_interval == 0
+    # Caller-owned state also bridges separate launch_context scopes for programmatic retries.
+    with start_defaults.launch_context(slotted, ["--model", "org/m"], state=state):
+        assert (
+            start_defaults.apply_start_defaults(
+                slotted, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+            )
+            == {}
+        )
+    assert slotted.prefill_decode_interval == 0
+    assert start_defaults._LAUNCH_STATE.get() == ()
+    assert start_defaults._WEAK_STATE == {}
+
+
+def test_direct_launcher_prepare_retry_preserves_non_weakref_decision(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    launcher = rust.TokenSpeedLauncher()
+    args = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    monkeypatch.setenv(start_defaults.START_DEFAULTS_ENV, "off")
+    launcher.prepare(args)
+    assert args.prefill_decode_interval is None
+
+    monkeypatch.setenv(start_defaults.START_DEFAULTS_ENV, "auto")
+    launcher.prepare(args)
+    assert args.prefill_decode_interval is None
+    assert start_defaults._LAUNCH_STATE.get() == ()
+
+
+@pytest.mark.parametrize(
+    "args_factory",
+    [
+        lambda: _ServerArgs(prefill_decode_interval=0),
+        lambda: SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=0),
+        lambda: _SlottedServerArgs(prefill_decode_interval=0),
+    ],
+)
+def test_nested_launch_context_preserves_outer_provenance_and_shares_decision(
+    monkeypatch, args_factory
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    # Inner empty argv must not erase outer explicit --prefill-decode-interval=0.
+    args = args_factory()
+    with start_defaults.launch_context(args, ["--prefill-decode-interval=0"]):
+        with start_defaults.launch_context(args, []):
+            pass
+        assert start_defaults.apply_start_defaults(args) == {}
+    assert args.prefill_decode_interval == 0
+    assert start_defaults._LAUNCH_STATE.get() == ()
+
+    # Inner explicit 0 must not erase outer omission provenance.
+    omitted = args_factory()
+    with start_defaults.launch_context(omitted, ["--model", "org/m"]):
+        with start_defaults.launch_context(omitted, ["--prefill-decode-interval=0"]):
+            pass
+        assert start_defaults.apply_start_defaults(omitted) == {"prefill_decode_interval": 2}
+    assert omitted.prefill_decode_interval == 2
+
+    # Inner argv must not leak omission provenance back to an outer argv=None context.
+    no_argv = args_factory()
+    with start_defaults.launch_context(no_argv):
+        with start_defaults.launch_context(no_argv, ["--model", "org/m"]):
+            pass
+        assert start_defaults.apply_start_defaults(no_argv) == {}
+    assert no_argv.prefill_decode_interval == 0
+
+    # Exception exiting inner context still restores outer provenance.
+    errored = args_factory()
+    with start_defaults.launch_context(errored, ["--prefill-decode-interval=0"]):
+        with pytest.raises(RuntimeError, match="inner failure"):
+            with start_defaults.launch_context(errored, []):
+                raise RuntimeError("inner failure")
+        assert start_defaults.apply_start_defaults(errored) == {}
+    assert errored.prefill_decode_interval == 0
+
+    # Completed decision made inside inner context remains shared with outer context.
+    shared = args_factory()
+    with start_defaults.launch_context(shared, ["--model", "org/m"]):
+        with start_defaults.launch_context(shared, ["--model", "org/m"]):
+            assert (
+                start_defaults.apply_start_defaults(
+                    shared, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+                )
+                == {}
+            )
+        assert (
+            start_defaults.apply_start_defaults(
+                shared, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+            )
+            == {}
+        )
+    assert shared.prefill_decode_interval == 0
+
+    # Pre-recorded provenance in caller-owned or weak state survives a nested launch_context.
+    pre_state = start_defaults.StartDefaultsState()
+    pre = args_factory()
+    start_defaults.remember_cli_argv(pre, ["--prefill-decode-interval=0"], state=pre_state)
+    with start_defaults.launch_context(pre, [], state=pre_state):
+        pass
+    assert start_defaults.apply_start_defaults(pre, state=pre_state) == {}
+    assert pre.prefill_decode_interval == 0
+    assert start_defaults._LAUNCH_STATE.get() == ()
+
+
+@pytest.mark.parametrize(
+    ("args_factory", "validating_factory"),
+    [
+        (
+            lambda interval: SimpleNamespace(
+                disaggregation_mode="null", prefill_decode_interval=interval
+            ),
+            lambda interval, validator: SimpleNamespace(
+                disaggregation_mode="null",
+                prefill_decode_interval=interval,
+                validate_prefill_delay=validator,
+            ),
+        ),
+        (
+            lambda interval: _SlottedServerArgs(prefill_decode_interval=interval),
+            lambda interval, validator: _SlottedValidatingArgs(
+                prefill_decode_interval=interval, validate_prefill_delay=validator
+            ),
+        ),
+    ],
+)
+def test_launch_context_shares_decisions_with_supplied_state_and_scopes_provenance(
+    monkeypatch, args_factory, validating_factory
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    # Decision made inside launch_context(args) reaches explicitly supplied state outside it.
+    state = start_defaults.StartDefaultsState()
+    scoped_first = args_factory(None)
+    with start_defaults.launch_context(scoped_first):
+        assert (
+            start_defaults.apply_start_defaults(
+                scoped_first, environ={start_defaults.START_DEFAULTS_ENV: "off"}, state=state
+            )
+            == {}
+        )
+    assert (
+        start_defaults.apply_start_defaults(
+            scoped_first, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
+        )
+        == {}
+    )
+    assert scoped_first.prefill_decode_interval is None
+
+    # Decision recorded in state outside launch_context is respected inside an active context.
+    unscoped_first = args_factory(None)
+    assert (
+        start_defaults.apply_start_defaults(
+            unscoped_first, environ={start_defaults.START_DEFAULTS_ENV: "off"}, state=state
+        )
+        == {}
+    )
+    with start_defaults.launch_context(unscoped_first, ["--model", "org/m"]):
+        assert (
+            start_defaults.apply_start_defaults(
+                unscoped_first, environ={start_defaults.START_DEFAULTS_ENV: "auto"}, state=state
+            )
+            == {}
+        )
+        assert (
+            start_defaults.apply_start_defaults(
+                unscoped_first, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+            )
+            == {}
+        )
+    assert unscoped_first.prefill_decode_interval is None
+
+    # CLI omission provenance stays scoped to launch_context and never leaks into supplied state.
+    scoped_only = args_factory(0)
+    with start_defaults.launch_context(scoped_only, ["--model", "org/m"], state=state):
+        pass
+    assert start_defaults.apply_start_defaults(scoped_only, state=state) == {}
+    assert scoped_only.prefill_decode_interval == 0
+
+    pre_explicit = args_factory(0)
+    start_defaults.remember_cli_argv(pre_explicit, ["--prefill-decode-interval=0"], state=state)
+    with start_defaults.launch_context(pre_explicit, ["--model", "org/m"]):
+        pass
+    assert start_defaults.apply_start_defaults(pre_explicit, state=state) == {}
+    assert pre_explicit.prefill_decode_interval == 0
+
+    # Validation failure inside launch_context leaves supplied state unscoped and undecided.
+    def always_fail() -> None:
+        raise RuntimeError("boom")
+
+    failing = validating_factory(0, always_fail)
+    with (
+        start_defaults.launch_context(failing, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        start_defaults.apply_start_defaults(failing, state=state)
+    assert failing.prefill_decode_interval == 0
+    assert start_defaults.apply_start_defaults(failing, state=state) == {}
+    assert failing.prefill_decode_interval == 0
+
+    calls = 0
+
+    def fail_once() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("boom")
+
+    retried = validating_factory(None, fail_once)
+    with (
+        start_defaults.launch_context(retried, ["--model", "org/m"]),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        start_defaults.apply_start_defaults(retried, state=state)
+    assert retried.prefill_decode_interval is None
+    assert start_defaults.apply_start_defaults(retried, state=state) == {
+        "prefill_decode_interval": 2
+    }
+    assert retried.prefill_decode_interval == 2
+    assert calls == 2
+
+    # Weakrefable args never populate StartDefaultsState.
+    weak_state = start_defaults.StartDefaultsState()
+    weak_args = _ServerArgs(prefill_decode_interval=0)
+    with start_defaults.launch_context(weak_args, ["--model", "org/m"], state=weak_state):
+        assert start_defaults.apply_start_defaults(weak_args, state=weak_state) == {
+            "prefill_decode_interval": 2
+        }
+    assert weak_state._entries == {}
+    assert start_defaults._LAUNCH_STATE.get() == ()
+
+
+@pytest.mark.parametrize(
+    "args_factory",
+    [
+        lambda: _ServerArgs(prefill_decode_interval=0),
+        lambda: SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=0),
+        lambda: _SlottedServerArgs(prefill_decode_interval=0),
+    ],
+)
+def test_remember_cli_argv_inside_launch_context_targets_active_frame(monkeypatch, args_factory):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    state = start_defaults.StartDefaultsState()
+    preserved = args_factory()
+    start_defaults.remember_cli_argv(preserved, ["--prefill-decode-interval=0"], state=state)
+    with start_defaults.launch_context(preserved, state=state):
+        start_defaults.remember_cli_argv(preserved, [], state=state)
+    assert start_defaults.apply_start_defaults(preserved, state=state) == {}
+    assert preserved.prefill_decode_interval == 0
+
+    applied_inside = args_factory()
+    start_defaults.remember_cli_argv(applied_inside, ["--prefill-decode-interval=0"], state=state)
+    with start_defaults.launch_context(applied_inside, state=state):
+        start_defaults.remember_cli_argv(applied_inside, [], state=state)
+        assert start_defaults.apply_start_defaults(applied_inside, state=state) == {
+            "prefill_decode_interval": 2
+        }
+    assert applied_inside.prefill_decode_interval == 2
+
+    nested = args_factory()
+    with start_defaults.launch_context(nested, ["--prefill-decode-interval=0"], state=state):
+        with start_defaults.launch_context(nested, state=state):
+            start_defaults.remember_cli_argv(nested, [], state=state)
+        assert start_defaults.apply_start_defaults(nested, state=state) == {}
+    assert nested.prefill_decode_interval == 0
+
+    fresh_state = start_defaults.StartDefaultsState()
+    unpinned = args_factory()
+    with start_defaults.launch_context(unpinned):
+        start_defaults.remember_cli_argv(unpinned, [], state=fresh_state)
+    assert fresh_state._entries == {}
+    assert start_defaults.apply_start_defaults(unpinned, state=fresh_state) == {}
+    assert unpinned.prefill_decode_interval == 0
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "weakref",
+        "state",
+        "launch_context_state",
+        "unscoped_to_state",
+        "slotted_launch_context_state",
+    ],
+)
+def test_reentrant_validator_does_not_suppress_retry_after_failure(monkeypatch, mode):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    calls = 0
+    reentrant_results: list[dict[str, object]] = []
+    other = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    state = None if mode == "weakref" else start_defaults.StartDefaultsState()
+
+    def validate() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            reentrant_results.append(start_defaults.apply_start_defaults(args, state=state))
+            assert start_defaults.apply_start_defaults(other, state=state) == {
+                "prefill_decode_interval": 2
+            }
+            raise RuntimeError("transient validation error")
+
+    if mode == "weakref":
+
+        @dataclasses.dataclass
+        class _ReentrantArgs(_NullableIntervalArgs):
+            def validate_prefill_delay(self) -> None:
+                validate()
+
+        args: object = _ReentrantArgs(prefill_decode_interval=None)
+    elif mode == "slotted_launch_context_state":
+        args = _SlottedValidatingArgs(prefill_decode_interval=None, validate_prefill_delay=validate)
+    else:
+        args = SimpleNamespace(
+            disaggregation_mode="null",
+            prefill_decode_interval=None,
+            validate_prefill_delay=validate,
+        )
+
+    with pytest.raises(RuntimeError, match="transient validation error"):
+        if mode == "launch_context_state":
+            with start_defaults.launch_context(args):
+                start_defaults.apply_start_defaults(args)
+        elif mode == "slotted_launch_context_state":
+            with start_defaults.launch_context(args, state=state):
+                start_defaults.apply_start_defaults(args, state=state)
+        elif mode == "unscoped_to_state":
+            start_defaults.apply_start_defaults(args)
+        else:
+            start_defaults.apply_start_defaults(args, state=state)
+
+    assert args.prefill_decode_interval is None
+    assert reentrant_results == [{}]
+    assert start_defaults.apply_start_defaults(args, state=state) == {"prefill_decode_interval": 2}
+    assert args.prefill_decode_interval == 2
+    assert calls == 2
+    assert start_defaults.apply_start_defaults(args, state=state) == {}
+    assert calls == 2
+    assert start_defaults._ACTIVE.pending == {}
+
+
+@pytest.mark.parametrize("shape", ["namespace", "slotted", "weakref"])
+@pytest.mark.parametrize("reenter_via", ["state", "launch_context_state"])
+@pytest.mark.parametrize("outcome", ["value_error", "success", "runtime_error"])
+def test_reentrant_state_shares_completed_decisions_but_not_propagated_errors(
+    monkeypatch, shape, reenter_via, outcome
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    calls = 0
+    reentrant_results: list[dict[str, object]] = []
+    reentrant_state = start_defaults.StartDefaultsState()
+
+    def validate() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if reenter_via == "state":
+                reentrant_results.append(
+                    start_defaults.apply_start_defaults(args, state=reentrant_state)
+                )
+            else:
+                with start_defaults.launch_context(args, state=reentrant_state):
+                    reentrant_results.append(start_defaults.apply_start_defaults(args))
+            if outcome == "value_error":
+                raise ValueError("rejected once")
+            if outcome == "runtime_error":
+                raise RuntimeError("transient validation error")
+
+    if shape == "weakref":
+
+        @dataclasses.dataclass
+        class _ReentrantArgs(_NullableIntervalArgs):
+            def validate_prefill_delay(self) -> None:
+                validate()
+
+        args: object = _ReentrantArgs(prefill_decode_interval=None)
+    elif shape == "slotted":
+        args = _SlottedValidatingArgs(prefill_decode_interval=None, validate_prefill_delay=validate)
+    else:
+        args = SimpleNamespace(
+            disaggregation_mode="null",
+            prefill_decode_interval=None,
+            validate_prefill_delay=validate,
+        )
+
+    if outcome == "runtime_error":
+        with (
+            start_defaults.launch_context(args),
+            pytest.raises(RuntimeError, match="transient validation error"),
+        ):
+            start_defaults.apply_start_defaults(args)
+        assert args.prefill_decode_interval is None
+        assert reentrant_results == [{}]
+        if reenter_via == "state" or shape == "weakref":
+            assert reentrant_state._entries == {}
+        assert start_defaults.apply_start_defaults(args, state=reentrant_state) == {
+            "prefill_decode_interval": 2
+        }
+        assert args.prefill_decode_interval == 2
+        assert calls == 2
+    elif outcome == "value_error":
+        with start_defaults.launch_context(args):
+            assert start_defaults.apply_start_defaults(args) == {}
+        assert args.prefill_decode_interval is None
+        assert reentrant_results == [{}]
+        assert start_defaults.apply_start_defaults(args, state=reentrant_state) == {}
+        assert args.prefill_decode_interval is None
+        assert calls == 1
+    else:
+        with start_defaults.launch_context(args):
+            assert start_defaults.apply_start_defaults(args) == {"prefill_decode_interval": 2}
+        assert args.prefill_decode_interval == 2
+        assert reentrant_results == [{}]
+        args.prefill_decode_interval = None
+        assert start_defaults.apply_start_defaults(args, state=reentrant_state) == {}
+        assert args.prefill_decode_interval is None
+        assert calls == 1
+
+    if shape == "weakref":
+        assert reentrant_state._entries == {}
+
+
+@pytest.mark.parametrize("mode", ["weakref", "state", "cross_scope", "disjoint_scopes"])
+def test_concurrent_apply_serializes_per_argument_through_validation_rollback(monkeypatch, mode):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def validate() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            assert start_defaults.apply_start_defaults(args, state=state) == {}
+            entered.set()
+            assert release.wait(timeout=5.0)
+            raise RuntimeError("transient validation error")
+
+    if mode == "weakref":
+
+        @dataclasses.dataclass
+        class _ConcurrentArgs(_NullableIntervalArgs):
+            def validate_prefill_delay(self) -> None:
+                validate()
+
+        args: object = _ConcurrentArgs(prefill_decode_interval=None)
+        state = None
+    else:
+        args = SimpleNamespace(
+            disaggregation_mode="null",
+            prefill_decode_interval=None,
+            validate_prefill_delay=validate,
+        )
+        state = start_defaults.StartDefaultsState()
+
+    other = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    first_error: list[BaseException] = []
+    second_result: list[dict[str, object]] = []
+    second_started = threading.Event()
+    second_done = threading.Event()
+
+    def run_first() -> None:
+        try:
+            if mode == "cross_scope":
+                with start_defaults.launch_context(args):
+                    start_defaults.apply_start_defaults(args, state=state)
+            elif mode == "disjoint_scopes":
+                with start_defaults.launch_context(args):
+                    start_defaults.apply_start_defaults(args)
+            else:
+                start_defaults.apply_start_defaults(args, state=state)
+        except BaseException as exc:  # noqa: BLE001
+            first_error.append(exc)
+
+    def run_second() -> None:
+        second_started.set()
+        second_result.append(start_defaults.apply_start_defaults(args, state=state))
+        second_done.set()
+
+    t1 = threading.Thread(target=run_first)
+    t2 = threading.Thread(target=run_second)
+    try:
+        t1.start()
+        assert entered.wait(timeout=5.0)
+        # Disjoint argument sharing the same state proceeds without waiting on args.
+        assert start_defaults.apply_start_defaults(other, state=state) == {
+            "prefill_decode_interval": 2
+        }
+        t2.start()
+        assert second_started.wait(timeout=5.0)
+        assert not second_done.wait(timeout=0.05)
+    finally:
+        release.set()
+        t1.join(timeout=5.0)
+        if t2.ident is not None:
+            t2.join(timeout=5.0)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert len(first_error) == 1 and isinstance(first_error[0], RuntimeError)
+    assert second_result == [{"prefill_decode_interval": 2}]
+    assert args.prefill_decode_interval == 2
+    assert calls == 2
+    assert start_defaults.apply_start_defaults(args, state=state) == {}
+    assert calls == 2
+    assert start_defaults._ARG_LOCKS == {}
+
+
+@pytest.mark.parametrize("reenter_via", ["state", "launch_context_state"])
+def test_overlapping_reentrant_state_serializes_through_concurrent_rollback(
+    monkeypatch, reenter_via
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    state = start_defaults.StartDefaultsState()
+    t1_after_read = threading.Event()
+    release_t1 = threading.Event()
+    t2_started = threading.Event()
+    t2_done = threading.Event()
+    t1_error: list[BaseException] = []
+    t2_result: list[dict[str, object]] = []
+    reentrant_results: list[dict[str, object]] = []
+    calls = 0
+
+    class _PausingArgs:
+        __slots__ = ("prefill_decode_interval", "_paused_once")
+
+        def __init__(self) -> None:
+            self.prefill_decode_interval: object = None
+            self._paused_once = False
+
+        @property
+        def disaggregation_mode(self) -> str:
+            if not self._paused_once:
+                self._paused_once = True
+                t1_after_read.set()
+                assert release_t1.wait(timeout=5.0)
+            return "null"
+
+        def validate_prefill_delay(self) -> None:
+            nonlocal calls
+            calls += 1
+            if threading.current_thread() is t1:
+                raise RuntimeError("transient validation error")
+            if reenter_via == "state":
+                reentrant_results.append(start_defaults.apply_start_defaults(args, state=state))
+            else:
+                with start_defaults.launch_context(args, state=state):
+                    reentrant_results.append(start_defaults.apply_start_defaults(args))
+
+    args = _PausingArgs()
+
+    def run_first() -> None:
+        try:
+            start_defaults.apply_start_defaults(args, state=state)
+        except BaseException as exc:  # noqa: BLE001
+            t1_error.append(exc)
+
+    def run_second() -> None:
+        t2_started.set()
+        with start_defaults.launch_context(args):
+            t2_result.append(start_defaults.apply_start_defaults(args))
+        t2_done.set()
+
+    t1 = threading.Thread(target=run_first)
+    t2 = threading.Thread(target=run_second)
+    t2_interleaved = False
+    try:
+        t1.start()
+        assert t1_after_read.wait(timeout=5.0)
+        t2.start()
+        assert t2_started.wait(timeout=5.0)
+        t2_interleaved = t2_done.wait(timeout=0.05)
+    finally:
+        release_t1.set()
+        t1.join(timeout=5.0)
+        if t2.ident is not None:
+            t2.join(timeout=5.0)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert not t2_interleaved
+    assert len(t1_error) == 1 and isinstance(t1_error[0], RuntimeError)
+    assert t2_result == [{"prefill_decode_interval": 2}]
+    assert reentrant_results == [{}]
+    assert args.prefill_decode_interval == 2
+    assert calls == 2
+    args.prefill_decode_interval = None
+    assert start_defaults.apply_start_defaults(args, state=state) == {}
+    assert args.prefill_decode_interval is None
+    assert calls == 2
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.pending == {}
+
+
+def test_concurrent_mutually_reentrant_validators_reject_deadlock_and_roll_back(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    state_a = start_defaults.StartDefaultsState()
+    state_b = start_defaults.StartDefaultsState()
+    both_validating = threading.Barrier(2, timeout=5.0)
+    both_attempted = threading.Barrier(2, timeout=5.0)
+    calls_a = 0
+    calls_b = 0
+    errors_a: list[BaseException] = []
+    errors_b: list[BaseException] = []
+    thread_locks: list[dict[int, int]] = []
+    thread_pending: list[dict[int, object]] = []
+
+    def validate_a() -> None:
+        nonlocal calls_a
+        calls_a += 1
+        if calls_a == 1:
+            both_validating.wait()
+            try:
+                start_defaults.apply_start_defaults(args_b, state=state_b)
+            finally:
+                both_attempted.wait()
+
+    def validate_b() -> None:
+        nonlocal calls_b
+        calls_b += 1
+        if calls_b == 1:
+            both_validating.wait()
+            try:
+                start_defaults.apply_start_defaults(args_a, state=state_a)
+            finally:
+                both_attempted.wait()
+
+    args_a = SimpleNamespace(
+        disaggregation_mode="null",
+        prefill_decode_interval=None,
+        validate_prefill_delay=validate_a,
+    )
+    args_b = SimpleNamespace(
+        disaggregation_mode="null",
+        prefill_decode_interval=None,
+        validate_prefill_delay=validate_b,
+    )
+
+    def run_a() -> None:
+        try:
+            start_defaults.apply_start_defaults(args_a, state=state_a)
+        except BaseException as exc:  # noqa: BLE001
+            errors_a.append(exc)
+        finally:
+            thread_locks.append(dict(start_defaults._ACTIVE.locks))
+            thread_pending.append(dict(start_defaults._ACTIVE.pending))
+
+    def run_b() -> None:
+        try:
+            start_defaults.apply_start_defaults(args_b, state=state_b)
+        except BaseException as exc:  # noqa: BLE001
+            errors_b.append(exc)
+        finally:
+            thread_locks.append(dict(start_defaults._ACTIVE.locks))
+            thread_pending.append(dict(start_defaults._ACTIVE.pending))
+
+    t1 = threading.Thread(target=run_a, daemon=True)
+    t2 = threading.Thread(target=run_b, daemon=True)
+    try:
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+    finally:
+        both_validating.abort()
+        both_attempted.abort()
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert len(errors_a) == 1 and type(errors_a[0]) is RuntimeError
+    assert "contended nested argument lock" in str(errors_a[0])
+    assert len(errors_b) == 1 and type(errors_b[0]) is RuntimeError
+    assert "contended nested argument lock" in str(errors_b[0])
+    assert args_a.prefill_decode_interval is None
+    assert args_b.prefill_decode_interval is None
+    assert thread_locks == [{}, {}]
+    assert thread_pending == [{}, {}]
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.pending == {}
+    assert start_defaults._ACTIVE.locks == {}
+    assert start_defaults.apply_start_defaults(args_a, state=state_a) == {
+        "prefill_decode_interval": 2
+    }
+    assert start_defaults.apply_start_defaults(args_b, state=state_b) == {
+        "prefill_decode_interval": 2
+    }
+    assert args_a.prefill_decode_interval == 2
+    assert args_b.prefill_decode_interval == 2
+    assert calls_a == 2
+    assert calls_b == 2
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.locks == {}
+
+
+def _assert_rlock_unowned(lock) -> None:
+    probe: list[bool] = []
+
+    def try_acquire() -> None:
+        got = lock.acquire(blocking=False)
+        if got:
+            try:
+                probe.append(True)
+            finally:
+                lock.release()
+        else:
+            probe.append(False)
+
+    helper = threading.Thread(target=try_acquire, daemon=True)
+    helper.start()
+    helper.join(timeout=5.0)
+    assert not helper.is_alive()
+    assert probe == [True]
+
+
+def test_interrupted_lock_handoff_releases_arg_lock(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    t1_entered = threading.Event()
+    ready_to_interrupt = threading.Event()
+    release_t1 = threading.Event()
+    t1_result: list[dict[str, object]] = []
+    t2_result: list[dict[str, object]] = []
+    t1_errors: list[BaseException] = []
+    t2_errors: list[BaseException] = []
+    coord_errors: list[BaseException] = []
+
+    def validate() -> None:
+        t1_entered.set()
+        release_t1.wait(timeout=5.0)
+        if ready_to_interrupt.is_set():
+            _thread.interrupt_main()
+
+    args = SimpleNamespace(
+        disaggregation_mode="null",
+        prefill_decode_interval=None,
+        validate_prefill_delay=validate,
+    )
+
+    def run_t1() -> None:
+        try:
+            t1_result.append(start_defaults.apply_start_defaults(args))
+        except BaseException as exc:  # noqa: BLE001
+            t1_errors.append(exc)
+
+    def run_t2() -> None:
+        try:
+            t2_result.append(start_defaults.apply_start_defaults(args))
+        except BaseException as exc:  # noqa: BLE001
+            t2_errors.append(exc)
+
+    def wait_for_refs(target: int) -> None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            slot = start_defaults._ARG_LOCKS.get(id(args))
+            if slot is not None and slot.refs >= target:
+                return
+            time.sleep(0.002)
+        raise TimeoutError(f"timed out waiting for _ARG_LOCKS refs >= {target}")
+
+    t1 = threading.Thread(target=run_t1, daemon=True)
+    t2 = threading.Thread(target=run_t2, daemon=True)
+
+    def coordinate() -> None:
+        try:
+            wait_for_refs(2)
+            time.sleep(0.01)
+            t2.start()
+            wait_for_refs(3)
+            time.sleep(0.01)
+            ready_to_interrupt.set()
+        except BaseException as exc:  # noqa: BLE001
+            coord_errors.append(exc)
+        finally:
+            release_t1.set()
+
+    coordinator = threading.Thread(target=coordinate, daemon=True)
+    orig_lock = None
+    prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        try:
+            t1.start()
+            assert t1_entered.wait(timeout=5.0)
+            orig_lock = start_defaults._ARG_LOCKS[id(args)].lock
+            coordinator.start()
+            with pytest.raises(KeyboardInterrupt):
+                start_defaults.apply_start_defaults(args)
+            coordinator.join(timeout=5.0)
+            t1.join(timeout=5.0)
+            t2.join(timeout=1.0)
+            assert not coordinator.is_alive()
+            assert coord_errors == []
+            assert not t1.is_alive()
+            assert not t2.is_alive()
+            _assert_rlock_unowned(orig_lock)
+        finally:
+            ready_to_interrupt.clear()
+            release_t1.set()
+            if orig_lock is not None:
+                with suppress(RuntimeError):
+                    orig_lock.release()
+            if t2.is_alive():
+                if (leaked := start_defaults._ARG_LOCKS.get(id(args))) is not None:
+                    with suppress(RuntimeError):
+                        leaked.lock.release()
+                t2.join(timeout=2.0)
+            if coordinator.ident is not None:
+                coordinator.join(timeout=5.0)
+            if t1.ident is not None:
+                t1.join(timeout=5.0)
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+
+    assert t1_errors == []
+    assert t2_errors == []
+    assert t1_result == [{"prefill_decode_interval": 2}]
+    assert t2_result == [{}]
+    assert args.prefill_decode_interval == 2
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.pending == {}
+    assert start_defaults._ACTIVE.locks == {}
+
+
+def test_nested_arg_lock_interrupt_after_acquire_releases_lock(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    args_a = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    args_b = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    arg_lock_code = inspect.unwrap(start_defaults._arg_lock).__code__
+    triggered = False
+    nested_lock = None
+
+    def trace(frame, event, _arg):
+        nonlocal triggered, nested_lock
+        if (
+            event == "line"
+            and not triggered
+            and frame.f_code is arg_lock_code
+            and frame.f_locals.get("args") is args_b
+            and frame.f_locals.get("acquired") is True
+        ):
+            triggered = True
+            nested_lock = frame.f_locals["slot"].lock
+            raise KeyboardInterrupt
+        return None if triggered else trace
+
+    def validate_a() -> None:
+        prev_trace = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            start_defaults.apply_start_defaults(args_b)
+        finally:
+            sys.settrace(prev_trace)
+
+    args_a.validate_prefill_delay = validate_a
+
+    with pytest.raises(KeyboardInterrupt):
+        start_defaults.apply_start_defaults(args_a)
+
+    assert triggered
+    assert nested_lock is not None
+    try:
+        _assert_rlock_unowned(nested_lock)
+    finally:
+        with suppress(RuntimeError):
+            nested_lock.release()
+
+    assert args_a.prefill_decode_interval is None
+    assert args_b.prefill_decode_interval is None
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.pending == {}
+    assert start_defaults._ACTIVE.locks == {}
+    assert start_defaults.apply_start_defaults(args_b) == {"prefill_decode_interval": 2}
+
+
+def test_nested_arg_lock_interrupt_at_acquire_return_releases_lock(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    args_a = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    args_b = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=None)
+    arg_lock_code = inspect.unwrap(start_defaults._arg_lock).__code__
+    triggered = False
+    acquired_before_raise = None
+    nested_lock = None
+
+    def profile(frame, event, arg):
+        nonlocal triggered, acquired_before_raise, nested_lock
+        slot = start_defaults._ARG_LOCKS.get(id(args_b))
+        # Where a pending SIGINT lands: after the nested acquire returns, before the store.
+        if (
+            event == "c_return"
+            and not triggered
+            and frame.f_code is arg_lock_code
+            and getattr(arg, "__name__", None) == "acquire"
+            and slot is not None
+            and getattr(arg, "__self__", None) is slot.lock
+        ):
+            triggered = True
+            acquired_before_raise = frame.f_locals.get("acquired")
+            nested_lock = slot.lock
+            raise KeyboardInterrupt
+
+    def validate_a() -> None:
+        prev_profile = sys.getprofile()
+        sys.setprofile(profile)
+        try:
+            start_defaults.apply_start_defaults(args_b)
+        finally:
+            sys.setprofile(prev_profile)
+
+    args_a.validate_prefill_delay = validate_a
+
+    with pytest.raises(KeyboardInterrupt):
+        start_defaults.apply_start_defaults(args_a)
+
+    assert triggered
+    assert acquired_before_raise is False
+    assert nested_lock is not None
+    try:
+        _assert_rlock_unowned(nested_lock)
+    finally:
+        with suppress(RuntimeError):
+            nested_lock.release()
+
+    assert args_a.prefill_decode_interval is None
+    assert args_b.prefill_decode_interval is None
+    assert start_defaults._ARG_LOCKS == {}
+    assert start_defaults._ACTIVE.pending == {}
+    assert start_defaults._ACTIVE.locks == {}
+    assert start_defaults.apply_start_defaults(args_b) == {"prefill_decode_interval": 2}
+
+
+def test_cyclic_non_weakref_args_do_not_leak_after_gc(monkeypatch):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    class _Marker:
+        pass
+
+    validated = 0
+
+    def _validate(self) -> None:
+        nonlocal validated
+        assert self.prefill_decode_interval == 2
+        validated += 1
+
+    def _make_cyclic(initial: int | None) -> tuple[SimpleNamespace, weakref.ref[_Marker]]:
+        marker = _Marker()
+        ns = SimpleNamespace(
+            disaggregation_mode="null", prefill_decode_interval=initial, marker=marker
+        )
+        ns.validate_prefill_delay = MethodType(_validate, ns)
+        return ns, weakref.ref(marker)
+
+    def _run_direct() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        for _ in range(128):
+            ns, ref = _make_cyclic(None)
+            refs.append(ref)
+            assert start_defaults.apply_start_defaults(ns) == {"prefill_decode_interval": 2}
+        return refs
+
+    def _run_scoped() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        for _ in range(128):
+            ns, ref = _make_cyclic(0)
+            refs.append(ref)
+            with start_defaults.launch_context(ns, ["--model", "org/m"]):
+                assert start_defaults.apply_start_defaults(ns) == {"prefill_decode_interval": 2}
+        return refs
+
+    def _run_with_state() -> list[weakref.ref[_Marker]]:
+        refs: list[weakref.ref[_Marker]] = []
+        state = start_defaults.StartDefaultsState()
+        for _ in range(128):
+            ns, ref = _make_cyclic(0)
+            refs.append(ref)
+            start_defaults.remember_cli_argv(ns, ["--model", "org/m"], state=state)
+            assert start_defaults.apply_start_defaults(ns, state=state) == {
+                "prefill_decode_interval": 2
+            }
+        return refs
+
+    def _run_launcher() -> weakref.ref[_Marker]:
+        ns, ref = _make_cyclic(None)
+        rust.TokenSpeedLauncher().prepare(ns)
+        assert ns.prefill_decode_interval == 2
+        return ref
+
+    def _run_cli_cyclic() -> weakref.ref[_Marker]:
+        ns, ref = _make_cyclic(0)
+
+        async def fake_serve_rust(parsed):
+            rust.TokenSpeedLauncher().prepare(parsed)
+            return 0
+
+        with pytest.MonkeyPatch.context() as cli_mp, pytest.raises(SystemExit) as exc:
+            _run_cli(cli_mp, ["--model", "org/m"], ns, serve_rust_cb=fake_serve_rust)
+        assert exc.value.code == 0
+        assert ns.prefill_decode_interval == 2
+        return ref
+
+    def _run_cyclic_dataclass() -> weakref.ref[_Marker]:
+        @dataclasses.dataclass
+        class _CyclicArgs(_ServerArgs):
+            marker: object = None
+            validate_prefill_delay: object = None
+
+        marker = _Marker()
+        dc = _CyclicArgs(marker=marker)
+        dc.validate_prefill_delay = MethodType(_validate, dc)
+        start_defaults.remember_cli_argv(dc, ["--model", "org/m"])
+        assert start_defaults.apply_start_defaults(dc) == {"prefill_decode_interval": 2}
+        return weakref.ref(marker)
+
+    refs = [
+        *_run_direct(),
+        *_run_scoped(),
+        *_run_with_state(),
+        _run_launcher(),
+        _run_cli_cyclic(),
+        _run_cyclic_dataclass(),
+    ]
+    gc.collect()
+
+    assert validated == 387
+    assert sum(r() is not None for r in refs) == 0
+    assert start_defaults._LAUNCH_STATE.get() == ()
+    assert start_defaults._WEAK_STATE == {}
+    assert start_defaults._ARG_LOCKS == {}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"nnodes": 2},
+        {
+            "nnodes": None,
+            "mapping": SimpleNamespace(attn=SimpleNamespace(dp_size=1, has_dp=False), nnodes=2),
+        },
+        {"nnodes": 1, "node_rank": 1},
+    ],
+)
+def test_multi_node_skips_default_for_rank_scheduler_parity(overrides, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs(**overrides)
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    with caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {}
+    assert args.prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+
+def test_multi_node_leader_keeps_engine_default_matching_worker_pods(monkeypatch, tmp_path, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    leader = _ServerArgs(nnodes=2, node_rank=0)
+    start_defaults.remember_cli_argv(
+        leader, ["--model", "org/m", "--nnodes", "2", "--node-rank", "0"]
+    )
+    with caplog.at_level(logging.INFO):
+        recorded = _serve_rust_recording(monkeypatch, tmp_path, leader)
+
+    # Worker pods launch via TokenSpeed's own headless CLI at engine default 0; leader must agree.
+    assert leader.prefill_decode_interval == 0
+    assert json.loads(recorded["server_kwargs"]["server_args_json"])["prefill_decode_interval"] == 0
+    assert recorded["headless"].prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+    single = _ServerArgs(nnodes=1, node_rank=0)
+    start_defaults.remember_cli_argv(single, ["--model", "org/m"])
+    assert start_defaults.apply_start_defaults(single) == {"prefill_decode_interval": 2}
+    assert single.prefill_decode_interval == 2
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_serve_rust_disaggregated_pd_does_not_inject_interval(monkeypatch, tmp_path, role, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs(disaggregation_mode=role)
+    start_defaults.remember_cli_argv(args, ["--model", "org/m", "--disaggregation-mode", role])
+    with caplog.at_level(logging.INFO):
+        recorded = _serve_rust_recording(monkeypatch, tmp_path, args)
+
+    assert args.prefill_decode_interval == 0
+    assert json.loads(recorded["server_kwargs"]["server_args_json"])["prefill_decode_interval"] == 0
+    assert recorded["headless"].prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("off", ["off", "0", "engine", "false", "no", " OFF "])
+def test_opt_out_env_disables_default_cleanly(monkeypatch, off, caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    monkeypatch.setenv("SMG_TOKENSPEED_SERVICER_DEFAULTS", off)
+    with caplog.at_level(logging.INFO):
+        applied = start_defaults.apply_start_defaults(args)
+
+    assert applied == {}
+    assert args.prefill_decode_interval == 0
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+
+def test_relaunch_validates_env_before_idempotency_guard():
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "off"}
+        )
+        == {}
+    )
+    # Second call with a valid env remains idempotent and does not mutate.
+    assert (
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "auto"}
+        )
+        == {}
+    )
+    assert args.prefill_decode_interval == 0
+    # Invalid env is still rejected on the already-decided args object.
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError, match="SMG_TOKENSPEED_SERVICER_DEFAULTS"
+    ):
+        start_defaults.apply_start_defaults(
+            args, environ={start_defaults.START_DEFAULTS_ENV: "bogus"}
+        )
+
+
+@pytest.mark.parametrize("on", ["", "auto", "on", "1", "true", "yes", " AUTO "])
+def test_opt_in_env_values_enable_default(monkeypatch, on):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    args = _ServerArgs()
+    start_defaults.remember_cli_argv(args, ["--model", "org/m"])
+    monkeypatch.setenv("SMG_TOKENSPEED_SERVICER_DEFAULTS", on)
+    assert start_defaults.apply_start_defaults(args) == {"prefill_decode_interval": 2}
+    assert args.prefill_decode_interval == 2
+
+
+def test_invalid_defaults_env_exits_2_on_cli_before_launch(monkeypatch, caplog):
+    args = _ServerArgs()
+    monkeypatch.setenv("SMG_TOKENSPEED_SERVICER_DEFAULTS", "bogus")
+    launched = []
+
+    async def fake_serve_rust(_parsed):
+        launched.append("rust")
+        return 0
+
+    async def fake_serve_grpc(_parsed):
+        launched.append("python")
+
+    with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc:
+        _run_cli(
+            monkeypatch,
+            ["--model", "org/m"],
+            args,
+            serve_rust_cb=fake_serve_rust,
+            serve_grpc_cb=fake_serve_grpc,
+        )
+    assert exc.value.code == 2
+    assert "SMG_TOKENSPEED_SERVICER_DEFAULTS" in caplog.text
+    assert not launched
+
+
+@pytest.mark.parametrize("role", ["null", "decode"])
+def test_invalid_defaults_env_refused_in_serve_rust_before_server_binds(
+    monkeypatch, tmp_path, role
+):
+    created: dict = {}
+
+    class FakeServer:
+        def __init__(self, **kwargs):
+            created.update(kwargs)
+
+    monkeypatch.setitem(sys.modules, "smg", _mod("smg"))
+    monkeypatch.setitem(
+        sys.modules,
+        "smg.servicer",
+        _mod("smg.servicer", TokenSpeedGrpcServer=FakeServer, init_servicer_tracing=lambda: None),
+    )
+    monkeypatch.setattr(rust_lifecycle, "default_socket_dir", lambda: str(tmp_path / "sockets"))
+    monkeypatch.setenv("SMG_TOKENSPEED_SERVICER_DEFAULTS", "bogus")
+
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError, match="SMG_TOKENSPEED_SERVICER_DEFAULTS"
+    ):
+        asyncio.run(rust.serve_rust(_ServerArgs(disaggregation_mode=role)))
+    assert created == {}
+
+
+def test_missing_prefill_decode_interval_degrades_gracefully(caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    for legacy in (_LegacyServerArgs(), SimpleNamespace(model="org/m", disaggregation_mode="null")):
+        with (
+            start_defaults.launch_context(legacy, ["--model", "org/m"]),
+            caplog.at_level(logging.INFO),
+        ):
+            applied = start_defaults.apply_start_defaults(legacy)
+        assert applied == {}
+        assert not hasattr(legacy, "prefill_decode_interval")
+    assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+
+def test_frozen_server_args_and_bool_interval_degrade_without_error(caplog):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    frozen = _FrozenServerArgs()
+    start_defaults.remember_cli_argv(frozen, ["--model", "org/m"])
+    with caplog.at_level(logging.WARNING):
+        assert start_defaults.apply_start_defaults(frozen) == {}
+        # Repeated call stays idempotent without emitting a second warning.
+        assert start_defaults.apply_start_defaults(frozen) == {}
+    assert frozen.prefill_decode_interval == 0
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "--prefill-decode-interval 2" in warnings[0] and "keeping 0" in warnings[0]
+
+    caplog.clear()
+    bool_args = SimpleNamespace(disaggregation_mode="null", prefill_decode_interval=False)
+    with (
+        start_defaults.launch_context(bool_args, ["--model", "org/m"]),
+        caplog.at_level(logging.INFO),
+    ):
+        assert start_defaults.apply_start_defaults(bool_args) == {}
+    assert bool_args.prefill_decode_interval is False
+    assert not any("Start default:" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("mode", "env_val", "argv", "want"),
+    [
+        ("null", None, ["--servicer-impl", "python", "--model", "org/m"], 2),
+        (
+            "null",
+            None,
+            ["--servicer-impl", "python", "--model", "org/m", "--prefill-decode-interval", "0"],
+            0,
+        ),
+        ("decode", None, ["--servicer-impl", "python", "--model", "org/m"], 0),
+        ("null", "off", ["--servicer-impl", "python", "--model", "org/m"], 0),
+    ],
+)
+def test_python_servicer_parity(monkeypatch, mode, env_val, argv, want):
+    args = _ServerArgs(disaggregation_mode=mode)
+    if env_val is not None:
+        monkeypatch.setenv("SMG_TOKENSPEED_SERVICER_DEFAULTS", env_val)
+
+    seen: list = []
+
+    async def fake_serve_grpc(parsed):
+        seen.extend(await _run_python_serve_grpc(monkeypatch, parsed))
+
+    _run_cli(
+        monkeypatch,
+        argv,
+        args,
+        serve_rust_cb=lambda _a: asyncio.sleep(0),
+        serve_grpc_cb=fake_serve_grpc,
+    )
+    assert seen == [want]
+    assert args.prefill_decode_interval == want
+
+
+def test_python_servicer_refuses_invalid_defaults_env_with_exit_2(monkeypatch, caplog):
+    args = _ServerArgs()
+    monkeypatch.setenv("SMG_TOKENSPEED_SERVICER_DEFAULTS", "bogus")
+    with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc:
+        asyncio.run(_run_python_serve_grpc(monkeypatch, args))
+    assert exc.value.code == 2
+    assert "SMG_TOKENSPEED_SERVICER_DEFAULTS" in caplog.text
