@@ -7280,16 +7280,39 @@ async fn step_telemetry_last_seen_values_report_growing_age_ms_on_both_load_path
             .any(|load| load.num_running_reqs == 0)
     })
     .await;
+    let pushed_idle_first = h
+        .server
+        .state
+        .rank_load(Some(0))
+        .expect("pushed idle first");
+    assert_eq!(
+        pushed_idle_first.age_ms, 0,
+        "confirmed idle rank reads zero age"
+    );
+    let idle_eager_first =
+        age_of(&pushed_idle_first.values, "eager_step").expect("idle eager_step age");
+    let idle_kv_first =
+        age_of(&pushed_idle_first.values, "kv_transfer_latency_ms").expect("idle kv age");
     tokio::time::sleep(Duration::from_millis(80)).await;
     let pushed_idle = h.server.state.rank_load(Some(0)).expect("pushed idle");
     assert_eq!(pushed_idle.age_ms, 0, "confirmed idle rank reads zero age");
+    let idle_eager_later = age_of(&pushed_idle.values, "eager_step").expect("idle eager_step age");
+    let idle_kv_later = age_of(&pushed_idle.values, "kv_transfer_latency_ms").expect("idle kv age");
     assert!(
-        age_of(&pushed_idle.values, "eager_step").expect("idle eager_step age") >= 140,
-        "idle heartbeat must not reset eager_step age"
+        idle_eager_later > idle_eager_first,
+        "confirmed-idle eager_step age must grow: {idle_eager_first} -> {idle_eager_later}"
     );
     assert!(
-        age_of(&pushed_idle.values, "kv_transfer_latency_ms").expect("idle kv age") >= 140,
-        "idle heartbeat must not reset kv_transfer_latency_ms age"
+        idle_kv_later > idle_kv_first,
+        "confirmed-idle kv_transfer_latency_ms age must grow: {idle_kv_first} -> {idle_kv_later}"
+    );
+    assert!(
+        idle_eager_later >= 180,
+        "idle heartbeat must not reset eager_step age: {idle_eager_later}"
+    );
+    assert!(
+        idle_kv_later >= 180,
+        "idle heartbeat must not reset kv_transfer_latency_ms age: {idle_kv_later}"
     );
 
     let fail_only = Value::Map(vec![(

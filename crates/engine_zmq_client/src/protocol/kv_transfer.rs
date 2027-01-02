@@ -782,9 +782,9 @@ mod tests {
         let flat = KvTransferStats::default()
             .with_samples("transfer_duration", vec![0.01, -0.5, f64::NAN, 0.03])
             .with_samples("bytes_transferred", vec![1024.0, 9999.0, 9999.0, 3072.0])
-            .with_samples("num_failed_transfers", vec![1.0])
-            .with_samples("num_failed_handshakes", vec![1.0, 1.0])
-            .with_samples("num_kv_expired_reqs", vec![1.0]);
+            .with_samples("num_failed_transfers", vec![-1.0, 1.0])
+            .with_samples("num_failed_handshakes", vec![f64::NAN, -2.0, 1.0, 1.0])
+            .with_samples("num_kv_expired_reqs", vec![-3.0, f64::INFINITY, 1.0]);
         let mut t = StepTelemetry::default();
         let mut durs = Vec::new();
         assert_eq!(flat.fold_into(&mut t, at1, Some((&mut durs, 16))), 0);
