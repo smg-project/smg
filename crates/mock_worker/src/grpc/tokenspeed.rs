@@ -312,7 +312,10 @@ impl TokenSpeedScheduler for MockScheduler {
             .into_iter()
             .map(|(dp_rank, s, fields)| ts::SchedulerLoad {
                 is_placeholder: false,
-                active_token_usage: fields.active_token_usage.flatten(),
+                active_token_usage: super::tokenspeed_active_token_usage(
+                    &s,
+                    fields.active_token_usage,
+                ),
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,

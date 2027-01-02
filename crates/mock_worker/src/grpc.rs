@@ -2307,6 +2307,21 @@ fn vllm_active_token_usage(
     }
 }
 
+/// Resolve `active_token_usage` for a TokenSpeed gRPC load report (`is_placeholder == false`):
+/// an explicit admin statement wins (including `Some(None)` for JSON `null`); otherwise mirror
+/// the direct TokenSpeed servicer (`crates/engine_servicer/src/tokenspeed/info.rs`), which
+/// populates `Some(figures.usage)` with no range check, no `-0.0` normalization, and no
+/// running-vs-usage filter.
+fn tokenspeed_active_token_usage(
+    snapshot: &engine::LoadSnapshot,
+    stated: Option<Option<f64>>,
+) -> Option<f64> {
+    match stated {
+        Some(explicit) => explicit,
+        None => Some(snapshot.token_usage),
+    }
+}
+
 fn load_record(snapshot: &engine::LoadSnapshot) -> common::EngineLoad {
     let unsigned = |value: i32| u32::try_from(value).unwrap_or(0);
     common::EngineLoad {
@@ -2411,10 +2426,11 @@ impl RankLoadSource {
 
     fn changed(&self, last: &mut LoadSample, current: &LoadSample) -> bool {
         if matches!(self.state, RankState::Realistic(_)) {
-            let vllm_active_presence_changed = self.wire == SchedulerWire::Vllm
-                && last.record.active_token_usage.is_some()
-                    != current.record.active_token_usage.is_some();
-            return vllm_active_presence_changed || load_changed(&last.record, &current.record);
+            let active_presence_changed =
+                matches!(self.wire, SchedulerWire::Vllm | SchedulerWire::TokenSpeed)
+                    && last.record.active_token_usage.is_some()
+                        != current.record.active_token_usage.is_some();
+            return active_presence_changed || load_changed(&last.record, &current.record);
         }
         if last.record != current.record {
             return true;
@@ -2455,7 +2471,11 @@ impl RankLoadSource {
                 record.active_token_usage =
                     vllm_active_token_usage(&snapshot, fields.active_token_usage);
             }
-            SchedulerWire::TokenSpeed | SchedulerWire::Sglang => {
+            SchedulerWire::TokenSpeed => {
+                record.active_token_usage =
+                    tokenspeed_active_token_usage(&snapshot, fields.active_token_usage);
+            }
+            SchedulerWire::Sglang => {
                 record.active_token_usage = fields.active_token_usage.flatten();
             }
             SchedulerWire::Trtllm => {}
@@ -6693,7 +6713,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn vllm_realistic_subscription_pushes_on_active_presence_change_only_on_vllm() {
+    async fn realistic_subscription_pushes_on_active_presence_change_for_vllm_and_tokenspeed_only()
+    {
         use smg_grpc_client::{
             sglang_proto::sglang_scheduler_server::SglangScheduler,
             vllm_proto::vllm_engine_server::VllmEngine,
@@ -6714,67 +6735,10 @@ mod tests {
         let change_window = Duration::from_millis(250);
         assert!(change_window > LOAD_TICK && change_window < HEARTBEAT_INTERVAL);
 
-        // 1. Realistic vLLM worker: stating null pushes active_token_usage == None; clearing
-        //    pushes active_token_usage == Some(0.0) on the same subscription.
-        let (mut vllm_svc, _stop_vllm) = MockScheduler::for_tests(
-            Config {
-                realistic: true,
-                grpc_wire: SchedulerWire::Vllm,
-                ..Config::default()
-            },
-            64_903,
-        );
-        let vllm_reg = stated_load::register(&vllm_svc.name, 1);
-        vllm_svc.stated = vllm_reg.source();
-        let mut vllm_stream =
-            VllmEngine::subscribe_kv_events(&vllm_svc, Request::new(loads_only_req()))
-                .await
-                .expect("subscribed")
-                .into_inner();
-        let initial = tokio::time::timeout(change_window, vllm_stream.next())
-            .await
-            .expect("initial push")
-            .expect("item")
-            .expect("batch")
-            .load
-            .expect("load");
-        assert_eq!(initial.token_usage, 0.0);
-        assert_eq!(initial.active_token_usage, Some(0.0));
-
-        stated_load::replace(
-            &vllm_svc.name,
-            Some(serde_json::json!({ "active_token_usage": null })),
-        )
-        .unwrap()
-        .expect("registered");
-        let after_null = tokio::time::timeout(change_window, vllm_stream.next())
-            .await
-            .expect("null presence transition must push before heartbeat")
-            .expect("item")
-            .expect("batch")
-            .load
-            .expect("load");
-        assert_eq!(after_null.token_usage, 0.0);
-        assert_eq!(after_null.active_token_usage, None);
-
-        stated_load::replace(&vllm_svc.name, None)
-            .unwrap()
-            .expect("registered");
-        let after_clear = tokio::time::timeout(change_window, vllm_stream.next())
-            .await
-            .expect("clear presence transition must push before heartbeat")
-            .expect("item")
-            .expect("batch")
-            .load
-            .expect("load");
-        assert_eq!(after_clear.token_usage, 0.0);
-        assert_eq!(after_clear.active_token_usage, Some(0.0));
-
-        // 2. Realistic SGLang and TokenSpeed workers keep today's load_changed behavior: stating
-        //    active_token_usage equal to token_usage (0.0) does not trigger a change push before
-        //    the heartbeat.
+        // 1. Realistic vLLM and TokenSpeed workers: stating null pushes active_token_usage ==
+        //    None; clearing pushes active_token_usage == Some(0.0) on the same subscription.
         for (wire, port) in [
-            (SchedulerWire::Sglang, 64_904),
+            (SchedulerWire::Vllm, 64_903),
             (SchedulerWire::TokenSpeed, 64_905),
         ] {
             let (mut svc, _stop) = MockScheduler::for_tests(
@@ -6788,8 +6752,8 @@ mod tests {
             let reg = stated_load::register(&svc.name, 1);
             svc.stated = reg.source();
             let mut stream = match wire {
-                SchedulerWire::Sglang => {
-                    SglangScheduler::subscribe_kv_events(&svc, Request::new(loads_only_req()))
+                SchedulerWire::Vllm => {
+                    VllmEngine::subscribe_kv_events(&svc, Request::new(loads_only_req()))
                         .await
                         .expect("subscribed")
                         .into_inner()
@@ -6810,21 +6774,78 @@ mod tests {
                 .load
                 .expect("load");
             assert_eq!(initial.token_usage, 0.0, "{wire:?}");
-            assert_eq!(initial.active_token_usage, None, "{wire:?}");
+            assert_eq!(initial.active_token_usage, Some(0.0), "{wire:?}");
 
             stated_load::replace(
                 &svc.name,
-                Some(serde_json::json!({ "active_token_usage": 0.0 })),
+                Some(serde_json::json!({ "active_token_usage": null })),
             )
             .unwrap()
             .expect("registered");
-            assert!(
-                tokio::time::timeout(change_window, stream.next())
-                    .await
-                    .is_err(),
-                "{wire:?}: presence change with same numeric value must not push ahead of heartbeat"
-            );
+            let after_null = tokio::time::timeout(change_window, stream.next())
+                .await
+                .expect("null presence transition must push before heartbeat")
+                .expect("item")
+                .expect("batch")
+                .load
+                .expect("load");
+            assert_eq!(after_null.token_usage, 0.0, "{wire:?}");
+            assert_eq!(after_null.active_token_usage, None, "{wire:?}");
+
+            stated_load::replace(&svc.name, None)
+                .unwrap()
+                .expect("registered");
+            let after_clear = tokio::time::timeout(change_window, stream.next())
+                .await
+                .expect("clear presence transition must push before heartbeat")
+                .expect("item")
+                .expect("batch")
+                .load
+                .expect("load");
+            assert_eq!(after_clear.token_usage, 0.0, "{wire:?}");
+            assert_eq!(after_clear.active_token_usage, Some(0.0), "{wire:?}");
         }
+
+        // 2. Realistic SGLang worker keeps today's load_changed behavior: stating
+        //    active_token_usage equal to token_usage (0.0) does not trigger a change push before
+        //    the heartbeat.
+        let (mut sglang_svc, _stop_sglang) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_wire: SchedulerWire::Sglang,
+                ..Config::default()
+            },
+            64_904,
+        );
+        let sglang_reg = stated_load::register(&sglang_svc.name, 1);
+        sglang_svc.stated = sglang_reg.source();
+        let mut sglang_stream =
+            SglangScheduler::subscribe_kv_events(&sglang_svc, Request::new(loads_only_req()))
+                .await
+                .expect("subscribed")
+                .into_inner();
+        let initial = tokio::time::timeout(change_window, sglang_stream.next())
+            .await
+            .expect("initial push")
+            .expect("item")
+            .expect("batch")
+            .load
+            .expect("load");
+        assert_eq!(initial.token_usage, 0.0);
+        assert_eq!(initial.active_token_usage, None);
+
+        stated_load::replace(
+            &sglang_svc.name,
+            Some(serde_json::json!({ "active_token_usage": 0.0 })),
+        )
+        .unwrap()
+        .expect("registered");
+        assert!(
+            tokio::time::timeout(change_window, sglang_stream.next())
+                .await
+                .is_err(),
+            "Sglang: presence change with same numeric value must not push ahead of heartbeat"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -7026,49 +7047,74 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(1), sglang_busy.collect::<Vec<_>>()).await;
     }
 
-    #[tokio::test]
-    async fn tokenspeed_mock_leaves_active_kv_unset_unless_stated_on_poll_and_push() {
-        #[expect(
-            clippy::field_reassign_with_default,
-            reason = "avoid external crate struct literal"
-        )]
-        let loads_only_req = || {
-            let mut req = common::SubscribeKvEventsRequest::default();
-            req.loads_only = true;
-            req
+    #[test]
+    fn tokenspeed_active_token_usage_differs_from_vllm_on_range_sign_and_running_zero() {
+        let snap = |running: i32, usage: f64| engine::LoadSnapshot {
+            num_running_reqs: running,
+            token_usage: usage,
+            ..Default::default()
         };
 
-        let (mut service, _stop) = MockScheduler::for_tests(
-            Config {
-                grpc_wire: SchedulerWire::TokenSpeed,
-                ..Config::default()
-            },
-            64_908,
+        assert_eq!(
+            tokenspeed_active_token_usage(&snap(0, 0.0), None),
+            Some(0.0)
         );
-        let registration = stated_load::register(&service.name, 1);
-        service.stated = registration.source();
+        assert_eq!(vllm_active_token_usage(&snap(0, 0.0), None), Some(0.0));
+        assert_eq!(
+            tokenspeed_active_token_usage(&snap(2, 0.4), None),
+            Some(0.4)
+        );
+        assert_eq!(vllm_active_token_usage(&snap(2, 0.4), None), Some(0.4));
 
-        for (body, want_usage, want_active) in [
-            (None, 0.0, None),
-            (Some(serde_json::json!({ "token_usage": 0.95 })), 0.95, None),
-            (
-                Some(serde_json::json!({ "token_usage": 0.95, "active_token_usage": 0.25 })),
-                0.95,
-                Some(0.25),
-            ),
-        ] {
-            stated_load::replace(&service.name, body)
-                .unwrap()
-                .expect("registered worker");
-            let poll = TokenSpeedScheduler::get_loads(&service, Request::new(Default::default()))
+        let ts_neg_zero = tokenspeed_active_token_usage(&snap(0, -0.0), None).expect("ts -0.0");
+        assert!(ts_neg_zero.is_sign_negative());
+        let vllm_pos_zero = vllm_active_token_usage(&snap(0, -0.0), None).expect("vllm +0.0");
+        assert!(vllm_pos_zero.is_sign_positive());
+
+        assert_eq!(
+            tokenspeed_active_token_usage(&snap(3, 0.0), None),
+            Some(0.0)
+        );
+        assert_eq!(vllm_active_token_usage(&snap(3, 0.0), None), None);
+
+        for bad in [-0.5, 1.5, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                tokenspeed_active_token_usage(&snap(1, bad), None),
+                Some(bad),
+                "tokenspeed must pass {bad} through"
+            );
+            assert_eq!(vllm_active_token_usage(&snap(1, bad), None), None);
+        }
+        assert!(tokenspeed_active_token_usage(&snap(1, f64::NAN), None)
+            .expect("ts NaN")
+            .is_nan());
+        assert_eq!(vllm_active_token_usage(&snap(1, f64::NAN), None), None);
+
+        assert_eq!(
+            tokenspeed_active_token_usage(&snap(1, 0.9), Some(Some(0.25))),
+            Some(0.25)
+        );
+        assert_eq!(
+            tokenspeed_active_token_usage(&snap(1, 0.9), Some(None)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_mock_reports_active_token_usage_on_poll_and_push() {
+        async fn poll_and_push(svc: &MockScheduler) -> (ts::SchedulerLoad, common::EngineLoad) {
+            let req = common::SubscribeKvEventsRequest {
+                loads_only: true,
+                ..Default::default()
+            };
+            let poll = TokenSpeedScheduler::get_loads(svc, Request::new(Default::default()))
                 .await
                 .expect("polled")
                 .into_inner();
-            let mut records =
-                TokenSpeedScheduler::subscribe_kv_events(&service, Request::new(loads_only_req()))
-                    .await
-                    .expect("subscribed")
-                    .into_inner();
+            let mut records = TokenSpeedScheduler::subscribe_kv_events(svc, Request::new(req))
+                .await
+                .expect("subscribed")
+                .into_inner();
             let record = tokio::time::timeout(Duration::from_secs(2), records.next())
                 .await
                 .expect("initial tick")
@@ -7076,13 +7122,177 @@ mod tests {
                 .expect("a batch")
                 .load
                 .expect("a load record");
-            assert_eq!(poll.loads[0].token_usage, want_usage);
-            assert_eq!(record.token_usage, want_usage);
+            (poll.loads[0].clone(), record)
+        }
+
+        // 1. Canned TokenSpeed worker: idle and busy both report Some(0.0), and stated
+        //    overrides including out-of-range usage and explicit null are honored.
+        let (mut canned, _stop_canned) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::TokenSpeed,
+                ..Config::default()
+            },
+            64_908,
+        );
+        let registration = stated_load::register(&canned.name, 1);
+        canned.stated = registration.source();
+
+        let (polled, pushed) = poll_and_push(&canned).await;
+        assert!(!polled.is_placeholder);
+        assert_eq!(polled.num_running_reqs, 0);
+        assert_eq!(polled.token_usage, 0.0);
+        assert_eq!(pushed.token_usage, 0.0);
+        assert_eq!(
+            [polled.active_token_usage, pushed.active_token_usage],
+            [Some(0.0); 2]
+        );
+
+        let make_ts_req = |id: &str, max_new: u32| ts::GenerateRequest {
+            request_id: id.to_string(),
+            tokenized: Some(ts::TokenizedInput {
+                input_ids: (1..=16).collect(),
+                ..Default::default()
+            }),
+            sampling_params: Some(ts::SamplingParams {
+                max_new_tokens: Some(max_new),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+
+        // Busy canned TokenSpeed worker: num_running_reqs == 1, token_usage == 0.0 -> Some(0.0)
+        // (differs intentionally from vLLM, which leaves active_token_usage unset when busy canned).
+        let canned_busy =
+            TokenSpeedScheduler::generate(&canned, Request::new(make_ts_req("ts-canned-busy", 4)))
+                .await
+                .expect("canned busy accepted")
+                .into_inner();
+        let (polled, pushed) = poll_and_push(&canned).await;
+        assert_eq!(polled.num_running_reqs, 1);
+        assert_eq!(polled.token_usage, 0.0);
+        assert_eq!(pushed.token_usage, 0.0);
+        assert_eq!(
+            [polled.active_token_usage, pushed.active_token_usage],
+            [Some(0.0); 2]
+        );
+        drop(canned_busy);
+
+        for (body, want_running, want_usage, want_active) in [
+            (
+                serde_json::json!({ "num_running_reqs": 3, "token_usage": 0.0 }),
+                3,
+                0.0,
+                Some(0.0),
+            ),
+            (
+                serde_json::json!({ "token_usage": 0.95 }),
+                0,
+                0.95,
+                Some(0.95),
+            ),
+            (serde_json::json!({ "token_usage": 1.5 }), 0, 1.5, Some(1.5)),
+            (
+                serde_json::json!({ "token_usage": 0.95, "active_token_usage": 0.25 }),
+                0,
+                0.95,
+                Some(0.25),
+            ),
+            (
+                serde_json::json!({ "token_usage": 0.95, "active_token_usage": null }),
+                0,
+                0.95,
+                None,
+            ),
+        ] {
+            stated_load::replace(&canned.name, Some(body))
+                .unwrap()
+                .expect("registered worker");
+            let (polled, pushed) = poll_and_push(&canned).await;
+            assert_eq!(polled.num_running_reqs, want_running);
+            assert_eq!(polled.token_usage, want_usage);
+            assert_eq!(pushed.token_usage, want_usage);
             assert_eq!(
-                [poll.loads[0].active_token_usage, record.active_token_usage],
+                [polled.active_token_usage, pushed.active_token_usage],
                 [want_active; 2]
             );
         }
+
+        // 2. Realistic TokenSpeed worker: idle with warm prefix cache reports Some(0.0); busy
+        //    reports referenced-blocks ratio Some(0.5) on both poll and push.
+        let (real, _stop_real) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_wire: SchedulerWire::TokenSpeed,
+                engine: engine::EngineParams {
+                    kv_capacity_tokens: 64,
+                    block_size: 16,
+                    prefix_cache: true,
+                    max_running: 4,
+                    timing: engine::TimingModel::Linear {
+                        prefill_tps: 1_000_000.0,
+                        decode_base_ms: 200.0,
+                        decode_per_req_ms: 0.0,
+                    },
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            64_921,
+        );
+
+        let warm = TokenSpeedScheduler::generate(&real, Request::new(make_ts_req("ts-warm", 1)))
+            .await
+            .expect("warm accepted")
+            .into_inner();
+        let warm_frames: Vec<_> = tokio::time::timeout(Duration::from_secs(5), warm.collect())
+            .await
+            .expect("warm completes");
+        assert!(warm_frames.iter().all(Result::is_ok), "{warm_frames:?}");
+        let idle_snap = real.ranks[0].engine.load();
+        assert_eq!(idle_snap.num_running_reqs, 0);
+        assert_eq!(idle_snap.num_cached_blocks, 1, "prefix cache must be warm");
+
+        let (polled, pushed) = poll_and_push(&real).await;
+        assert_eq!(polled.token_usage, 0.0);
+        assert_eq!(pushed.token_usage, 0.0);
+        assert_eq!(
+            [polled.active_token_usage, pushed.active_token_usage],
+            [Some(0.0); 2]
+        );
+
+        let mut busy =
+            TokenSpeedScheduler::generate(&real, Request::new(make_ts_req("ts-busy", 10_000)))
+                .await
+                .expect("busy accepted")
+                .into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(5), busy.next())
+            .await
+            .expect("first chunk")
+            .expect("stream item")
+            .expect("ok frame");
+        assert!(
+            matches!(
+                first.response,
+                Some(ts::generate_response::Response::Chunk(_))
+            ),
+            "{first:?}"
+        );
+        real.ranks[0].engine.pause();
+
+        let (polled, pushed) = poll_and_push(&real).await;
+        assert_eq!(polled.num_running_reqs, 1);
+        assert_eq!(polled.num_used_tokens, 32);
+        assert_eq!(polled.token_usage, 0.5);
+        assert_eq!(pushed.token_usage, 0.5);
+        assert_eq!(
+            [polled.active_token_usage, pushed.active_token_usage],
+            [Some(0.5); 2]
+        );
+
+        real.abort_everywhere("ts-busy");
+        real.ranks[0].engine.resume();
+        let _ = tokio::time::timeout(Duration::from_secs(5), busy.collect::<Vec<_>>()).await;
     }
 
     #[tokio::test]

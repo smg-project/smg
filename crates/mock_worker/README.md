@@ -173,7 +173,14 @@ through when an engine's stats state `num_running_reqs > 0` with
 `kv_cache_usage == 0.0`, the mock derives no value for that pair because its
 canned worker has no block pool and would otherwise report `0.0` for as long as
 it is busy; a test that wants that pair states `active_token_usage: 0` through
-`POST /admin/load`. On the SGLang and TokenSpeed gRPC wires,
+`POST /admin/load`. On the TokenSpeed gRPC wire, `GetLoads` (always
+`is_placeholder: false`) and pushed load records populate `active_token_usage`
+from `Some(token_usage)` with no range check, no `-0.0` normalization, and no
+running-vs-usage filter — matching the Rust TokenSpeed servicer's direct
+reported path and the Python servicer's native snapshot path — unless
+`POST /admin/load` states `active_token_usage` (including explicit `null`,
+which leaves it unset, as the Rust servicer's placeholder ranks and the Python
+servicer's legacy `GetLoad` projection do). On the SGLang gRPC wire,
 `active_token_usage` is reported only when `POST /admin/load` states it.
 
 TokenSpeed, vLLM and SGLang support the admin fan-out's `FlushCache` (every

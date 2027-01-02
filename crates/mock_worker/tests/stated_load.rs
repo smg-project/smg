@@ -503,7 +503,7 @@ async fn each_grpc_rank_states_its_load_on_the_poll_and_the_open_stream() -> any
     .load
     .context("rank 0's own load")?;
     assert_eq!(cleared.num_resident_tokens, Some(0));
-    assert_eq!(cleared.active_token_usage, None);
+    assert_eq!(cleared.active_token_usage, Some(0.0));
     assert!(cleared.values.is_empty());
     Ok(())
 }
