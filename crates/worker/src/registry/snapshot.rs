@@ -117,11 +117,15 @@ fn build_grpc_decode_windows(
         .map(|d| {
             let window = match (d.metadata().running_window, d.reported_window()) {
                 (None, Some(source)) => DecodeWindow::Reported(source),
+                (Some(w), Some(s))
+                    if d.metadata().running_window_scale > 1
+                        && d.max_running_requests() == Some(w) =>
+                {
+                    DecodeWindow::Reported(s)
+                }
                 (None, None) => DecodeWindow::Untracked,
                 (Some(_), _) if d.running_window_moves().is_some() => DecodeWindow::Untracked,
-                (Some(w), _) if d.max_running_requests() == Some(w) => DecodeWindow::Fixed(
-                    u16::try_from(d.metadata().scale_running_window(w)).unwrap_or(u16::MAX),
-                ),
+                (Some(w), _) if d.max_running_requests() == Some(w) => DecodeWindow::Fixed(w),
                 (Some(_), _) => DecodeWindow::Untracked,
             };
             (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), window)

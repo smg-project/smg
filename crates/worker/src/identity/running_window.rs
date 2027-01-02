@@ -13,7 +13,7 @@ use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-use crate::worker::{WorkerLoadResponse, WorkerSpec};
+use crate::worker::{RuntimeType, WorkerLoadResponse, WorkerSpec};
 
 /// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
@@ -25,28 +25,23 @@ pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<
     first_count(labels, &WINDOW_LABELS, Some(worker)).map(saturated)
 }
 
-pub(crate) fn running_window_scale(
-    spec: &WorkerSpec,
-    discovered_labels: &HashMap<String, String>,
-) -> u64 {
-    let labels = &spec.labels;
-    let parse = |k| labels.get(k).and_then(|v| v.parse::<u64>().ok());
-    let discovered = WINDOW_LABELS
-        .iter()
-        .find(|&&k| parse(k).is_some_and(|n| n > 0))
-        .is_some_and(|k| discovered_labels.get(*k) == labels.get(*k));
-    let attn_all = labels
-        .get("enable_dp_attention")
-        .is_some_and(|v| v == "true");
-    if spec.dp_rank.is_some() || !discovered || attn_all {
+pub(crate) fn running_window_scale(spec: &WorkerSpec, discovered: &HashMap<String, String>) -> u64 {
+    let l = &spec.labels;
+    let p = |k| l.get(k)?.parse::<u64>().ok().filter(|&n| n > 0);
+    let k = WINDOW_LABELS.into_iter().find(|&k| p(k).is_some());
+    if spec.dp_rank.is_some()
+        || spec.runtime_type == RuntimeType::TokenSpeed
+        || l.get("enable_dp_attention").is_some_and(|v| v == "true")
+        || k.is_none_or(|k| discovered.get(k) != l.get(k))
+    {
         return 1;
     }
-    let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
-        parse("dp_size")
-    } else {
-        spec.dp_size.map(|n| n as u64).or_else(|| parse("dp_size"))
+    let r = match (p("attn_dp_size"), spec.dp_size) {
+        (Some(n), _) if n > 1 => p("dp_size"),
+        (_, Some(n)) => Some(n as u64),
+        _ => p("dp_size_local").or_else(|| p("dp_size")),
     };
-    replicas.filter(|&n| n > 1).unwrap_or(1)
+    r.filter(|&n| n > 1).unwrap_or(1)
 }
 
 /// The first count above zero among `family`'s labels; with a `worker` to name, warns of each skip.
@@ -324,6 +319,11 @@ impl<'a> WindowSource<'a> {
         self.0.record(load);
     }
 
+    pub(crate) fn reported(self) -> Option<u16> {
+        self.0.from_load.load(Ordering::Acquire).then_some(())?;
+        self.get()
+    }
+
     pub(crate) fn attach(self, bucket: &Arc<DecodeWindowBucket>) {
         self.0.attach(bucket);
     }
@@ -337,6 +337,7 @@ impl<'a> WindowSource<'a> {
 /// Requests read the atomic, which takes no lock.
 pub struct ReportedWindow {
     window: AtomicU16,
+    from_load: AtomicBool,
     moves: watch::Sender<u16>,
     // Lock order: `observers` before any `DecodeWindowBucket::state`.
     observers: Mutex<Vec<Weak<DecodeWindowBucket>>>,
@@ -352,9 +353,10 @@ impl fmt::Debug for ReportedWindow {
 }
 
 impl ReportedWindow {
-    fn new(window: u16) -> Self {
+    pub(crate) fn new(window: u16) -> Self {
         Self {
             window: AtomicU16::new(window),
+            from_load: AtomicBool::new(false),
             moves: watch::Sender::new(window),
             observers: Mutex::new(Vec::new()),
             pending_observers: PendingStack::default(),
@@ -437,6 +439,7 @@ impl ReportedWindow {
     pub fn record(&self, load: &WorkerLoadResponse) {
         if let Some(window) = stated_window(load) {
             self.set(window);
+            self.from_load.store(true, Ordering::Release);
         }
     }
 
@@ -521,7 +524,9 @@ fn stated_window(load: &WorkerLoadResponse) -> Option<u16> {
 
 impl Clone for ReportedWindow {
     fn clone(&self) -> Self {
-        Self::new(self.window.load(Ordering::Relaxed))
+        let mut cloned = Self::new(self.window.load(Ordering::Relaxed));
+        cloned.from_load = AtomicBool::new(self.from_load.load(Ordering::Relaxed));
+        cloned
     }
 }
 

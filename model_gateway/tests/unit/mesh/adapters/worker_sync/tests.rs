@@ -1842,3 +1842,95 @@ async fn round_trips_inference_pool_label_and_isolates_pools() {
     assert_ne!(tree_keys[1], tree_keys[2]);
     assert_eq!(tree_keys[2], model_id);
 }
+
+#[test]
+fn mesh_sync_preserves_grouped_dp_running_window_scale_and_operator_overrides() {
+    use smg_worker::{
+        identity::basic::{ConnectionMode, RuntimeType, WorkerType},
+        load::capacity::effective_running_window,
+    };
+
+    let build = |url, labels: &[(&str, &str)], discovered: &[(&str, &str)]| {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .labels(
+                    labels
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                        .collect(),
+                )
+                .discovered_labels(
+                    discovered
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                        .collect(),
+                )
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+    let sync = |peer: &WorkerRegistry, id: &str, worker: &Arc<dyn Worker>, version: u64| {
+        let mut state = worker_state_of(&WorkerId::from_string(id.to_string()), worker, "node-a");
+        state.version = version;
+        let wire = bincode::serialize(&state).expect("encode");
+        peer.on_remote_worker_state(&remote_worker_state(
+            decode_worker_state(&wire).expect("decode"),
+        ));
+    };
+
+    let peer = WorkerRegistry::new();
+    let dp4 = build(
+        "grpc://dp4:50051",
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    sync(&peer, "w-dp4", &dp4, 1);
+    let imported_dp4 = peer.get_by_url("grpc://dp4:50051").expect("imported dp4");
+    assert_eq!(effective_running_window(imported_dp4.as_ref()), Some(256));
+    let carried: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&imported_dp4).build());
+    assert_eq!(effective_running_window(carried.as_ref()), Some(256));
+
+    let dp4_override = build(
+        "grpc://dp4:50051",
+        &[("dp_size", "4"), ("max_running_requests", "80")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    sync(&peer, "w-dp4", &dp4_override, 2);
+    let updated_dp4 = peer.get_by_url("grpc://dp4:50051").expect("updated dp4");
+    assert_eq!(effective_running_window(updated_dp4.as_ref()), Some(80));
+
+    let multi_fe = build(
+        "grpc://fe:50051",
+        &[
+            ("dp_size", "4"),
+            ("dp_size_local", "2"),
+            ("max_num_seqs", "64"),
+        ],
+        &[
+            ("dp_size", "4"),
+            ("dp_size_local", "2"),
+            ("max_num_seqs", "64"),
+        ],
+    );
+    sync(&peer, "w-fe", &multi_fe, 1);
+    let imported_fe = peer.get_by_url("grpc://fe:50051").expect("imported fe");
+    assert_eq!(effective_running_window(imported_fe.as_ref()), Some(128));
+
+    let mut legacy = worker_state_of(
+        &WorkerId::from_string("w-legacy".to_string()),
+        &dp4,
+        "node-a",
+    );
+    legacy.url = "grpc://legacy:50051".to_string();
+    let mut raw_spec = (*dp4.metadata().spec).clone();
+    raw_spec.url = "grpc://legacy:50051".to_string();
+    legacy.spec = serde_json::to_vec(&raw_spec).expect("legacy spec");
+    peer.on_remote_worker_state(&remote_worker_state(legacy));
+    let imported_legacy = peer
+        .get_by_url("grpc://legacy:50051")
+        .expect("imported legacy");
+    assert_eq!(effective_running_window(imported_legacy.as_ref()), Some(64));
+}

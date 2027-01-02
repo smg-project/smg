@@ -37,6 +37,7 @@ use crate::{
     identity::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
         endpoint::Endpoint,
+        running_window::WINDOW_LABELS,
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
     labels::shadow_set,
@@ -4678,11 +4679,27 @@ struct ImportRecord {
     from_spec: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MeshSpec {
+    #[serde(flatten)]
+    spec: crate::worker::WorkerSpec,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    discovered_window: bool,
+}
+
+pub fn encode_mesh_worker_spec(w: &dyn Worker) -> Result<Vec<u8>, serde_json::Error> {
+    let m = w.metadata();
+    serde_json::to_vec(&MeshSpec {
+        spec: (*m.spec).clone(),
+        discovered_window: m.running_window_scale > 1,
+    })
+}
+
 enum PublishedSpec {
     HostLocal,
     Absent,
     Undecodable(serde_json::Error),
-    Spec(Box<crate::worker::WorkerSpec>),
+    Spec(Box<MeshSpec>),
 }
 
 /// A worker as another node published it: what the registry reads of a remote record.
@@ -4917,8 +4934,9 @@ impl<G: Generation> WorkerRegistry<G> {
         if state.spec.is_empty() {
             return PublishedSpec::Absent;
         }
-        match serde_json::from_slice::<crate::worker::WorkerSpec>(&state.spec) {
-            Ok(spec) => {
+        match serde_json::from_slice::<MeshSpec>(&state.spec) {
+            Ok(m) => {
+                let spec = &m.spec;
                 if spec.connection_mode == ConnectionMode::Zmq {
                     tracing::debug!(
                         url = %Endpoint::redacted_str(&state.url),
@@ -4928,14 +4946,14 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
                 // InferencePool workers rely on process-local TLS guards and policy material that
                 // never travel in `WorkerSpec`, so they stay host-local.
-                if crate::inference_pool::is_inference_pool_spec(&spec) {
+                if crate::inference_pool::is_inference_pool_spec(spec) {
                     tracing::debug!(
                         url = %Endpoint::redacted_str(&state.url),
                         "Ignoring mesh state for host-local InferencePool worker"
                     );
                     return PublishedSpec::HostLocal;
                 }
-                PublishedSpec::Spec(Box::new(spec))
+                PublishedSpec::Spec(Box::new(m))
             }
             Err(err) => PublishedSpec::Undecodable(err),
         }
@@ -4946,12 +4964,16 @@ impl<G: Generation> WorkerRegistry<G> {
     fn import_from(
         &self,
         state: &RemoteWorkerState,
-        spec: Option<crate::worker::WorkerSpec>,
+        spec: Option<MeshSpec>,
     ) -> super::identity::basic::BasicWorker {
         use crate::model_card::ModelCard;
 
         let builder: super::identity::builder::BasicWorkerBuilder = match spec {
-            Some(spec) => super::identity::builder::BasicWorkerBuilder::from_spec(spec),
+            Some(m) => {
+                let mut d = m.spec.labels.clone();
+                d.retain(|k, _| m.discovered_window && WINDOW_LABELS.contains(&k.as_str()));
+                super::identity::builder::BasicWorkerBuilder::from_spec(m.spec).discovered_labels(d)
+            }
             None => super::identity::builder::BasicWorkerBuilder::new(&state.url)
                 .model(ModelCard::new(&state.model_id)),
         };

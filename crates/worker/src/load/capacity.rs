@@ -9,7 +9,7 @@ use futures::FutureExt as _;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
-    identity::basic::Worker,
+    identity::{basic::Worker, running_window::WindowSource},
     labels::shadow_set,
     registry::{event::WorkerEvent, snapshot::any_model_shown, Generation, WorkerRegistry},
     worker::WorkerType,
@@ -245,11 +245,13 @@ async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
     let _ = futures::future::select_all(told).await;
 }
 
-/// Effective whole-worker running window, scaling a discovered per-rank window by an unpinned
-/// DP group's replica count.
+/// Whole-worker running window, scaled for unpinned grouped-DP until a complete load reports it.
 pub fn effective_running_window(w: &dyn Worker) -> Option<u64> {
+    if let Some(r) = w.reported_window().and_then(WindowSource::reported) {
+        return Some(u64::from(r));
+    }
     let window = w.max_running_requests().filter(|&n| n > 0)?;
-    Some(w.metadata().scale_running_window(window))
+    Some(u64::from(window).saturating_mul(w.metadata().running_window_scale.max(1)))
 }
 
 pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
@@ -999,7 +1001,7 @@ mod tests {
         let explicit_mrr = make(
             "http://explicit",
             &[("dp_size", "4"), ("max_running_requests", "80")],
-            &[("dp_size", "4")],
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
         );
         assert_eq!(effective_running_window(explicit_mrr.as_ref()), Some(80));
 
@@ -1049,6 +1051,142 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(effective_running_window(reported.as_ref()), Some(256));
+    }
+
+    #[test]
+    fn effective_running_window_refines_grouped_dp_from_complete_loads_and_respects_overrides() {
+        use crate::worker::RuntimeType;
+
+        let make =
+            |url, runtime: RuntimeType, labels: &[(&str, &str)], discovered: &[(&str, &str)]| {
+                Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .status(WorkerStatus::Ready)
+                        .worker_type(WorkerType::Decode)
+                        .runtime_type(runtime)
+                        .labels(
+                            labels
+                                .iter()
+                                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                                .collect(),
+                        )
+                        .discovered_labels(
+                            discovered
+                                .iter()
+                                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                                .collect(),
+                        )
+                        .build(),
+                ) as Arc<dyn Worker>
+            };
+
+        let sglang_provisional = make(
+            "grpc://sglang-dp2",
+            RuntimeType::Sglang,
+            &[("dp_size", "2"), ("max_running_requests", "2048")],
+            &[("dp_size", "2"), ("max_running_requests", "2048")],
+        );
+        assert_eq!(
+            effective_running_window(sglang_provisional.as_ref()),
+            Some(4096)
+        );
+        sglang_provisional.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_running_requests: 2048,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            effective_running_window(sglang_provisional.as_ref()),
+            Some(4096)
+        );
+        sglang_provisional.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    max_running_requests: 2048,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    max_running_requests: 1024,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            effective_running_window(sglang_provisional.as_ref()),
+            Some(3072)
+        );
+
+        let multi_frontend = make(
+            "grpc://vllm-fe-b",
+            RuntimeType::Vllm,
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(multi_frontend.as_ref()), Some(256));
+        multi_frontend.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 2,
+                    max_running_requests: 64,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 3,
+                    max_running_requests: 64,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(effective_running_window(multi_frontend.as_ref()), Some(128));
+
+        let explicit_override = make(
+            "grpc://sglang-override",
+            RuntimeType::Sglang,
+            &[("dp_size", "2"), ("max_running_requests", "80")],
+            &[("dp_size", "2"), ("max_running_requests", "2048")],
+        );
+        explicit_override.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    max_running_requests: 2048,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    max_running_requests: 1024,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            effective_running_window(explicit_override.as_ref()),
+            Some(80)
+        );
+
+        let tokenspeed = make(
+            "ipc:///tmp/ts-decode",
+            RuntimeType::TokenSpeed,
+            &[
+                ("dp_size", "4"),
+                ("attn_dp_size", "4"),
+                ("max_num_seqs", "256"),
+            ],
+            &[("attn_dp_size", "4"), ("max_num_seqs", "256")],
+        );
+        assert_eq!(effective_running_window(tokenspeed.as_ref()), Some(256));
     }
 
     #[test]

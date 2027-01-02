@@ -1848,3 +1848,63 @@ fn widest_decode_short_of_uses_scaled_grouped_dp_decode_window() {
         Some((usize::from(u16::MAX) + 1, usize::from(u16::MAX)))
     );
 }
+
+#[test]
+fn widest_decode_short_of_updates_grouped_dp_window_from_complete_load_report() {
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::new(build_worker(
+            "grpc://127.0.0.1:58205",
+            WorkerType::Prefill,
+            RuntimeType::Sglang,
+            ConnectionMode::Grpc,
+            Some("MooncakeConnector"),
+            &[],
+        )))
+        .expect("register prefill");
+    let decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:58206")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .kv_connector("MooncakeConnector")
+            .label("dp_size", "2")
+            .label("max_running_requests", "2048")
+            .discovered_labels(HashMap::from([
+                ("dp_size".to_string(), "2".to_string()),
+                ("max_running_requests".to_string(), "2048".to_string()),
+            ]))
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry
+        .register(Arc::clone(&decode))
+        .expect("register provisional decode");
+
+    let stage = pd_stage(registry, PdPairingMode::Lenient);
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 4000), None);
+    decode.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_running_requests: 2048,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_running_requests: 1024,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 3072), None);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 3073),
+        Some((3073, 3072))
+    );
+}

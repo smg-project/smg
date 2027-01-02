@@ -1464,8 +1464,8 @@ fn grouped_decode_worker(
     Arc::new(builder.build())
 }
 
-#[test]
-fn grouped_dp_admission_window_scales_discovered_per_rank_window() {
+#[tokio::test]
+async fn grouped_dp_admission_window_scales_discovered_per_rank_window() {
     use crate::observability::metrics::test_support::render_with_recorder;
 
     let dp1 = grouped_decode_worker(
@@ -1495,7 +1495,7 @@ fn grouped_dp_admission_window_scales_discovered_per_rank_window() {
     let explicit_mrr = grouped_decode_worker(
         "grpc://127.0.0.1:9934",
         &[("dp_size", "4"), ("max_running_requests", "80")],
-        &[("dp_size", "4")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
         None,
     );
     assert_eq!(admission_window(explicit_mrr.as_ref()), Some(80));
@@ -1585,4 +1585,73 @@ fn grouped_dp_admission_window_scales_discovered_per_rank_window() {
         .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(":9932\""))
         .unwrap_or_else(|| panic!("no window gauge for grouped-DP decode:\n{rendered}"));
     assert!(line.ends_with(" 256"), "{line}");
+}
+
+#[test]
+fn grouped_dp_admission_window_handles_multi_frontend_and_provisional_sglang_loads() {
+    let local_two = grouped_decode_worker(
+        "grpc://127.0.0.1:9942",
+        &[
+            ("dp_size", "4"),
+            ("dp_size_local", "2"),
+            ("max_num_seqs", "64"),
+        ],
+        &[
+            ("dp_size", "4"),
+            ("dp_size_local", "2"),
+            ("max_num_seqs", "64"),
+        ],
+        None,
+    );
+    assert_eq!(admission_window(local_two.as_ref()), Some(128));
+
+    let multi_fe_from_load = grouped_decode_worker(
+        "grpc://127.0.0.1:9943",
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        None,
+    );
+    assert_eq!(admission_window(multi_fe_from_load.as_ref()), Some(256));
+    multi_fe_from_load.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 3,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(admission_window(multi_fe_from_load.as_ref()), Some(128));
+
+    let sglang_provisional = grouped_decode_worker(
+        "grpc://127.0.0.1:9944",
+        &[("dp_size", "2"), ("max_running_requests", "2048")],
+        &[("dp_size", "2"), ("max_running_requests", "2048")],
+        None,
+    );
+    assert_eq!(admission_window(sglang_provisional.as_ref()), Some(4096));
+    sglang_provisional.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_running_requests: 2048,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_running_requests: 1024,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(admission_window(sglang_provisional.as_ref()), Some(3072));
 }

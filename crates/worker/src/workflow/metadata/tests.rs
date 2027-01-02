@@ -1036,3 +1036,189 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
         .expect_err("strict fails on timeout");
     assert!(err.contains("timed out"), "{err}");
 }
+
+#[tokio::test]
+async fn vllm_multi_frontend_discovery_records_managed_dp_rank_count() {
+    use async_trait::async_trait;
+
+    use crate::{
+        connection::engine::{
+            AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+        },
+        identity::basic::{ConnectionMode, WorkerType},
+        load::capacity::effective_running_window,
+        test_support::BasicWorkerBuilder,
+        worker::{EngineConnectError, ProfileOptions, WorkerLoadResponse},
+    };
+
+    struct LoadsConn {
+        inner: ScriptedAnswers,
+        loads: Result<WorkerLoadResponse, tonic::Code>,
+    }
+
+    #[async_trait]
+    impl EngineConnection for LoadsConn {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            self.inner.health_answer().await
+        }
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            self.loads
+                .clone()
+                .map_err(|code| tonic::Status::new(code, "scripted"))
+        }
+        async fn flush_cache(&self, t: f32) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.flush_cache(t).await
+        }
+        async fn start_profile(&self, o: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.start_profile(o).await
+        }
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.stop_profile().await
+        }
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            self.inner.model_labels().await
+        }
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            self.inner.server_labels().await
+        }
+        async fn subscribe_kv_events(
+            &self,
+            s: u64,
+        ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+            self.inner.subscribe_kv_events(s).await
+        }
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+            self.inner.subscribe_load_records().await
+        }
+    }
+
+    struct SingleConn(Arc<dyn EngineConnection>);
+
+    impl std::fmt::Debug for SingleConn {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SingleConn")
+        }
+    }
+
+    #[async_trait]
+    impl EngineConnector for SingleConn {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Ok(Arc::clone(&self.0))
+        }
+        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let make = |loads: Result<WorkerLoadResponse, tonic::Code>| {
+        SingleConn(Arc::new(LoadsConn {
+            inner: ScriptedAnswers::describing(
+                Ok(&[("model_path", "org/model-a")]),
+                Ok(&[("data_parallel_size", "4"), ("max_num_seqs", "64")]),
+            ),
+            loads,
+        }))
+    };
+    let build = |labels: HashMap<String, String>| {
+        BasicWorkerBuilder::new(GRPC_URL)
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .labels(labels.clone())
+            .discovered_labels(labels)
+            .build()
+    };
+
+    let (labels, _) = fetch_grpc_metadata(
+        &make(Ok(WorkerLoadResponse {
+            dp_rank_count: 2,
+            ..Default::default()
+        })),
+        GRPC_URL,
+        "vllm",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(label(&labels, "dp_size"), Some("4"));
+    assert_eq!(label(&labels, "dp_size_local"), Some("2"));
+    assert_eq!(effective_running_window(&build(labels)), Some(128));
+
+    let (one_rank, _) = fetch_grpc_metadata(
+        &make(Ok(WorkerLoadResponse {
+            dp_rank_count: 1,
+            ..Default::default()
+        })),
+        GRPC_URL,
+        "vllm",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(label(&one_rank, "dp_size_local"), Some("1"));
+    assert_eq!(effective_running_window(&build(one_rank)), Some(64));
+
+    let (full, _) = fetch_grpc_metadata(
+        &make(Ok(WorkerLoadResponse {
+            dp_rank_count: 4,
+            ..Default::default()
+        })),
+        GRPC_URL,
+        "vllm",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(label(&full, "dp_size_local"), None);
+    assert_eq!(effective_running_window(&build(full)), Some(256));
+
+    let (unverified, _) = fetch_grpc_metadata(
+        &make(Ok(WorkerLoadResponse {
+            dp_rank_count: 2,
+            dp_rank_count_unverified: true,
+            ..Default::default()
+        })),
+        GRPC_URL,
+        "vllm",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(label(&unverified, "dp_size_local"), None);
+
+    let (tolerated, _) = fetch_grpc_metadata(
+        &make(Err(tonic::Code::Unavailable)),
+        GRPC_URL,
+        "vllm",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(label(&tolerated, "dp_size"), Some("4"));
+    assert!(
+        fetch_grpc_metadata(&make(Err(tonic::Code::Unavailable)), GRPC_URL, "vllm", true,)
+            .await
+            .is_err()
+    );
+    assert!(fetch_grpc_metadata(
+        &make(Err(tonic::Code::Unimplemented)),
+        GRPC_URL,
+        "vllm",
+        true,
+    )
+    .await
+    .is_ok());
+}

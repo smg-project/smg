@@ -385,8 +385,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     ///
     /// `WorkerCapacity` uses this to derive total fleet capacity when
     /// every worker reports; falls back to a configured per-worker
-    /// estimate otherwise. The PD admission gate scales discovered per-rank
-    /// windows through `effective_running_window`.
+    /// estimate otherwise. The PD admission gate uses it as the decode
+    /// side's unscaled admission bound (see `effective_running_window`).
     fn max_running_requests(&self) -> Option<u16> {
         self.metadata()
             .running_window
@@ -395,7 +395,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Keep the running window `load` states, for [`Self::max_running_requests`].
     fn record_running_window(&self, load: &WorkerLoadResponse) {
-        if self.metadata().running_window.is_none() {
+        if self.metadata().running_window.is_none() || self.metadata().running_window_scale > 1 {
             if let Some(source) = self.reported_window() {
                 source.record(load);
             }
@@ -413,7 +413,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// event says. Override [`Self::reported_window`] instead: `RoutingSnapshot` cannot track a
     /// window it learns of only here, so it leaves that decode's buckets unbounded.
     fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-        if self.metadata().running_window.is_some() {
+        if self.metadata().running_window.is_some() && self.metadata().running_window_scale <= 1 {
             return None;
         }
         self.reported_window().map(WindowSource::moves)
@@ -2006,9 +2006,7 @@ impl Worker for BasicWorker {
     }
 
     fn reported_window(&self) -> Option<WindowSource<'_>> {
-        self.metadata
-            .running_window
-            .is_none()
+        (self.metadata.running_window.is_none() || self.metadata.running_window_scale > 1)
             .then(|| self.reported_window.source())
     }
 

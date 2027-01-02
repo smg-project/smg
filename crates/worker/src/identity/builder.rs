@@ -12,7 +12,7 @@ use super::{
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
-    running_window::{running_window, running_window_scale},
+    running_window::{running_window, running_window_scale, ReportedWindow},
 };
 use crate::{
     connection::{
@@ -587,6 +587,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             None
         };
 
+        let s = metadata.running_window_scale;
+        let w = metadata.running_window.filter(|_| s > 1);
+        let seed = w.map_or(0, |w| u64::from(w).saturating_mul(s));
         BasicWorker {
             grpc_dial: Default::default(),
             key_check: self.key_check,
@@ -611,7 +614,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
             liveness_retired: Arc::new(AtomicBool::new(false)),
-            reported_window: Default::default(),
+            reported_window: ReportedWindow::new(u16::try_from(seed).unwrap_or(u16::MAX)),
             connect_signal_tx: self.connect_signal_tx,
             card_index,
             http_client,

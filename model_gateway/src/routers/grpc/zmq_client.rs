@@ -64,9 +64,10 @@ pub(crate) fn link_labels(client: &ZmqEngineClient) -> HashMap<String, String> {
     labels
 }
 
-const LINK_OWNED_LABELS: [&str; 4] = [
+const LINK_OWNED_LABELS: [&str; 5] = [
     "max_num_seqs",
     "attn_dp_size",
+    "enable_dp_attention",
     PEER_PREFIX_ENDPOINTS_LABEL,
     PEER_PREFIX_IDENTITY_LABEL,
 ];
@@ -92,6 +93,7 @@ fn tokenspeed_running_window(max_num_seqs: u64, engines: usize) -> HashMap<Strin
         return labels;
     }
     labels.insert("max_num_seqs".to_string(), max_num_seqs.to_string());
+    labels.insert("enable_dp_attention".to_string(), "true".to_string());
     if engines > 1 {
         labels.insert("attn_dp_size".to_string(), engines.to_string());
     }
