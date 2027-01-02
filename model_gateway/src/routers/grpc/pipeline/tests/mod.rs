@@ -5229,6 +5229,7 @@ mod shm_retry_ownership {
     use smg_worker::{
         health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
         identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+        test_support::RefusedAddress,
     };
     use tokio::sync::{mpsc, oneshot};
     use tokio_stream::wrappers::ReceiverStream;
@@ -5254,6 +5255,7 @@ mod shm_retry_ownership {
                 snapshot::WorkerRegistry,
                 test_support::fast_retry_config,
             },
+            error,
             grpc::{
                 backend_client::{BackendClient, BasicWorkerBuilder},
                 client::GrpcClient,
@@ -7265,19 +7267,38 @@ mod shm_retry_ownership {
 
         let mut attempt = retained.clone();
         restage_plan_shm(&mut attempt).expect("restage plan SHM");
-        let attempt_handles = match &attempt {
+        let (attempt_handles, attempt_enc_path, attempt_grid_path) = match &attempt {
             ExecutionPlan::PrefillDecode(ProtoGenerateRequest::TokenSpeed(r)) => {
-                collect_tokenspeed_generate_request_shm_handles(r)
+                let item = &r.mm_inputs.as_ref().expect("mm_inputs").items[0];
+                let enc = match item.encoder_input.as_ref().and_then(|t| t.payload.as_ref()) {
+                    Some(ts::tensor_data::Payload::Shm(h)) => {
+                        PathBuf::from("/dev/shm").join(&h.name)
+                    }
+                    _ => panic!("expected restaged encoder_input SHM handle"),
+                };
+                let grid = match item
+                    .model_specific_tensors
+                    .get("image_grid_thw")
+                    .and_then(|t| t.payload.as_ref())
+                {
+                    Some(ts::tensor_data::Payload::Shm(h)) => {
+                        PathBuf::from("/dev/shm").join(&h.name)
+                    }
+                    _ => panic!("expected restaged image_grid_thw SHM handle"),
+                };
+                (
+                    collect_tokenspeed_generate_request_shm_handles(r),
+                    enc,
+                    grid,
+                )
             }
             _ => panic!("expected TokenSpeed PD plan"),
         };
-        let attempt_paths: Vec<_> = attempt_handles
-            .iter()
-            .map(|h| PathBuf::from("/dev/shm").join(&h.name))
-            .collect();
-        cleanup.0.extend(attempt_paths.iter().cloned());
+        cleanup.0.push(attempt_enc_path.clone());
+        cleanup.0.push(attempt_grid_path.clone());
 
         assert_eq!(attempt_handles.len(), 2);
+        assert_ne!(attempt_enc_path, attempt_grid_path);
         for h in &attempt_handles {
             assert_ne!(
                 h.name, enc_handle.name,
@@ -7290,8 +7311,16 @@ mod shm_retry_ownership {
         }
 
         let attempt_shm = ShmGuard::of(attempt.generate_requests_mut());
+        assert_eq!(
+            std::fs::read(&attempt_enc_path).expect("restaged encoder_input SHM readable"),
+            enc_bytes
+        );
+        assert_eq!(
+            std::fs::read(&attempt_grid_path).expect("restaged model_specific_tensor SHM readable"),
+            grid_bytes
+        );
         drop(attempt_shm);
-        for p in &attempt_paths {
+        for p in [&attempt_enc_path, &attempt_grid_path] {
             assert!(!p.exists(), "attempt guard must unlink {}", p.display());
         }
         assert_eq!(
@@ -7492,10 +7521,11 @@ mod shm_retry_ownership {
         let registry = Arc::new(WorkerRegistry::new());
         let prefill = register_vllm_shm_worker(&registry, addr.port(), WorkerType::Prefill);
         let decode = register_vllm_shm_worker(&registry, addr.port() + 1, WorkerType::Decode);
+        let refused = RefusedAddress::reserve();
         let encoder: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("http://push-unconnected:30000")
+            BasicWorkerBuilder::new(format!("grpc://{}", refused.addr()))
                 .worker_type(WorkerType::Encode)
-                .connection_mode(ConnectionMode::Http)
+                .connection_mode(ConnectionMode::Grpc)
                 .runtime_type(RuntimeType::Vllm)
                 .model(ModelCard::new(MODEL))
                 .label("ec_connector", "ECCPUConnector")
@@ -7507,7 +7537,7 @@ mod shm_retry_ownership {
         );
         registry
             .register(Arc::clone(&encoder))
-            .expect("register unconnected encoder");
+            .expect("register refused encoder");
 
         let client = VllmEngineClient::connect(&format!("http://127.0.0.1:{}", addr.port()))
             .await
@@ -7624,13 +7654,28 @@ mod shm_retry_ownership {
             &stage,
         )
         .await
-        .expect_err("unconnected push encoder must fail");
+        .expect_err("unreachable push encoder must fail");
         assert_eq!(err.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&err),
+            "ec_encoder_connection"
+        );
+        let body = axum::body::to_bytes(err.into_body(), usize::MAX)
+            .await
+            .expect("drain encoder error body");
+        let body: serde_json::Value =
+            serde_json::from_slice(&body).expect("json encoder error body");
+        assert_eq!(body["error"]["code"], "ec_encoder_connection", "{body}");
+        assert_ne!(
+            body["error"]["message"], "Encoder is not connected",
+            "gRPC encoder must fail on dial error, not Ok(None): {body}"
+        );
         assert!(
             !px_path.exists(),
             "PushEncodePlan::encode_on connect failure must unlink vLLM SHM: {}",
             px_path.display()
         );
+        drop(refused);
         srv.abort();
     }
 }
