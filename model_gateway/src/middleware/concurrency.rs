@@ -280,11 +280,17 @@ impl AdmissionQueue {
 /// limit, requests pass through.
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
-    app_state: Arc<AppState>,
+    app_state: Option<Arc<AppState>>,
 }
 
 impl ConcurrencyLimitLayer {
     pub fn new(app_state: Arc<AppState>) -> Self {
+        Self {
+            app_state: Some(app_state),
+        }
+    }
+
+    pub(crate) fn optional(app_state: Option<Arc<AppState>>) -> Self {
         Self { app_state }
     }
 }
@@ -303,7 +309,7 @@ impl<S> Layer<S> for ConcurrencyLimitLayer {
 #[derive(Clone)]
 pub struct ConcurrencyLimitService<S> {
     inner: S,
-    app_state: Arc<AppState>,
+    app_state: Option<Arc<AppState>>,
 }
 
 impl<S> Service<Request<Body>> for ConcurrencyLimitService<S>
@@ -320,7 +326,12 @@ where
     }
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
-        let Some(token_bucket) = &self.app_state.context.rate_limiter else {
+        let Some(app_state) = &self.app_state else {
+            return ConcurrencyLimitFuture::Through {
+                inner: self.inner.call(request),
+            };
+        };
+        let Some(token_bucket) = &app_state.context.rate_limiter else {
             return ConcurrencyLimitFuture::Through {
                 inner: self.inner.call(request),
             };
@@ -338,8 +349,8 @@ where
                 permit: Some(permit),
             };
         }
-        let timeouts = RequestBodyTimeouts::from_config(&self.app_state.context.router_config);
-        let Some(queue) = &self.app_state.admission_queue else {
+        let timeouts = RequestBodyTimeouts::from_config(&app_state.context.router_config);
+        let Some(queue) = &app_state.admission_queue else {
             warn!("No tokens available and queuing is disabled, returning 429");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
             return ConcurrencyLimitFuture::Shed {

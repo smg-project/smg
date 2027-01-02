@@ -26,6 +26,7 @@ fn runtime_caps_table_pins_every_gateway_capability() {
         runtime,
         display_name,
         has_grpc_wire,
+        supports_decisions,
         pd_mode,
         pixel_transport,
         dtype_policy,
@@ -37,6 +38,7 @@ fn runtime_caps_table_pins_every_gateway_capability() {
             RuntimeType::Unspecified,
             "unknown",
             false,
+            false,
             None,
             GrpcPixelTransport::NotInMessage,
             ImageWireDtypePolicy::Unsupported,
@@ -47,6 +49,7 @@ fn runtime_caps_table_pins_every_gateway_capability() {
         (
             RuntimeType::Sglang,
             "SGLang",
+            true,
             true,
             Some(PdMode {
                 dispatch: PdDispatch::Parallel,
@@ -64,6 +67,7 @@ fn runtime_caps_table_pins_every_gateway_capability() {
             RuntimeType::Vllm,
             "vLLM",
             true,
+            false,
             Some(PdMode {
                 dispatch: PdDispatch::Sequential,
                 rendezvous: PdRendezvous::None,
@@ -80,6 +84,7 @@ fn runtime_caps_table_pins_every_gateway_capability() {
             RuntimeType::Trtllm,
             "TRT-LLM",
             true,
+            false,
             None,
             GrpcPixelTransport::NotInMessage,
             ImageWireDtypePolicy::Unsupported,
@@ -91,6 +96,7 @@ fn runtime_caps_table_pins_every_gateway_capability() {
             RuntimeType::Mlx,
             "MLX",
             true,
+            false,
             None,
             GrpcPixelTransport::NotInMessage,
             ImageWireDtypePolicy::Unsupported,
@@ -102,6 +108,7 @@ fn runtime_caps_table_pins_every_gateway_capability() {
             RuntimeType::TokenSpeed,
             "TokenSpeed",
             true,
+            false,
             Some(PdMode {
                 dispatch: PdDispatch::Parallel,
                 rendezvous: PdRendezvous::KvBootstrapRoom,
@@ -118,6 +125,7 @@ fn runtime_caps_table_pins_every_gateway_capability() {
             RuntimeType::Generic,
             "unknown",
             false,
+            false,
             None,
             GrpcPixelTransport::NotInMessage,
             ImageWireDtypePolicy::Unsupported,
@@ -128,6 +136,7 @@ fn runtime_caps_table_pins_every_gateway_capability() {
         (
             RuntimeType::External,
             "unknown",
+            false,
             false,
             None,
             GrpcPixelTransport::NotInMessage,
@@ -140,6 +149,7 @@ fn runtime_caps_table_pins_every_gateway_capability() {
         let caps = GrpcRuntimeCaps::of(runtime);
         assert_eq!(caps.display_name(), display_name, "{runtime:?}");
         assert_eq!(caps.has_grpc_wire(), has_grpc_wire, "{runtime:?}");
+        assert_eq!(caps.supports_decisions(), supports_decisions, "{runtime:?}");
         assert_eq!(caps.pd_mode(), pd_mode, "{runtime:?}");
         assert_eq!(caps.grpc_pixel_transport(), pixel_transport, "{runtime:?}");
         assert_eq!(caps.image_wire_dtype_policy(), dtype_policy, "{runtime:?}");

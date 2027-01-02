@@ -32,15 +32,15 @@ use tracing::{debug, info, warn};
 use super::{
     as_bucket, as_cache_aware, get_healthy_worker_indices,
     manual::{ExecutionBranch, PinState},
-    normalize_model_key, DPRankLoadPolicy, LentTrees, LoadBalancingPolicy, ManualConfig,
-    ManualPolicy, PolicyFactory, SelectWorkerInfo, WorkerRole,
+    normalize_model_key, DPRankLoadPolicy, LoadBalancingPolicy, ManualConfig, ManualPolicy,
+    PolicyFactory, SelectWorkerInfo, WorkerRole,
 };
 use crate::{
     config::types::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
         DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
     },
-    engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels},
+    engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels, lent_trees::LentTrees},
     kv_events::event_monitor::KvEventMonitor,
     mesh::adapters::TreeSyncAdapter,
     middleware::TokenBucket,
@@ -53,6 +53,7 @@ use crate::{
         place_request::Callers,
         snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
     },
+    sync_barrier::SyncArc,
 };
 
 /// What a gateway under a controller asks its controller through: the one
@@ -237,7 +238,7 @@ impl TextNeeds {
 pub struct PolicyRegistry {
     host: EngineHost,
 
-    model_policies: Arc<DashMap<String, Arc<dyn LoadBalancingPolicy>, FxBuildHasher>>,
+    model_policies: SyncArc<DashMap<String, Arc<dyn LoadBalancingPolicy>, FxBuildHasher>>,
 
     /// Only ever set, and set before the policy is published; the completion sink reports to no
     /// policy while it reads no.
@@ -251,16 +252,16 @@ pub struct PolicyRegistry {
 
     encode_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
 
-    kv_event_monitor: Arc<RwLock<Option<Arc<KvEventMonitor>>>>,
+    kv_event_monitor: SyncArc<RwLock<Option<Arc<KvEventMonitor>>>>,
 
-    load_rx: Arc<RwLock<Option<LoadReceiver>>>,
+    load_rx: SyncArc<RwLock<Option<LoadReceiver>>>,
 
-    mesh_tree_sync: Arc<RwLock<Option<Arc<TreeSyncAdapter>>>>,
+    mesh_tree_sync: SyncArc<RwLock<Option<Arc<TreeSyncAdapter>>>>,
 
     dp_rank_policy: Arc<OnceLock<Arc<dyn DPRankLoadPolicy>>>,
 
     /// `None` in a registry made for Grand Central, whatever the settings say.
-    routing_key_sticky: Option<Arc<ManualPolicy>>,
+    routing_key_sticky: Option<SyncArc<Arc<ManualPolicy>>>,
 
     classic: bool,
 
@@ -372,15 +373,15 @@ pub struct EngineHost {
 
     pair_text_needs: Arc<AtomicU8>,
 
-    default_policy_config: PolicyConfig,
+    default_policy_config: SyncArc<PolicyConfig>,
 
-    engine: Arc<OnceLock<&'static InProcess>>,
-    pub(crate) copies: Arc<OnceLock<&'static Copies>>,
+    engine: SyncArc<OnceLock<&'static InProcess>>,
+    pub(crate) copies: SyncArc<OnceLock<&'static Copies>>,
 
-    controller: Arc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
+    controller: SyncArc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
     controller_answer_wait: Duration,
 
-    lent_trees: Arc<OnceLock<Arc<LentTrees>>>,
+    lent_trees: SyncArc<Arc<OnceLock<Arc<LentTrees>>>>,
     keep_lent_sent: Arc<AtomicBool>,
 
     routing_key_override: bool,
@@ -391,9 +392,9 @@ pub struct EngineHost {
     pd_pairing_mode: PdPairingMode,
     under_controller: bool,
     supplied_document: bool,
-    rings: Arc<KeptRings>,
-    labels: Arc<labels::Labels>,
-    callers: Arc<Callers>,
+    rings: SyncArc<Arc<KeptRings>>,
+    labels: SyncArc<labels::Labels>,
+    callers: SyncArc<Arc<Callers>>,
     /// The room of the requests this gateway holds on a ticket under a
     /// controller's address ([`Self::wait_place`]): fewer than its bound
     /// on requests in flight (`RouterConfig::hold_room`). `None` where
@@ -402,7 +403,7 @@ pub struct EngineHost {
     hold_room: Option<TokenBucket>,
     /// Outer concurrency limiter checked by `wait_place` to skip `hold_room` while bypassed.
     outer_limiter: Option<Arc<TokenBucket>>,
-    single_pool_holds: Arc<SinglePoolHolds>,
+    single_pool_holds: SyncArc<Arc<SinglePoolHolds>>,
 }
 
 pub(crate) struct HoldPlace(TokenBucket);
@@ -531,17 +532,17 @@ impl PolicyRegistry {
         let completion_heard = default_policy.hears_request_complete();
         Self {
             host,
-            model_policies: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            model_policies: SyncArc::new(DashMap::with_hasher(FxBuildHasher)),
             completion_heard: Arc::new(AtomicBool::new(completion_heard)),
             default_policy,
             prefill_policy: Arc::new(OnceLock::new()),
             decode_policy: Arc::new(OnceLock::new()),
             encode_policy: Arc::new(OnceLock::new()),
-            kv_event_monitor: Arc::new(RwLock::new(None)),
-            load_rx: Arc::new(RwLock::new(None)),
-            mesh_tree_sync: Arc::new(RwLock::new(None)),
+            kv_event_monitor: SyncArc::new(RwLock::new(None)),
+            load_rx: SyncArc::new(RwLock::new(None)),
+            mesh_tree_sync: SyncArc::new(RwLock::new(None)),
             dp_rank_policy: Arc::new(OnceLock::new()),
-            routing_key_sticky,
+            routing_key_sticky: routing_key_sticky.map(SyncArc::new),
             classic,
             made_or_asked: Arc::new(AtomicUsize::new(made)),
         }
@@ -611,14 +612,14 @@ impl EngineHost {
             text_needs: Arc::default(),
             text_needs_refresh: Arc::new(Mutex::new(())),
             pair_text_needs: Arc::default(),
-            default_policy_config,
-            engine: Arc::new(OnceLock::new()),
-            copies: Arc::default(),
-            controller: Arc::new(OnceLock::new()),
+            default_policy_config: SyncArc::new(default_policy_config),
+            engine: SyncArc::new(OnceLock::new()),
+            copies: SyncArc::default(),
+            controller: SyncArc::new(OnceLock::new()),
             controller_answer_wait: Duration::from_millis(
                 DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS as u64,
             ),
-            lent_trees: Arc::new(OnceLock::new()),
+            lent_trees: SyncArc::new(Arc::new(OnceLock::new())),
             keep_lent_sent: Arc::new(AtomicBool::new(false)),
             routing_key_override: routing_key_override.enabled,
             side_names: Arc::default(),
@@ -626,12 +627,12 @@ impl EngineHost {
             pd_pairing_mode: PdPairingMode::default(),
             under_controller: false,
             supplied_document: false,
-            rings: Arc::new(KeptRings::default()),
-            labels: Arc::default(),
-            callers: Arc::default(),
+            rings: SyncArc::new(Arc::new(KeptRings::default())),
+            labels: SyncArc::default(),
+            callers: SyncArc::default(),
             hold_room: None,
             outer_limiter: None,
-            single_pool_holds: Arc::default(),
+            single_pool_holds: SyncArc::default(),
         }
     }
 
@@ -647,7 +648,7 @@ impl EngineHost {
         let supplied = config.policy_spec.is_some() || under_controller;
         host.supplied_document = decides && supplied;
         if decides {
-            host.callers = Arc::new(Callers::from_config(config));
+            host.callers = SyncArc::new(Arc::new(Callers::from_config(config)));
         }
         host.under_controller = under_controller;
         let room = |room| TokenBucket::new(room, 0);

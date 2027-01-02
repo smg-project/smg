@@ -1521,6 +1521,44 @@ the resume: see `pause` under the fault hooks). Two sources feed one store:
   line that states one; a call of several choices is held for the longest
   of its answers); `delay_ms` is the pause before every frame but the
   first; `chunk_tokens` the tokens per frame (1 by default).
+
+  An optional `error` object (`{"code": "<non-empty string>", "message":
+  "<string>", "retryable": <bool>}`) may also stand in place of `output_ids`
+  and `output_text` (or beside them): `message` defaults to `"injected"`,
+  `retryable` defaults to `false`, and omitted/`null` `finish_reason` defaults
+  to `"error"` (a non-object, unknown key, wrong type, empty `code`, or any
+  `finish_reason` other than `"error"` is refused). On the ZMQ vLLM wire,
+  `error` attaches vLLM's structured `RequestError` map to the final `Error`
+  frame only (never on earlier frames, and never when a request's `max_tokens`
+  cut turns `finish_reason` into `length`, which drops the cause); scripted
+  ZMQ answers still govern `finished_requests` by the client's
+  `include_finished_set` flag (always set for `abort`), whereas real vLLM's
+  pre-scheduler refusals always name the request in `finished_requests`. HTTP
+  and gRPC workers accept and ignore `error` (just as ZMQ and HTTP ignore
+  `status`): for a token-less `{"error": ...}` answer, HTTP returns empty
+  text/ids with `finish_reason: "error"` and `completion_tokens: 0` on
+  `/v1/completions`, `/v1/chat/completions`, and `/generate` (and 500 on
+  `/v1/messages`, as for any `error` finish), and gRPC returns a single
+  `Complete` frame with `output_ids: []`, `finish_reason: "error"`, and
+  `completion_tokens: 0`.
+
+  Interaction of existing script fields with `"error"` (scripts without
+  `"error"` are unchanged):
+
+  | Field | Beside `"error"` | Behavior |
+  |---|---|---|
+  | `status` | Refused | `"status and error exclude each other"` (`status` is gRPC; `error` is ZMQ) |
+  | `matched_stop` | Refused | `"matched_stop and error exclude each other"` |
+  | `token_id_logprobs` | Refused | `"token_id_logprobs and error exclude each other"` |
+  | `recorded` | Refused | `"recorded and error exclude each other"` |
+  | `logprobs` | Allowed | Sent on every token's frame when the request asks for logprobs, including the last frame's tokens alongside `Error` and the cause; empty/omitted on token-less errors |
+  | `chunks` | Allowed | Splits output tokens across frames when the sizes sum to the output count (all-zero `chunks` emit empty frames only on token-less errors; beside output tokens they fall back to `chunk_tokens`); the last frame carries the last chunk's tokens (if any) together with `Error` and the cause, and earlier frames keep `error: null` |
+  | `chunk_tokens` | Allowed | Groups output tokens into frames of `chunk_tokens` when `chunks` does not apply; the last frame carries its own tokens together with `Error` and the cause, and earlier frames keep `error: null` |
+  | `stall_ms` | Allowed | Holds this request's forwarder task before pushing its first (or only) batch; other requests on the rank continue |
+  | `delay_ms` | Allowed | Waits inside this request's forwarder task before every frame after the first |
+  | `cached_tokens` | Allowed | Reported in `prefill_stats` on the first frame when output tokens are present; omitted with `prefill_stats` on token-less errors |
+  | `prompt_tokens` | Allowed | Overrides prompt length in `prefill_stats` when output tokens are present; omitted with `prefill_stats` on token-less errors |
+  | `completion_tokens` | Allowed | No effect on the ZMQ wire (stored for HTTP and gRPC only) |
 - `POST /admin/script/{worker}` on the admin API, with one such answer or an
   array of them: the answers the worker's next requests get, in order
   (`all`: whichever worker gets the request). An answer with a `key` or

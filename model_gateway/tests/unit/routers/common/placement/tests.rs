@@ -4511,7 +4511,7 @@ pub(crate) fn lending_engine_on(
     document: &PolicySpec,
     registry: &WorkerRegistry,
 ) {
-    use crate::policies::EngineCaches;
+    use crate::engine_host::lent_trees::EngineCaches;
 
     let spec = AppliedSpec::validate(document).expect("a valid document");
     if spec.needs().sent_prefixes {
@@ -7263,11 +7263,11 @@ fn a_request_the_engine_places_records_selection_branch_and_outcome() {
 
     use crate::{
         config::PowerOfTwoLoadMetric,
+        engine_host::lent_trees::EngineCaches,
         kv_events::{
             event_monitor::KvEventMonitor,
             index_backend::{KvIndex, WorkerBlocks},
         },
-        policies::EngineCaches,
     };
 
     const BRANCH: &str = "smg_cache_aware_policy_branch_total";

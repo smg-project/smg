@@ -18,7 +18,7 @@ use tracing::{debug, error, field, warn};
 
 use self::slots::{Kept, Outcomes, Waiter, WaiterSlot};
 use super::WorkerJobAsker;
-use crate::{registry::WorkerId, worker::JobStatus};
+use crate::{registry::WorkerId, sync_barrier::SyncWeak, worker::JobStatus};
 
 #[cfg(feature = "test-util")]
 pub mod testing;
@@ -133,9 +133,9 @@ fn admit_registration(
 
 /// Queues jobs for a host and tracks their status and outcomes.
 pub struct JobQueue<H: JobHost> {
-    this: Weak<Self>,
+    this: SyncWeak<Self>,
     tx: mpsc::Sender<Queued<H>>,
-    host: Weak<H>,
+    host: SyncWeak<H>,
     status_map: Arc<DashMap<String, JobStatus>>,
     active_registrations: Arc<ActiveRegistrations>,
     concurrency_limit: Arc<Semaphore>,
@@ -375,7 +375,7 @@ impl<H: JobHost> Drop for Unsent<'_, H> {
 /// removal that it kept back, answered before a registration came, runs before that one gets the
 /// URL. If another job holds the URL, the count goes, and the kept jobs run after that job.
 struct HeldCount<H: JobHost> {
-    queue: Weak<JobQueue<H>>,
+    queue: SyncWeak<JobQueue<H>>,
     count: Option<ActiveRegGuard>,
 }
 
@@ -423,9 +423,9 @@ impl<H: JobHost> JobQueue<H> {
         let cancelled_before_start = Arc::new(DashSet::new());
 
         let queue = Arc::new_cyclic(|this| Self {
-            this: this.clone(),
+            this: SyncWeak::from_weak(this.clone()),
             tx,
-            host: host.clone(),
+            host: SyncWeak::from_weak(host.clone()),
             status_map: status_map.clone(),
             active_registrations: active_registrations.clone(),
             concurrency_limit: concurrency_limit.clone(),

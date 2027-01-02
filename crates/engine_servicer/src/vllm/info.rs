@@ -1,9 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use engine_zmq_adapter::{pulls_on_do_remote_prefill, PoolerDefaults, ZmqDialect, ZmqEngineClient};
+use engine_zmq_client::protocol::StepTelemetry;
 use futures::StreamExt;
 use openai_protocol::worker::SchedulerLoadSnapshot;
-use smg_grpc_client::vllm_proto as vllm;
+use smg_grpc_client::{common_proto as common, vllm_proto as vllm};
 use tonic::Status;
 use tracing::info;
 
@@ -34,6 +35,7 @@ pub(super) async fn log_engine_stats(state: Arc<State>) {
         for (engine_index, transfers) in client.take_kv_transfer() {
             info!(engine_index, "KV Transfer metrics: {}", transfers.summary());
         }
+        state.shared.take_step_metrics();
         let prompt = state.shared.metrics.prompt_tokens_total();
         let generation = state.shared.metrics.generation_tokens_total();
         let prompt_delta = prompt.saturating_sub(last_prompt);
@@ -251,16 +253,58 @@ fn server_facts(state: &State) -> vllm::GetServerInfoResponse {
     }
 }
 
+fn push_telemetry(out: &mut Vec<common::NamedValue>, t: StepTelemetry, at: std::time::Instant) {
+    let mut add = |name: &str, unit: &str, value: f64, obs: Option<std::time::Instant>| {
+        if value.is_finite() {
+            let age_ms =
+                obs.map(|o| crate::kv_events::ceil_millis(at.saturating_duration_since(o)));
+            out.push(common::NamedValue {
+                name: name.into(),
+                unit: unit.into(),
+                value,
+                age_ms,
+            });
+        }
+    };
+    add("preemptions_total", "requests", t.preemptions as f64, None);
+    if let Some((eager, obs)) = t.last_step_eager {
+        add("eager_steps_total", "steps", t.eager_steps as f64, None);
+        add("eager_step", "flag", f64::from(u8::from(eager)), Some(obs));
+    }
+    if t.saw_kv_transfer {
+        if let Some((ms, obs)) = t.last_kv_transfer_latency_ms {
+            add("kv_transfer_latency_ms", "ms", ms, Some(obs));
+        }
+        let (b, f) = (t.kv_transfer_bytes, t.kv_transfer_failures);
+        let e = t.kv_transfer_expired;
+        add("kv_transfer_bytes_total", "bytes", b as f64, None);
+        add("kv_transfer_failures_total", "transfers", f as f64, None);
+        add("kv_transfer_expired_total", "requests", e as f64, None);
+    }
+}
+
 fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
     max_running_requests: i32,
+    sample: Sample,
 ) -> vllm::SchedulerLoad {
     let estimate = state
         .shared
         .loads
         .estimate(load.dp_rank, load.num_waiting_reqs);
+    let mut values = Vec::new();
+    if state.model.log_stats != Some(false) {
+        let t = u32::try_from(load.dp_rank)
+            .ok()
+            .and_then(|r| state.shared.engine.client.get()?.step_telemetry(r))
+            .unwrap_or_default();
+        let at = sample
+            .and_then(|r| r.measured_at.into_std().checked_sub(r.age))
+            .unwrap_or_else(|| tokio::time::Instant::now().into_std());
+        push_telemetry(&mut values, t, at);
+    }
     vllm::SchedulerLoad {
         dp_rank: figures.dp_rank,
         is_placeholder: false,
@@ -277,7 +321,7 @@ fn reported_entry(
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
         cache_hit_rate: estimate.cache_hit_rate,
-        values: Vec::new(),
+        values,
     }
 }
 
@@ -313,7 +357,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, max_running_requests),
+        |load, figures| reported_entry(state, load, figures, max_running_requests, None),
         |dp_rank, max_total_num_tokens| {
             unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
         },
@@ -348,12 +392,13 @@ pub(super) fn rank_load_with_status(
     let client = state.shared.live_engine().ok()?;
     let max_running_requests = state.shared.running_window(state.model.max_num_seqs);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
+    let m = max_running_requests;
     rank_entry_with_status(
         |index| crate::load_report::client_sample(client, index),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,
-        |sample, figures| reported_entry(state, &sample.snapshot, figures, max_running_requests),
+        |s, f| reported_entry(state, &s.snapshot, f, m, Some(s.reported)),
         |rank, max_total_num_tokens| {
             unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
         },

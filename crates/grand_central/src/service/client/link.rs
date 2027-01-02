@@ -107,7 +107,7 @@ const DECIDE_ENDED: &str = "the decide stream ended";
 /// A host's session and decide stream, shared by its requests through clones.
 #[derive(Clone, Debug)]
 pub struct Link {
-    shared: Arc<Shared>,
+    shared: crate::sync_barrier::SyncArc<Arc<Shared>>,
 }
 
 /// Why an ask has no usable decision; the host can decide the request itself.
@@ -155,7 +155,7 @@ impl Link {
 
     pub(crate) fn idle() -> Self {
         Self {
-            shared: Shared::new(),
+            shared: crate::sync_barrier::SyncArc::new(Shared::new()),
         }
     }
 

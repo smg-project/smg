@@ -31,7 +31,6 @@ mod dp_min_token;
 pub mod expected_wait;
 mod factory;
 mod least_load;
-mod lent_trees;
 mod manual;
 mod passthrough;
 mod power_of_two;
@@ -47,12 +46,11 @@ mod worker_load_tests;
 pub use ::kv_index::PrefixMatchResult;
 pub use bucket::BucketPolicy;
 pub(crate) use cache_aware::with_prefill_image_prefix;
-pub use cache_aware::{CacheAwarePolicy, TreeHandle, TreeKind};
+pub use cache_aware::CacheAwarePolicy;
 pub use consistent_hashing::ConsistentHashingPolicy;
 pub use dp_min_token::MinimumTokensPolicy;
 pub use factory::PolicyFactory;
 pub use least_load::LeastLoadPolicy;
-pub(crate) use lent_trees::{CopyTrees, EngineCaches, LentTrees};
 pub use manual::{ManualConfig, ManualPolicy};
 pub use passthrough::PassthroughPolicy;
 pub use power_of_two::PowerOfTwoPolicy;
@@ -68,6 +66,7 @@ pub(crate) use crate::engine_host::normalize_model_key;
 pub use crate::{
     engine_host::hash_ring,
     kv_events as kv_index,
+    mesh::adapters::tree_sync::{TreeHandle, TreeKind},
     observability::selection_tag,
     routers::common::{
         cache_namespace::{CacheNamespace, TEXT_MARKER_LEN, TOKEN_MARKER_LEN},

@@ -941,71 +941,70 @@ mod stream_ser {
         }};
     }
 
-    #[inline(never)]
-    fn serialize_other_stream_event<S: Serializer>(
-        event: &InteractionStreamEvent,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match event {
-            InteractionStreamEvent::InteractionStart {
-                interaction,
-                event_id,
-            } => ser_tagged_opts!(
-                serializer,
-                "InteractionStreamEvent",
-                "event_type" => "interaction.start",
-                interaction,
-                event_id
-            ),
-            InteractionStreamEvent::InteractionComplete {
-                interaction,
-                event_id,
-            } => ser_tagged_opts!(
-                serializer,
-                "InteractionStreamEvent",
-                "event_type" => "interaction.complete",
-                interaction,
-                event_id
-            ),
-            InteractionStreamEvent::InteractionStatusUpdate {
-                interaction_id,
-                status,
-                event_id,
-            } => ser_tagged_opts!(
-                serializer,
-                "InteractionStreamEvent",
-                "event_type" => "interaction.status_update",
-                interaction_id,
-                status,
-                event_id
-            ),
-            InteractionStreamEvent::ContentStart {
-                index,
-                content,
-                event_id,
-            } => ser_tagged_opts!(
-                serializer,
-                "InteractionStreamEvent",
-                "event_type" => "content.start",
-                index,
-                content,
-                event_id
-            ),
-            InteractionStreamEvent::ContentStop { index, event_id } => ser_tagged_opts!(
-                serializer,
-                "InteractionStreamEvent",
-                "event_type" => "content.stop",
-                index,
-                event_id
-            ),
-            InteractionStreamEvent::Error { error, event_id } => ser_tagged_opts!(
-                serializer,
-                "InteractionStreamEvent",
-                "event_type" => "error",
-                error,
-                event_id
-            ),
-            InteractionStreamEvent::ContentDelta { .. } => serializer.serialize_unit(),
+    impl InteractionStreamEvent {
+        #[inline(never)]
+        fn serialize_other<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                InteractionStreamEvent::InteractionStart {
+                    interaction,
+                    event_id,
+                } => ser_tagged_opts!(
+                    serializer,
+                    "InteractionStreamEvent",
+                    "event_type" => "interaction.start",
+                    interaction,
+                    event_id
+                ),
+                InteractionStreamEvent::InteractionComplete {
+                    interaction,
+                    event_id,
+                } => ser_tagged_opts!(
+                    serializer,
+                    "InteractionStreamEvent",
+                    "event_type" => "interaction.complete",
+                    interaction,
+                    event_id
+                ),
+                InteractionStreamEvent::InteractionStatusUpdate {
+                    interaction_id,
+                    status,
+                    event_id,
+                } => ser_tagged_opts!(
+                    serializer,
+                    "InteractionStreamEvent",
+                    "event_type" => "interaction.status_update",
+                    interaction_id,
+                    status,
+                    event_id
+                ),
+                InteractionStreamEvent::ContentStart {
+                    index,
+                    content,
+                    event_id,
+                } => ser_tagged_opts!(
+                    serializer,
+                    "InteractionStreamEvent",
+                    "event_type" => "content.start",
+                    index,
+                    content,
+                    event_id
+                ),
+                InteractionStreamEvent::ContentStop { index, event_id } => ser_tagged_opts!(
+                    serializer,
+                    "InteractionStreamEvent",
+                    "event_type" => "content.stop",
+                    index,
+                    event_id
+                ),
+                InteractionStreamEvent::Error { error, event_id } => ser_tagged_opts!(
+                    serializer,
+                    "InteractionStreamEvent",
+                    "event_type" => "error",
+                    error,
+                    event_id
+                ),
+                InteractionStreamEvent::ContentDelta { .. } => serializer.serialize_unit(),
+            }
         }
     }
 
@@ -1061,124 +1060,125 @@ mod stream_ser {
                 | Self::InteractionStatusUpdate { .. }
                 | Self::ContentStart { .. }
                 | Self::ContentStop { .. }
-                | Self::Error { .. }) => serialize_other_stream_event(other, serializer),
+                | Self::Error { .. }) => other.serialize_other(serializer),
             }
         }
     }
 
-    #[inline(never)]
-    fn serialize_other_delta<S: Serializer>(
-        delta: &Delta,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match delta {
-            Delta::Image {
-                data,
-                uri,
-                mime_type,
-                resolution,
-            } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "image", data, uri, mime_type, resolution)
+    impl Delta {
+        #[inline(never)]
+        fn serialize_other<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Delta::Image {
+                    data,
+                    uri,
+                    mime_type,
+                    resolution,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "image", data, uri, mime_type, resolution)
+                }
+                Delta::Audio {
+                    data,
+                    uri,
+                    mime_type,
+                    channels,
+                    sample_rate,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "audio", data, uri, mime_type, channels, sample_rate)
+                }
+                Delta::Document {
+                    data,
+                    uri,
+                    mime_type,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "document", data, uri, mime_type)
+                }
+                Delta::Video {
+                    data,
+                    uri,
+                    mime_type,
+                    resolution,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "video", data, uri, mime_type, resolution)
+                }
+                Delta::ThoughtSummary { content } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "thought_summary", content)
+                }
+                Delta::ThoughtSignature { signature } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "thought_signature", signature)
+                }
+                Delta::FunctionCall {
+                    name,
+                    arguments,
+                    id,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "function_call", name, arguments, id)
+                }
+                Delta::FunctionResult {
+                    name,
+                    is_error,
+                    result,
+                    call_id,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "function_result", name, is_error, result, call_id)
+                }
+                Delta::CodeExecutionCall { arguments, id } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "code_execution_call", arguments, id)
+                }
+                Delta::CodeExecutionResult {
+                    result,
+                    is_error,
+                    signature,
+                    call_id,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "code_execution_result", result, is_error, signature, call_id)
+                }
+                Delta::UrlContextCall { arguments, id } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "url_context_call", arguments, id)
+                }
+                Delta::UrlContextResult {
+                    signature,
+                    result,
+                    is_error,
+                    call_id,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "url_context_result", signature, result, is_error, call_id)
+                }
+                Delta::GoogleSearchCall { arguments, id } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "google_search_call", arguments, id)
+                }
+                Delta::GoogleSearchResult {
+                    signature,
+                    result,
+                    is_error,
+                    call_id,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "google_search_result", signature, result, is_error, call_id)
+                }
+                Delta::FileSearchCall { id } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "file_search_call", id)
+                }
+                Delta::FileSearchResult { result } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "file_search_result", result)
+                }
+                Delta::McpServerToolCall {
+                    name,
+                    server_name,
+                    arguments,
+                    id,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "mcp_server_tool_call", name, server_name, arguments, id)
+                }
+                Delta::McpServerToolResult {
+                    name,
+                    server_name,
+                    result,
+                    call_id,
+                } => {
+                    ser_tagged_opts!(serializer, "Delta", "type" => "mcp_server_tool_result", name, server_name, result, call_id)
+                }
+                Delta::Text { .. } => serializer.serialize_unit(),
             }
-            Delta::Audio {
-                data,
-                uri,
-                mime_type,
-                channels,
-                sample_rate,
-            } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "audio", data, uri, mime_type, channels, sample_rate)
-            }
-            Delta::Document {
-                data,
-                uri,
-                mime_type,
-            } => ser_tagged_opts!(serializer, "Delta", "type" => "document", data, uri, mime_type),
-            Delta::Video {
-                data,
-                uri,
-                mime_type,
-                resolution,
-            } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "video", data, uri, mime_type, resolution)
-            }
-            Delta::ThoughtSummary { content } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "thought_summary", content)
-            }
-            Delta::ThoughtSignature { signature } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "thought_signature", signature)
-            }
-            Delta::FunctionCall {
-                name,
-                arguments,
-                id,
-            } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "function_call", name, arguments, id)
-            }
-            Delta::FunctionResult {
-                name,
-                is_error,
-                result,
-                call_id,
-            } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "function_result", name, is_error, result, call_id)
-            }
-            Delta::CodeExecutionCall { arguments, id } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "code_execution_call", arguments, id)
-            }
-            Delta::CodeExecutionResult {
-                result,
-                is_error,
-                signature,
-                call_id,
-            } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "code_execution_result", result, is_error, signature, call_id)
-            }
-            Delta::UrlContextCall { arguments, id } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "url_context_call", arguments, id)
-            }
-            Delta::UrlContextResult {
-                signature,
-                result,
-                is_error,
-                call_id,
-            } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "url_context_result", signature, result, is_error, call_id)
-            }
-            Delta::GoogleSearchCall { arguments, id } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "google_search_call", arguments, id)
-            }
-            Delta::GoogleSearchResult {
-                signature,
-                result,
-                is_error,
-                call_id,
-            } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "google_search_result", signature, result, is_error, call_id)
-            }
-            Delta::FileSearchCall { id } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "file_search_call", id)
-            }
-            Delta::FileSearchResult { result } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "file_search_result", result)
-            }
-            Delta::McpServerToolCall {
-                name,
-                server_name,
-                arguments,
-                id,
-            } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "mcp_server_tool_call", name, server_name, arguments, id)
-            }
-            Delta::McpServerToolResult {
-                name,
-                server_name,
-                result,
-                call_id,
-            } => {
-                ser_tagged_opts!(serializer, "Delta", "type" => "mcp_server_tool_result", name, server_name, result, call_id)
-            }
-            Delta::Text { .. } => serializer.serialize_unit(),
         }
     }
 
@@ -1221,7 +1221,7 @@ mod stream_ser {
                 | Self::FileSearchCall { .. }
                 | Self::FileSearchResult { .. }
                 | Self::McpServerToolCall { .. }
-                | Self::McpServerToolResult { .. }) => serialize_other_delta(other, serializer),
+                | Self::McpServerToolResult { .. }) => other.serialize_other(serializer),
             }
         }
     }

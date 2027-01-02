@@ -15,6 +15,7 @@ and its teardown puts back what the shell exported, if anything
 import importlib.util
 import os
 import sys
+import types
 from pathlib import Path
 from types import ModuleType
 
@@ -185,3 +186,35 @@ def vllm_errors_mod(monkeypatch):
     monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def mock_vllm_runner_resolver(monkeypatch):
+    """Install a stub ``vllm.engine.arg_utils.AsyncEngineArgs`` whose
+    ``create_model_config().runner_type`` delegates to ``resolver(args)``."""
+
+    def _install(resolver):
+        class _AsyncEngineArgs:
+            def __init__(self, args):
+                self.args = args
+
+            @classmethod
+            def from_cli_args(cls, args):
+                return cls(args)
+
+            def create_model_config(self):
+                out = resolver(self.args)
+                if isinstance(out, BaseException):
+                    raise out
+                return types.SimpleNamespace(runner_type=out)
+
+        for name in ("vllm", "vllm.engine"):
+            if name not in sys.modules:
+                pkg = ModuleType(name)
+                pkg.__path__ = []
+                monkeypatch.setitem(sys.modules, name, pkg)
+        arg_mod = ModuleType("vllm.engine.arg_utils")
+        arg_mod.AsyncEngineArgs = _AsyncEngineArgs
+        monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", arg_mod)
+
+    return _install

@@ -11,10 +11,11 @@ use smg_worker::{
 use tracing::{error, warn};
 
 use super::adapters::tree_sync::{
-    AgedRepairEntry, RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter,
+    AgedRepairEntry, RepairEntry, TreeDelta, TreeHandle, TreeKind, TreeRepairPage, TreeSyncAdapter,
 };
 use crate::{
-    policies::{normalize_model_key, LentTrees, PolicyRegistry, TreeHandle, TreeKind},
+    engine_host::{lent_trees::LentTrees, normalize_model_key},
+    policies::PolicyRegistry,
     routers::common::snapshot::WorkerRegistry,
 };
 
