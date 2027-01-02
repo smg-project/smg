@@ -229,12 +229,12 @@ async fn non_zmq_worker_patch_preserves_disable_health_check_behavior() {
             );
             step_succeeds(UpdateWorkerPropertiesStep.execute(&mut enable_ctx).await);
 
-            let reenabled = app_ctx
+            let re_enabled = app_ctx
                 .worker_registry
                 .get_by_url(base_url)
                 .expect("re-enabled non-ZMQ worker remains registered");
-            assert!(!reenabled.metadata().health_config.disable_health_check);
-            assert_eq!(reenabled.status(), expected_status);
+            assert!(!re_enabled.metadata().health_config.disable_health_check);
+            assert_eq!(re_enabled.status(), expected_status);
         }
     }
 }
