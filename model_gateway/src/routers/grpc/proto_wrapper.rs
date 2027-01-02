@@ -838,6 +838,85 @@ enum Side {
 }
 
 impl CountedEnd {
+    fn for_single(handle: RequestEnd) -> Self {
+        Self {
+            handle,
+            ..Self::default()
+        }
+    }
+
+    fn for_decode(handle: RequestEnd) -> Self {
+        Self {
+            handle,
+            side: Side::Decode,
+            ..Self::default()
+        }
+    }
+
+    fn for_prefill() -> Self {
+        Self {
+            side: Side::Prefill,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn attach_decode_prefill(&mut self, prefill: &PrefillCachedTokens) {
+        self.side = Side::Decode;
+        self.tokens_cached = prefill.greatest();
+    }
+
+    #[inline]
+    fn attach_ttft(
+        &mut self,
+        ttft_from: &mut Option<Instant>,
+        held_ttft: Option<&(Instant, Instant)>,
+    ) {
+        self.ttft_from = ttft_from.take();
+        self.ttft_stated = held_ttft.is_some();
+    }
+
+    #[inline(always)]
+    fn awaiting_ttft(&self) -> bool {
+        self.ttft_from.is_some()
+    }
+
+    #[inline(always)]
+    fn observe_ttft(
+        &mut self,
+        among: Option<&SharedEnd>,
+        read_ahead: Option<Instant>,
+        more_ahead: bool,
+        carries_output: impl FnOnce() -> bool,
+    ) {
+        if let Some(from) = self.ttft_from {
+            if (!self.ttft_stated || read_ahead.is_some()) && carries_output() {
+                let read_at = read_ahead.unwrap_or_else(Instant::now);
+                self.record_first_token(among, from, read_at, more_ahead);
+            } else if self.ttft_stated && !more_ahead {
+                self.ttft_from = None;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn record_first_token(
+        &mut self,
+        among: Option<&SharedEnd>,
+        from: Instant,
+        read_at: Instant,
+        more_ahead: bool,
+    ) {
+        self.ttft_stated = true;
+        if !more_ahead {
+            self.ttft_from = None;
+        }
+        match among {
+            Some(shared) => shared.state_ttft(from, read_at),
+            None => self.handle.state_ttft(from, read_at),
+        }
+    }
+
     #[inline(always)]
     fn choice_mut(&mut self, index: u32) -> Option<&mut ChoiceTokens> {
         if index == 0 {
@@ -850,6 +929,15 @@ impl CountedEnd {
             self.extra_choices.resize(slot + 1, ChoiceTokens::default());
         }
         self.extra_choices.get_mut(slot)
+    }
+
+    #[inline(always)]
+    fn record_frame_for_side(&mut self, f: FrameCounts, err: bool, noted: Option<&AtomicU32>) {
+        if self.side != Side::Prefill {
+            self.record_frame(f, err);
+        } else if !err || f.prompt != 0 || f.cached != 0 {
+            self.note_prefill_cached(f.index, f.cached, f.chunk_reported.is_none(), noted);
+        }
     }
 
     #[inline(always)]
@@ -924,77 +1012,87 @@ impl CountedEnd {
             Some(None) => end.report(504, || false),
         }
     }
-}
 
-impl ReportedStream {
-    #[inline]
-    fn met(
-        &mut self,
-        item: Option<&Result<ProtoGenerateResponse, tonic::Status>>,
-        read_ahead: Option<Instant>,
-        more_ahead: bool,
-    ) {
-        match item {
-            Some(Ok(response)) if response.engine_error() => {
-                if let Some(f) = response.frame_counts() {
-                    self.record_frame_of(f, true);
-                }
-                self.ended(Some(Some(&tonic::Status::internal(ENGINE_ERROR_MESSAGE))));
-            }
-            Some(Ok(response)) => {
-                if let Some(from) = self.end.ttft_from {
-                    if (!self.end.ttft_stated || read_ahead.is_some())
-                        && response.carries_output_tokens()
-                    {
-                        let read_at = read_ahead.unwrap_or_else(Instant::now);
-                        self.first_token(from, read_at, more_ahead);
-                    } else if self.end.ttft_stated && !more_ahead {
-                        self.end.ttft_from = None;
-                    }
-                }
-                if let Some(f) = response.frame_counts() {
-                    self.record_frame_of(f, false);
-                }
-            }
-            Some(Err(status)) => self.ended(Some(Some(status))),
-            None => self.ended(Some(None)),
-        }
-    }
-
-    #[inline(always)]
-    fn record_frame_of(&mut self, f: FrameCounts, err: bool) {
-        if self.end.side != Side::Prefill {
-            self.end.record_frame(f, err);
-        } else if !err || f.prompt != 0 || f.cached != 0 {
-            self.note_prefill_cached(f.index, f.cached, f.chunk_reported.is_none());
-        }
-    }
-
+    /// The prefill side notes the cached count at once, as its reader may stop at this frame and
+    /// drop the stream unread.
     #[inline(never)]
-    fn first_token(&mut self, from: Instant, read_at: Instant, more_ahead: bool) {
-        self.end.ttft_stated = true;
-        if !more_ahead {
-            self.end.ttft_from = None;
+    fn note_prefill_cached(
+        &mut self,
+        index: u32,
+        cached: u32,
+        is_complete: bool,
+        noted: Option<&AtomicU32>,
+    ) {
+        if is_complete {
+            self.completed_cached = self.completed_cached.max(cached);
         }
-        match &self.among {
-            Some(shared) => shared.state_ttft(from, read_at),
-            None => self.end.handle.state_ttft(from, read_at),
+        if let Some(c) = self.choice_mut(index) {
+            c.cached = if is_complete { 0 } else { cached };
+        }
+        let cached = self.tokens_cached();
+        if cached != self.tokens_cached {
+            self.tokens_cached = cached;
+            if let Some(noted) = noted {
+                noted.store(cached, Ordering::Relaxed);
+            }
         }
     }
 
     #[inline(always)]
-    fn ended(&mut self, report: Option<Option<&tonic::Status>>) {
-        if self.end.side != Side::Single {
-            return self.pair_side_ended(report);
+    fn needs_drop_flush(&self, has_shared: bool) -> bool {
+        self.side != Side::Prefill && (!self.handle.is_empty() || has_shared)
+    }
+
+    fn override_for_stop(&mut self, tokens_in: u32, tokens_out: u32, tokens_cached: u32) {
+        let side = self.side;
+        *self = Self {
+            handle: std::mem::take(&mut self.handle),
+            tokens_in,
+            tokens_cached: self.tokens_cached,
+            side,
+            ..Self::default()
+        };
+        self.choice0.completed = Some(tokens_out);
+        if side == Side::Single {
+            self.completed_cached = tokens_cached;
         }
-        self.tell(report);
     }
 
     #[inline(always)]
-    fn tell(&mut self, report: Option<Option<&tonic::Status>>) {
-        let mut counted = std::mem::take(&mut self.end);
+    fn finish(
+        &mut self,
+        report: Option<Option<&tonic::Status>>,
+        among: &mut Option<Arc<SharedEnd>>,
+        noted: Option<&AtomicU32>,
+    ) {
+        if self.side != Side::Single {
+            return self.finish_pair_side(report, among, noted);
+        }
+        self.tell(report, among.take());
+    }
+
+    /// The prefill side tells no end; the decode side takes up what the prefill side noted in their
+    /// shared cell, since a pair's prefill is read ahead of its decode's end.
+    #[inline(never)]
+    fn finish_pair_side(
+        &mut self,
+        report: Option<Option<&tonic::Status>>,
+        among: &mut Option<Arc<SharedEnd>>,
+        noted: Option<&AtomicU32>,
+    ) {
+        if self.side == Side::Prefill {
+            return;
+        }
+        if let Some(noted) = noted {
+            self.tokens_cached = noted.load(Ordering::Relaxed);
+        }
+        self.tell(report, among.take());
+    }
+
+    #[inline(always)]
+    fn tell(&mut self, report: Option<Option<&tonic::Status>>, shared: Option<Arc<SharedEnd>>) {
+        let mut counted = std::mem::take(self);
         let mut end = std::mem::take(&mut counted.handle);
-        let shared = self.among.take();
         let tokens_out = counted.tokens_out();
         if counted.tokens_in != 0 || tokens_out != 0 {
             // The cached part is held to the prompt this end states: an end that states no prompt
@@ -1026,43 +1124,66 @@ impl ReportedStream {
             None => end.report(200, || true),
         }
     }
+}
 
-    /// The prefill side notes the cached count at once, as its reader may stop at this frame and
-    /// drop the stream unread.
-    #[inline(never)]
-    fn note_prefill_cached(&mut self, index: u32, cached: u32, is_complete: bool) {
-        if is_complete {
-            self.end.completed_cached = self.end.completed_cached.max(cached);
-        }
-        if let Some(c) = self.end.choice_mut(index) {
-            c.cached = if is_complete { 0 } else { cached };
-        }
-        let cached = self.end.tokens_cached();
-        if cached != self.end.tokens_cached {
-            self.end.tokens_cached = cached;
-            if let Some(noted) = &self.noted {
-                noted.store(cached, Ordering::Relaxed);
+impl ReportedStream {
+    #[inline(always)]
+    fn awaiting_ttft(&self) -> bool {
+        self.end.awaiting_ttft()
+    }
+
+    #[inline]
+    fn met(
+        &mut self,
+        item: Option<&Result<ProtoGenerateResponse, tonic::Status>>,
+        read_ahead: Option<Instant>,
+        more_ahead: bool,
+    ) {
+        match item {
+            Some(Ok(response)) if response.engine_error() => {
+                if let Some(f) = response.frame_counts() {
+                    self.end
+                        .record_frame_for_side(f, true, self.noted.as_deref());
+                }
+                self.ended(Some(Some(&tonic::Status::internal(ENGINE_ERROR_MESSAGE))));
             }
+            Some(Ok(response)) => {
+                self.end
+                    .observe_ttft(self.among.as_deref(), read_ahead, more_ahead, || {
+                        response.carries_output_tokens()
+                    });
+                if let Some(f) = response.frame_counts() {
+                    self.end
+                        .record_frame_for_side(f, false, self.noted.as_deref());
+                }
+            }
+            Some(Err(status)) => self.ended(Some(Some(status))),
+            None => self.ended(Some(None)),
         }
     }
 
-    /// The prefill side tells no end; the decode side takes up what the prefill side noted in their
-    /// shared cell, since a pair's prefill is read ahead of its decode's end.
-    #[inline(never)]
-    fn pair_side_ended(&mut self, report: Option<Option<&tonic::Status>>) {
-        if self.end.side == Side::Prefill {
-            return;
-        }
-        if let Some(noted) = &self.noted {
-            self.end.tokens_cached = noted.load(Ordering::Relaxed);
-        }
-        self.tell(report);
+    #[inline]
+    fn first_token(&mut self, from: Instant, read_at: Instant, more_ahead: bool) {
+        self.end
+            .record_first_token(self.among.as_deref(), from, read_at, more_ahead);
+    }
+
+    fn override_for_stop(&mut self, tokens_in: u32, tokens_out: u32, tokens_cached: u32) {
+        self.end
+            .override_for_stop(tokens_in, tokens_out, tokens_cached);
+        self.ended(Some(None));
+    }
+
+    #[inline(always)]
+    fn ended(&mut self, report: Option<Option<&tonic::Status>>) {
+        self.end
+            .finish(report, &mut self.among, self.noted.as_deref());
     }
 }
 
 impl Drop for ReportedStream {
     fn drop(&mut self) {
-        if self.end.side != Side::Prefill && (!self.end.handle.is_empty() || self.among.is_some()) {
+        if self.end.needs_drop_flush(self.among.is_some()) {
             self.ended(None);
         }
     }
@@ -1780,22 +1901,14 @@ impl ProtoStream {
         end: RequestEnd,
         among: Option<Arc<SharedEnd>>,
     ) {
-        let of_decode = CountedEnd {
-            handle: end,
-            side: Side::Decode,
-            ..CountedEnd::default()
-        };
+        let of_decode = CountedEnd::for_decode(end);
         let mut noted = None;
         if !matches!(decode, Self::DecodeSide(_)) {
             let cell = Arc::new(AtomicU32::new(0));
             noted = Some(Arc::clone(&cell));
-            let of_prefill = CountedEnd {
-                side: Side::Prefill,
-                ..CountedEnd::default()
-            };
             // The prefill's first: an item it held is noted ahead of an end
             // the decode's layer meets where it is put.
-            prefill.put_layer(of_prefill, None, Some(cell));
+            prefill.put_layer(CountedEnd::for_prefill(), None, Some(cell));
         }
         decode.put_layer(of_decode, among, noted);
     }
@@ -1804,11 +1917,7 @@ impl ProtoStream {
     /// client's leaving as the worker's end.
     #[inline(never)]
     pub(crate) fn put_report_layer(&mut self, end: RequestEnd, among: Option<Arc<SharedEnd>>) {
-        let end = CountedEnd {
-            handle: end,
-            ..CountedEnd::default()
-        };
-        self.put_layer(end, among, None);
+        self.put_layer(CountedEnd::for_single(end), among, None);
     }
 
     #[inline]
@@ -1824,8 +1933,7 @@ impl ProtoStream {
         );
         let over = match self {
             Self::DecodeSide(side) => {
-                end.side = Side::Decode;
-                end.tokens_cached = side.prefill.greatest();
+                end.attach_decode_prefill(&side.prefill);
                 &mut side.inner
             }
             stream => stream,
@@ -1839,8 +1947,7 @@ impl ProtoStream {
                     held_ttft,
                     ..
                 } = &mut **tracked;
-                end.ttft_from = ttft_from.take();
-                end.ttft_stated = held_ttft.is_some();
+                end.attach_ttft(ttft_from, held_ttft.as_ref());
                 (inner, replay.as_ref())
             }
             stream => (stream, None),
@@ -1888,18 +1995,7 @@ impl ProtoStream {
     fn tell_stop(&mut self, counted: &dyn Fn() -> (u32, u32, u32)) {
         if let Some(reported) = self.reported() {
             let (tokens_in, tokens_out, tokens_cached) = counted();
-            reported.end = CountedEnd {
-                handle: std::mem::take(&mut reported.end.handle),
-                tokens_in,
-                tokens_cached: reported.end.tokens_cached,
-                side: reported.end.side,
-                ..CountedEnd::default()
-            };
-            reported.end.choice0.completed = Some(tokens_out);
-            if reported.end.side == Side::Single {
-                reported.end.completed_cached = tokens_cached;
-            }
-            reported.met(None, None, false);
+            reported.override_for_stop(tokens_in, tokens_out, tokens_cached);
         }
     }
 
@@ -2058,7 +2154,7 @@ impl ProtoStream {
             return self.next_unreported(reject).await;
         };
         let (item, read_ahead, more_ahead) =
-            if reported.end.ttft_from.is_some() && reported.inner.holds_ahead() {
+            if reported.awaiting_ttft() && reported.inner.holds_ahead() {
                 let (item, read_ahead) = reported.inner.next_untracked_timed().await;
                 (item, read_ahead, reported.inner.holds_ahead())
             } else {
