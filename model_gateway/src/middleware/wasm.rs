@@ -1,4 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
     body::{Body, HttpBody},
@@ -7,9 +12,11 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use futures_util::future::{BoxFuture, Either};
 use openai_protocol::validated::{
     broken_gzip_message, gunzipped, under_gzip_alone, with_accept_encoding_identity,
 };
+use tower::{Layer, Service};
 use tracing::{error, warn};
 
 use super::request_id::{generate_request_id, RequestId};
@@ -29,16 +36,25 @@ use crate::{
     },
 };
 
-pub async fn wasm_middleware(
-    State(app_state): State<Arc<AppState>>,
-    request: Request<Body>,
-    next: Next,
-) -> Response {
+async fn call_next<S>(mut next: S, request: Request<Body>) -> Response
+where
+    S: Service<Request<Body>, Response = Response, Error = Infallible>,
+{
+    match next.call(request).await {
+        Ok(response) => response,
+        Err(err) => match err {},
+    }
+}
+
+async fn run_wasm<S>(app_state: Arc<AppState>, request: Request<Body>, next: S) -> Response
+where
+    S: Service<Request<Body>, Response = Response, Error = Infallible>,
+{
     if !app_state.context.router_config.enable_wasm {
-        return next.run(request).await;
+        return call_next(next, request).await;
     }
     let Some(wasm_manager) = &app_state.context.wasm_manager else {
-        return next.run(request).await;
+        return call_next(next, request).await;
     };
 
     let request_id = request
@@ -50,11 +66,66 @@ pub async fn wasm_middleware(
     let limit = app_state.context.router_config.max_payload_size;
     let request = match run_request_hook(wasm_manager, request, &request_id, limit).await {
         RequestHook::Run(request) => request,
-        RequestHook::RunUnhooked(request) => return next.run(request).await,
+        RequestHook::RunUnhooked(request) => return call_next(next, request).await,
         RequestHook::Answer(response) => return response,
     };
-    let response = next.run(request).await;
+    let response = call_next(next, request).await;
     run_response_hook(wasm_manager, response).await
+}
+
+pub async fn wasm_middleware(
+    State(app_state): State<Arc<AppState>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    run_wasm(app_state, request, next).await
+}
+
+/// Optional WASM layer keeping `S` unnested in a single `ServiceBuilder` stack.
+#[derive(Clone)]
+pub(crate) struct WasmLayer(pub(crate) Option<Arc<AppState>>);
+
+impl<S> Layer<S> for WasmLayer {
+    type Service = WasmService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        WasmService {
+            inner,
+            app_state: self.0.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WasmService<S> {
+    inner: S,
+    app_state: Option<Arc<AppState>>,
+}
+
+impl<S> Service<Request<Body>> for WasmService<S>
+where
+    S: Service<Request<Body>, Response = Response, Error = Infallible> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = Either<S::Future, BoxFuture<'static, Result<Response, Infallible>>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request<Body>) -> Self::Future {
+        let Some(app_state) = &self.app_state else {
+            return Either::Left(self.inner.call(request));
+        };
+        let clone = self.inner.clone();
+        let ready = std::mem::replace(&mut self.inner, clone);
+        let app_state = Arc::clone(app_state);
+        Either::Right(Box::pin(async move {
+            Ok(run_wasm(app_state, request, ready).await)
+        }))
+    }
 }
 
 enum RequestHook {

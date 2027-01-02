@@ -272,6 +272,7 @@ pub(crate) struct PlaceholderTokens {
     worker_only: bool,
     language_model_reads_grids: bool,
     resizes_source_images: bool,
+    resizes_low_detail_images: bool,
 }
 
 impl Default for PlaceholderTokens {
@@ -283,6 +284,7 @@ impl Default for PlaceholderTokens {
             worker_only: false,
             language_model_reads_grids: true,
             resizes_source_images: false,
+            resizes_low_detail_images: false,
         }
     }
 }
@@ -331,6 +333,14 @@ impl PlaceholderTokens {
 
     pub(crate) fn resizes_source_images(&self) -> bool {
         self.resizes_source_images
+    }
+
+    pub(crate) fn set_resizes_low_detail_images(&mut self, resizes: bool) {
+        self.resizes_low_detail_images = resizes;
+    }
+
+    pub(crate) fn resizes_low_detail_images(&self) -> bool {
+        self.resizes_low_detail_images
     }
 
     pub(crate) fn worker_expandable(&self, modality: Modality) -> bool {
@@ -508,6 +518,7 @@ async fn prepare_placeholder_tokens_with_env(
     let mut placeholders = PlaceholderTokens::default();
     placeholders.set_language_model_reads_grids(spec.language_model_reads_grids());
     placeholders.set_resizes_source_images(spec.resizes_source_images());
+    placeholders.set_resizes_low_detail_images(spec.low_detail_image_long_side().is_some());
     for &modality in plan.modalities() {
         let token = spec
             .placeholder_token_for(&metadata, modality)

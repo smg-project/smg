@@ -726,12 +726,12 @@ fn response_parts_to_message_content(
                 parts.push(ContentPart::ImageUrl {
                     image_url: ImageUrl {
                         url: url.clone().into(),
-                        // `original` has no chat tier and reads as absent.
                         detail: match detail {
                             Some(Detail::Low) => Some("low"),
                             Some(Detail::High) => Some("high"),
                             Some(Detail::Auto) => Some("auto"),
-                            Some(Detail::Original) | None => None,
+                            Some(Detail::Original) => Some("original"),
+                            None => None,
                         }
                         .map(str::to_owned),
                         max_long_side_pixel: None,

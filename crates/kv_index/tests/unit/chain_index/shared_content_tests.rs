@@ -876,10 +876,7 @@ fn a_store_declined_in_write_placements_counts_no_mismatch() {
     let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
     index.apply_stored(0, &right, None, &mut ma).expect("a");
     index.apply_stored(1, &branch_b, None, &mut mb).expect("b");
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
     let replace_b = StoredBlock {
         seq_hash: right[1].seq_hash,
         content_hash: branch_b[1].content_hash,

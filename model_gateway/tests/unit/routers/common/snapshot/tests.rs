@@ -1309,3 +1309,8 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
         .summary()
         .is_none());
 }
+
+#[test]
+fn snapshot_keeps_cache_line_alignment() {
+    assert!(align_of::<ModelWorkerSnapshot>() >= 128);
+}

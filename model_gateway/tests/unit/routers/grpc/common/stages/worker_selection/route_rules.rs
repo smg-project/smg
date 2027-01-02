@@ -1,8 +1,26 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    any::Any,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use smg_grand_central::engine::take_decode_place_searches;
+use smg_worker::{
+    connection::engine::EngineConnection,
+    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    identity::{basic::WorkerMetadata, error::WorkerResult},
+    model_card::ModelCard,
+    pd::pairing::PdPairing,
+    runtime::{StallReason, WorkerRuntime},
+    test_support::no_health_check,
+};
 
 use super::{
     super::tests::{refs_plan, windowed_worker_on},
     *,
+};
+use crate::{
+    config::types::{PolicyConfig, RoutingKeyOverrideConfig},
+    routers::common::placement::tests::engine_on,
 };
 
 fn decisions(page: &str) -> u64 {
@@ -635,4 +653,889 @@ async fn a_registration_with_no_demand_facts_takes_references_by_its_labels() {
     let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 1, mode).await;
     placed_by_controller(&stage, || reference_request(&app, 4)).await;
     served.stopped().await;
+}
+
+#[derive(Debug)]
+struct CountingPreparedWorker {
+    inner: Arc<dyn Worker>,
+    prepared_reads: Arc<AtomicUsize>,
+    metadata_reads: Option<Arc<AtomicUsize>>,
+    worker_type_reads: Option<Arc<AtomicUsize>>,
+}
+
+impl CountingPreparedWorker {
+    fn prepared_only(inner: Arc<dyn Worker>, prepared_reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
+        Arc::new(Self {
+            inner,
+            prepared_reads,
+            metadata_reads: None,
+            worker_type_reads: None,
+        })
+    }
+
+    fn tracking_metadata(
+        inner: Arc<dyn Worker>,
+        prepared_reads: Arc<AtomicUsize>,
+        metadata_reads: Arc<AtomicUsize>,
+    ) -> Arc<dyn Worker> {
+        Arc::new(Self {
+            inner,
+            prepared_reads,
+            metadata_reads: Some(metadata_reads),
+            worker_type_reads: None,
+        })
+    }
+
+    fn tracking_reads(
+        inner: Arc<dyn Worker>,
+        prepared_reads: Arc<AtomicUsize>,
+        metadata_reads: Arc<AtomicUsize>,
+        worker_type_reads: Arc<AtomicUsize>,
+    ) -> Arc<dyn Worker> {
+        Arc::new(Self {
+            inner,
+            prepared_reads,
+            metadata_reads: Some(metadata_reads),
+            worker_type_reads: Some(worker_type_reads),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Worker for CountingPreparedWorker {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+
+    fn worker_type(&self) -> &WorkerType {
+        if let Some(reads) = &self.worker_type_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.worker_type()
+    }
+
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+
+    fn is_overloaded(&self) -> bool {
+        self.inner.is_overloaded()
+    }
+
+    fn set_overloaded(&self, overloaded: bool) -> bool {
+        self.inner.set_overloaded(overloaded)
+    }
+
+    fn stall_reason(&self) -> Option<StallReason> {
+        self.inner.stall_reason()
+    }
+
+    fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        self.inner.set_stall(reason)
+    }
+
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        self.inner.runtime_state()
+    }
+
+    fn routing_state(&self) -> RoutingState {
+        self.inner.routing_state()
+    }
+
+    fn published_available(&self) -> bool {
+        self.inner.published_available()
+    }
+
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.inner.routing_key_inflight(routing_key)
+    }
+
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.inner.increment_routing_key_load(routing_key);
+    }
+
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.inner.decrement_routing_key_load(routing_key);
+    }
+
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+
+    fn metadata(&self) -> &WorkerMetadata {
+        if let Some(reads) = &self.metadata_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.metadata()
+    }
+
+    fn max_running_requests(&self) -> Option<u16> {
+        self.inner.max_running_requests()
+    }
+
+    fn pd_pairing(&self) -> &PdPairing {
+        self.inner.pd_pairing()
+    }
+
+    fn prepared_input(&self) -> Option<&prepared_input::PreparedInputCapability> {
+        self.prepared_reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.prepared_input()
+    }
+
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.inner.check_health_async().await
+    }
+
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+}
+
+fn prepared_sglang_worker_with_options(
+    port: u16,
+    role: WorkerType,
+    revision: &str,
+    version: u32,
+    partition_fields: Option<&str>,
+) -> Arc<dyn Worker> {
+    let mut cap = test_capability(role, 2);
+    cap.model_revision = revision.into();
+    cap.version = version;
+    let cap_json = serde_json::to_string(&cap).expect("prepared capability json");
+    let key = prepared_input::PreparedInputCapability::parse(&cap_json)
+        .expect("parsed prepared capability")
+        .pairing_key();
+    let mut builder = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+        .model(ModelCard::new(MODEL))
+        .worker_type(role)
+        .runtime_type(RuntimeType::Sglang)
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(no_health_check())
+        .label("supports_vision", "true")
+        .label("sglang_prepared", cap_json)
+        .label("sglang_prepared_key", key)
+        .label(
+            "mm_processor",
+            if role == WorkerType::Encode {
+                "smg"
+            } else {
+                ""
+            },
+        )
+        .label("mm_media_ref_schemes", "http,https,data");
+    if let Some(fields) = partition_fields {
+        builder = builder.label("cache_partition_fields", fields);
+    }
+    Arc::new(builder.build())
+}
+
+fn prepared_sglang_worker_with_version(
+    port: u16,
+    role: WorkerType,
+    revision: &str,
+    version: u32,
+) -> Arc<dyn Worker> {
+    prepared_sglang_worker_with_options(port, role, revision, version, Some("cache_salt"))
+}
+
+fn prepared_sglang_worker(port: u16, role: WorkerType, revision: &str) -> Arc<dyn Worker> {
+    prepared_sglang_worker_with_version(port, role, revision, prepared_input::VERSION)
+}
+
+#[tokio::test]
+async fn a_controllers_prepared_input_answer_checks_no_encoder_on_the_request_path() {
+    let spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("epd round-robin presets");
+    let pushed = spec.digest().expect("spec digest");
+    let served = served_under(spec).await;
+    for (port, role, revision, version) in [
+        (8970, WorkerType::Encode, "rev-a", prepared_input::VERSION),
+        (8971, WorkerType::Prefill, "rev-a", prepared_input::VERSION),
+        (
+            8972,
+            WorkerType::Decode,
+            "rev-a",
+            prepared_input::VERSION + 1,
+        ),
+        (8973, WorkerType::Decode, "rev-a", prepared_input::VERSION),
+    ] {
+        served.tell(prepared_sglang_worker_with_version(port, role, revision, version).as_ref());
+    }
+    let (app, stage) = stage_under(
+        &served,
+        encode_config(None),
+        pushed,
+        4,
+        WorkerSelectionMode::EncodePrefillDecode,
+    )
+    .await;
+
+    let encoder_reads = Arc::new(AtomicUsize::new(0));
+    for port in 8980..8984 {
+        let wrapped = CountingPreparedWorker::prepared_only(
+            prepared_sglang_worker(port, WorkerType::Encode, "rev-other"),
+            Arc::clone(&encoder_reads),
+        );
+        hold_here(&app, wrapped);
+    }
+    assert_eq!(
+        app.worker_registry
+            .get_routing_snapshot(MODEL)
+            .pool(RoutingPool::GrpcEncode)
+            .len(),
+        5
+    );
+
+    let place_once = |demand: EpdDemands| {
+        let stage = &stage;
+        async move {
+            let (selected, ((encoders, prefill, decode, _), mut ahead)) =
+                the_controller_places_of(stage, &[vec![7]], demand, None).await;
+            assert!(
+                prepared_input::pipeline_fits(
+                    encoders[0].worker.as_ref(),
+                    prefill.as_ref(),
+                    decode.worker().as_ref(),
+                ),
+                "every selected prepared-input triple must satisfy pipeline_fits"
+            );
+            ahead.take_count().count();
+            assert_eq!(selected.placed, (1, 0), "controller must place the request");
+            selected.pair.1
+        }
+    };
+
+    // Warm lazy encode_columns for this generation, then measure steady-state controller checks.
+    assert_eq!(place_once(one_image(None)).await, "grpc://127.0.0.1:8973");
+    let decode_index = app
+        .worker_registry
+        .get_routing_snapshot(MODEL)
+        .routing()
+        .pool_member_index(RoutingPool::GrpcDecode)
+        .expect("decode index")
+        .clone();
+    encoder_reads.store(0, Ordering::SeqCst);
+    let _ = decode_index.take_address_probes();
+    let _ = take_decode_place_searches();
+
+    let assert_o1_searches = |context: &str| {
+        let searches = take_decode_place_searches();
+        assert_eq!(
+            searches.lookups, 0,
+            "{context}: must validate decode serving in O(1) without production binary search"
+        );
+        if cfg!(debug_assertions) {
+            assert!(
+                searches.debug_checks > 0,
+                "{context}: debug build must count decode_places verification searches"
+            );
+        } else {
+            assert_eq!(searches.debug_checks, 0, "{context}: release debug checks");
+        }
+    };
+
+    for _ in 0..4 {
+        assert_eq!(place_once(one_image(None)).await, "grpc://127.0.0.1:8973");
+    }
+    assert_eq!(
+        encoder_reads.load(Ordering::SeqCst),
+        0,
+        "checking controller answers must not scan the encode pool"
+    );
+    assert_o1_searches("default controller checks");
+    assert_eq!(
+        decode_index.take_address_probes(),
+        0,
+        "checking controller answers must not probe the decode address map"
+    );
+
+    // Cold partition demand (different encode_rule slot) must also do zero encode-pool scans.
+    let salted = EpdDemands {
+        partition: CachePartitionDemand::of(&CachePartition {
+            cache_salt: Some("tenant-a"),
+            ..CachePartition::default()
+        }),
+        ..one_image(None)
+    };
+    let _ = take_decode_place_searches();
+    let _ = decode_index.take_address_probes();
+    for _ in 0..2 {
+        assert_eq!(place_once(salted).await, "grpc://127.0.0.1:8973");
+    }
+    assert_eq!(
+        encoder_reads.load(Ordering::SeqCst),
+        0,
+        "checking controller answers under a cold partition demand must not scan the encode pool"
+    );
+    assert_o1_searches("cold partition controller checks");
+    assert_eq!(decode_index.take_address_probes(), 0);
+
+    // Generation change: add a compatible rev-b triple with capability-derived pairing keys.
+    for (port, role) in [
+        (8974, WorkerType::Prefill),
+        (8975, WorkerType::Decode),
+        (8976, WorkerType::Encode),
+    ] {
+        served.tell(prepared_sglang_worker(port, role, "rev-b").as_ref());
+    }
+    until("the rev-b triple joins the gateway", || {
+        let snap = app.worker_registry.get_routing_snapshot(MODEL);
+        snap.pool(RoutingPool::GrpcPrefill).len() == 2
+            && snap.pool(RoutingPool::GrpcDecode).len() == 3
+            && snap.pool(RoutingPool::GrpcEncode).len() == 6
+    })
+    .await;
+    let _ = place_once(one_image(None)).await;
+    let next_decode_index = app
+        .worker_registry
+        .get_routing_snapshot(MODEL)
+        .routing()
+        .pool_member_index(RoutingPool::GrpcDecode)
+        .expect("next decode index")
+        .clone();
+    encoder_reads.store(0, Ordering::SeqCst);
+    let _ = next_decode_index.take_address_probes();
+    let _ = take_decode_place_searches();
+    let mut seen = BTreeSet::new();
+    for _ in 0..6 {
+        seen.insert(place_once(one_image(None)).await);
+    }
+    assert_eq!(
+        encoder_reads.load(Ordering::SeqCst),
+        0,
+        "after a generation change, controller checks must still not scan the encode pool"
+    );
+    assert_o1_searches("post-generation controller checks");
+    assert_eq!(next_decode_index.take_address_probes(), 0);
+    assert!(
+        seen.contains("grpc://127.0.0.1:8973")
+            && seen.contains("grpc://127.0.0.1:8975")
+            && !seen.contains("grpc://127.0.0.1:8972"),
+        "both rev-a and rev-b decodes should be served with pipeline_fits triples: {seen:?}"
+    );
+    served.stopped().await;
+}
+
+#[test]
+fn a_named_prepared_input_epd_request_uses_lent_decode_places_without_per_decode_lookups() {
+    let mut spec =
+        PolicySpec::epd_presets("round_robin", "consistent_hashing", "consistent_hashing")
+            .expect("epd consistent-hashing presets");
+    spec.generation = 1;
+    let applied = AppliedSpec::validate(&spec).expect("valid epd spec");
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::ConsistentHashing,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, applied);
+    let policies = Arc::new(policies);
+
+    let mut target_zero = HeaderMap::new();
+    target_zero.insert("x-smg-target-worker", HeaderValue::from_static("0"));
+    let named_inputs = PlacementInputs {
+        headers: Some(&target_zero),
+        ..PlacementInputs::default()
+    };
+
+    // Case 1 (all served): named EPD must not probe the decode index per candidate in taking.
+    let all_registry = Arc::new(WorkerRegistry::new());
+    all_registry
+        .register(prepared_sglang_worker(9010, WorkerType::Encode, "rev-a"))
+        .expect("encode");
+    all_registry
+        .register(prepared_sglang_worker(9011, WorkerType::Prefill, "rev-a"))
+        .expect("prefill");
+    let mut all_meta: Vec<(String, Arc<AtomicUsize>)> = Vec::new();
+    let prepared_reads = Arc::new(AtomicUsize::new(0));
+    for port in 9020..9028 {
+        let meta = Arc::new(AtomicUsize::new(0));
+        let worker = CountingPreparedWorker::tracking_metadata(
+            prepared_sglang_worker(port, WorkerType::Decode, "rev-a"),
+            Arc::clone(&prepared_reads),
+            Arc::clone(&meta),
+        );
+        all_meta.push((worker.url().to_owned(), meta));
+        all_registry.register(worker).expect("decode");
+    }
+    let all_stage = WorkerSelectionStage::new(
+        all_registry,
+        Arc::clone(&policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let _ = all_stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            named_inputs,
+            &[vec![7]],
+            one_image(None),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("warm named all-served EPD"));
+    let all_decode_index = all_stage
+        .worker_registry
+        .get_routing_snapshot(MODEL)
+        .routing()
+        .pool_member_index(RoutingPool::GrpcDecode)
+        .expect("all-served decode index")
+        .clone();
+    prepared_reads.store(0, Ordering::SeqCst);
+    let _ = all_decode_index.take_address_probes();
+    for (_, meta) in &all_meta {
+        meta.store(0, Ordering::SeqCst);
+    }
+    let (_, _, chosen, _) = all_stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            named_inputs,
+            &[vec![7]],
+            one_image(None),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("named all-served EPD"));
+    assert_eq!(prepared_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        all_decode_index.take_address_probes(),
+        0,
+        "named all-served EPD must perform 0 address-map probes across all 8 decodes"
+    );
+    for (url, meta) in &all_meta {
+        if url != chosen.url() {
+            assert!(
+                meta.load(Ordering::SeqCst) <= 1,
+                "non-selected decode {url} must read metadata at most once (no per-decode prepared lookup), got {}",
+                meta.load(Ordering::SeqCst)
+            );
+        }
+    }
+
+    // Case 2 (partial serve): lent decode_places skips unserved decodes completely in taking.
+    let partial_registry = Arc::new(WorkerRegistry::new());
+    partial_registry
+        .register(prepared_sglang_worker(9030, WorkerType::Encode, "rev-a"))
+        .expect("encode");
+    partial_registry
+        .register(prepared_sglang_worker(9031, WorkerType::Prefill, "rev-a"))
+        .expect("prefill");
+    partial_registry
+        .register(prepared_sglang_worker(9032, WorkerType::Decode, "rev-a"))
+        .expect("served decode");
+    let unserved_meta = Arc::new(AtomicUsize::new(0));
+    for port in 9040..9048 {
+        let worker = CountingPreparedWorker::tracking_metadata(
+            prepared_sglang_worker_with_version(
+                port,
+                WorkerType::Decode,
+                "rev-a",
+                prepared_input::VERSION + 1,
+            ),
+            Arc::clone(&prepared_reads),
+            Arc::clone(&unserved_meta),
+        );
+        partial_registry.register(worker).expect("unserved decode");
+    }
+    let partial_stage = WorkerSelectionStage::new(
+        partial_registry,
+        policies,
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let (_, _, chosen, _) = partial_stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            named_inputs,
+            &[vec![7]],
+            one_image(None),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("warm named partial EPD"));
+    assert_eq!(chosen.url(), "grpc://127.0.0.1:9032");
+    let partial_decode_index = partial_stage
+        .worker_registry
+        .get_routing_snapshot(MODEL)
+        .routing()
+        .pool_member_index(RoutingPool::GrpcDecode)
+        .expect("partial decode index")
+        .clone();
+    prepared_reads.store(0, Ordering::SeqCst);
+    unserved_meta.store(0, Ordering::SeqCst);
+    let _ = partial_decode_index.take_address_probes();
+    let (_, _, chosen, _) = partial_stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            named_inputs,
+            &[vec![7]],
+            one_image(None),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("named partial EPD"));
+    assert_eq!(chosen.url(), "grpc://127.0.0.1:9032");
+    assert_eq!(prepared_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        partial_decode_index.take_address_probes(),
+        0,
+        "named partial-serve EPD must perform 0 address-map probes"
+    );
+    assert_eq!(
+        unserved_meta.load(Ordering::SeqCst),
+        0,
+        "unserved decodes must not be visited by admits during named bulk taking"
+    );
+}
+
+#[test]
+fn warm_unnamed_round_robin_epd_uses_rule_cell_over_partially_served_pool() {
+    let mut spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("epd round-robin presets");
+    spec.generation = 1;
+    let applied = AppliedSpec::validate(&spec).expect("valid epd spec");
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, applied);
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(prepared_sglang_worker(9050, WorkerType::Encode, "rev-a"))
+        .expect("encode");
+
+    let prepared_reads = Arc::new(AtomicUsize::new(0));
+    let mut prefill_reads: Vec<(String, Arc<AtomicUsize>, Arc<AtomicUsize>)> = Vec::new();
+    for (port, partition) in [
+        (9051, Some("cache_salt")),
+        (9052, Some("cache_salt")),
+        (9053, None),
+    ] {
+        let meta = Arc::new(AtomicUsize::new(0));
+        let worker_type = Arc::new(AtomicUsize::new(0));
+        let worker = CountingPreparedWorker::tracking_reads(
+            prepared_sglang_worker_with_options(
+                port,
+                WorkerType::Prefill,
+                "rev-a",
+                prepared_input::VERSION,
+                partition,
+            ),
+            Arc::clone(&prepared_reads),
+            Arc::clone(&meta),
+            Arc::clone(&worker_type),
+        );
+        prefill_reads.push((worker.url().to_owned(), meta, worker_type));
+        registry.register(worker).expect("prefill");
+    }
+
+    let mut served_decode_reads: Vec<(String, Arc<AtomicUsize>, Arc<AtomicUsize>)> = Vec::new();
+    let unserved_meta = Arc::new(AtomicUsize::new(0));
+    let unserved_type = Arc::new(AtomicUsize::new(0));
+    for (port, version, partition) in [
+        (9060, prepared_input::VERSION, Some("cache_salt")),
+        (9061, prepared_input::VERSION + 1, Some("cache_salt")),
+        (9062, prepared_input::VERSION, None),
+        (9063, prepared_input::VERSION, Some("cache_salt")),
+    ] {
+        let is_served = version == prepared_input::VERSION;
+        let (meta, worker_type) = if is_served {
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)))
+        } else {
+            (Arc::clone(&unserved_meta), Arc::clone(&unserved_type))
+        };
+        let worker = CountingPreparedWorker::tracking_reads(
+            prepared_sglang_worker_with_options(
+                port,
+                WorkerType::Decode,
+                "rev-a",
+                version,
+                partition,
+            ),
+            Arc::clone(&prepared_reads),
+            Arc::clone(&meta),
+            Arc::clone(&worker_type),
+        );
+        if is_served {
+            served_decode_reads.push((worker.url().to_owned(), meta, worker_type));
+        }
+        registry.register(worker).expect("decode");
+    }
+
+    let stage = WorkerSelectionStage::new(
+        registry,
+        Arc::new(policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let snap = stage.worker_registry.get_routing_snapshot(MODEL);
+    let decode_index = snap
+        .routing()
+        .pool_member_index(RoutingPool::GrpcDecode)
+        .expect("decode index")
+        .clone();
+
+    let reset_all = || {
+        prepared_reads.store(0, Ordering::SeqCst);
+        unserved_meta.store(0, Ordering::SeqCst);
+        unserved_type.store(0, Ordering::SeqCst);
+        let _ = decode_index.take_address_probes();
+        for (_, m, wt) in &prefill_reads {
+            m.store(0, Ordering::SeqCst);
+            wt.store(0, Ordering::SeqCst);
+        }
+        for (_, m, wt) in &served_decode_reads {
+            m.store(0, Ordering::SeqCst);
+            wt.store(0, Ordering::SeqCst);
+        }
+    };
+
+    let default_demand = one_image(None);
+    let salted = EpdDemands {
+        partition: CachePartitionDemand::of(&CachePartition {
+            cache_salt: Some("tenant-a"),
+            ..CachePartition::default()
+        }),
+        ..one_image(None)
+    };
+    let debug_recheck = usize::from(cfg!(debug_assertions));
+
+    // Warm snapshot-level pd_pairs and encode_columns with salted first so the unpartitioned
+    // RuleCell slot stays cold for a clean cold positive control below.
+    let _ = stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            PlacementInputs::default(),
+            &[vec![7]],
+            salted,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("warm salted unnamed EPD"));
+    assert_eq!(
+        format!("{:?}", snap.encode_rule(salted.partition.number())),
+        "Some(RuleCell { prefills: Some(Some(2)), decodes: Some(Some(2)) })",
+        "salted demand must cache combined serving and partition eligibility in RuleCell"
+    );
+    assert_eq!(
+        format!("{:?}", snap.encode_rule(default_demand.partition.number())),
+        "Some(RuleCell { prefills: None, decodes: None })",
+        "unpartitioned RuleCell must still be cold before default demand runs"
+    );
+
+    reset_all();
+    let mut salted_prefills = BTreeSet::new();
+    let mut salted_decodes = BTreeSet::new();
+    for turn in 0..4 {
+        let (_, p, d, _) = stage
+            .select_encode_prefill_decode_workers(
+                MODEL,
+                PlacementInputs::default(),
+                &[vec![7]],
+                salted,
+                None,
+            )
+            .unwrap_or_else(|_| panic!("warm salted turn {turn}"));
+        if turn == 0 {
+            let salted_debug_recheck = 2 * debug_recheck;
+            for (url, meta, wt) in &prefill_reads {
+                if url != p.url() {
+                    assert!(
+                        wt.load(Ordering::SeqCst) <= debug_recheck,
+                        "warm salted EPD must not re-evaluate rule on non-selected prefill {url}"
+                    );
+                    assert!(
+                        meta.load(Ordering::SeqCst) <= salted_debug_recheck,
+                        "warm salted EPD must not rescan non-selected prefill {url}"
+                    );
+                }
+            }
+            for (url, meta, wt) in &served_decode_reads {
+                if url != d.url() {
+                    assert!(
+                        wt.load(Ordering::SeqCst) <= debug_recheck,
+                        "warm salted EPD must not re-evaluate rule on non-selected decode {url}"
+                    );
+                    assert!(
+                        meta.load(Ordering::SeqCst) <= salted_debug_recheck,
+                        "warm salted EPD must not rescan non-selected decode {url}"
+                    );
+                }
+            }
+        }
+        salted_prefills.insert(p.url().to_owned());
+        salted_decodes.insert(d.url().to_owned());
+    }
+    assert_eq!(
+        salted_prefills,
+        BTreeSet::from([
+            "grpc://127.0.0.1:9051".to_owned(),
+            "grpc://127.0.0.1:9052".to_owned(),
+        ])
+    );
+    assert_eq!(
+        salted_decodes,
+        BTreeSet::from([
+            "grpc://127.0.0.1:9060".to_owned(),
+            "grpc://127.0.0.1:9063".to_owned(),
+        ])
+    );
+    assert_eq!(prepared_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(decode_index.take_address_probes(), 0);
+    assert_eq!(unserved_meta.load(Ordering::SeqCst), 0);
+    assert_eq!(unserved_type.load(Ordering::SeqCst), 0);
+
+    // Cold unpartitioned positive control: pd_pairs and encode_columns are warm, so worker_type()
+    // reads on non-selected prefills and served decodes come solely from rule evaluation.
+    reset_all();
+    let (_, cold_p, cold_d, _) = stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            PlacementInputs::default(),
+            &[vec![7]],
+            default_demand,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("cold unnamed round-robin EPD"));
+    assert_eq!(
+        format!("{:?}", snap.encode_rule(default_demand.partition.number())),
+        "Some(RuleCell { prefills: Some(None), decodes: Some(None) })",
+        "partially served generation must still populate the generation's encode RuleCell"
+    );
+    for (url, _, wt) in &prefill_reads {
+        if url != cold_p.url() {
+            assert_eq!(
+                wt.load(Ordering::SeqCst),
+                1,
+                "cold unpartitioned EPD must evaluate rule once on non-selected prefill {url}"
+            );
+        }
+    }
+    for (url, _, wt) in &served_decode_reads {
+        if url != cold_d.url() {
+            assert_eq!(
+                wt.load(Ordering::SeqCst),
+                1,
+                "cold unpartitioned EPD must evaluate rule once on non-selected decode {url}"
+            );
+        }
+    }
+    assert_eq!(unserved_type.load(Ordering::SeqCst), 0);
+
+    // Warm unpartitioned bound: RuleCell skips pool rescans for both prefills and served decodes.
+    reset_all();
+    let (_, chosen_p, chosen_d, _) = stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            PlacementInputs::default(),
+            &[vec![7]],
+            default_demand,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("second unnamed round-robin EPD"));
+    assert_ne!(chosen_d.url(), "grpc://127.0.0.1:9061");
+    assert_eq!(prepared_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(decode_index.take_address_probes(), 0);
+    assert_eq!(unserved_meta.load(Ordering::SeqCst), 0);
+    assert_eq!(unserved_type.load(Ordering::SeqCst), 0);
+    for (url, _, wt) in &prefill_reads {
+        if url != chosen_p.url() {
+            assert!(
+                wt.load(Ordering::SeqCst) <= debug_recheck,
+                "warm unnamed EPD must not re-evaluate rule on non-selected prefill {url}"
+            );
+        }
+    }
+    for (url, meta, wt) in &served_decode_reads {
+        if url != chosen_d.url() {
+            assert!(
+                wt.load(Ordering::SeqCst) <= debug_recheck,
+                "warm unnamed EPD must not re-evaluate rule on non-selected decode {url}"
+            );
+            assert!(
+                meta.load(Ordering::SeqCst) <= debug_recheck,
+                "warm unnamed EPD must not rescan non-selected decode {url}"
+            );
+        }
+    }
+
+    let mut seen_decodes = BTreeSet::new();
+    seen_decodes.insert(chosen_d.url().to_owned());
+    for _ in 0..5 {
+        let (_, _, d, _) = stage
+            .select_encode_prefill_decode_workers(
+                MODEL,
+                PlacementInputs::default(),
+                &[vec![7]],
+                default_demand,
+                None,
+            )
+            .unwrap_or_else(|_| panic!("repeated unnamed round-robin EPD"));
+        seen_decodes.insert(d.url().to_owned());
+    }
+    assert_eq!(
+        seen_decodes,
+        BTreeSet::from([
+            "grpc://127.0.0.1:9060".to_owned(),
+            "grpc://127.0.0.1:9062".to_owned(),
+            "grpc://127.0.0.1:9063".to_owned(),
+        ])
+    );
+    assert_eq!(unserved_meta.load(Ordering::SeqCst), 0);
+    assert_eq!(unserved_type.load(Ordering::SeqCst), 0);
 }

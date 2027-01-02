@@ -278,6 +278,10 @@ fn an_edit_that_adds_a_shadow_on_a_gateway_that_sends_no_copies_says_so() {
         };
         let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
         let app = Box::pin(start).await.expect("the gateway starts");
+        assert!(
+            app.policy_registry.copies.get().is_none(),
+            "a gateway that sends no copies initializes no Copies coordinator"
+        );
         file.replace(&format!(
             "{LIVE_ALONE}    shadow: {{ labels: [lane=trial] }}\n"
         ));
@@ -472,4 +476,56 @@ async fn the_option_off_starts_no_watch() {
     }
     let app = started_with(&file.path).await;
     assert!(app._spec_file_watch.is_some());
+}
+
+#[tokio::test]
+async fn an_edit_adds_swaps_and_removes_a_shadow_without_restarting_or_stalling_the_watch() {
+    let with_shadow = "apiVersion: smg.policy/v1\nview:\n  labels: [lane=live, lane=trial]\nprofiles:\n  default:\n    pick: random\nbindings:\n  - labels: [lane=trial]\n    profile: default\n    shadow: { labels: [lane=live] }\n";
+    let swapped = format!("{LIVE_ALONE}    shadow: {{ labels: [lane=trial] }}\n");
+
+    let file = spec_file("routing.yaml", LIVE_ALONE);
+    let app = started_with(&file.path).await;
+    let copies = app
+        .policy_registry
+        .copies
+        .get()
+        .expect("watched gateway keeps dormant copies coordinator");
+    assert!(!copies.is_active());
+
+    let old_live = copies.enter_live();
+    file.replace(with_shadow);
+    until_applied(
+        &app,
+        "the edit adding a shadow takes force without stalling",
+        2,
+    )
+    .await;
+    assert!(
+        !copies.is_active(),
+        "copies stay paused until live requests started before the shadow end"
+    );
+
+    drop(old_live);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !copies.is_active() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("copies resume once pre-existing live guard drops");
+
+    file.replace(&swapped);
+    until_applied(&app, "the edit swapping shadow sets takes force", 3).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !copies.is_active() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("copies resume after swap finishes");
+
+    file.replace(LIVE_ALONE);
+    until_applied(&app, "the edit removing the shadow takes force", 4).await;
+    assert!(!copies.is_active());
+    assert_eq!(spec_counted(&app), (4, 4, 0));
 }

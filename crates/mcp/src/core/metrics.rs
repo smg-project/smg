@@ -191,8 +191,8 @@ pub struct MetricsSnapshot {
     pub approvals_granted: u64,
     pub approvals_denied: u64,
     pub connection_errors: u64,
-    /// The orchestrator counts configured connects and reconnects, subtracting one per connected
-    /// server at shutdown. It excludes pooled servers named by `server_url` in a request.
+    /// Configured servers currently held by the orchestrator. Excludes pooled servers named by
+    /// `server_url` in a request.
     pub active_connections: u64,
     pub active_executions: u64,
 }

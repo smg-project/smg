@@ -488,6 +488,8 @@ fn per_item_detail_tiers_and_parse_match_minimax_rules() {
     assert_eq!(ImageDetail::parse("DEFAULT"), Some(ImageDetail::Auto));
     assert_eq!(ImageDetail::parse("low"), Some(ImageDetail::Low));
     assert_eq!(ImageDetail::parse("HIGH"), Some(ImageDetail::High));
+    assert_eq!(ImageDetail::parse("original"), Some(ImageDetail::Auto));
+    assert_eq!(ImageDetail::parse("ORIGINAL"), Some(ImageDetail::Auto));
     assert_eq!(ImageDetail::parse("medium"), None);
 
     assert_eq!(image_detail_long_side(ImageDetail::Low), 672);
@@ -600,5 +602,32 @@ async fn tracker_applies_per_image_detail_tiers_for_minimax() {
         assert_ne!(frames[0].hash, frames[1].hash);
         assert_ne!(frames[1].hash, frames[2].hash);
         assert_ne!(frames[2].hash, frames[3].hash);
+    }
+}
+
+#[test]
+fn unchanged_minimax_frames_keep_zero_copy_wire_bytes() {
+    for sglang in [false, true] {
+        let aligned = encoded(1008, 1008);
+        let kept = image_for_runtime(Arc::clone(&aligned), 2016, sglang).expect("aligned");
+        assert!(!kept.is_resized(), "sglang={sglang}");
+        assert_eq!(
+            kept.resized_wire_bytes().expect("wire").as_ptr(),
+            aligned.raw_bytes.as_ptr(),
+            "sglang={sglang}"
+        );
+
+        let large = encoded(4000, 2000);
+        let shrunk = image_for_runtime(Arc::clone(&large), 672, sglang).expect("shrunk");
+        assert!(shrunk.is_resized(), "sglang={sglang}");
+        let wire = shrunk.resized_wire_bytes().expect("shrunk wire");
+        assert_ne!(wire.as_ptr(), large.raw_bytes.as_ptr(), "sglang={sglang}");
+        let decoded = image::load_from_memory(&wire).expect("decode shrunk wire");
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (shrunk.size().width, shrunk.size().height),
+            "sglang={sglang}"
+        );
+        assert_eq!(decoded.width(), 672, "sglang={sglang}");
     }
 }

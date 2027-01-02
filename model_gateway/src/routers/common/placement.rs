@@ -80,7 +80,7 @@ use crate::{
             header_utils,
             kv_transfer::is_moriio_worker,
             overload,
-            pair_index::{LastList, PdPairIndex},
+            pair_index::{LastList, PdPairIndex, PdWire},
             pd_admission,
             place_request::{
                 attempt_number, named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER,
@@ -950,6 +950,21 @@ pub(crate) fn arm_pool_hold<'a>(
     let hold = hold.filter(|h| !h.has_pool_hold())?;
     let holds = policies.single_pool_holds();
     Some(ArmedPoolHold(hold, holds, Some(holds.arm(model_id, pool)?)))
+}
+
+pub(crate) fn arm_pair_hold<'a>(
+    hold: Option<&'a RequestHold>,
+    policies: &'a PolicyRegistry,
+    model_id: &str,
+    wire: PdWire,
+) -> Option<ArmedPoolHold<'a>> {
+    let hold = hold.filter(|h| !h.has_pool_hold())?;
+    let holds = policies.single_pool_holds();
+    Some(ArmedPoolHold(
+        hold,
+        holds,
+        Some(holds.arm_pair(model_id, wire)?),
+    ))
 }
 
 #[inline(never)]
@@ -3897,12 +3912,17 @@ fn with_pair_request<'e, R>(
                 excluded = tried_encode_positions(encode.generation, inputs.tried);
                 lists.encoders_stalled = &excluded;
                 lists.encoders_held = &excluded;
+            } else {
+                lists.pair.decode_places = pairs.generation().prepared_decode_places();
             }
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
             if retained.is_some() {
                 request.pair_already_targeted = true;
                 request.admits = None;
+            } else {
+                request.decode_place_flags = pairs.generation().prepared_decode_served_flags();
+                request.decode_places_kept = true;
             }
             request.encode = Some(encode.items);
             request.media = encode.media;

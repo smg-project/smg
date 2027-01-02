@@ -1499,6 +1499,23 @@ mod in_process {
             assert_eq!(calls, 0, "publishing stated {n} workers");
             assert_eq!(stated.workers().len(), n);
 
+            let shared_facts: Arc<[FixedFacts]> = vec![FixedFacts::default(); n].into();
+            let shared_ptr = shared_facts.as_ptr();
+            let (shared, calls) = allocations_during(|| {
+                PublishedList::stating_shared(
+                    Arc::clone(&workers),
+                    shared_facts,
+                    Some(Arc::clone(&summary)),
+                )
+            });
+            assert_eq!(calls, 0, "publishing shared stated {n} workers");
+            let (republished, again_calls) = allocations_during(|| shared.again());
+            assert_eq!(again_calls, 0, "republishing shared stated {n} workers");
+            assert_eq!(
+                republished.lent().facts.expect("shared facts").as_ptr(),
+                shared_ptr
+            );
+
             #[cfg(feature = "follower")]
             {
                 let index = PoolMemberIndex::from_workers(&workers);

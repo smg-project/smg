@@ -569,7 +569,7 @@ fn an_id_is_not_used_again_after_a_life_in_its_last_generation() {
                 _ => index.remove_worker(w.id, w.map),
             }
             assert!(index.slab.writer(id).meta.lock().dead);
-            let free = index.slab.free.pop();
+            let free = index.slab.pop_any_free();
             assert_eq!(free, given_back.then_some(id), "{end} in {dead_in}");
         }
     }
@@ -596,7 +596,7 @@ fn four_threads_that_lose_a_race_for_a_child_do_not_give_back_a_last_generation(
         }
         workers[0].remove(&index, &[10, 11, 12, 13]);
         assert_eq!(index.stats().runs_free, 4);
-        for id in 0..index.slab.allocated() as u32 {
+        for id in 1..index.slab.next.load(Ordering::Relaxed) {
             if index.slab.writer(id).meta.lock().dead {
                 let last_but_one = u64::from(u32::MAX - 1) << 32;
                 let version = &index.slab.run(id).version;
@@ -616,7 +616,7 @@ fn four_threads_that_lose_a_race_for_a_child_do_not_give_back_a_last_generation(
         });
         assert_eq!(scores(&index, &[p, r]).len(), 4);
         lost += index.stats().runs_died - died;
-        while let Some(id) = index.slab.free.pop() {
+        while let Some(id) = index.slab.pop_any_free() {
             assert_ne!(index.slab.run(id).generation(), u32::MAX);
         }
     }
@@ -795,8 +795,8 @@ fn four_threads_with_several_names_a_block_hold_what_each_engine_said() {
                         ledger.check(index, w.id);
                         w.check_first_names(index);
                         // Ids come back oldest first: keep few, so that one is soon used again.
-                        while t == 0 && index.slab.free.len() > 2 {
-                            index.slab.free.pop();
+                        while t == 0 && index.slab.free_count() > 2 {
+                            index.slab.pop_any_free();
                         }
                         meet(arrived, &mut meetings);
                     }

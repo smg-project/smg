@@ -251,6 +251,25 @@ async fn a_single_worker_load_publish_does_not_copy_the_whole_fleet() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn cloning_a_populated_load_snapshot_allocates_nothing() {
+    let (monitor, _) = build_fleet(64);
+    let snapshot = monitor.load_snapshot();
+
+    let before_calls = CALLS.with(Cell::get);
+    let before_bytes = BYTES.with(Cell::get);
+    let cloned = (*snapshot).clone();
+    let calls = CALLS.with(Cell::get) - before_calls;
+    let bytes = BYTES.with(Cell::get) - before_bytes;
+    drop(black_box(cloned));
+
+    assert_eq!(
+        calls, 0,
+        "LoadSnapshot::clone allocated {calls} times ({bytes} bytes)"
+    );
+    assert_eq!(bytes, 0);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 #[ignore = "valgrind instruction-count driver"]
 async fn measure_publish_loop_for_valgrind() {
     let size: usize = std::env::var("SMG_WORKERS")

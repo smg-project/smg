@@ -2231,7 +2231,7 @@ pub struct AdmissionQueue {
     )]
     #[schemars(extend("minimum" = 1, "maximum" = 100))]
     pub limit_percent: u8,
-    /// After this many milliseconds, the first waiting ticket goes ahead of higher
+    /// After this many milliseconds, at most one ticket per interval goes ahead of higher
     /// bands when a worker has room. It can use the worker's whole ceiling,
     /// ignoring `limit_percent`. From 1 to under the queue's `timeout_ms`; optional on every order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
