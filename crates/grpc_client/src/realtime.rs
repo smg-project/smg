@@ -205,6 +205,17 @@ fn format_from_worker(format: RealtimeAudioFormat) -> proto::AudioFormat {
     }
 }
 
+const MAX_CAPABILITY_ENTRIES: usize = 64;
+const MAX_CAPABILITY_DP_RANKS: usize = 1024;
+const MAX_CAPABILITY_TEXT_BYTES: usize = 1024;
+
+fn check_capability_len(field: &str, len: usize, max: usize) -> Result<(), String> {
+    if len > max {
+        return Err(format!("{field} exceeds maximum of {max}"));
+    }
+    Ok(())
+}
+
 /// Convert and validate a `GetCapabilitiesResponse` into static worker capabilities.
 ///
 /// Filters unknown future enum values in `operations`, `supported_input_formats`, and
@@ -224,6 +235,29 @@ pub fn capabilities_to_worker(
             resp.backend_kind
         ));
     }
+    check_capability_len("engine", resp.engine.len(), MAX_CAPABILITY_TEXT_BYTES)?;
+    check_capability_len("model_id", resp.model_id.len(), MAX_CAPABILITY_TEXT_BYTES)?;
+    check_capability_len(
+        "model_revision",
+        resp.model_revision.len(),
+        MAX_CAPABILITY_TEXT_BYTES,
+    )?;
+    check_capability_len("operations", resp.operations.len(), MAX_CAPABILITY_ENTRIES)?;
+    check_capability_len(
+        "supported_input_formats",
+        resp.supported_input_formats.len(),
+        MAX_CAPABILITY_ENTRIES,
+    )?;
+    check_capability_len(
+        "supported_turn_detection",
+        resp.supported_turn_detection.len(),
+        MAX_CAPABILITY_ENTRIES,
+    )?;
+    check_capability_len(
+        "available_dp_ranks",
+        resp.available_dp_ranks.len(),
+        MAX_CAPABILITY_DP_RANKS,
+    )?;
     let mut operations = Vec::with_capacity(resp.operations.len());
     for &op in &resp.operations {
         match proto::RealtimeOperation::try_from(op) {
@@ -742,7 +776,7 @@ impl RealtimeSessionSender {
 }
 
 /// Inbound half of a realtime session; enforces contiguous server `seq` values starting at 1
-/// (+1 per frame) and stays failed after the first sequence violation.
+/// (+1 per frame) and stays failed after the first stream or sequence error.
 #[derive(Debug)]
 pub struct RealtimeSessionReceiver {
     stream: Streaming<proto::ServerFrame>,
@@ -755,8 +789,13 @@ impl RealtimeSessionReceiver {
         if let Some(error) = &self.terminal_error {
             return Err(error.clone());
         }
-        let Some(frame) = self.stream.message().await? else {
-            return Ok(None);
+        let frame = match self.stream.message().await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                self.terminal_error = Some(error.clone());
+                return Err(error);
+            }
         };
         if frame.seq != self.expected_seq {
             let error = Status::data_loss(format!(
@@ -804,6 +843,9 @@ fn frame_generation(frame: &proto::ServerFrame) -> Option<u64> {
         | proto::server_frame::Payload::Closed(_) => None,
     }
 }
+
+#[cfg(test)]
+mod latch_and_cap_tests;
 
 #[cfg(test)]
 mod tests {

@@ -64,8 +64,8 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
             if state.model.log_stats != Some(false) {
                 client.keep_kv_transfer();
             }
-            // Only a metrics scrape takes them (`Shared::take_cache_hits`).
-            if state.shared.metrics.enabled() {
+            // Only a metrics scrape takes them (`Shared::take_cache_hits` / `take_step_metrics`).
+            if state.shared.metrics.enabled() && state.model.log_stats != Some(false) {
                 client.keep_cache_hits();
             }
             // Over `tcp://` (multi-node DP), each node reports its own per-rank publisher address
