@@ -25,14 +25,14 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 0
-  # The bulk band runs 6 seconds with no byte sent before its end; `high` puts
-  # it out ahead of its head with 503 `policy_preempted`.
+  # The bulk band runs 6 seconds with no byte sent before its end; its client
+  # `rid` keeps it on the 503 `policy_preempted` path instead of re-queueing.
   - send:
       as: ahead
       open: true
       ends: [{ status: 503, code: policy_preempted }]
       headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, rid: preempt-capacity-error, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:
       report_read: { worker: a, running: 1 }
   # Interactive is band 100 in the upper queue: it puts `ahead` out and takes the room.

@@ -541,7 +541,7 @@ An SMG gateway keeps a held request in its route, with no byte sent, and asks ag
 A full queue (`policy_hold_full`) and a timeout (`policy_hold_timeout`) both send `Retry-After` and default to 429.
 A shutdown answers each held request 503 under `server_shutting_down`.
 A request put out ahead of its first data frame re-queues on a `single` binding over gRPC and buffered HTTP unless it names its own `rid`.
-Streamed HTTP, `pd-pair`, `epd`, client-`rid`, refused put-back, and controllers answer 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
+Streamed HTTP bodies, `pd-pair`, `epd`, client-`rid`, refused put-back, and controllers answer 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 
 The gateway refuses a `scheduler` beside its priority scheduler, at start and on a push.
 Under default `--max-concurrent-requests -1`, the outer concurrency bound is disabled process-wide while any bound `scheduler` holds requests.

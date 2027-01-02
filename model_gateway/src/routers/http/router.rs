@@ -4,7 +4,10 @@ use std::{
     convert::Infallible,
     error::Error as _,
     future::Future,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -180,6 +183,7 @@ struct TypedAttempt<'a, T> {
     is_stream: bool,
     ledger: &'a AttemptLedger,
     tried: &'a parking_lot::Mutex<Vec<String>>,
+    sent: &'a AtomicBool,
     usage_target: Option<&'a TenantUsageTarget>,
     body_tokens: Option<BodyTokens>,
     samples: u32,
@@ -713,6 +717,7 @@ impl Router {
             let body_tokens = tenant_meta.map(|_| BodyTokens::of(estimate.as_ref()));
             let (reservation, denial) = tenant_rate_limit::reserve(estimate, model_id).await;
             let tried = parking_lot::Mutex::new(Vec::new());
+            let sent = AtomicBool::new(false);
             let ledger = AttemptLedger::default();
             let attempt = TypedAttempt {
                 headers,
@@ -724,6 +729,7 @@ impl Router {
                 is_stream,
                 ledger: &ledger,
                 tried: &tried,
+                sent: &sent,
                 usage_target: usage_target.as_ref(),
                 body_tokens,
                 samples,
@@ -981,16 +987,10 @@ impl Router {
             Ok(placed) => placed,
             Err(refusal) => return Ok(refusal),
         };
-        let wait = match placement::take_preemptible() {
-            Some(w) if attempt.lease.with_view(|v| v.request.rid().is_some()) => {
-                let mut noop = Context::from_waker(std::task::Waker::noop());
-                if let Some(answer) = placement::poll_preemptible(&w, &mut noop) {
-                    return Ok(answer);
-                }
-                let _ = placement::restore_preemptible(w);
-                None
-            }
-            other => other,
+        let eligible = attempt.lease.with_view(|v| !v.request.has_forwarded_rid());
+        let wait = match take_requeue_wait(eligible) {
+            Ok(wait) => wait,
+            Err(answer) => return Ok(answer),
         };
         let worker = placed.worker();
 
@@ -1012,8 +1012,7 @@ impl Router {
 
         let keep_lease = wait.is_some();
         // The guard drops behind the breaker's charge: the place it gives back wakes a held request.
-        let mut g = None;
-        let mut head_recorded = false;
+        let (mut g, mut head_recorded) = (None, false);
         let response = {
             let work = std::pin::pin!(async {
                 let res = self
@@ -1028,10 +1027,10 @@ impl Router {
                     .await;
                 head_recorded = head_success_recorded(&res);
                 let res = match decision_adapter {
-                    Some(adapter) => adapter.convert_response(res, self.max_payload_size).await,
+                    Some(a) => a.convert_response(res, self.max_payload_size).await,
                     None => res,
                 };
-                if attempt.is_stream {
+                if attempt.is_stream && res.status().is_success() {
                     Ok(Some(res))
                 } else {
                     Err(res)
@@ -1382,7 +1381,8 @@ impl Router {
                 if logs_generations() {
                     source.logged_id = middleware_request_id(attempt.caller).map(str::to_owned);
                 }
-                if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
+                let copy = outbound.is_ok() && !attempt.sent.swap(true, Ordering::Relaxed);
+                if let (true, Some(copies)) = (copy, self.policy_registry.copies.get()) {
                     let worker = worker.as_ref();
                     self.copy_attempt(copies, attempt, served, worker, &body, &mut source);
                 }
@@ -1837,12 +1837,12 @@ impl Router {
     ) -> Response {
         let mut hold = placement::RequestHold::default();
         if !resend {
-            let res = self
+            return self
                 .transcription_attempt_once(attempt, audio, false, moves, hold)
-                .await;
-            return res.unwrap_or_else(|_| {
-                error::internal_error("empty_attempt", "Attempt returned no response")
-            });
+                .await
+                .unwrap_or_else(|_| {
+                    error::internal_error("empty_attempt", "Attempt returned no response")
+                });
         }
         loop {
             match self
@@ -1902,7 +1902,15 @@ impl Router {
                 return Ok(refusal);
             }
         };
-        let wait = resend.then(placement::take_preemptible).flatten();
+        let has_rid = attempt.body.rid().is_some()
+            || attempt.body.other.iter().any(|(name, _)| name == "rid");
+        let wait = match take_requeue_wait(resend && !has_rid) {
+            Ok(wait) => wait,
+            Err(answer) => {
+                outcome.pre_send_error(&answer);
+                return Ok(answer);
+            }
+        };
         let worker = placed.worker();
 
         if let Some(resp) = overload::shed_if_worker_overloaded(
@@ -2023,7 +2031,7 @@ impl Router {
             mark_non_retryable(&mut response);
         }
         placement::insert_issued_session(response.headers_mut(), placed);
-        if attempt.is_stream {
+        if attempt.is_stream && response.status().is_success() {
             Ok(Some(response))
         } else {
             Err(response)
@@ -3306,6 +3314,22 @@ fn worker_error(status: StatusCode) {
     }
 }
 
+fn take_requeue_wait(eligible: bool) -> Result<Option<placement::Preemptible>, Response> {
+    use std::task::Waker;
+    let Some(w) = placement::take_preemptible() else {
+        return Ok(None);
+    };
+    if eligible {
+        return Ok(Some(w));
+    }
+    let mut noop = Context::from_waker(Waker::noop());
+    if let Some(answer) = placement::poll_preemptible(&w, &mut noop) {
+        return Err(answer);
+    }
+    let _ = placement::restore_preemptible(w);
+    Ok(None)
+}
+
 async fn watch_http_attempt(
     policies: &PolicyRegistry,
     model_id: &str,
@@ -3314,7 +3338,7 @@ async fn watch_http_attempt(
 ) -> Result<Response, placement::Turning> {
     match placement::watch_attempt(policies, model_id, RoutingPool::HttpRegular, wait, work).await?
     {
-        Ok(Some(response)) | Err(response) => Ok(response),
+        Ok(Some(r)) | Err(r) => Ok(r),
         Ok(None) => Ok(error::internal_error(
             "empty_attempt",
             "Attempt returned no response",
@@ -4204,6 +4228,9 @@ impl RouterTrait for Router {
     ) -> Response {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
+        }
+        if body.background == Some(true) {
+            placement::committed();
         }
         self.route_typed_request(headers, Some(tenant_meta), body, "/v1/responses", model_id)
             .await
@@ -5998,6 +6025,7 @@ mod tests {
             ReleasePoint::from_retry_config(&router.retry_config),
         );
         let tried = parking_lot::Mutex::new(Vec::new());
+        let sent = AtomicBool::new(false);
         let ledger = AttemptLedger::default();
         let attempt = TypedAttempt {
             headers: None,
@@ -6009,6 +6037,7 @@ mod tests {
             is_stream: false,
             ledger: &ledger,
             tried: &tried,
+            sent: &sent,
             usage_target: None,
             body_tokens: None,
             samples: 1,

@@ -1164,7 +1164,7 @@ Decision 57 gave the block these three parts.
   The wait ends so too where the engine can file no ticket for a put-back.
 
 - **An SMG gateway** re-queues a victim evicted before its first byte on a `single` binding over gRPC and buffered HTTP unless it names its own `rid` (for remaining `timeout_ms`).
-  Streamed HTTP, `pd-pair`, `epd`, client-`rid`, refused put-back, and controllers answer 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under `policy_preempted`.
+  Streamed HTTP bodies, `pd-pair`, `epd`, client-`rid`, refused put-back, and controllers answer 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under `policy_preempted`.
   It consents for a request's first placing call that places, under its handler's watch.
   A tool loop behind its first model call, and a request that it places again, are never put out.
 

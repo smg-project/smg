@@ -17,7 +17,7 @@ use super::{
     usage::StreamUsageObserver,
 };
 use crate::routers::common::{
-    placement::{relay_evicted, scope_relay_outcome, RequestEnd},
+    placement::{on_relay_commit, relay_evicted, scope_relay_outcome, RequestEnd},
     sse::SSE_CHANNEL_BUFFER,
     sse_rechunk::{FlushTimer, NoopObserver, SseRechunker},
     stream::GuardedStream,
@@ -275,26 +275,27 @@ where
                     () = &mut client_gone => { client_cut = true; break; }
                 }
             }
-            if relay_evicted() {
-                return;
-            }
-            if good_head && upstream_sse && ended_cleanly {
-                source.record_times(|| usage.as_ref()?.reported());
-            }
-            if !client_cut {
-                source.end_mirror(if good_head && ended_cleanly { "ok" } else { "error" });
-            }
-            if let Some(observer) = usage {
-                if ended_cleanly {
-                    observer.finish_clean();
-                } else {
-                    observer.finish_interrupted();
+            drop(end);
+            let mirror = if good_head && ended_cleanly { "ok" } else { "error" };
+            on_relay_commit(move || {
+                if good_head && upstream_sse && ended_cleanly {
+                    source.record_times(|| usage.as_ref()?.reported());
                 }
-            }
-            // Skip success if the end reads open or half-open to avoid crediting a later trial.
-            if owes_success && source.worker().circuit_breaker_state() == CircuitState::Closed {
-                source.worker().record_outcome(status.as_u16());
-            }
+                if !client_cut {
+                    source.end_mirror(mirror);
+                }
+                if let Some(observer) = usage {
+                    if ended_cleanly {
+                        observer.finish_clean();
+                    } else {
+                        observer.finish_interrupted();
+                    }
+                }
+                // Skip success if the end reads open or half-open to avoid crediting a later trial.
+                if owes_success && source.worker().circuit_breaker_state() == CircuitState::Closed {
+                    source.worker().record_outcome(status.as_u16());
+                }
+            });
         })
         .instrument(span),
     );

@@ -1975,9 +1975,10 @@ fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> O
     }
 }
 
-#[derive(Clone, Copy)]
+type OnRelayCommit = Box<dyn FnOnce() + Send>;
+
 enum RelayOutcome {
-    Pending(Option<DeferredOutcome>),
+    Pending(Option<DeferredOutcome>, Option<OnRelayCommit>),
     Committed,
     Preempted,
     Requeued,
@@ -2055,7 +2056,7 @@ fn defer_outcome(outcome: DeferredOutcome) -> bool {
         .try_with(|slot| match &mut *slot.lock() {
             RelayOutcome::Committed => false,
             RelayOutcome::Preempted | RelayOutcome::Requeued => true,
-            RelayOutcome::Pending(deferred) => {
+            RelayOutcome::Pending(deferred, _) => {
                 *deferred = Some(outcome);
                 true
             }
@@ -2087,11 +2088,36 @@ impl WatchedRoute {
     }
 }
 
+impl Drop for WatchedRoute {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.relay {
+            finish_relay(slot, RelayOutcome::Committed);
+        }
+    }
+}
+
+fn finish_relay(
+    slot: &parking_lot::Mutex<RelayOutcome>,
+    state: RelayOutcome,
+) -> Option<DeferredOutcome> {
+    let commit = matches!(state, RelayOutcome::Committed);
+    let prev = {
+        let mut g = slot.lock();
+        matches!(*g, RelayOutcome::Pending(..)).then(|| std::mem::replace(&mut *g, state))
+    };
+    let Some(RelayOutcome::Pending(outcome, cb)) = prev else {
+        return None;
+    };
+    if let Some(cb) = cb.filter(|_| commit) {
+        cb();
+    }
+    outcome
+}
+
 fn emit_deferred_outcome() {
     if let Ok(Some(mut route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
         if let Some(slot) = route.relay.take() {
-            let prev = std::mem::replace(&mut *slot.lock(), RelayOutcome::Committed);
-            if let RelayOutcome::Pending(Some(outcome)) = prev {
+            if let Some(outcome) = finish_relay(&slot, RelayOutcome::Committed) {
                 route.deferred = Some(outcome);
             }
         }
@@ -2104,7 +2130,7 @@ fn emit_deferred_outcome() {
 fn record_preempted_error(answer: &Response) {
     if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
         if let Some(slot) = &route.relay {
-            *slot.lock() = RelayOutcome::Preempted;
+            finish_relay(slot, RelayOutcome::Preempted);
         }
         route.emit(DeferredOutcome::Error(
             error_type_for_response(answer),
@@ -2117,11 +2143,11 @@ fn settle_watched_relay(state: RelayOutcome) {
     let _ = WATCHED_ROUTE.try_with(|route| {
         let Some(mut r) = route.take() else { return };
         let s = r.relay.take();
-        let prev = s.map(|s| std::mem::replace(&mut *s.lock(), state));
-        match (state, prev) {
-            (RelayOutcome::Committed, Some(RelayOutcome::Pending(Some(o)))) => r.deferred = Some(o),
-            (RelayOutcome::Committed, _) => {}
-            _ => r.deferred = None,
+        let commit = matches!(state, RelayOutcome::Committed);
+        match (commit, s.and_then(|s| finish_relay(&s, state))) {
+            (true, Some(o)) => r.deferred = Some(o),
+            (true, None) => {}
+            (false, _) => r.deferred = None,
         }
         route.set(Some(r));
     });
@@ -2140,7 +2166,7 @@ pub(crate) fn relay_slot() -> Option<RelaySlot> {
     WATCHED_ROUTE
         .try_with(|route| {
             let mut r = route.take()?;
-            let init = || Arc::new(parking_lot::Mutex::new(RelayOutcome::Pending(None)));
+            let init = || Arc::new(parking_lot::Mutex::new(RelayOutcome::Pending(None, None)));
             let slot = Arc::clone(r.relay.get_or_insert_with(init));
             route.set(Some(r));
             Some(RelaySlot(slot))
@@ -2164,6 +2190,22 @@ pub(crate) fn relay_evicted() -> bool {
     RELAY_OUTCOME
         .try_with(|s| matches!(*s.lock(), Requeued | Preempted))
         .unwrap_or(false)
+}
+
+pub(crate) fn on_relay_commit(finish: impl FnOnce() + Send + 'static) {
+    let mut f = Some(finish);
+    let run = RELAY_OUTCOME
+        .try_with(|s| match &mut *s.lock() {
+            RelayOutcome::Pending(_, cb) => {
+                *cb = f.take().map(|f| Box::new(f) as OnRelayCommit);
+                false
+            }
+            s => matches!(*s, RelayOutcome::Committed),
+        })
+        .unwrap_or(true);
+    if let Some(f) = f.filter(|_| run) {
+        f();
+    }
 }
 
 #[inline(always)]
