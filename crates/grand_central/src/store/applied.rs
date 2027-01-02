@@ -11,10 +11,16 @@ use tokio::sync::watch;
 #[cfg(feature = "in-process")]
 use tokio::sync::Notify;
 
+#[cfg(feature = "controller")]
+use crate::engine::in_process::HeldFaults;
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
 #[cfg(feature = "controller")]
-use crate::engine::{in_process::RevisionChange, view::WorkerId, CacheIndexes};
+use crate::engine::{
+    in_process::{GenNotify, RevisionChange},
+    view::WorkerId,
+    CacheIndexes,
+};
 #[cfg(any(not(feature = "in-process"), feature = "controller"))]
 use crate::stages::Lifecycle;
 use crate::{document::spec::AppliedSpec, store::StaleGeneration, tracking::lease::Membership};
@@ -26,6 +32,14 @@ pub struct EngineFaults {
     pub decisions: u64,
     pub events: u64,
     pub upkeep: u64,
+}
+
+fn engine_faults([decisions, events, upkeep]: [u64; 3]) -> EngineFaults {
+    EngineFaults {
+        decisions,
+        events,
+        upkeep,
+    }
 }
 
 /// Decisions hold the spec only through their world, so only a thread applying a spec or publishing
@@ -40,6 +54,8 @@ pub(crate) struct Applied {
     spec: AppliedSpec,
     #[cfg(feature = "controller")]
     origin: Instant,
+    #[cfg(feature = "controller")]
+    copies_faults: Arc<HeldFaults>,
     #[cfg(feature = "controller")]
     copies: Option<Arc<Self>>,
 }
@@ -58,6 +74,8 @@ impl Applied {
                 #[cfg(feature = "controller")]
                 origin,
                 #[cfg(feature = "controller")]
+                copies_faults: Arc::default(),
+                #[cfg(feature = "controller")]
                 copies: None,
             }
         };
@@ -67,6 +85,24 @@ impl Applied {
             Self { spec }
         };
         applied
+    }
+
+    #[cfg(feature = "controller")]
+    fn unbound_with_faults(origin: Instant, copies_faults: Arc<HeldFaults>) -> Self {
+        let spec = AppliedSpec::unbound();
+        let engine = Arc::new(InProcess::with_origin_and_faults(
+            spec,
+            origin,
+            Arc::clone(&copies_faults),
+        ));
+        let spec = engine.spec();
+        Self {
+            engine,
+            spec,
+            origin,
+            copies_faults,
+            copies: None,
+        }
     }
 
     /// Take the workers lock then the loads lock and, with both held, call this after the last
@@ -91,19 +127,27 @@ impl Applied {
             let copies = match (self.copies.as_ref(), copies_spec) {
                 (Some(standing), Some(cs)) => Some(Arc::new(standing.next(cs, None)?)),
                 (None, Some(cs)) => {
-                    let next = Self::unbound(self.origin).next(cs, None)?;
+                    let next =
+                        Self::unbound_with_faults(self.origin, Arc::clone(&self.copies_faults))
+                            .next(cs, None)?;
                     if let Some(indexes) = copy_indexes {
                         next.front().affinity().set_indexes(Arc::clone(indexes));
                     }
                     Some(Arc::new(next))
                 }
-                (_, None) => None,
+                (Some(standing), None) => {
+                    standing.engine.retire();
+                    None
+                }
+                (None, None) => None,
             };
             Self {
                 engine: Arc::clone(&self.engine),
                 spec: self.engine.spec(),
                 #[cfg(feature = "controller")]
                 origin: self.origin,
+                #[cfg(feature = "controller")]
+                copies_faults: Arc::clone(&self.copies_faults),
                 #[cfg(feature = "controller")]
                 copies,
             }
@@ -125,6 +169,11 @@ impl Applied {
         self.copies.as_ref()
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn keeps_loads(&self) -> bool {
+        self.spec.engine().keeps_loads() || self.copies.as_deref().is_some_and(Self::keeps_loads)
+    }
+
     #[cfg(not(feature = "controller"))]
     pub(crate) fn tell_built_new(&self, word: &Membership<'_>) {
         #[cfg(feature = "in-process")]
@@ -137,19 +186,34 @@ impl Applied {
     pub(crate) fn tell_built_new_controller(
         &self,
         word: &Membership<'_>,
-        revisions: Vec<(WorkerId, u64)>,
+        mut revisions: Vec<(WorkerId, u64)>,
         generation: u64,
         notify: Arc<watch::Sender<u64>>,
     ) {
+        let live_k = self.spec.engine().keeps_loads();
+        let copy_k = self.copies.as_deref().is_some_and(Self::keeps_loads);
+        let gate = GenNotify::new(notify, u64::from(live_k) + u64::from(copy_k));
         if let Some(copies) = &self.copies {
-            copies.engine.on_membership_built_new(word);
+            let revs = match (copy_k, live_k) {
+                (true, true) => revisions.clone(),
+                (true, false) => std::mem::take(&mut revisions),
+                (false, _) => Vec::new(),
+            };
+            let n = copy_k.then(|| gate.clone());
+            copies
+                .engine
+                .on_membership_built_new_controller(word, revs, generation, n);
         }
+        let n = (!copy_k || live_k).then_some(gate);
         self.engine
-            .on_membership_built_new_controller(word, revisions, generation, notify);
+            .on_membership_built_new_controller(word, revisions, generation, n);
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn drain_keepers(&self) {
+        if let Some(copies) = &self.copies {
+            copies.engine.drain_keepers();
+        }
         self.engine.drain_keepers();
     }
 
@@ -171,14 +235,15 @@ impl Applied {
     )]
     pub(crate) fn faults(&self) -> EngineFaults {
         #[cfg(feature = "in-process")]
-        let [decisions, events, upkeep] = self.engine.held_faults();
+        let held = self.engine.held_faults();
         #[cfg(not(feature = "in-process"))]
-        let [decisions, events, upkeep] = [0; 3];
-        EngineFaults {
-            decisions,
-            events,
-            upkeep,
-        }
+        let held = [0; 3];
+        engine_faults(held)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn copies_faults(&self) -> EngineFaults {
+        engine_faults(self.copies_faults.read())
     }
 
     /// Call under the workers lock.
@@ -194,7 +259,12 @@ impl Applied {
     #[cfg(feature = "controller")]
     pub(crate) fn on_membership_revised(&self, word: &Membership<'_>, rev: RevisionChange) {
         if let Some(copies) = &self.copies {
-            copies.engine.on_membership(word);
+            let copy_rev = if matches!(rev, RevisionChange::Snapshot(_)) && !copies.keeps_loads() {
+                RevisionChange::Snapshot(Vec::new())
+            } else {
+                rev.clone()
+            };
+            copies.engine.on_membership_revised(word, copy_rev);
         }
         self.engine.on_membership_revised(word, rev);
     }

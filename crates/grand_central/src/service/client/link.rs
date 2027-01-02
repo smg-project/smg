@@ -58,7 +58,7 @@ pub(crate) const FRAME_QUEUE: usize = 65_536;
 /// Most reports kept with no session open: half a queue, so the next takes all and has room left.
 const LINE: usize = FRAME_QUEUE / 2;
 
-type Queued = (gateway_frame::Frame, Option<Instant>);
+type Queued = (gateway_frame::Frame, Option<Instant>, Option<Box<Held>>);
 
 /// Why a session-pinned `Dispatched` report was refused without enqueueing or buffering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +107,7 @@ const DECIDE_ENDED: &str = "the decide stream ended";
 /// A host's session and decide stream, shared by its requests through clones.
 #[derive(Clone, Debug)]
 pub struct Link {
-    shared: Arc<Shared>,
+    shared: crate::sync_barrier::SyncArc<Arc<Shared>>,
 }
 
 /// Why an ask has no usable decision; the host can decide the request itself.
@@ -155,7 +155,7 @@ impl Link {
 
     pub(crate) fn idle() -> Self {
         Self {
-            shared: Shared::new(),
+            shared: crate::sync_barrier::SyncArc::new(Shared::new()),
         }
     }
 
@@ -929,9 +929,12 @@ impl State {
         // Closed under the lock: a report sent after the caller unlocks fails as `Closed` and
         // waits in the line, instead of landing in the receiver the caller then drops.
         unread.close();
-        while let Ok((frame, made)) = unread.try_recv() {
+        while let Ok((frame, made, held)) = unread.try_recv() {
             if let Some(made) = made {
                 self.make_room(retired);
+                if let Some(held) = held {
+                    self.leases.entry(held.lease.id).or_insert(*held);
+                }
                 self.line.push_back((made, frame, true));
             }
         }

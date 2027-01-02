@@ -660,7 +660,7 @@ impl ConfigValidator {
             "priority_scheduler_enabled",
             true,
             format!(
-                "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission or --pd-admission-wait-secs 0; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place"
+                "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission or --pd-admission-wait-secs 0; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place; or pass --grand-central off to keep the classic routing policies for this release"
             ),
         ))
     }
@@ -1481,7 +1481,16 @@ impl ConfigValidator {
             ));
         }
 
-        if config.queue_size > 0 && config.queue_timeout_secs == 0 {
+        let queue_size = config.effective_queue_size();
+        if queue_size > Semaphore::MAX_PERMITS {
+            return Err(ConfigError::invalid_value(
+                "queue_size",
+                queue_size,
+                format!("Must be at most {}", Semaphore::MAX_PERMITS),
+            ));
+        }
+
+        if queue_size > 0 && config.queue_timeout_secs == 0 {
             return Err(ConfigError::invalid_value(
                 "queue_timeout_secs",
                 config.queue_timeout_secs,

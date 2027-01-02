@@ -892,6 +892,10 @@ async fn a_served_controller_auto_removes_a_draining_worker_after_its_last_lease
             .expect("stream ok")
             .expect("snapshot event");
         assert!(matches!(snapshot.event, Some(Event::Snapshot(_))));
+        assert!(
+            snapshot.acquired_at_micros != 0 && !snapshot.acquired_by.is_empty(),
+            "leader snapshot must carry its take: {snapshot:?}"
+        );
 
         let at = Instant::now();
         let id = WorkerId(registered.id);
@@ -933,7 +937,20 @@ async fn a_served_controller_auto_removes_a_draining_worker_after_its_last_lease
             .expect("status arrives")
             .expect("stream ok")
             .expect("status event");
-        assert_eq!(watched_status, draining);
+        let mut unstamped = watched_status.clone();
+        (unstamped.acquired_at_micros, unstamped.acquired_by) = (0, String::new());
+        assert_eq!(
+            unstamped, draining,
+            "the watched status is the deregister reply plus the take the reply leaves unset"
+        );
+        assert_eq!(
+            (
+                watched_status.acquired_at_micros,
+                watched_status.acquired_by.as_str(),
+            ),
+            (snapshot.acquired_at_micros, snapshot.acquired_by.as_str()),
+            "watched status must carry the leader take"
+        );
 
         let mut outcome = Outcome::reported(200, TransportClass::Ok);
         outcome.served = id;
@@ -951,6 +968,14 @@ async fn a_served_controller_auto_removes_a_draining_worker_after_its_last_lease
                     if removed.worker_id == registered.id && removed.draining
             ),
             "expected Removed(draining=true), got {watched_removed:?}"
+        );
+        assert_eq!(
+            (
+                watched_removed.acquired_at_micros,
+                watched_removed.acquired_by.as_str(),
+            ),
+            (snapshot.acquired_at_micros, snapshot.acquired_by.as_str()),
+            "watched auto-removal must carry the leader take"
         );
         assert_eq!(workers.read_row_under(url), None);
 

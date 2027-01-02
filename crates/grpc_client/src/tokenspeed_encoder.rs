@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock, PoisonError, RwLock,
     },
 };
 
@@ -33,9 +33,9 @@ use crate::{
 ///
 /// Each connection retains its key, so a key change replaces the pool.
 /// The same address and key can serve callers with different live policies.
-fn channel_cache() -> &'static Mutex<HashMap<String, KeyedPool>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, KeyedPool>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn channel_cache() -> &'static RwLock<HashMap<String, KeyedPool>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, KeyedPool>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 struct KeyedPool {
@@ -87,13 +87,26 @@ impl TokenSpeedEncoderClient {
             let index = ENCODE_CONN_CURSOR.fetch_add(1, Ordering::Relaxed) % pool.len();
             Channel::from_shared(Arc::clone(&pool[index]), dial)
         };
+        let lookup = |cache: &HashMap<String, KeyedPool>| {
+            cache
+                .get(endpoint)
+                .filter(|pool| pool.api_key.as_ref() == key)
+                .map(|pool| pick(&pool.channels))
+        };
+        let hit = lookup(
+            &channel_cache()
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if let Some(channel) = hit {
+            return Ok(Self::from_channel(channel));
+        }
         let mut cache = channel_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pool) = cache.get(endpoint) {
-            if pool.api_key.as_ref() == key {
-                return Ok(Self::from_channel(pick(&pool.channels)));
-            }
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(channel) = lookup(&cache) {
+            drop(cache);
+            return Ok(Self::from_channel(channel));
         }
         let channels = (0..ENCODE_CONNS_PER_ENDPOINT)
             .map(|_| Shared::unconnected(endpoint, DEFAULT_CONNECT_TIMEOUT, key.map(Arc::as_ref)))
@@ -105,16 +118,19 @@ impl TokenSpeedEncoderClient {
         );
         let client = Self::from_channel(channel);
         let api_key = key.cloned();
-        cache.insert(endpoint.to_string(), KeyedPool { api_key, channels });
+        let replaced = cache.insert(endpoint.to_string(), KeyedPool { api_key, channels });
+        drop(cache);
+        drop(replaced);
         Ok(client)
     }
 
     /// Nothing else removes an entry; its connections close once the calls in flight on them end.
     pub fn forget_cached(endpoint: &str) {
-        channel_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let removed = channel_cache()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(endpoint);
+        drop(removed);
     }
 
     fn from_channel(channel: Channel) -> Self {
@@ -167,7 +183,7 @@ mod tests {
                 .err()
                 .expect("invalid header");
             assert!(!refused.to_string().contains("made-up"));
-            let cache = channel_cache().lock().expect("encoder pools");
+            let cache = channel_cache().read().expect("encoder pools");
             let held = cache
                 .get(endpoint)
                 .map(|pool| pool.api_key.as_deref().unwrap_or_default());
@@ -192,7 +208,7 @@ mod tests {
                 .await
                 .expect("an unconnected pool");
             let pool = {
-                let cache = channel_cache().lock().expect("encoder pools");
+                let cache = channel_cache().read().expect("encoder pools");
                 let pool = cache.get(endpoint).expect("a cached pool");
                 if !reuse {
                     assert_eq!(
@@ -211,3 +227,7 @@ mod tests {
         TokenSpeedEncoderClient::forget_cached(endpoint);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/tokenspeed_encoder_rwlock.rs"]
+mod rwlock_tests;

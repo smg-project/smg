@@ -39,16 +39,19 @@ use smg_worker::{
 };
 use tokio::time::error::Elapsed;
 
-use crate::routers::{
-    common::{
-        placement::{RequestEnd, SharedEnd},
-        sse::SseSender,
+use crate::{
+    routers::{
+        common::{
+            placement::{RequestEnd, SharedEnd},
+            sse::SseSender,
+        },
+        grpc::{
+            multimodal::{log_mm_timing_enabled, mm_rdma_exporter},
+            utils::tonic_ext::TonicStatusExt,
+            zmq_client::ZmqGenerateStream,
+        },
     },
-    grpc::{
-        multimodal::{log_mm_timing_enabled, mm_rdma_exporter},
-        utils::tonic_ext::TonicStatusExt,
-        zmq_client::ZmqGenerateStream,
-    },
+    sync_barrier::SyncBox,
 };
 
 mod embed;
@@ -267,6 +270,31 @@ impl ProtoGenerateResponse {
             Self::Trtllm(resp) => resp.response.is_none(),
             Self::Mlx(resp) => resp.response.is_none(),
             Self::TokenSpeed(resp) => resp.response.is_none(),
+        }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        match self {
+            Self::Sglang(r) => matches!(
+                r.response,
+                Some(sglang::generate_response::Response::Complete(_))
+            ),
+            Self::Vllm(r) => matches!(
+                r.response,
+                Some(vllm::generate_response::Response::Complete(_))
+            ),
+            Self::Trtllm(r) => matches!(
+                r.response,
+                Some(trtllm::generate_response::Response::Complete(_))
+            ),
+            Self::Mlx(r) => matches!(
+                r.response,
+                Some(mlx::generate_response::Response::Complete(_))
+            ),
+            Self::TokenSpeed(r) => matches!(
+                r.response,
+                Some(tokenspeed::generate_response::Response::Complete(_))
+            ),
         }
     }
 
@@ -733,13 +761,13 @@ pub enum ProtoStream {
     /// Auto-aborts on drop, so `mark_completed` is a no-op.
     Zmq(ZmqGenerateStream),
     Fanout(FanoutStream),
-    Tracked(Box<TrackedStream>),
-    DecodeSide(Box<DecodeStream>),
-    Ahead(Box<AheadStream>),
-    Watched(Box<WatchedStream>),
-    Reported(Box<ReportedStream>),
+    Tracked(SyncBox<TrackedStream>),
+    DecodeSide(SyncBox<DecodeStream>),
+    Ahead(SyncBox<AheadStream>),
+    Watched(SyncBox<WatchedStream>),
+    Reported(SyncBox<ReportedStream>),
     /// Wire-level one-shot cooldown: cools the worker once on the first connection-failure read.
-    Cooled(Box<(ProtoStream, Option<Arc<dyn Worker>>)>),
+    Cooled(SyncBox<(ProtoStream, Option<Arc<dyn Worker>>)>),
 }
 
 /// Lies under the stream's tracked layer and is the one reader that tells a worker's end from a
@@ -1489,7 +1517,7 @@ fn reject_engine_error(
 impl ProtoStream {
     #[must_use]
     pub(crate) fn cool_on_disconnect(self, worker: Arc<dyn Worker>) -> Self {
-        Self::Cooled(Box::new((self, Some(worker))))
+        Self::Cooled(SyncBox::new((self, Some(worker))))
     }
 
     /// Counts this stream's responses as progress for `worker`, and `prompt_tokens` as pending
@@ -1512,7 +1540,7 @@ impl ProtoStream {
             .and_then(|ticket| ticket.activity.clone())
             .or_else(|| worker.engine_activity());
         let runtime = worker.runtime_state();
-        Self::Tracked(Box::new(TrackedStream {
+        Self::Tracked(SyncBox::new(TrackedStream {
             inner: self,
             worker,
             runtime,
@@ -1548,7 +1576,7 @@ impl ProtoStream {
     ) -> Self {
         let runtime = worker.runtime_state();
         let activity = worker.engine_activity();
-        Self::Tracked(Box::new(TrackedStream {
+        Self::Tracked(SyncBox::new(TrackedStream {
             inner: self,
             worker,
             runtime,
@@ -1636,7 +1664,7 @@ impl ProtoStream {
             let first = self.next_inner(false).await;
             let read_at = Instant::now();
             let inner = std::mem::replace(self, Self::Fanout(FanoutStream::new(Vec::new())));
-            *self = Self::Ahead(Box::new(AheadStream {
+            *self = Self::Ahead(SyncBox::new(AheadStream {
                 inner,
                 first,
                 read_at,
@@ -1711,7 +1739,7 @@ impl ProtoStream {
     }
 
     fn watched(self, request_id: &str, client_gone: ClientGone) -> Self {
-        Self::Watched(Box::new(WatchedStream {
+        Self::Watched(SyncBox::new(WatchedStream {
             inner: Some(self),
             client_gone,
             request_id: request_id.to_string(),
@@ -1725,7 +1753,7 @@ impl ProtoStream {
         if prefill.is_empty() {
             return self;
         }
-        Self::DecodeSide(Box::new(DecodeStream {
+        Self::DecodeSide(SyncBox::new(DecodeStream {
             inner: self,
             prefill,
         }))
@@ -1820,7 +1848,7 @@ impl ProtoStream {
         // Nothing unwinds between the take and the write that follows it.
         let empty = Self::Fanout(FanoutStream::new(Vec::new()));
         let inner = std::mem::replace(over, empty);
-        let mut layer = Box::new(ReportedStream {
+        let mut layer = SyncBox::new(ReportedStream {
             inner,
             end,
             among,
@@ -2007,7 +2035,7 @@ impl ProtoStream {
         }
         match self {
             Self::Fanout(fanout) => fanout.next_timed().await,
-            _ => (self.next_inner(false).await, None),
+            _ => (self.next_unreported(false).await, None),
         }
     }
 
@@ -2026,8 +2054,41 @@ impl ProtoStream {
     }
 
     async fn next_inner(&mut self, reject: bool) -> FanoutItem {
+        let Self::Reported(reported) = self else {
+            return self.next_unreported(reject).await;
+        };
+        let (item, read_ahead, more_ahead) =
+            if reported.end.ttft_from.is_some() && reported.inner.holds_ahead() {
+                let (item, read_ahead) = reported.inner.next_untracked_timed().await;
+                (item, read_ahead, reported.inner.holds_ahead())
+            } else {
+                let item = reported.inner.next_unreported(false).await;
+                (item, None, false)
+            };
+        reported.met(item.as_ref(), read_ahead, more_ahead);
+        item.map(reject_engine_error)
+    }
+
+    async fn next_unreported(&mut self, reject: bool) -> FanoutItem {
+        match self {
+            Self::Tracked(t) if !reject => {
+                if let Some(item) = t.replay.take() {
+                    return item;
+                }
+                let item = t.inner.next_cooled(false).await;
+                t.book(item.as_ref());
+                item
+            }
+            _ => self.next_cooled(reject).await,
+        }
+    }
+
+    async fn next_cooled(&mut self, reject: bool) -> FanoutItem {
         let (stream, cooled) = match self {
-            Self::Cooled(c) => (&mut c.0, Some(&mut c.1)),
+            Self::Cooled(c) => {
+                let (inner, worker) = &mut **c;
+                (inner, Some(worker))
+            }
             other => (other, None),
         };
         let item = stream.next_uncooled(reject).await;
@@ -2091,20 +2152,7 @@ impl ProtoStream {
                 *self = std::mem::replace(&mut ahead.inner, empty);
                 first
             }
-            Self::Reported(reported) => {
-                let (item, read_ahead, more_ahead) = if reported.end.ttft_from.is_some()
-                    && reported.inner.holds_ahead()
-                {
-                    let (item, read_ahead) = Box::pin(reported.inner.next_untracked_timed()).await;
-                    (item, read_ahead, reported.inner.holds_ahead())
-                } else {
-                    let item = Box::pin(reported.inner.next_inner(false)).await;
-                    (item, None, false)
-                };
-                reported.met(item.as_ref(), read_ahead, more_ahead);
-                return item.map(reject_engine_error);
-            }
-            Self::Cooled(_) => return Box::pin(self.next_inner(reject)).await,
+            Self::Reported(_) | Self::Cooled(_) => return Box::pin(self.next_inner(reject)).await,
         };
         if reject {
             item.map(reject_engine_error)
@@ -2231,8 +2279,8 @@ impl ProtoStream {
                     replay,
                     ttft_from,
                     held_ttft,
-                } = *stream;
-                Self::Tracked(Box::new(TrackedStream {
+                } = stream.into_inner();
+                Self::Tracked(SyncBox::new(TrackedStream {
                     inner: inner.defer_abort_within(bound),
                     worker,
                     runtime,
@@ -2247,8 +2295,8 @@ impl ProtoStream {
                 }))
             }
             Self::DecodeSide(side) => {
-                let DecodeStream { inner, prefill } = *side;
-                Self::DecodeSide(Box::new(DecodeStream {
+                let DecodeStream { inner, prefill } = side.into_inner();
+                Self::DecodeSide(SyncBox::new(DecodeStream {
                     inner: inner.defer_abort_within(bound),
                     prefill,
                 }))
@@ -2258,8 +2306,8 @@ impl ProtoStream {
                     inner,
                     first,
                     read_at,
-                } = *ahead;
-                Self::Ahead(Box::new(AheadStream {
+                } = ahead.into_inner();
+                Self::Ahead(SyncBox::new(AheadStream {
                     inner: inner.defer_abort_within(bound),
                     first,
                     read_at,
@@ -2270,8 +2318,8 @@ impl ProtoStream {
                     inner,
                     client_gone,
                     request_id,
-                } = *watched;
-                Self::Watched(Box::new(WatchedStream {
+                } = watched.into_inner();
+                Self::Watched(SyncBox::new(WatchedStream {
                     inner: inner.map(|inner| inner.defer_abort_within(bound)),
                     client_gone,
                     request_id,
@@ -2283,15 +2331,16 @@ impl ProtoStream {
                 reported.inner = inner.defer_abort_within(bound);
                 Self::Reported(reported)
             }
-            Self::Cooled(c) => Self::Cooled(Box::new((c.0.defer_abort_within(bound), c.1))),
+            Self::Cooled(c) => {
+                let (inner, worker) = c.into_inner();
+                Self::Cooled(SyncBox::new((inner.defer_abort_within(bound), worker)))
+            }
         }
     }
 }
 
 impl FanoutChild for ProtoStream {
-    fn next_item(
-        &mut self,
-    ) -> impl Future<Output = Option<Result<ProtoGenerateResponse, tonic::Status>>> + Send {
+    fn next_item(&mut self) -> impl Future<Output = FanoutItem> + Send {
         self.next()
     }
 
@@ -2313,11 +2362,9 @@ impl FanoutChild for ProtoStream {
 }
 
 /// What a fan-out needs from a child stream.
-pub trait FanoutChild: Send {
+pub trait FanoutChild: Send + Sync + 'static {
     /// The child's next response, or `None` once it has ended.
-    fn next_item(
-        &mut self,
-    ) -> impl Future<Output = Option<Result<ProtoGenerateResponse, tonic::Status>>> + Send;
+    fn next_item(&mut self) -> impl Future<Output = FanoutItem> + Send;
 
     /// Mark the child completed so dropping it sends no abort.
     fn mark_completed(&mut self);
@@ -2341,15 +2388,13 @@ pub trait FanoutChild: Send {
 /// One side of an n>1 request fanned out over prefill-decode pairs, read as one stream with one
 /// child per sample.
 pub struct FanoutStream<C = ProtoStream> {
-    children: Vec<Option<C>>,
+    children: Vec<Option<SyncBox<C>>>,
     cursor: usize,
 }
 
 #[cfg(test)]
 impl<C: FanoutChild> FanoutChild for FanoutStream<C> {
-    fn next_item(
-        &mut self,
-    ) -> impl Future<Output = Option<Result<ProtoGenerateResponse, tonic::Status>>> + Send {
+    fn next_item(&mut self) -> impl Future<Output = FanoutItem> + Send {
         self.next()
     }
 
@@ -2370,7 +2415,10 @@ type TimedFanoutFuture<'a> =
 impl<C: FanoutChild> FanoutStream<C> {
     pub fn new(children: Vec<C>) -> Self {
         Self {
-            children: children.into_iter().map(Some).collect(),
+            children: children
+                .into_iter()
+                .map(|c| Some(SyncBox::new(c)))
+                .collect(),
             cursor: 0,
         }
     }
@@ -2441,7 +2489,9 @@ impl<C: FanoutChild> FanoutStream<C> {
             children: self
                 .children
                 .into_iter()
-                .map(|child| child.map(|child| child.defer_abort_within(bound)))
+                .map(|child| {
+                    child.map(|child| SyncBox::new(child.into_inner().defer_abort_within(bound)))
+                })
                 .collect(),
             cursor: self.cursor,
         }
@@ -2457,7 +2507,10 @@ impl<C: FanoutChild> FanoutStream<C> {
 
 impl FanoutStream {
     fn holds_ahead(&self) -> bool {
-        self.children.iter().flatten().any(ProtoStream::holds_ahead)
+        self.children
+            .iter()
+            .flatten()
+            .any(|child| child.holds_ahead())
     }
 
     fn next_timed(&mut self) -> TimedFanoutFuture<'_> {

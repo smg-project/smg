@@ -741,17 +741,16 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 8, help_heading = "Routing Policy")]
     worker_warmup_divert_every: u64,
 
-    /// Choose off for the classic routing policies or on for Grand
-    /// Central. With on, the routing flags keep their meaning through a
-    /// policy document. Under a provider backend alone (such as --backend
-    /// openai, without --enable-igw) the gateway places by no routing
-    /// policy: on without a policy document moves nothing there, and the
-    /// start says so once
+    /// Choose on (the default) for Grand Central or off for the classic
+    /// routing policies for this release. With on, the routing flags keep their
+    /// meaning through a policy document. Under a provider backend alone
+    /// (--backend openai without --enable-igw) no routing policy runs: on
+    /// without a policy document moves nothing there, and the start says so once
     #[arg(
         long,
         visible_alias = "policy-controller",
         value_parser = ["on", "off"],
-        default_value = "off",
+        default_value = "on",
         help_heading = "Routing Policy"
     )]
     grand_central: String,
@@ -1543,13 +1542,17 @@ struct ServingArgs {
     /// -1 (default) bounds single-model standalone fleets to 90% of healthy
     /// servers' max_running_requests per gateway (unstated peers take the
     /// reporting mean; fallback 1024/core, min 4096, when none reports,
-    /// multi-model, holding spec, or controller); 0 = off.
+    /// multi-model, labeled pools, or controller; disabled process-wide while any bound scheduler holds); 0 = off.
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     max_concurrent_requests: i32,
 
-    /// Queue size for pending requests when limit reached
-    #[arg(long, default_value_t = 100, help_heading = "Rate Limiting")]
-    queue_size: usize,
+    /// Queue size for pending requests when the concurrency bound is reached
+    /// (0 = no queue, return 429 immediately). Defaults to 10 when
+    /// --max-concurrent-requests is -1 on a standalone gateway without
+    /// --grand-central-address or --priority-scheduler-enabled (multi-model,
+    /// labeled-pool, and holding-policy fleets included), and 100 otherwise.
+    #[arg(long, help_heading = "Rate Limiting")]
+    queue_size: Option<usize>,
 
     /// Maximum time in seconds a request can wait in queue, and the longest a
     /// request may sit inside the gRPC router ahead of worker selection (counted
@@ -1561,8 +1564,8 @@ struct ServingArgs {
 
     /// Sustained admission rate in requests per second, bursting up to
     /// --max-concurrent-requests, which keeps bounding standing concurrency
-    /// (a completed request frees its slot, not rate budget). Unset or 0 =
-    /// no rate limit: --max-concurrent-requests bounds concurrency alone.
+    /// (a completed request frees its slot, not rate budget) except under -1
+    /// beside a policy spec scheduler. Unset or 0 = no rate limit.
     #[arg(long, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     rate_limit_tokens_per_second: Option<i32>,
 
@@ -2425,7 +2428,7 @@ mod tests {
         use clap::error::ErrorKind;
 
         for (flags, enabled) in [
-            (&[][..], false),
+            (&[][..], true),
             (&["--grand-central", "on"][..], true),
             (&["--grand-central", "off"][..], false),
             (&["--policy-controller", "on"][..], true),
@@ -2947,6 +2950,8 @@ mod tests {
         let prefill = [("http://127.0.0.1:1".to_string(), None)];
         let encode = [("http://127.0.0.1:3".to_string(), None)];
         let ignored = cli_args_from(&[
+            "--grand-central",
+            "off",
             "--decode",
             "http://127.0.0.1:2",
             "--decode-policy",
@@ -3053,7 +3058,7 @@ mod tests {
             cli_args_from(&flags).ignored_companions(&[], &[])
         };
         let note = "--priority-scheduler-config is ignored without --priority-scheduler-enabled";
-        assert_eq!(noted(&[]), [note]);
+        assert_eq!(noted(&[]), [""; 0]);
         assert_eq!(noted(&["--grand-central", "off"]), [note]);
         assert_eq!(noted(&["--grand-central", "on"]), [""; 0]);
     }
@@ -4828,6 +4833,71 @@ mod tests {
             ]),
             (Some(true), AllLocal)
         );
+    }
+
+    #[test]
+    fn queue_size_defaults_to_ten_under_auto_bound() {
+        use tokio::sync::Semaphore;
+
+        let resolve = |args: &[&str]| {
+            let cli = cli_args_from(args);
+            let router = cli.to_router_config(vec![], vec![]).unwrap();
+            let pair = (router.queue_size, router.effective_queue_size());
+            let server = cli.to_server_config(router).unwrap();
+            assert_eq!(server.router_config.queue_size, pair.0);
+            assert_eq!(server.router_config.effective_queue_size(), pair.1);
+            pair
+        };
+
+        assert_eq!(resolve(&[]), (None, 10));
+        assert_eq!(resolve(&["--max-concurrent-requests", "-1"]), (None, 10));
+        assert_eq!(resolve(&["--queue-size", "100"]), (Some(100), 100));
+        assert_eq!(resolve(&["--queue-size", "0"]), (Some(0), 0));
+        assert_eq!(resolve(&["--queue-size", "25"]), (Some(25), 25));
+        assert_eq!(resolve(&["--max-concurrent-requests", "500"]), (None, 100));
+        assert_eq!(
+            resolve(&["--max-concurrent-requests", "500", "--queue-size", "0"]),
+            (Some(0), 0)
+        );
+        assert_eq!(resolve(&["--max-concurrent-requests", "0"]), (None, 100));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(
+            resolve(&[
+                "--grand-central",
+                "on",
+                "--grand-central-address",
+                "127.0.0.1:9000",
+            ]),
+            (None, 100)
+        );
+        assert_eq!(resolve(&["--priority-scheduler-enabled"]), (None, 100));
+
+        assert!(cli_args_from(&["--queue-timeout-secs", "0"])
+            .to_router_config(vec![], vec![])
+            .is_err());
+        assert!(cli_args_from(&[
+            "--max-concurrent-requests",
+            "500",
+            "--queue-timeout-secs",
+            "0"
+        ])
+        .to_router_config(vec![], vec![])
+        .is_err());
+        assert!(
+            cli_args_from(&["--queue-size", "0", "--queue-timeout-secs", "0"])
+                .to_router_config(vec![], vec![])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["smg", "--queue-size", "-1"]).is_err());
+        let max_permits = Semaphore::MAX_PERMITS.to_string();
+        let over_permits = (Semaphore::MAX_PERMITS + 1).to_string();
+        assert_eq!(
+            resolve(&["--queue-size", &max_permits]),
+            (Some(Semaphore::MAX_PERMITS), Semaphore::MAX_PERMITS)
+        );
+        assert!(cli_args_from(&["--queue-size", &over_permits])
+            .to_router_config(vec![], vec![])
+            .is_err());
     }
 
     /// `--health-check-port` reaches `RouterConfig`, the one home of the

@@ -279,6 +279,7 @@ pub(crate) struct ZmqConnectionMeta {
     xgrammar_before_0_2_7: bool,
     vocab_bounds: OnceLock<VocabBounds>,
     remote_kv_local_tail: OnceLock<NonZeroUsize>,
+    remote_kv_charge_tail: OnceLock<Option<u64>>,
     supported_tasks: tokio::sync::OnceCell<Arc<[String]>>,
     engine_truncates_long_prompts: OnceLock<()>,
     engine_places_by_rendezvous_room: OnceLock<()>,
@@ -828,6 +829,7 @@ impl ZmqEngineClient {
                 xgrammar_before_0_2_7,
                 vocab_bounds: OnceLock::new(),
                 remote_kv_local_tail: OnceLock::new(),
+                remote_kv_charge_tail: OnceLock::new(),
                 supported_tasks: tokio::sync::OnceCell::new(),
                 engine_truncates_long_prompts: OnceLock::new(),
                 engine_places_by_rendezvous_room: OnceLock::new(),
@@ -961,9 +963,12 @@ impl ZmqEngineClient {
         self.meta.stop_id_caps.set_max(max, local_ranks);
     }
 
-    /// A zero `local_tail` means unknown and leaves a `do_remote_prefill` claim changing nothing:
-    /// the tail is never assumed to be one token.
+    /// Records KV-transfer pull capability and tail for prefill accounting (uncalled: 1-token
+    /// pull on `do_remote_prefill`); a zero `local_tail` leaves prompt token-id bounds unloosened.
     pub fn note_kv_transfer_config(&self, kv_connector: &str, kv_role: &str, local_tail: u32) {
+        let charge = crate::vllm::may_pull_remote_prefill(kv_connector, kv_role)
+            .then_some(u64::from(local_tail.max(1)));
+        let _ = self.meta.remote_kv_charge_tail.set(charge);
         let Some(tail) = NonZeroUsize::new(local_tail as usize) else {
             return;
         };
@@ -1277,10 +1282,11 @@ impl ZmqEngineClient {
         // After the media translation: an SHM payload must be read (and so unlinked) even when the
         // request is then refused, and the translation says which positions the media fills.
         let embed_positions = std::mem::take(&mut media.embed_positions);
+        let remote_prefill = crate::vllm::consumes_remote_prefill(&req);
+        let handoff_tail = self.meta.remote_kv_local_tail.get().copied();
         let bounds = self.vocab_bounds();
         if let Some(bounds) = bounds {
-            let handoff_tail = self.meta.remote_kv_local_tail.get().copied();
-            validate_token_ids(&req, &embed_positions, bounds, handoff_tail)
+            validate_token_ids(&req, &embed_positions, bounds, handoff_tail, remote_prefill)
                 .map_err(tonic::Status::invalid_argument)?;
         }
         drop(embed_positions);
@@ -1290,6 +1296,15 @@ impl ZmqEngineClient {
             Some(bounds) => self.effective_eos().within_vocab(bounds.model),
             None => Cow::Borrowed(self.effective_eos()),
         };
+        let tail = self.meta.remote_kv_charge_tail.get().copied();
+        let pull_tail = tail.unwrap_or(Some(1)).filter(|_| remote_prefill);
+        let share_prefix = req
+            .sampling_params
+            .as_ref()
+            .is_none_or(|sp| sp.prompt_logprobs.is_none());
+        let multi_engine = client.engines().len() > 1;
+        let mut sibling_rank = None;
+        let mut charged_engines = Vec::new();
         let subs = fan_out_requests(req);
         let last = subs.len().saturating_sub(1);
         let mut media = Some(media);
@@ -1312,6 +1327,7 @@ impl ZmqEngineClient {
                 refuse_too_many_stop_token_ids(&sp.stop_token_ids, max)
                     .map_err(tonic::Status::invalid_argument)?;
             }
+            request.data_parallel_rank = request.data_parallel_rank.or(sibling_rank);
             request.trace_headers.clone_from(&trace_headers);
             let sampling = request.sampling_params.as_ref();
             let top_logprobs = ranked_candidate_count(sampling.and_then(|sp| sp.logprobs));
@@ -1320,12 +1336,31 @@ impl ZmqEngineClient {
             let prompt_token_ids = request.prompt_token_ids.as_deref().unwrap_or_default();
             let first_prompt_token = prompt_token_ids.first().copied();
             let prompt_tokens = u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX);
+            let len = prompt_token_ids.len() as u64;
+            let prefill = |engine: &_| {
+                Some(if let (0, Some(tail)) = (index, pull_tail) {
+                    len.min(tail)
+                } else if index > 0
+                    && share_prefix
+                    && (!multi_engine || charged_engines.contains(engine))
+                {
+                    0
+                } else {
+                    len
+                })
+            };
             // Sub-streams submitted before a mid-loop failure are dropped with
             // the error, which auto-aborts their engine-side requests.
             let stream = client
-                .submit_with_aux_at_send(request, aux_frames, &mut *at_send)
+                .submit_with_prefill_tokens(request, aux_frames, prefill, &mut *at_send)
                 .await
                 .map_err(zmq_status)?;
+            if index < last && multi_engine && share_prefix {
+                sibling_rank = sibling_rank.or_else(|| stream.engine_index());
+                if !charged_engines.contains(stream.engine_id()) {
+                    charged_engines.push(stream.engine_id().clone());
+                }
+            }
             streams.push(VllmGenerateStream::new(
                 stream,
                 index as u32,
@@ -1869,14 +1904,20 @@ impl ZmqEngineClient {
                 .all(|engine| wire_carries_control_calls(&engine.ready_response.positional_layouts))
     }
 
+    /// Whether the shared TokenSpeed layout includes `request_timing` on a non-prefill connection.
+    pub fn tokenspeed_carries_request_timing(&self) -> bool {
+        self.meta.tokenspeed.carries_request_timing
+    }
+
     async fn control_calls(
         &self,
         rpc: &str,
         method: &str,
         args: Vec<OpaqueValue>,
         wait: Duration,
+        ok: &mut Option<Vec<Option<usize>>>,
     ) -> Result<Vec<(bool, String)>, tonic::Status> {
-        match &self.backend {
+        let all = match &self.backend {
             ZmqBackend::Sglang(client) => control_on_every_rank(client, method, args, wait).await,
             ZmqBackend::TokenSpeed(client) => {
                 if !self.tokenspeed_wire_carries_control_calls() {
@@ -1889,9 +1930,13 @@ impl ZmqEngineClient {
                 control_on_every_rank(client, method, args, wait).await
             }
             ZmqBackend::Vllm(_) | ZmqBackend::Trtllm(_) => {
-                Err(only_on(rpc, "an SGLang or TokenSpeed ZMQ backend"))
+                return Err(only_on(rpc, "an SGLang or TokenSpeed ZMQ backend"));
             }
-        }
+        };
+        let pairs = self.engines().iter().zip(&all);
+        let hit = pairs.filter(|(_, o)| matches!(o, Ok((true, _))));
+        *ok = Some(hit.map(|(e, _)| self.routing_rank_of(e)).collect());
+        all.into_iter().collect()
     }
 
     /// Flush the scheduler's cache on every rank, at once when idle or after waiting up to a
@@ -1901,12 +1946,23 @@ impl ZmqEngineClient {
         timeout_s: f32,
         wait: Duration,
     ) -> Result<(bool, String), tonic::Status> {
+        self.flush_cache_ranks(timeout_s, wait, &mut None).await
+    }
+
+    /// [`Self::flush_cache_control`], recording confirmed DP ranks into `ok`.
+    pub async fn flush_cache_ranks(
+        &self,
+        timeout_s: f32,
+        wait: Duration,
+        ok: &mut Option<Vec<Option<usize>>>,
+    ) -> Result<(bool, String), tonic::Status> {
         let results = self
             .control_calls(
                 "FlushCache",
                 "flush_cache",
                 vec![OpaqueValue::F64(f64::from(timeout_s))],
                 wait,
+                ok,
             )
             .await?;
         Ok(aggregate_control(&results, "Cache flushed successfully"))
@@ -1933,7 +1989,8 @@ impl ZmqEngineClient {
                 "Stop profiling succeeded",
             ),
         };
-        let results = self.control_calls(rpc, method, args, wait).await?;
+        let mut no = None;
+        let results = self.control_calls(rpc, method, args, wait, &mut no).await?;
         Ok(aggregate_control(&results, ok_message))
     }
 
@@ -1944,6 +2001,17 @@ impl ZmqEngineClient {
         method: &str,
         body: Option<serde_json::Value>,
         wait: Duration,
+    ) -> Result<Vec<(bool, String)>, tonic::Status> {
+        self.rl_control_ranks(method, body, wait, &mut None).await
+    }
+
+    /// [`Self::rl_control_call`], recording confirmed DP ranks into `ok`.
+    pub async fn rl_control_ranks(
+        &self,
+        method: &str,
+        body: Option<serde_json::Value>,
+        wait: Duration,
+        ok: &mut Option<Vec<Option<usize>>>,
     ) -> Result<Vec<(bool, String)>, tonic::Status> {
         if !matches!(&self.backend, ZmqBackend::TokenSpeed(_)) {
             return Err(tonic::Status::unimplemented(format!(
@@ -1957,7 +2025,7 @@ impl ZmqEngineClient {
             )));
         }
         let args = body.map(json_to_msgpack).into_iter().collect();
-        self.control_calls(method, method, args, wait).await
+        self.control_calls(method, method, args, wait, ok).await
     }
 
     /// Local liveness: false once the connection observed `ENGINE_CORE_DEAD` or a transport
@@ -1989,6 +2057,14 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.flush_aborts().await,
             ZmqBackend::Sglang(client) => client.flush_aborts().await,
             ZmqBackend::Trtllm(client) => client.flush_aborts().await,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn hold_tokenspeed_input_credit(&self) -> Option<Arc<dyn Send + Sync>> {
+        match &self.backend {
+            ZmqBackend::TokenSpeed(c) => Some(c.hold_input_credit().await),
+            _ => None,
         }
     }
 
@@ -2200,6 +2276,17 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.last_output_at(),
             ZmqBackend::Sglang(client) => client.last_output_at(),
             ZmqBackend::Trtllm(client) => client.last_output_at(),
+        }
+    }
+
+    /// When the engine last sent a scheduler output batch, `None` before the first; dispatches
+    /// and control-only frames (utility replies, DP wave notices) never move it.
+    pub fn last_scheduler_output_at(&self) -> Option<Instant> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.last_scheduler_output_at(),
+            ZmqBackend::TokenSpeed(client) => client.last_scheduler_output_at(),
+            ZmqBackend::Sglang(client) => client.last_scheduler_output_at(),
+            ZmqBackend::Trtllm(client) => client.last_scheduler_output_at(),
         }
     }
 
@@ -2431,6 +2518,19 @@ impl ZmqEngineClient {
             return Some(engine_index);
         };
         self.meta.tokenspeed.ranks.rank_of_index(engine_index)
+    }
+
+    /// The routing rank `e` serves: the handshake rank table's, else its declared rank when that
+    /// rank resolves back to `e` itself, so a shared or shadowed declared rank stays unattributed.
+    fn routing_rank_of(&self, e: &ConnectedEngine) -> Option<usize> {
+        let declared = e.ready_response.data_parallel_rank;
+        let idx = e.engine_id.engine_index();
+        let by_index = idx.and_then(|i| self.rank_of_engine(i));
+        let by_declared = || {
+            let peer = self.ready_response_for_rank(declared)?;
+            std::ptr::eq(peer, &e.ready_response).then_some(declared)
+        };
+        usize::try_from(by_index.or_else(by_declared)?).ok()
     }
 
     fn observed_from(
@@ -2722,15 +2822,26 @@ async fn control_on_every_rank<P: EngineProtocol>(
     method: &str,
     args: Vec<OpaqueValue>,
     wait: Duration,
-) -> Result<Vec<(bool, String)>, tonic::Status> {
-    let calls = client
-        .engines()
-        .iter()
-        .map(|engine| client.call_utility(&engine.engine_id, method, args.clone(), wait));
-    let replies = futures::future::try_join_all(calls)
-        .await
-        .map_err(utility_status)?;
-    Ok(replies.iter().map(control_outcome).collect())
+) -> Vec<Result<(bool, String), tonic::Status>> {
+    // Unbounded callers (e.g. FlushCache) pass Duration::MAX; omit the outer
+    // timer on overflow instead of panicking, matching tokio::time::timeout.
+    let deadline = Instant::now().checked_add(wait);
+    let calls = client.engines().iter().map(|engine| {
+        let call = client.call_utility(&engine.engine_id, method, args.clone(), wait);
+        async move {
+            let out = match deadline {
+                Some(dl) => tokio::time::timeout_at(dl, call).await.unwrap_or_else(|_| {
+                    Err(engine_zmq_client::Error::UtilityTimeout {
+                        method: method.to_string(),
+                        timeout: wait,
+                    })
+                }),
+                None => call.await,
+            };
+            out.map(|v| control_outcome(&v)).map_err(utility_status)
+        }
+    });
+    futures::future::join_all(calls).await
 }
 
 /// Enqueue hints on the worker's input FIFO before the parent's generation.
@@ -4903,6 +5014,123 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn tokenspeed_mixed_non_permutation_encoder_group_omits_misattributed_load() {
+        use engine_zmq_client::{
+            codec::{decode_value, encode_msgpack},
+            protocol::tokenspeed::output::BatchTokenIDOutSlim,
+        };
+
+        use crate::tokenspeed::tests::encode_proto;
+
+        for (label, opaque_rank, indexed_rank) in [
+            ("duplicate-rank-0", 0u32, 0u32),
+            ("out-of-range-rank-2", 2, 0),
+            ("missing-rank-1", 0, 2),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let ready = |rank: u32, tokens: u64| EngineCoreReadyResponse {
+                num_gpu_blocks: 0,
+                data_parallel_rank: rank,
+                kv_cache_size_tokens: Some(tokens),
+                request_types: vec![REQUEST_KIND_ENCODE.to_string()],
+                ..default_ready_response()
+            };
+            let (client, mut opaque, mut indexed) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &hs,
+                    &inp,
+                    &out,
+                    2,
+                    "test-model".into(),
+                    EosTokenIds::default(),
+                    RuntimeType::TokenSpeed,
+                    Duration::from_secs(10),
+                ),
+                connect_to_frontend(&hs, EngineId::from(b"enc-a"), ready(opaque_rank, 10_000)),
+                connect_to_frontend(
+                    &hs,
+                    EngineId::from_engine_index(120),
+                    ready(indexed_rank, 20_000),
+                ),
+            );
+            let client = client.expect("connect mixed non-permutation TokenSpeed group");
+            let opaque = opaque.as_mut().expect("opaque peer");
+            let indexed = indexed.as_mut().expect("indexed peer");
+
+            for (peer, wire_index, running) in [
+                (&mut *indexed, 120u32, 9u64),
+                (&mut *opaque, opaque_rank, 4),
+            ] {
+                let batch = BatchTokenIDOutSlim {
+                    engine_index: wire_index,
+                    num_running: running,
+                    kv_total_pages: 1,
+                    ..Default::default()
+                };
+                let frame = bytes::Bytes::from(encode_msgpack(&batch).unwrap());
+                send_output_past_dispatcher(&client, peer, frame).await;
+            }
+
+            let loads = client.get_loads_by_rank();
+            assert!(
+                loads.loads.is_empty(),
+                "{label}: non-permutation mixed group must omit rank loads, got {:?}",
+                loads.loads
+            );
+            assert_eq!(loads.dp_rank_count, 2, "{label}: dp_rank_count");
+            assert_eq!(loads.verified_dp_rank_count(), None, "{label}: unverified");
+            assert!(client.rank_load_sample_by_rank(0).is_none(), "{label}");
+            assert!(client.rank_load_sample_by_rank(1).is_none(), "{label}");
+            assert!(client.load_rank_indices(None).is_empty(), "{label}");
+            assert_eq!(client.rank_of_engine(120), None, "{label}");
+            assert!(client.engine_load(120).is_none(), "{label}");
+            assert!(client.engine_load(opaque_rank).is_none(), "{label}");
+            assert!(client.ready_response_for_rank(0).is_none(), "{label}");
+            assert!(client.ready_response_for_rank(1).is_none(), "{label}");
+
+            let rendezvous = EncodeRendezvous {
+                bootstrap_host: "127.0.0.1".to_string(),
+                bootstrap_port: 9000,
+            };
+            client
+                .encode_tokenspeed(encode_proto(40), &rendezvous)
+                .await
+                .expect("residue 0 dispatches to opaque peer");
+            client
+                .encode_tokenspeed(encode_proto(41), &rendezvous)
+                .await
+                .expect("residue 1 dispatches to indexed peer");
+            let opaque_frames = tokio::time::timeout(Duration::from_secs(5), opaque.recv_request())
+                .await
+                .expect("opaque peer receives residue-0 encode")
+                .expect("opaque frame ok");
+            let indexed_frames =
+                tokio::time::timeout(Duration::from_secs(5), indexed.recv_request())
+                    .await
+                    .expect("indexed peer receives residue-1 encode")
+                    .expect("indexed frame ok");
+            for (peer_label, frames, expected_room) in [
+                ("opaque", &opaque_frames, 40i64),
+                ("indexed", &indexed_frames, 41i64),
+            ] {
+                assert_eq!(
+                    TokenSpeedRequestType::from_frame(frames[0].as_ref()),
+                    Some(TokenSpeedRequestType::Encode),
+                    "{label}: {peer_label} request type"
+                );
+                let payload = decode_value(&frames[1]).expect("decode encode request payload");
+                assert_eq!(
+                    payload[6].as_i64(),
+                    Some(expected_room),
+                    "{label}: {peer_label} bootstrap_room"
+                );
+            }
+        }
+    }
+
     async fn send_output_past_dispatcher(
         client: &ZmqEngineClient,
         peer: &mut MockEngine,
@@ -5552,15 +5780,295 @@ mod tests {
     async fn an_rl_operation_on_a_wire_without_control_calls_is_refused_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let client = tokenspeed_ranks(&dir.path().join("n"), vec![default_ready_response()]).await;
+        let mut ok = None;
         let error = client
-            .rl_control_call("pause_generation", None, Duration::from_secs(1))
+            .rl_control_ranks("pause_generation", None, Duration::from_secs(1), &mut ok)
             .await
             .expect_err("refused");
         assert_eq!(error.code(), Code::Unimplemented);
+        assert!(ok.is_none());
         assert!(
             error.message().contains("declares no control reply"),
             "{}",
             error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_control_calls_ranks_reports_handshake_ranks_on_partial_failure_and_timeout()
+    {
+        async fn answer(engines: &mut [MockEngine], replies: [Option<(bool, Option<&str>)>; 2]) {
+            use engine_zmq_client::{
+                codec::{decode_msgpack, encode_msgpack},
+                protocol::{control::ControlReplySlim, tokenspeed::request::TokenSpeedRequestType},
+            };
+
+            let ids: Vec<i64> = futures::future::join_all(engines.iter_mut().map(|e| async move {
+                let frames = e.recv_request().await.unwrap();
+                assert_eq!(
+                    TokenSpeedRequestType::from_frame(frames[0].as_ref()),
+                    Some(TokenSpeedRequestType::Control)
+                );
+                let (call_id, _, _): (i64, String, Vec<OpaqueValue>) =
+                    decode_msgpack(frames[1].as_ref()).unwrap();
+                call_id
+            }))
+            .await;
+            for (idx, ((e, call_id), reply)) in engines.iter_mut().zip(ids).zip(replies).enumerate()
+            {
+                if let Some((success, message)) = reply {
+                    let wire = ControlReplySlim {
+                        call_id,
+                        success,
+                        message: message.map(str::to_string),
+                        engine_index: idx as u32,
+                    };
+                    e.send_output(vec![bytes::Bytes::from(encode_msgpack(&wire).unwrap())])
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ready = |dp_rank: u32| EngineCoreReadyResponse {
+            data_parallel_rank: dp_rank,
+            positional_layouts: BTreeMap::from([(
+                "ControlReplySlim".to_string(),
+                ["call_id", "success", "message", "engine_index"]
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            )]),
+            ..default_ready_response()
+        };
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &input,
+                &output,
+                2,
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all([
+                connect_to_frontend(&hs, EngineId::from_engine_index(0), ready(1)),
+                connect_to_frontend(&hs, EngineId::from_engine_index(1), ready(0)),
+            ]),
+        );
+        let client = client.expect("adapter connect");
+        let mut engines: Vec<MockEngine> = engines.into_iter().map(Result::unwrap).collect();
+
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client.flush_cache_ranks(0.0, Duration::from_secs(5), &mut ok),
+            answer(&mut engines, [Some((true, None)), Some((true, None))]),
+        );
+        assert!(res.unwrap().0);
+        assert_eq!(ok, Some(vec![Some(1), Some(0)]));
+
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client.flush_cache_ranks(0.0, Duration::from_secs(5), &mut ok),
+            answer(
+                &mut engines,
+                [Some((true, None)), Some((false, Some("rank 0 busy")))]
+            ),
+        );
+        let (success, msg) = res.unwrap();
+        assert!(!success && msg.contains("rank 0 busy"));
+        assert_eq!(ok, Some(vec![Some(1)]));
+
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client.rl_control_ranks("flush_cache", None, Duration::from_secs(1), &mut ok),
+            answer(&mut engines, [None, Some((true, None))]),
+        );
+        assert_eq!(res.unwrap_err().code(), Code::DeadlineExceeded);
+        assert_eq!(ok, Some(vec![Some(0)]));
+
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client.rl_control_ranks("flush_cache", None, Duration::from_secs(5), &mut ok),
+            answer(
+                &mut engines,
+                [Some((false, Some("e1"))), Some((false, Some("e0")))]
+            ),
+        );
+        assert_eq!(res.unwrap().iter().filter(|(ok, _)| *ok).count(), 0);
+        assert_eq!(ok, Some(vec![]));
+
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client.flush_cache_ranks(0.0, Duration::MAX, &mut ok),
+            answer(&mut engines, [Some((true, None)), Some((true, None))]),
+        );
+        assert!(res.unwrap().0);
+        assert_eq!(ok, Some(vec![Some(1), Some(0)]));
+
+        // Non-contiguous / defaulted declared ranks: both peers declare dp_rank=0, so routing
+        // rank must come from the handshake rank table (engine index 1 -> rank 1), not declared 0.
+        let dir2 = tempfile::tempdir().unwrap();
+        let ep2 = |name: &str| format!("ipc://{}", dir2.path().join(name).display());
+        let (hs2, in2, out2) = (ep2("hs.sock"), ep2("in.sock"), ep2("out.sock"));
+        let (client2, engines2) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs2,
+                &in2,
+                &out2,
+                2,
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all([
+                connect_to_frontend(&hs2, EngineId::from_engine_index(0), ready(0)),
+                connect_to_frontend(&hs2, EngineId::from_engine_index(1), ready(0)),
+            ]),
+        );
+        let client2 = client2.expect("adapter connect");
+        let mut engines2: Vec<MockEngine> = engines2.into_iter().map(Result::unwrap).collect();
+        let mut ok = None;
+        let (res, ()) = tokio::join!(
+            client2.flush_cache_ranks(0.0, Duration::from_secs(5), &mut ok),
+            answer(
+                &mut engines2,
+                [Some((false, Some("busy 0"))), Some((true, None))]
+            ),
+        );
+        assert!(!res.unwrap().0);
+        assert_eq!(
+            ok,
+            Some(vec![Some(1)]),
+            "defaulted declared rank 0 must resolve engine 1 via rank table to Some(1)"
+        );
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_control_calls_ranks_bounds_queued_admission_and_drain_by_shared_deadline() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, encode_msgpack},
+            protocol::{control::ControlReplySlim, tokenspeed::request::TokenSpeedRequestType},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ready = |dp_rank: u32| EngineCoreReadyResponse {
+            data_parallel_rank: dp_rank,
+            positional_layouts: BTreeMap::from([(
+                "ControlReplySlim".to_string(),
+                ["call_id", "success", "message", "engine_index"]
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            )]),
+            ..default_ready_response()
+        };
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &input,
+                &output,
+                2,
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all([
+                connect_to_frontend(&hs, EngineId::from_engine_index(0), ready(0)),
+                connect_to_frontend(&hs, EngineId::from_engine_index(1), ready(1)),
+            ]),
+        );
+        let client = client.expect("adapter connect");
+        let mut engines: Vec<MockEngine> = engines.into_iter().map(Result::unwrap).collect();
+        let ZmqBackend::TokenSpeed(ref inner) = client.backend else {
+            panic!("expected TokenSpeed backend");
+        };
+        let rank0_id = inner.engines()[0].engine_id.clone();
+        // Admission-only writes (no engine reply awaited) prove backpressure actually blocks the
+        // input writer before `rl_control_ranks` starts.
+        let stalls = futures::future::join_all((0..3).map(|_| {
+            inner.send_typed(
+                &rank0_id,
+                TokenSpeedRequestType::Control.to_frame(),
+                vec![0u8; 32 << 20],
+                Vec::new(),
+            )
+        }));
+        tokio::pin!(stalls);
+        tokio::select! {
+            biased;
+            _ = &mut stalls => panic!("stall writes must block on backpressure while rank 0 is unread"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+
+        let budget = Duration::from_millis(1000);
+        let queue_delay = Duration::from_millis(300);
+        let mut ok = None;
+        let ((result, elapsed), ()) = tokio::join!(
+            async {
+                let started = Instant::now();
+                let res = tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    client.rl_control_ranks("flush_cache", None, budget, &mut ok),
+                )
+                .await;
+                (res, started.elapsed())
+            },
+            async {
+                tokio::select! {
+                    biased;
+                    _ = &mut stalls => panic!("stall writes must stay blocked until rank 0 drains"),
+                    () = tokio::time::sleep(queue_delay) => {}
+                }
+                for _ in 0..3 {
+                    let frames = engines[0].recv_request().await.unwrap();
+                    assert_eq!(
+                        TokenSpeedRequestType::from_frame(frames[0].as_ref()),
+                        Some(TokenSpeedRequestType::Control)
+                    );
+                }
+                for res in tokio::time::timeout(Duration::from_secs(2), &mut stalls)
+                    .await
+                    .expect("stall writes must finish once rank 0 drains")
+                {
+                    res.expect("stall write ok");
+                }
+                let frames1 = engines[1].recv_request().await.unwrap();
+                let (call_id1, _, _): (i64, String, Vec<OpaqueValue>) =
+                    decode_msgpack(frames1[1].as_ref()).unwrap();
+                let wire = ControlReplySlim {
+                    call_id: call_id1,
+                    success: true,
+                    message: None,
+                    engine_index: 1,
+                };
+                engines[1]
+                    .send_output(vec![bytes::Bytes::from(encode_msgpack(&wire).unwrap())])
+                    .await
+                    .unwrap();
+                let _frames0 = engines[0].recv_request().await.unwrap();
+            }
+        );
+        let status = result
+            .expect("control call must finish within the shared deadline")
+            .expect_err("silent rank 0 must time out");
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        assert_eq!(
+            ok,
+            Some(vec![Some(1)]),
+            "confirmed rank 1 must be retained across shared-deadline timeout"
+        );
+        assert!(
+            elapsed >= budget && elapsed < Duration::from_millis(1200),
+            "control call must bound write admission + drain to shared deadline ({budget:?}..1200ms): {elapsed:?}"
         );
     }
 
@@ -6608,6 +7116,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vllm_rank_forwards_measured_active_token_usage_and_rejects_invalid() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{EngineCoreOutputs, RequestBatchOutputs},
+                stats::SchedulerStats,
+            },
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        for (step, (running, waiting, kv, expected_active)) in [
+            (2_u64, 1_u64, 0.25_f64, Some(0.25)),
+            (0, 1, 0.15, Some(0.15)),
+            (1, 0, 0.0, Some(0.0)),
+            (1, 0, 1.0, Some(1.0)),
+            (2, 0, f64::NAN, None),
+            (3, 0, 1.5, None),
+            (4, 0, -0.1, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let msg = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                scheduler_stats: Some(SchedulerStats {
+                    num_running_reqs: running,
+                    num_waiting_reqs: waiting,
+                    kv_cache_usage: kv,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            engine
+                .send_output(vec![bytes::Bytes::from(encode_msgpack(&msg).unwrap())])
+                .await
+                .expect("send stats");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(snap) = client.rank_load(0) {
+                    let kv_matches = (kv.is_nan() && snap.token_usage.is_nan())
+                        || (snap.token_usage - kv).abs() < 1e-9;
+                    if snap.num_running_reqs == running as i32
+                        && snap.num_waiting_reqs == waiting as i32
+                        && kv_matches
+                    {
+                        break;
+                    }
+                }
+                assert!(Instant::now() < deadline, "step {step} stats recorded");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let loads = client.get_loads();
+            let bulk = client.rank_loads_by_rank();
+            let sample = client.rank_load_sample_by_rank(0).expect("rank 0 sample");
+            let (observed, _) = client.observed_load(0).expect("observed load");
+            for snapshot in [
+                &loads.loads[0],
+                &bulk.loads[0].snapshot,
+                &sample.snapshot,
+                &observed,
+            ] {
+                assert_eq!(
+                    snapshot.active_token_usage, expected_active,
+                    "step {step} (running={running}, kv={kv})"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn rank_loads_clear_after_terminal_engine_disconnect() {
         use engine_zmq_client::{
             codec::encode_msgpack,
@@ -6863,5 +7441,483 @@ mod tests {
                 other => panic!("iteration {iteration}: expected Abort, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_decode_charges_local_tail_and_keeps_true_prompt_tokens() {
+        use std::collections::BTreeSet;
+
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::output::{
+                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+            },
+        };
+        use futures::StreamExt;
+
+        let make_req =
+            |id: &str, len: usize, kv_json: Option<&str>, prompt_logprobs: Option<i32>| {
+                vllm::GenerateRequest {
+                    request_id: id.to_string(),
+                    input: Some(vllm::generate_request::Input::Tokenized(
+                        vllm::TokenizedInput {
+                            original_text: String::new(),
+                            input_ids: vec![5; len],
+                        },
+                    )),
+                    kv_transfer_params_json: kv_json.map(str::to_string),
+                    sampling_params: Some(vllm::SamplingParams {
+                        max_tokens: Some(4),
+                        prompt_logprobs,
+                        ..Default::default()
+                    }),
+                    stream: true,
+                    ..Default::default()
+                }
+            };
+        let finish_id = |id: &str| {
+            let out = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.to_string().into(),
+                    new_token_ids: vec![7],
+                    finish_reason: Some(EngineCoreFinishReason::Stop),
+                    ..Default::default()
+                }],
+                finished_requests: Some(BTreeSet::from([id.to_string()])),
+                ..Default::default()
+            });
+            vec![bytes::Bytes::from(encode_msgpack(&out).unwrap())]
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let mut regular = client
+            .generate_vllm_streams(make_req("plain", 500, None, None))
+            .await
+            .expect("plain");
+        assert_eq!(next_add(&mut engine).await.request_id, "plain");
+        assert_eq!(client.prefill_pending_tokens(), 500);
+        engine.send_output(finish_id("plain")).await.unwrap();
+        while let Some(item) = regular[0].next().await {
+            item.expect("plain item");
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        const DECODE: Option<&str> = Some(r#"{"do_remote_prefill":true}"#);
+        let mut dec = client
+            .generate_vllm_streams(make_req("dec-default", 500, DECODE, None))
+            .await
+            .expect("decode");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-default");
+        assert_eq!(client.prefill_pending_tokens(), 1);
+        engine.send_output(finish_id("dec-default")).await.unwrap();
+        let mut reported = Vec::new();
+        while let Some(item) = dec[0].next().await {
+            let resp = item.expect("decode item");
+            match resp.response {
+                Some(vllm::generate_response::Response::Chunk(c)) => {
+                    reported.push(c.prompt_tokens);
+                }
+                Some(vllm::generate_response::Response::Complete(c)) => {
+                    reported.push(c.prompt_tokens);
+                }
+                _ => {}
+            }
+        }
+        assert!(!reported.is_empty());
+        assert!(
+            reported.iter().all(|&tokens| tokens == 500),
+            "true prompt_tokens must be preserved on stream responses: {reported:?}"
+        );
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        client.note_kv_transfer_config("NixlConnector", "kv_consumer", 3);
+        let dec_tail = client
+            .generate_vllm_streams(make_req("dec-tail3", 500, DECODE, None))
+            .await
+            .expect("decode tail 3");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-tail3");
+        assert_eq!(client.prefill_pending_tokens(), 3);
+        drop(dec_tail);
+        client.flush_aborts().await;
+        assert!(matches!(
+            engine.recv().await.unwrap(),
+            EngineInbound::Abort(ids) if ids == ["dec-tail3"]
+        ));
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let dec_short = client
+            .generate_vllm_streams(make_req("dec-short", 2, DECODE, None))
+            .await
+            .expect("decode short");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-short");
+        assert_eq!(client.prefill_pending_tokens(), 2);
+        drop(dec_short);
+        client.flush_aborts().await;
+        assert!(matches!(
+            engine.recv().await.unwrap(),
+            EngineInbound::Abort(ids) if ids == ["dec-short"]
+        ));
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let scored = client
+            .generate_vllm_streams(make_req("dec-scored", 500, DECODE, Some(0)))
+            .await
+            .expect("scored decode");
+        assert_eq!(next_add(&mut engine).await.request_id, "dec-scored");
+        assert_eq!(client.prefill_pending_tokens(), 500);
+        drop(scored);
+        client.flush_aborts().await;
+        assert!(matches!(
+            engine.recv().await.unwrap(),
+            EngineInbound::Abort(ids) if ids == ["dec-scored"]
+        ));
+        assert_eq!(client.prefill_pending_tokens(), 0);
+    }
+
+    #[tokio::test]
+    async fn vllm_fan_out_charges_prompt_once_and_clears_on_output_and_cancel() {
+        use std::collections::BTreeSet;
+
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::output::{
+                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+            },
+        };
+        use futures::StreamExt;
+
+        let fan_req = |id: &str, n: u32, kv_json: Option<&str>| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 400],
+                },
+            )),
+            kv_transfer_params_json: kv_json.map(str::to_string),
+            sampling_params: Some(vllm::SamplingParams {
+                n,
+                max_tokens: Some(4),
+                temperature: Some(0.8),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        let step_id = |id: &str, finish: Option<EngineCoreFinishReason>| {
+            let out = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.to_string().into(),
+                    new_token_ids: vec![9],
+                    finish_reason: finish,
+                    ..Default::default()
+                }],
+                finished_requests: finish.map(|_| BTreeSet::from([id.to_string()])),
+                ..Default::default()
+            });
+            vec![bytes::Bytes::from(encode_msgpack(&out).unwrap())]
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let mut streams = client
+            .generate_vllm_streams(fan_req("fan-a", 4, None))
+            .await
+            .expect("fan-out");
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            ids.push(next_add(&mut engine).await.request_id);
+        }
+        assert_eq!(ids, ["fan-a-0", "fan-a-1", "fan-a-2", "fan-a-3"]);
+        assert_eq!(client.prefill_pending_tokens(), 400);
+
+        engine.send_output(step_id("fan-a-2", None)).await.unwrap();
+        streams[2].next().await.expect("sub 2 chunk").unwrap();
+        assert_eq!(client.prefill_pending_tokens(), 400);
+
+        engine
+            .send_output(step_id("fan-a-0", Some(EngineCoreFinishReason::Stop)))
+            .await
+            .unwrap();
+        while let Some(item) = streams[0].next().await {
+            item.expect("sub 0");
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        for (i, id) in [(1, "fan-a-1"), (2, "fan-a-2"), (3, "fan-a-3")] {
+            engine
+                .send_output(step_id(id, Some(EngineCoreFinishReason::Stop)))
+                .await
+                .unwrap();
+            while let Some(item) = streams[i].next().await {
+                item.expect("sibling");
+            }
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let cancelled = client
+            .generate_vllm_streams(fan_req("fan-b", 4, None))
+            .await
+            .expect("fan-out cancel");
+        for _ in 0..4 {
+            next_add(&mut engine).await;
+        }
+        assert_eq!(client.prefill_pending_tokens(), 400);
+        drop(cancelled);
+        client.flush_aborts().await;
+        let mut aborted = Vec::new();
+        while aborted.len() < 4 {
+            match engine.recv().await.unwrap() {
+                EngineInbound::Abort(ids) => aborted.extend(ids),
+                other => panic!("expected abort, got {other:?}"),
+            }
+        }
+        aborted.sort();
+        assert_eq!(aborted, ["fan-b-0", "fan-b-1", "fan-b-2", "fan-b-3"]);
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let pd_fan = client
+            .generate_vllm_streams(fan_req("fan-pd", 2, Some(r#"{"do_remote_prefill":true}"#)))
+            .await
+            .expect("fan-out with do_remote_prefill");
+        for _ in 0..2 {
+            next_add(&mut engine).await;
+        }
+        assert_eq!(client.prefill_pending_tokens(), 400);
+        drop(pd_fan);
+        client.flush_aborts().await;
+        let mut aborted = Vec::new();
+        while aborted.len() < 2 {
+            match engine.recv().await.unwrap() {
+                EngineInbound::Abort(ids) => aborted.extend(ids),
+                other => panic!("expected abort, got {other:?}"),
+            }
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let mut scored_req = fan_req("fan-scored", 4, None);
+        scored_req.sampling_params.as_mut().unwrap().prompt_logprobs = Some(0);
+        let scored_fan = client
+            .generate_vllm_streams(scored_req)
+            .await
+            .expect("scored fan-out");
+        for _ in 0..4 {
+            next_add(&mut engine).await;
+        }
+        assert_eq!(client.prefill_pending_tokens(), 1_600);
+        drop(scored_fan);
+        client.flush_aborts().await;
+        assert_eq!(client.prefill_pending_tokens(), 0);
+    }
+
+    #[tokio::test]
+    async fn vllm_non_pulling_engine_charges_full_prompt_on_remote_prefill_claim() {
+        let decode_req = |id: &str| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 500],
+                },
+            )),
+            kv_transfer_params_json: Some(r#"{"do_remote_prefill":true}"#.to_string()),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(4),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+
+        for (connector, role, tail, expected) in [
+            ("", "", 0, 500),
+            ("NixlConnector", "kv_producer", 1, 500),
+            ("OffloadingConnector", "kv_both", 1, 500),
+            ("MultiConnector", "kv_consumer", 0, 1),
+            ("MultiConnector", "kv_consumer", 3, 3),
+            ("NixlConnector", "kv_consumer", 0, 1),
+        ] {
+            let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+            client.note_kv_transfer_config(connector, role, tail);
+            let streams = client
+                .generate_vllm_streams(decode_req("dec"))
+                .await
+                .expect("submit");
+            assert_eq!(next_add(&mut engine).await.request_id, "dec");
+            assert_eq!(
+                client.prefill_pending_tokens(),
+                expected,
+                "connector={connector:?} role={role:?} tail={tail}"
+            );
+            drop(streams);
+            client.flush_aborts().await;
+            assert_eq!(client.prefill_pending_tokens(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_dp_fan_out_pins_siblings_to_child_zero_rank_and_handles_opaque_ranks() {
+        let fan_req = |id: &str, n: u32| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 400],
+                },
+            )),
+            sampling_params: Some(vllm::SamplingParams {
+                n,
+                max_tokens: Some(4),
+                temperature: Some(0.8),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let streams = client
+            .generate_vllm_streams(fan_req("dp-fan", 4))
+            .await
+            .expect("indexed dp fan-out");
+        let target = streams[0].engine_id().engine_index().expect("indexed rank") as usize;
+        let other = 1 - target;
+        assert!(
+            streams
+                .iter()
+                .all(|s| s.engine_id() == streams[0].engine_id()),
+            "all fan-out siblings must pin to child 0's rank"
+        );
+        for i in 0..4 {
+            assert_eq!(
+                next_add(&mut engines[target]).await.request_id,
+                format!("dp-fan-{i}")
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), engines[other].recv())
+                .await
+                .is_err(),
+            "other DP rank must receive no fan-out sibling"
+        );
+        assert_eq!(client.prefill_pending_tokens(), 400);
+        drop(streams);
+        client.flush_aborts().await;
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        // Opaque (unindexed) ranks cannot be pinned via `data_parallel_rank`: siblings that
+        // spread across distinct engines each charge their own prompt.
+        let dir2 = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir2.path().join(name).display());
+        let (hs, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (client_res, e0_res, e1_res) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &input,
+                &output,
+                2,
+                "org/repo".to_string(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&hs, EngineId::from(b"opaque-0"), default_ready_response()),
+            connect_to_frontend(&hs, EngineId::from(b"opaque-1"), default_ready_response()),
+        );
+        let client = client_res.expect("opaque dp client");
+        let (mut e0, mut e1) = (e0_res.expect("e0"), e1_res.expect("e1"));
+        let streams = client
+            .generate_vllm_streams(fan_req("opaque-fan", 4))
+            .await
+            .expect("opaque dp fan-out");
+        let ((), ()) = tokio::join!(
+            async {
+                next_add(&mut e0).await;
+                next_add(&mut e0).await;
+            },
+            async {
+                next_add(&mut e1).await;
+                next_add(&mut e1).await;
+            },
+        );
+        assert_eq!(client.prefill_pending_tokens(), 800);
+        drop(streams);
+        client.flush_aborts().await;
+        assert_eq!(client.prefill_pending_tokens(), 0);
+    }
+
+    #[tokio::test]
+    async fn vllm_scored_dp_fan_out_spreads_unpinned_preserves_pin_and_charges_each_choice() {
+        let scored_req = |id: &str, n: u32, pin: Option<i32>| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 400],
+                },
+            )),
+            data_parallel_rank: pin,
+            sampling_params: Some(vllm::SamplingParams {
+                n,
+                max_tokens: Some(4),
+                temperature: Some(0.8),
+                prompt_logprobs: Some(0),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let [e0, e1] = engines.as_mut_slice() else {
+            panic!("expected 2 ranks");
+        };
+
+        let unpinned = client
+            .generate_vllm_streams(scored_req("scored-spread", 2, None))
+            .await
+            .expect("unpinned scored fan-out");
+        assert_ne!(
+            unpinned[0].engine_id(),
+            unpinned[1].engine_id(),
+            "unpinned scored fan-out must spread across idle DP ranks"
+        );
+        let (a0, a1) = tokio::join!(next_add(e0), next_add(e1));
+        assert_eq!(a0.data_parallel_rank, None);
+        assert_eq!(a1.data_parallel_rank, None);
+        assert_eq!(client.prefill_pending_tokens(), 800);
+        drop(unpinned);
+        client.flush_aborts().await;
+        let _ = tokio::join!(e0.recv(), e1.recv());
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let pinned = client
+            .generate_vllm_streams(scored_req("scored-pin", 2, Some(1)))
+            .await
+            .expect("pinned scored fan-out");
+        assert!(
+            pinned
+                .iter()
+                .all(|s| s.engine_id().engine_index() == Some(1)),
+            "explicit caller DP pin must be preserved on scored fan-out"
+        );
+        for i in 0..2 {
+            let add = next_add(e1).await;
+            assert_eq!(add.request_id, format!("scored-pin-{i}"));
+            assert_eq!(add.data_parallel_rank, Some(1));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), e0.recv())
+                .await
+                .is_err(),
+            "unselected DP rank must receive no pinned sibling"
+        );
+        assert_eq!(client.prefill_pending_tokens(), 800);
+        drop(pinned);
+        client.flush_aborts().await;
+        assert_eq!(client.prefill_pending_tokens(), 0);
     }
 }

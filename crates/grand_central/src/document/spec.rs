@@ -816,7 +816,8 @@ pub struct PeerReadSpec {
     #[schemars(range(min = 1))]
     pub min_tokens: u32,
     /// A worker label: only workers of one value of it read from each other.
-    /// Absent, all workers of one cache identity and one `InferencePool` do.
+    /// Absent, workers with a `pairing_protocol` read within their own protocol,
+    /// and workers without one share a group.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub domain_label: Option<String>,
@@ -2230,7 +2231,7 @@ pub struct AdmissionQueue {
     )]
     #[schemars(extend("minimum" = 1, "maximum" = 100))]
     pub limit_percent: u8,
-    /// After this many milliseconds, the first waiting ticket goes ahead of higher
+    /// After this many milliseconds, at most one ticket per interval goes ahead of higher
     /// bands when a worker has room. It can use the worker's whole ceiling,
     /// ignoring `limit_percent`. From 1 to under the queue's `timeout_ms`; optional on every order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2255,9 +2256,9 @@ pub struct AdmissionQueue {
     /// that keeps watching for eviction can also end a stream with an error
     /// after its first byte.
     /// The standalone SMG gateway and the controller both treat `always`
-    /// as `before_first_byte` and never requeue. On eviction the gateway
-    /// returns HTTP 503 before sending headers. If headers have already
-    /// gone out, the body ends without a data frame.
+    /// as `before_first_byte`. On eviction before the first byte, a standalone
+    /// gateway re-queues via `put_back` on a `single` binding over gRPC (when
+    /// accepted and not carrying a client `rid`); other paths return HTTP 503.
     /// Enabling eviction in a bound admission without a higher queue that
     /// sets `can_preempt: true` gives a startup warning. The spec still loads.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -3636,6 +3637,11 @@ impl PolicySpec {
     /// the document does not list: the validator refuses that binding.
     pub(crate) fn sessions_of(&self, binding: &BindingSpec) -> Option<&SessionsSpec> {
         self.sessions.get(binding.sessions.as_ref()?)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(in crate::document) const fn is_for_copies(&self) -> bool {
+        self.for_copies
     }
 
     /// Whether a binding names the admission `name`. The validator checks

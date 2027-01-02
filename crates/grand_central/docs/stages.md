@@ -468,6 +468,7 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 - The scorer spills to the least booked worker when both spread thresholds are crossed.
 
 - At a phase other than prefill every worker ties.
+  A non-prefill binding or side that can run `bucket`, including via `override: allowed`, warns once at start and under [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start).
 
 - The standalone controller serves this stage: it reports each lease's issue and dispatch to it.
 

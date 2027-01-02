@@ -34,7 +34,9 @@ use super::{
     process::preprocessor_config_for,
     settings::MultimodalSettings,
 };
-use crate::{observability::metrics::Metrics, policies::PolicyRegistry};
+use crate::{observability::metrics::Metrics, policies::PolicyRegistry, sync_barrier::SyncBox};
+
+type RuntimeOverlayEntry = (RuntimeType, Option<SyncBox<Arc<MultimodalModelConfig>>>);
 
 #[derive(Debug)]
 pub(crate) struct MultimodalModelConfig {
@@ -44,7 +46,7 @@ pub(crate) struct MultimodalModelConfig {
     vision_processors: DashMap<&'static str, Arc<VisionProcessors>>,
     audio_processors: DashMap<&'static str, AudioProcessor>,
     image_fingerprints: RwLock<Vec<ImageFingerprint>>,
-    runtime_overlays: RwLock<Vec<(RuntimeType, Option<Arc<MultimodalModelConfig>>)>>,
+    runtime_overlays: RwLock<Vec<RuntimeOverlayEntry>>,
 }
 
 #[derive(Debug)]
@@ -158,14 +160,14 @@ impl MultimodalModelConfig {
             .iter()
             .find(|(built_for, _)| *built_for == runtime)
         {
-            return built.clone();
+            return built.as_ref().map(|c| Arc::clone(&**c));
         }
         let built = self.runtime_overlay(spec, runtime, None).map(Arc::new);
         let mut overlays = self.runtime_overlays.write();
         match overlays.iter().find(|(built_for, _)| *built_for == runtime) {
-            Some((_, first)) => first.clone(),
+            Some((_, first)) => first.as_ref().map(|c| Arc::clone(&**c)),
             None => {
-                overlays.push((runtime, built.clone()));
+                overlays.push((runtime, built.as_ref().map(|c| SyncBox::new(Arc::clone(c)))));
                 built
             }
         }
@@ -459,29 +461,29 @@ enum RegisteredConfigSource {
 /// 1. Preloaded from `GetTokenizer` bundles or tekken-only snapshots during tokenizer registration.
 /// 2. Lazy-loaded from local disk / HF on first multimodal request.
 pub struct MultimodalConfigRegistry {
-    entries: DashMap<String, ConfigEntry>,
+    entries: SyncBox<DashMap<String, ConfigEntry>>,
     next_epoch: AtomicU64,
     tokenizer_registry: Option<Arc<TokenizerRegistry>>,
-    config_sources: DashMap<String, RegisteredConfigSource>,
+    config_sources: SyncBox<DashMap<String, RegisteredConfigSource>>,
 }
 
 impl MultimodalConfigRegistry {
     /// Build a registry without tokenizer liveness checks, for the worker path and tests.
     pub(crate) fn new() -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: SyncBox::new(DashMap::new()),
             next_epoch: AtomicU64::new(1),
             tokenizer_registry: None,
-            config_sources: DashMap::new(),
+            config_sources: SyncBox::new(DashMap::new()),
         }
     }
 
     pub(crate) fn with_tokenizer_registry(tokenizer_registry: Arc<TokenizerRegistry>) -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: SyncBox::new(DashMap::new()),
             next_epoch: AtomicU64::new(1),
             tokenizer_registry: Some(tokenizer_registry),
-            config_sources: DashMap::new(),
+            config_sources: SyncBox::new(DashMap::new()),
         }
     }
 

@@ -1,8 +1,8 @@
-//! Leases a file remembers past their dispatch deadline, so a late dispatch is counted.
+//! Leases a file remembers past a dispatch deadline or a repeat, so a late dispatch is counted.
 
-use std::{collections::VecDeque, time::Instant};
+use std::{cmp::Ordering, collections::VecDeque, time::Instant};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{FirstSaid, Key};
 #[cfg(feature = "controller")]
@@ -15,6 +15,14 @@ use crate::{
     tracking::lease::{Side, REMEMBERED, REMEMBERED_FOR},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Order,
+    Repeat,
+    #[cfg(feature = "controller")]
+    Held,
+}
+
 pub(super) struct Kept {
     pub(super) sides: Sides,
     pub(super) keyed: bool,
@@ -23,12 +31,18 @@ pub(super) struct Kept {
     /// `0` says none.
     pub(super) prefill_row: u64,
     pub(super) held_tokens: u32,
+    kind: Kind,
     ended: Instant,
 }
 
 impl Kept {
     pub(super) const fn said(&self) -> FirstSaid {
         (self.canary, self.prefill_row, self.held_tokens, self.named)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) const fn again(&self) -> bool {
+        matches!(self.kind, Kind::Repeat)
     }
 }
 
@@ -41,13 +55,91 @@ struct Tables {
     /// A place whose lease left since names none in `leases`, or one a later end kept under the
     /// same key: its instant tells the two apart.
     order: VecDeque<(Instant, Key)>,
+    /// Live deadline-ended leases in `leases`.
+    ordered: usize,
+    /// The places repeats made. At the bound they leave ahead of those in `order`.
+    repeats: VecDeque<(Instant, Key)>,
+    /// Live repeat-ended leases in `leases` by gateway.
+    repeated: FxHashMap<GatewayId, usize>,
     #[cfg(feature = "controller")]
     offers: FxHashMap<Key, KeptOffer>,
 }
 
+fn live_in(leases: &FxHashMap<Key, Box<Kept>>, (ended, key): (Instant, Key), kind: Kind) -> bool {
+    leases
+        .get(&key)
+        .is_some_and(|kept| kept.ended == ended && kept.kind == kind)
+}
+
+fn insert_sorted(queue: &mut VecDeque<(Instant, Key)>, place: (Instant, Key)) {
+    if queue
+        .back()
+        .is_some_and(|&(last, _)| place.0.cmp(&last) == Ordering::Less)
+    {
+        let at = queue.partition_point(|&(at, _)| at <= place.0);
+        queue.insert(at, place);
+    } else {
+        queue.push_back(place);
+    }
+}
+
+fn reclaim_dead(
+    queue: &mut VecDeque<(Instant, Key)>,
+    leases: &FxHashMap<Key, Box<Kept>>,
+    kind: Kind,
+) -> bool {
+    if queue.back().is_some_and(|&p| !live_in(leases, p, kind)) {
+        queue.pop_back();
+        return true;
+    }
+    if queue.front().is_some_and(|&p| !live_in(leases, p, kind)) {
+        queue.pop_front();
+        return true;
+    }
+    let before = queue.len();
+    let mut seen = FxHashSet::default();
+    queue.retain(|&p| live_in(leases, p, kind) && seen.insert(p.1));
+    queue.len() < before
+}
+
 impl Tables {
+    fn places(&self) -> usize {
+        self.order.len() + self.repeats.len()
+    }
+
+    fn first_ended(&self) -> Option<Instant> {
+        [self.order.front(), self.repeats.front()]
+            .into_iter()
+            .flatten()
+            .map(|&(at, _)| at)
+            .min()
+    }
+
+    fn let_go(&mut self, place: (Instant, Key), kind: Kind) {
+        if live_in(&self.leases, place, kind) {
+            self.remove(&place.1);
+        }
+    }
+
+    fn uncount(&mut self, gateway: GatewayId, kind: Kind) {
+        match kind {
+            Kind::Order => self.ordered -= 1,
+            Kind::Repeat => {
+                if let Some(n) = self.repeated.get_mut(&gateway) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.repeated.remove(&gateway);
+                    }
+                }
+            }
+            #[cfg(feature = "controller")]
+            Kind::Held => {}
+        }
+    }
+
     fn remove(&mut self, key: &Key) -> Option<Box<Kept>> {
         let kept = self.leases.remove(key)?;
+        self.uncount(key.0, kept.kind);
         #[cfg(feature = "controller")]
         if !self.offers.is_empty() {
             self.offers.remove(key);
@@ -57,11 +149,13 @@ impl Tables {
 }
 
 /// The aged places one end lets go at most ([`Remembered::keep`]): two for the one it adds, so
-/// the aged ones leave under any run of ends, and no end walks the order.
+/// aged entries leave under any run of ends; dead places at the bound compact in one pass only
+/// when neither end of a deque is dead.
 const AGED_AN_END: usize = 2;
 
 impl Remembered {
     /// `true` where the first place is new: its file's pass is asked for it.
+    #[cfg(any(test, feature = "controller"))]
     pub(super) fn keep(
         &mut self,
         key: Key,
@@ -70,14 +164,21 @@ impl Remembered {
         said: FirstSaid,
         ended: Instant,
     ) -> bool {
+        self.keep_as(key, sides, (keyed, false), said, ended)
+    }
+
+    /// [`Self::keep`], also for a lease a repeat ended (`again`): that one is not kept where
+    /// live deadlines hold every place.
+    pub(super) fn keep_as(
+        &mut self,
+        key: Key,
+        sides: Sides,
+        (keyed, again): (bool, bool),
+        said: FirstSaid,
+        ended: Instant,
+    ) -> bool {
         self.let_aged_go(ended, AGED_AN_END);
-        let places = self.0.as_deref().map_or(0, |tables| tables.order.len());
-        if places >= REMEMBERED {
-            self.let_first_go();
-        }
-        let tables = self.0.get_or_insert_with(Box::default);
-        let first = tables.order.is_empty();
-        tables.order.push_back((ended, key));
+        let kind = if again { Kind::Repeat } else { Kind::Order };
         let (canary, prefill_row, held_tokens, named) = said;
         let kept = Kept {
             sides,
@@ -86,14 +187,47 @@ impl Remembered {
             named,
             prefill_row,
             held_tokens,
+            kind,
             ended,
         };
+        if let Some(tables) = &mut self.0 {
+            if tables
+                .leases
+                .get(&key)
+                .is_some_and(|old| old.ended == ended && old.kind == kind)
+            {
+                #[cfg(feature = "controller")]
+                if !tables.offers.is_empty() {
+                    tables.offers.remove(&key);
+                }
+                tables.leases.insert(key, Box::new(kept));
+                return false;
+            }
+        }
+        let places = self.0.as_deref().map_or(0, Tables::places);
+        if places >= REMEMBERED && !self.let_dead_order_go() && !self.let_most_repeated_go() {
+            if again {
+                return false;
+            }
+            self.let_first_go();
+        }
+        let tables = self.0.get_or_insert_with(Box::default);
+        let asks = tables.first_ended().is_none_or(|first| ended < first);
+        if again {
+            insert_sorted(&mut tables.repeats, (ended, key));
+            *tables.repeated.entry(key.0).or_default() += 1;
+        } else {
+            insert_sorted(&mut tables.order, (ended, key));
+            tables.ordered += 1;
+        }
         #[cfg(feature = "controller")]
         if !tables.offers.is_empty() {
             tables.offers.remove(&key);
         }
-        tables.leases.insert(key, Box::new(kept));
-        first
+        if let Some(old) = tables.leases.insert(key, Box::new(kept)) {
+            tables.uncount(key.0, old.kind);
+        }
+        asks
     }
 
     pub(super) fn get(&mut self, key: &Key, now: Instant) -> Option<&Kept> {
@@ -123,10 +257,13 @@ impl Remembered {
             named,
             prefill_row,
             held_tokens,
+            kind: Kind::Held,
             ended: held,
         };
         let tables = self.0.get_or_insert_with(Box::default);
-        tables.leases.insert(key, Box::new(kept));
+        if let Some(old) = tables.leases.insert(key, Box::new(kept)) {
+            tables.uncount(key.0, old.kind);
+        }
     }
 
     #[cfg(feature = "controller")]
@@ -160,9 +297,7 @@ impl Remembered {
     pub(super) fn take(&mut self, key: &Key) -> Option<Kept> {
         let tables = self.0.as_mut()?;
         let kept = tables.remove(key)?;
-        if tables.order.is_empty() && tables.leases.is_empty() {
-            self.clear();
-        }
+        self.clear_spent();
         Some(*kept)
     }
 
@@ -170,6 +305,7 @@ impl Remembered {
         if let Some(tables) = &mut self.0 {
             tables.remove(key);
         }
+        self.clear_spent();
     }
 
     pub(super) fn settle(&mut self, key: &Key, side: Side, ended: LeaseState) {
@@ -190,13 +326,62 @@ impl Remembered {
     }
 
     fn let_aged_go(&mut self, now: Instant, places: usize) {
+        let pop = |q: &mut VecDeque<(Instant, Key)>| {
+            let due = q.front().is_some_and(|&(at, _)| aged(at, now));
+            due.then(|| q.pop_front()).flatten()
+        };
         for _ in 0..places {
-            let first = self.0.as_deref().and_then(|tables| tables.order.front());
-            if !first.is_some_and(|&(ended, _)| aged(ended, now)) {
-                return;
+            let Some(t) = &mut self.0 else {
+                break;
+            };
+            let (r, f) = (pop(&mut t.repeats), pop(&mut t.order));
+            if let Some(p) = r {
+                t.let_go(p, Kind::Repeat);
             }
-            self.let_first_go();
+            if let Some(p) = f {
+                t.let_go(p, Kind::Order);
+            }
+            if r.is_none() && f.is_none() {
+                break;
+            }
         }
+        self.clear_spent();
+    }
+
+    fn clear_spent(&mut self) {
+        let spent = |tables: &Tables| tables.places() == 0 && tables.leases.is_empty();
+        if self.0.as_deref().is_some_and(spent) {
+            self.clear();
+        }
+    }
+
+    fn let_dead_order_go(&mut self) -> bool {
+        let Some(t) = self.0.as_mut().filter(|t| t.order.len() != t.ordered) else {
+            return false;
+        };
+        reclaim_dead(&mut t.order, &t.leases, Kind::Order)
+    }
+
+    /// Reclaims dead or duplicate repeat slots first; else the gateway with the most live repeats
+    /// gives up its oldest.
+    fn let_most_repeated_go(&mut self) -> bool {
+        let Some(t) = self.0.as_mut().filter(|t| !t.repeats.is_empty()) else {
+            return false;
+        };
+        if t.repeats.len() != t.repeated.values().sum::<usize>()
+            && reclaim_dead(&mut t.repeats, &t.leases, Kind::Repeat)
+        {
+            return true;
+        }
+        let at = t
+            .repeated
+            .iter()
+            .max_by_key(|&(_, n)| n)
+            .and_then(|(&g, _)| t.repeats.iter().position(|(_, k)| k.0 == g));
+        if let Some(place) = t.repeats.remove(at.unwrap_or(0)) {
+            t.let_go(place, Kind::Repeat);
+        }
+        true
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = &Key> {
@@ -204,21 +389,28 @@ impl Remembered {
     }
 
     pub(super) fn first_leaves(&self) -> Option<Instant> {
-        let &(ended, _) = self.0.as_deref()?.order.front()?;
-        ended.checked_add(REMEMBERED_FOR)
+        self.0
+            .as_deref()?
+            .first_ended()?
+            .checked_add(REMEMBERED_FOR)
     }
 
     pub(super) fn forget_gateways(&mut self, gone: &[GatewayId]) {
         if let Some(tables) = &mut self.0 {
-            let leases = &mut tables.leases;
-            leases.retain(|(gateway, _), _| gone.binary_search(gateway).is_err());
+            let stays = |gateway: &GatewayId| gone.binary_search(gateway).is_err();
+            tables.leases.retain(|(gateway, _), _| stays(gateway));
+            tables.order.retain(|(_, key)| stays(&key.0));
+            tables.repeats.retain(|(_, key)| stays(&key.0));
+            tables.repeated.retain(|gateway, _| stays(gateway));
+            tables.ordered = tables
+                .leases
+                .values()
+                .filter(|k| k.kind == Kind::Order)
+                .count();
             #[cfg(feature = "controller")]
-            if !tables.offers.is_empty() {
-                tables
-                    .offers
-                    .retain(|(gateway, _), _| gone.binary_search(gateway).is_err());
-            }
+            tables.offers.retain(|(gateway, _), _| stays(gateway));
         }
+        self.clear_spent();
     }
 
     pub(super) fn clear(&mut self) {
@@ -229,17 +421,8 @@ impl Remembered {
         let Some(tables) = &mut self.0 else {
             return;
         };
-        if let Some((ended, key)) = tables.order.pop_front() {
-            if tables
-                .leases
-                .get(&key)
-                .is_some_and(|kept| kept.ended == ended)
-            {
-                tables.remove(&key);
-            }
-        }
-        if tables.order.is_empty() && tables.leases.is_empty() {
-            self.clear();
+        if let Some(place) = tables.order.pop_front() {
+            tables.let_go(place, Kind::Order);
         }
     }
 }
