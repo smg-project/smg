@@ -350,12 +350,9 @@ def detect_runner_type(parsed: Any) -> RunnerLookup:
     try:
         return _sd.resolve_runner_type(parsed)
     except Exception as err:
-        failed, headless = _sd.RunnerProbeFailed(err), bool(getattr(parsed, "headless", False))
-        (_sd.settle_logging if headless else _sd.attach_vllm_logging)()
+        (_sd.settle_logging if getattr(parsed, "headless", False) else _sd.attach_vllm_logging)()
         logger.debug("Runner type probe failed (%s: %s)", type(err).__name__, err, exc_info=True)
-        if headless and not has_handlers():
-            logger.warning("CUDA-graph capture cap: %s", failed.note)
-        return failed
+        return _sd.RunnerProbeFailed(err)
 
 
 def _compilation_config(parsed: Any) -> Any:
@@ -466,8 +463,8 @@ def apply_capture_cap(
         if isinstance(probed, _sd.RunnerProbeFailed):
             cap = dataclasses.replace(cap, detail=f"{cap.detail}; {probed.note}")
             if getattr(parsed, "headless", False) and not (_sd.settle_logging() or has_handlers()):
-                _logged.add(cap.detail)
-                if probed is runner_type:
+                if cap.detail not in _logged:
+                    _logged.add(cap.detail)
                     logger.warning("CUDA-graph capture cap: %s", cap.detail)
         elif probed and probed.lower() != "generate":
             return derive_capture_cap(**{**settings, "runner": probed})

@@ -2108,6 +2108,7 @@ def test_standalone_headless_runner_probe_failure_warns_to_stderr_without_handle
 ):
     from smg_grpc_servicer.vllm import start_defaults
 
+    monkeypatch.delenv("VLLM_LOGGING_LEVEL", raising=False)
     mock_vllm_runner_resolver(lambda _args: OSError("hub 429"))
     argv = ["--headless", "m", "--data-parallel-address", "127.0.0.1", "--max-num-seqs", "32"]
     pkg_logger = logging.getLogger("smg_grpc_servicer")
@@ -2116,34 +2117,64 @@ def test_standalone_headless_runner_probe_failure_warns_to_stderr_without_handle
     with _no_handlers_anywhere():
         capsys.readouterr()
         parsed = _serve_parser(parser_class).parse_args(argv)
+        parsed_again = _serve_parser(parser_class).parse_args(argv)
         err = capsys.readouterr().err
         pkg_handlers = list(pkg_logger.handlers)
+    err_lines = err.splitlines()
     assert parsed.max_cudagraph_capture_size == 512
-    assert "CUDA-graph capture cap:" in err and note in err
+    assert parsed_again.max_cudagraph_capture_size == 512
+    assert len(err_lines) == 1
+    assert "CUDA-graph capture cap: 512," in err_lines[0] and note in err_lines[0]
     assert pkg_handlers == []
 
-    ns = _namespace(
-        model="m",
-        headless=True,
-        data_parallel_address="127.0.0.1",
-        runner="auto",
-        max_num_seqs=32,
-        max_num_batched_tokens=None,
-    )
+    def _headless_ns():
+        return _namespace(
+            model="m",
+            headless=True,
+            data_parallel_address="127.0.0.1",
+            runner="auto",
+            max_num_seqs=32,
+            max_num_batched_tokens=None,
+        )
+
+    capture_cap._logged.clear()
     with _no_handlers_anywhere():
         capsys.readouterr()
-        dec = apply_capture_cap(ns, environ={})
+        dec = apply_capture_cap(_headless_ns(), environ={})
+        assert capture_cap.log_capture_cap(dec) is False
+        dec_again = apply_capture_cap(_headless_ns(), environ={})
+        assert capture_cap.log_capture_cap(dec_again) is False
         direct_err = capsys.readouterr().err
         direct_handlers = list(pkg_logger.handlers)
-    assert dec.cap == 512 and note in direct_err and direct_handlers == []
+    direct_lines = direct_err.splitlines()
+    assert dec.cap == 512 and dec_again.cap == 512
+    assert len(direct_lines) == 1
+    assert "CUDA-graph capture cap: 512," in direct_lines[0] and note in direct_lines[0]
+    assert direct_handlers == []
+
+    capture_cap._logged.clear()
+    handed = start_defaults.RunnerProbeFailed(OSError("hub 429"))
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        dec_handed = apply_capture_cap(_headless_ns(), environ={}, runner_type=handed)
+        assert capture_cap.log_capture_cap(dec_handed) is False
+        dec_handed_again = apply_capture_cap(_headless_ns(), environ={}, runner_type=handed)
+        assert capture_cap.log_capture_cap(dec_handed_again) is False
+        handed_err = capsys.readouterr().err
+        handed_handlers = list(pkg_logger.handlers)
+    handed_lines = handed_err.splitlines()
+    assert dec_handed.cap == 512 and dec_handed_again.cap == 512
+    assert len(handed_lines) == 1
+    assert "CUDA-graph capture cap: 512," in handed_lines[0] and note in handed_lines[0]
+    assert handed_handlers == []
 
     with _no_handlers_anywhere():
         capsys.readouterr()
-        res = capture_cap.detect_runner_type(ns)
+        res = capture_cap.detect_runner_type(_headless_ns())
         detect_err = capsys.readouterr().err
         detect_handlers = list(pkg_logger.handlers)
     assert isinstance(res, start_defaults.RunnerProbeFailed)
-    assert note in detect_err and detect_handlers == []
+    assert res.note == note and detect_err == "" and detect_handlers == []
 
     capture_cap._logged.clear()
     stream = io.StringIO()
@@ -2170,4 +2201,7 @@ def test_standalone_headless_runner_probe_failure_warns_to_stderr_without_handle
         _the_launcher_runs_serve_grpc(parsed_grpc, monkeypatch)
     assert parsed_grpc.max_cudagraph_capture_size == 512
     assert grpc_err == ""
-    assert any(note in line for line in stream_grpc.getvalue().splitlines())
+    assert any(
+        "CUDA-graph capture cap: 512," in line and note in line
+        for line in stream_grpc.getvalue().splitlines()
+    )

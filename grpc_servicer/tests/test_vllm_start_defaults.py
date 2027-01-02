@@ -1637,31 +1637,53 @@ def test_plugin_standalone_headless_capture_cap_runner_probe_failure_warns_stder
     pkg_logger = logging.getLogger("smg_grpc_servicer")
     note = "runner type unresolved (OSError: hub 429); treated as generate"
 
-    # Default auto mode: start_defaults skips headless, capture_cap probes and warns to stderr.
+    # Default auto mode: start_defaults skips headless, capture_cap probes and warns once with cap.
+    argv_auto = ["--headless", "m", "--data-parallel-address", "127.0.0.1", "--max-num-seqs", "32"]
     with _no_handlers_anywhere():
         capsys.readouterr()
-        parsed = _serve_parser(parser_class).parse_args(
-            ["--headless", "m", "--data-parallel-address", "127.0.0.1", "--max-num-seqs", "32"]
-        )
+        parsed = _serve_parser(parser_class).parse_args(argv_auto)
+        parsed_again = _serve_parser(parser_class).parse_args(argv_auto)
         err = capsys.readouterr().err
         handlers = list(pkg_logger.handlers)
+    err_lines = err.splitlines()
     assert parsed.max_cudagraph_capture_size == 512
-    assert "CUDA-graph capture cap:" in err and note in err
-    assert handlers == [] and calls == ["m"]
+    assert parsed_again.max_cudagraph_capture_size == 512
+    assert len(err_lines) == 1
+    assert "CUDA-graph capture cap: 512," in err_lines[0] and note in err_lines[0]
+    assert handlers == [] and calls == ["m", "m"]
 
-    # Explicit start_defaults=on: failed handoff still warns about applied capture cap on stderr.
+    # Default auto mode with explicit cap env override also emits the applied 1024 cap on stderr.
     calls.clear()
-    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    capture_cap._logged.clear()
     monkeypatch.setenv(capture_cap.CAPTURE_CAP_ENV, "1024")
     with _no_handlers_anywhere():
         capsys.readouterr()
-        handed = _serve_parser(parser_class, seq_default=None).parse_args(
+        parsed_env = _serve_parser(parser_class, seq_default=None).parse_args(
             ["--headless", "m", "--data-parallel-address", "127.0.0.1"]
         )
+        env_err = capsys.readouterr().err
+    env_lines = env_err.splitlines()
+    assert parsed_env.max_cudagraph_capture_size == 1024
+    assert len(env_lines) == 1
+    assert "CUDA-graph capture cap: 1024," in env_lines[0] and note in env_lines[0]
+    assert calls == ["m"]
+
+    # Explicit start_defaults=on: failed handoff warns once about applied capture cap on stderr.
+    calls.clear()
+    capture_cap._logged.clear()
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    argv_handed = ["--headless", "m", "--data-parallel-address", "127.0.0.1"]
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        handed = _serve_parser(parser_class, seq_default=None).parse_args(argv_handed)
+        handed_again = _serve_parser(parser_class, seq_default=None).parse_args(argv_handed)
         handed_err = capsys.readouterr().err
         handed_handlers = list(pkg_logger.handlers)
     assert (handed.max_num_seqs, handed.max_cudagraph_capture_size) == (None, 1024)
-    assert calls == ["m"]
+    assert (handed_again.max_num_seqs, handed_again.max_cudagraph_capture_size) == (None, 1024)
+    assert calls == ["m", "m"]
     assert "Start default probe failed (hub 429)" in handed_err
-    assert "CUDA-graph capture cap: 1024," in handed_err and note in handed_err
+    cap_lines = [line for line in handed_err.splitlines() if "CUDA-graph capture cap:" in line]
+    assert len(cap_lines) == 1
+    assert "CUDA-graph capture cap: 1024," in cap_lines[0] and note in cap_lines[0]
     assert handed_handlers == []
