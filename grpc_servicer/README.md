@@ -1015,7 +1015,8 @@ one INFO line naming the applied cap and how to override it:
 - Multi-node launches (`--nnodes > 1`, `--node-rank > 0`, split or externally
   ranked data-parallel `--data-parallel-size-local < --data-parallel-size`,
   `--data-parallel-start-rank > 0`, `--data-parallel-rank`,
-  `--data-parallel-hybrid-lb`, `--data-parallel-external-lb`, and any
+  `--data-parallel-hybrid-lb`, `--data-parallel-external-lb`,
+  `--distributed-executor-backend external_launcher`, and any
   `vllm serve --headless` pod) stay uncapped under the default `auto` mode so
   HTTP leaders, ranked DP peers, and `--headless` worker pods never diverge.
 
@@ -1049,11 +1050,13 @@ GPUs and 512 on single-node pre-SM 9.0 CUDA or non-CUDA (e.g., ROCm) platforms
 (and on legacy non-split configs for multi-node or undetected/failed-probe CUDA
 launches), applied only where it raises the engine's default, for both servicer
 implementations, and logged once at start (`CUDA-graph capture cap: ...`).
-Multi-node launches (`--nnodes > 1`, `--headless`, multi-node DP, or
-`external_launcher`) skip per-process GPU probing so ranks never diverge on
-asymmetric probes; on legacy configs they use the deterministic 512 default
-ceiling (pass `--max-cudagraph-capture-size N` or set
-`SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` on every node to raise them together). On
+Multi-node launches (`--nnodes > 1`, `--headless`, multi-node DP including
+`--data-parallel-size-local 0` API-only heads, explicit `--data-parallel-rank`,
+hybrid/external LB, or `external_launcher`) skip per-process GPU probing (and
+runner probing, except confirmed single-node loopback `--headless` workers) so
+ranks never diverge on asymmetric probes; on legacy configs they use
+the deterministic 512 default ceiling (pass `--max-cudagraph-capture-size N` or
+set `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP=N` on every node to raise them together). On
 vLLM releases that expose split `max_prefill_cudagraph_capture_tokens` and
 `max_decode_cudagraph_capture_requests` fields (vLLM 0.35.0+), the launch writes
 both instead of the deprecated `max_cudagraph_capture_size`: single-node
@@ -1088,7 +1091,10 @@ Kept as given: an explicit `--max-cudagraph-capture-size`,
 the same keys of `--compilation-config`;
 `--enforce-eager` and a `cudagraph_mode` of `NONE` (no graphs); a
 `--speculative-config` (the engine's default adds the uniform-decode sizes an
-explicit cap drops); an HTTP `vllm serve`, which is not this package's launch.
+explicit cap drops); non-generate / pooling runners (`--runner pooling`,
+pooling `--task`/`--convert`, or single-node `--runner auto` checkpoints whose
+`runner_type` is not `generate`); an HTTP `vllm serve`, which is not this
+package's launch.
 
 `SMG_VLLM_CUDAGRAPH_CAPTURE_CAP` is the knob: `auto` (the default: 1024 on
 single-node SM 9.0+ CUDA GPUs, 512 on pre-SM 9.0, ROCm/non-CUDA, multi-node, or
@@ -1235,10 +1241,16 @@ SMG_TOKENSPEED_SERVICER_IMPL=python python -m smg_grpc_servicer.tokenspeed --mod
 
 Without `--kv-events-config`, the servicer turns TokenSpeed's ZMQ KV-event
 publisher on by itself, under either implementation, before the engine is
-built, at a port found free on the host rather than TokenSpeed's fixed default,
-so `SubscribeKvEvents` relays the events a cache-aware router routes by and
-workers that share a host do not collide; an explicit configuration is kept as
-given, its endpoint and off included, and `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0`
+built, at a free `dp_size`-wide port block on the host (kept clear of `--port`,
+`--grpc-port`, `--disaggregation-bootstrap-port`, `--peer-prefix-port`,
+`--metrics-port`, `--servicer-metrics-port`, leader `--dist-init-addr`, and the
+handshake port) rather than TokenSpeed's fixed default, so `SubscribeKvEvents`
+relays the events a cache-aware router routes by and workers that share a host
+do not collide; an explicit configuration is kept as given (and rejected with
+exit code 2 before startup if a fixed TCP `endpoint` or `replay_endpoint`
+range `[base, base + dp_size)` exceeds 65535, overlaps the other endpoint, or
+collides with any reserved launch port; non-TCP/IPC and port-0 endpoints are
+left untouched), and `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0`
 leaves the publisher off. An encode worker (`--disaggregation-mode encode`) has
 no KV cache and is left as given. TokenSpeed's KV-event publisher requires a
 continuous full-history cache group (matching `validate_kv_events_cache_groups`):
@@ -1287,11 +1299,12 @@ that lists no encode request fails the start by name, and the Python servicer
 serves the role on either. `SubscribeKvEvents` relays
 TokenSpeed's ZMQ KV-event publisher, which the servicer turns on by itself, on
 this path as on the Python one, when the launcher is given no
-`--kv-events-config`, at a port found free on the host rather than
-TokenSpeed's fixed default (an explicit one is kept as given, its endpoint
-included; `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0` leaves the publisher off;
-layouts without a full-history cache group, or Full + State on older engines,
-leave it off, as above).
+`--kv-events-config`, at a free `dp_size`-wide port block on the host clear of
+reserved launch ports rather than TokenSpeed's fixed default (an explicit one
+is kept as given when its TCP rank range does not collide with reserved launch
+ports or its replay range; `SMG_TOKENSPEED_SERVICER_KV_EVENTS=0` leaves the
+publisher off; layouts without a full-history cache group, or Full + State on
+older engines, leave it off, as above).
 Tuning:
 `SMG_TOKENSPEED_SERVICER_HANDSHAKE_PORT` (default: a
 free port), `SMG_TOKENSPEED_SERVICER_DRAIN_SECS` (default 30: the most a shutdown signal

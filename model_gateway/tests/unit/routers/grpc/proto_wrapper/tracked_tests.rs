@@ -1284,7 +1284,7 @@ async fn late_sglang_control_frame_leaves_prefill_ticket_open_for_real_output() 
     )));
 
     // Read-ahead control frame must not settle or release the ticket.
-    let ahead_control = ProtoStream::Ahead(Box::new(super::AheadStream {
+    let ahead_control = ProtoStream::Ahead(crate::sync_barrier::SyncBox::new(super::AheadStream {
         inner: ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new())),
         first: Some(control_item()),
         read_at: std::time::Instant::now(),

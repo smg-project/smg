@@ -1,5 +1,5 @@
 # Regression gate for `cargo bench -p smg-gateway-benches --bench manual_policy_benchmark`, run by
-# .github/workflows/benchmark-manual-policy.yml on pull requests through scripts/bench_gate.py.
+# .github/workflows/benchmark-gateway-pr.yml on pull requests through scripts/bench_gate.py.
 #
 # The gate runs the single-threaded selection groups of the sticky-session policy: the fast path
 # (a key already placed), the slow path (a vacant key), no routing key, per worker count, and the
