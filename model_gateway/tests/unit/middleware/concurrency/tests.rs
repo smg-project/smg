@@ -1856,6 +1856,300 @@ fn explicit_max_concurrent_requests_ignores_kv_overload() {
     });
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_bound_stale_kv_scan_does_not_overwrite_newer_multi_model_fallback() {
+    use std::{any::Any, sync::mpsc as std_mpsc};
+
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{
+            basic::{BasicWorker, ConnectionMode, WorkerMetadata},
+            error::WorkerResult,
+        },
+        load::state::TestFeed,
+        worker::WorkerType,
+    };
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    type WindowHook = Box<dyn FnOnce() + Send>;
+
+    struct HookWorker {
+        inner: BasicWorker,
+        hook: Arc<Mutex<Option<WindowHook>>>,
+    }
+
+    impl std::fmt::Debug for HookWorker {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("HookWorker").finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for HookWorker {
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn max_running_requests(&self) -> Option<u16> {
+            let f = self.hook.lock().take();
+            if let Some(f) = f {
+                f();
+            }
+            self.inner.max_running_requests()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let hook: Arc<Mutex<Option<WindowHook>>> = Arc::new(Mutex::new(None));
+    let a1: Arc<dyn Worker> = Arc::new(HookWorker {
+        inner: BasicWorkerBuilder::new("http://d0:8000")
+            .status(WorkerStatus::Ready)
+            .worker_type(WorkerType::Decode)
+            .model(ModelCard::new("model-a"))
+            .label("max_running_requests", "100")
+            .build(),
+        hook: Arc::clone(&hook),
+    });
+    let b1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://b0:8000")
+            .status(WorkerStatus::Ready)
+            .worker_type(WorkerType::Decode)
+            .model(ModelCard::new("model-b"))
+            .label("max_running_requests", "100")
+            .build(),
+    );
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(a1).expect("register a1");
+    let bucket = Arc::new(TokenBucket::new(4096, 0));
+    let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
+    let feed = TestFeed::attached_to(|loads| {
+        bound.watch_workers(Arc::clone(&registry), loads);
+    });
+    assert_eq!(bucket.available_tokens(), 90.0);
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (proceed_tx, proceed_rx) = std_mpsc::channel();
+    *hook.lock() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        tokio::task::block_in_place(|| {
+            let _ = proceed_rx.recv();
+        });
+    }));
+
+    feed.publish(&kv_loads_map(1, 5, 0.98, Some(0.95), false, 100_000));
+    entered_rx.await.expect("kv scan entered hook");
+    registry.register(b1).expect("register b1");
+    wait_for_tokens(&bucket, 4096.0).await;
+    proceed_tx.send(()).expect("release kv scan");
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        bucket.available_tokens(),
+        4096.0,
+        "stale single-model KV scan must not overwrite newer multi-model host fallback"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_bound_reenabling_after_pool_split_or_hold_reapplies_kv_overload() {
+    use smg_worker::load::state::TestFeed;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(ready_decode_worker("http://d0:8000", 100))
+        .expect("register d0");
+    let bucket = Arc::new(TokenBucket::new(4096, 0));
+    let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
+    let feed = TestFeed::attached_to(|loads| {
+        bound.watch_workers(Arc::clone(&registry), loads);
+    });
+    assert_eq!(bucket.available_tokens(), 90.0);
+
+    feed.publish(&kv_loads_map(1, 5, 0.98, Some(0.95), false, 100_000));
+    settle_tasks().await;
+    assert_eq!(bucket.available_tokens(), 4.0);
+
+    // Pool split -> rejoin without a second load report must keep KV bound (4), not slot (90).
+    bound.set_spec(false, true);
+    assert_eq!(bucket.available_tokens(), 4096.0);
+    bound.set_spec(false, false);
+    assert_eq!(
+        bucket.available_tokens(),
+        4.0,
+        "rejoining single pool must re-evaluate current KV snapshot without a new report"
+    );
+
+    // Holding scheduler -> release without a second load report must also restore KV bound (4).
+    bound.set_spec(true, false);
+    assert!(bucket.is_bypassed());
+    bound.set_spec(false, false);
+    assert!(!bucket.is_bypassed());
+    assert_eq!(
+        bucket.available_tokens(),
+        4.0,
+        "leaving holding scheduler must re-evaluate current KV snapshot without a new report"
+    );
+}
+
+#[test]
+fn auto_bound_logs_kv_bound_and_uses_debug_for_per_tick_kv_steps() {
+    use smg_worker::load::state::TestFeed;
+    use tracing_subscriber::{filter::LevelFilter, Layer as _};
+
+    let run = |level: LevelFilter| -> String {
+        let cap = Capture::default();
+        let _sub = test_subscriber(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_target(false)
+                .with_writer(cap.clone())
+                .with_filter(level),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .start_paused(true)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let registry = Arc::new(WorkerRegistry::new());
+            for i in 0..16 {
+                registry
+                    .register(ready_decode_worker(&format!("http://d{i}:8000"), 320))
+                    .expect("register");
+            }
+            let bucket = Arc::new(TokenBucket::new(65_536, 0));
+            let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 65_536);
+            let feed = TestFeed::attached_to(|loads| {
+                bound.watch_workers(Arc::clone(&registry), loads);
+            });
+
+            feed.publish(&kv_loads_map(16, 10, 0.98, Some(0.95), false, 100_000));
+            settle_tasks().await;
+            assert_eq!(bucket.available_tokens(), 126.0);
+
+            feed.publish(&kv_loads_map(16, 6, 0.98, Some(0.96), false, 100_000));
+            tokio::time::advance(Duration::from_millis(500)).await;
+            settle_tasks().await;
+            assert_eq!(bucket.available_tokens(), 100.0);
+
+            feed.publish(&kv_loads_map(16, 0, 0.90, Some(0.0), false, 100_000));
+            for _ in 0..30 {
+                tokio::time::advance(Duration::from_millis(500)).await;
+                settle_tasks().await;
+                if bucket.available_tokens() == 4608.0 {
+                    break;
+                }
+            }
+            assert_eq!(bucket.available_tokens(), 4608.0);
+        });
+        cap.text()
+    };
+
+    let info_text = run(LevelFilter::INFO);
+    let debug_text = run(LevelFilter::DEBUG);
+    let info_lines: Vec<&str> = info_text
+        .lines()
+        .filter(|l| l.contains("Admission bound updated"))
+        .collect();
+    assert!(
+        info_lines
+            .iter()
+            .any(|l| l.contains("new=126") && l.contains("kv_bound=Some(126)")),
+        "engage must log kv_bound at INFO; got:\n{info_text}"
+    );
+    assert!(
+        info_lines
+            .iter()
+            .any(|l| l.contains("new=4608") && l.contains("kv_bound=None")),
+        "release must log kv_bound=None at INFO; got:\n{info_text}"
+    );
+    assert!(
+        !info_lines.iter().any(|l| l.contains("new=100")),
+        "per-tick KV steps must not log at INFO; got:\n{info_text}"
+    );
+    assert!(
+        debug_text
+            .lines()
+            .any(|l| l.contains("new=100") && l.contains("kv_bound=Some(100)")),
+        "per-tick KV steps must log kv_bound at DEBUG; got:\n{debug_text}"
+    );
+}
+
 #[test]
 #[expect(
     clippy::disallowed_methods,

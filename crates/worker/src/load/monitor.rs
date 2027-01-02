@@ -558,7 +558,7 @@ struct PushedFile {
 
 static NEXT_PUSH_REVISION: AtomicU64 = AtomicU64::new(1);
 
-fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
+pub(super) fn pushed_expected_dp_ranks(worker: &dyn Worker) -> usize {
     if worker.dp_rank().is_some() {
         return 1;
     }
@@ -683,7 +683,7 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
         && load.ranks_are_dp_ranks()
         && carries_per_rank_telemetry(is_grpc, load)
     {
-        let declared = pushed_expected_dp_ranks(worker);
+        let declared = pushed_expected_dp_ranks(worker.as_ref());
         if declared > 1 {
             let floor = i32::try_from(declared).unwrap_or(i32::MAX);
             if floor > load.dp_rank_count {
@@ -742,7 +742,7 @@ impl PolledWidth {
             (ranks.count_ones() as usize).max(advertised)
         };
         Self {
-            declared: pushed_expected_dp_ranks(worker),
+            declared: pushed_expected_dp_ranks(worker.as_ref()),
             polled,
             complete: confirms_complete_ranks(load),
             ranks: if carries_per_rank_telemetry(is_grpc, load) {
@@ -762,7 +762,9 @@ impl PushedFile {
     }
 
     fn started_by(pusher: &Arc<dyn Worker>, mut coverage: RankCoverage) -> Self {
-        coverage.expected = coverage.expected.max(pushed_expected_dp_ranks(pusher));
+        coverage.expected = coverage
+            .expected
+            .max(pushed_expected_dp_ranks(pusher.as_ref()));
         Self {
             report: WorkerLoadResponse {
                 dp_rank_count_unverified: true,
@@ -941,7 +943,7 @@ impl PushedFile {
         let dated = before.unwrap_or(0) | rank_mask(&self.report);
         self.coverage = RankCoverage {
             expected: if reset_width {
-                pushed_expected_dp_ranks(&self.pusher)
+                pushed_expected_dp_ranks(self.pusher.as_ref())
             } else {
                 self.coverage.expected
             },

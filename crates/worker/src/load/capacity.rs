@@ -11,9 +11,9 @@ use tokio::sync::{broadcast, watch};
 use crate::{
     identity::{basic::Worker, running_window::WINDOW_LABELS},
     labels::shadow_set,
-    load::state::LoadSnapshot,
+    load::{monitor::pushed_expected_dp_ranks, state::LoadSnapshot},
     registry::{event::WorkerEvent, snapshot::any_model_shown, Generation, WorkerRegistry},
-    worker::{LoadReportSource, WorkerLoadResponse, WorkerType},
+    worker::{LoadReportSource, LoadTelemetry, WorkerLoadResponse, WorkerType},
 };
 
 /// One awaited event plus `MAX_COALESCED_EVENTS - 1` immediately ready events.
@@ -269,40 +269,62 @@ fn worker_window(w: &dyn Worker) -> Option<u64> {
     Some(window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1) as u64))
 }
 
-/// Healthy single-model `Regular`/`Decode` serving window and `(mean_kv_permille, active_reqs)`.
+/// Mean active KV occupancy (permille) and running requests extrapolated across healthy servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvPressure {
+    pub active_kv_permille: u16,
+    pub extrapolated_running: u64,
+}
+
+/// Healthy single-model `Regular`/`Decode` serving window and active KV pressure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServingWindow {
     pub window_sum: u64,
     pub workers: u32,
-    pub kv: Option<(u16, u64)>,
+    pub kv: Option<KvPressure>,
 }
 
 fn scale_u64(v: u64, num: u64, den: u64) -> u64 {
     u64::try_from(u128::from(v) * u128::from(num) / u128::from(den)).unwrap_or(u64::MAX)
 }
 
-fn worker_kv_sample(rep: &WorkerLoadResponse) -> Option<(f64, u64)> {
+fn worker_kv_sample(w: &dyn Worker, rep: &WorkerLoadResponse) -> Option<(f64, u64)> {
     if rep.source == LoadReportSource::None || !rep.ranks_are_dp_ranks() {
         return None;
     }
     let scraped = rep.source == LoadReportSource::Scrape;
     let valid = |v: f64| (v.is_finite() && v >= 0.0).then(|| v.min(1.0));
-    let (mut kv_sum, mut run, mut n) = (0.0, 0u64, 0u64);
+    let (mut kv_sum, mut run, mut n, mut current_rows) = (0.0, 0u64, 0u64, 0u64);
     for r in rep.current_ranks() {
+        current_rows += 1;
         if r.is_placeholder || r.num_running_reqs < 0 {
             continue;
         }
-        // Without `active_token_usage`, idle `token_usage` may hold reclaimable prefix cache.
+        // Without `active_token_usage`, legacy usage must agree with running count to drop omitted fields.
         if let Some(k) = match r.active_token_usage {
             Some(a) => valid(a),
-            None => valid(r.token_usage)
-                .filter(|&u| scraped || r.max_total_num_tokens > 0 || u > 0.0)
-                .map(|u| if r.num_running_reqs == 0 { 0.0 } else { u }),
+            None => valid(r.token_usage).filter(|&u| {
+                (u == 0.0) == (r.num_running_reqs == 0)
+                    && (u > 0.0
+                        || scraped
+                        || (r.max_total_num_tokens > 0
+                            && (r.kept.contains(LoadTelemetry::USED_TOKENS)
+                                || r.num_used_tokens == 0)))
+            }),
         } {
             (kv_sum, run, n) = (kv_sum + k, run + r.num_running_reqs as u64, n + 1);
         }
     }
-    let ranks = u64::try_from(rep.dp_rank_count).unwrap_or(0).max(n);
+    let ranks = if scraped || w.dp_rank().is_some() {
+        n
+    } else {
+        rep.verified_dp_rank_count()
+            .map_or_else(
+                || (pushed_expected_dp_ranks(w) as u64).max(current_rows),
+                u64::from,
+            )
+            .max(n)
+    };
     (n > 0).then(|| (kv_sum / n as f64, scale_u64(run, ranks, n)))
 }
 
@@ -336,7 +358,7 @@ pub(super) fn serving_window_and_kv(
             }
             if let Some((kv, run)) = loads
                 .and_then(|s| s.report_or_kept_for_worker(w))
-                .and_then(|(rep, _)| worker_kv_sample(rep))
+                .and_then(|(rep, _)| worker_kv_sample(w.as_ref(), rep))
             {
                 (kv_sum, run_sum, n) = (kv_sum + kv, run_sum.saturating_add(run), n + 1);
             }
@@ -345,9 +367,9 @@ pub(super) fn serving_window_and_kv(
     (reported > 0).then(|| {
         let window_sum = sum.saturating_add((sum / reported).max(1).saturating_mul(unreported));
         let workers = u32::try_from(reported + unreported).unwrap_or(u32::MAX);
-        let kv = (n > 0).then(|| {
-            let pm = (kv_sum * 1000.0 / f64::from(n)).round().clamp(0.0, 1000.0) as u16;
-            (pm, scale_u64(run_sum, u64::from(workers), u64::from(n)))
+        let kv = (n > 0).then(|| KvPressure {
+            active_kv_permille: (kv_sum * 1000.0 / f64::from(n)).round().clamp(0.0, 1000.0) as u16,
+            extrapolated_running: scale_u64(run_sum, u64::from(workers), u64::from(n)),
         });
         ServingWindow {
             window_sum,
@@ -1341,7 +1363,7 @@ mod tests {
             ),
             (
                 "http://d2:8000".into(),
-                report(0, 0.92, None, false, 100_000),
+                report(0, 0.92, Some(0.0), false, 100_000),
             ),
             ("http://r1:8000".into(), report(0, 0.0, None, true, 0)),
             (
@@ -1357,7 +1379,13 @@ mod tests {
         let sw = serving_window_and_kv(&workers, Some(&snap)).expect("serving window");
         assert_eq!(sw.window_sum, 300);
         assert_eq!(sw.workers, 3);
-        assert_eq!(sw.kv, Some((475, 7)));
+        assert_eq!(
+            sw.kv,
+            Some(KvPressure {
+                active_kv_permille: 475,
+                extrapolated_running: 7,
+            })
+        );
 
         let only_unmeasured = LoadSnapshot::from_loads_for_test(vec![
             ("http://d1:8000".into(), report(0, 0.0, None, false, 0)),
@@ -1372,5 +1400,316 @@ mod tests {
         ]);
         let sw_none = serving_window_and_kv(&workers, Some(&only_unmeasured)).expect("window");
         assert_eq!(sw_none.kv, None);
+    }
+
+    #[test]
+    fn serving_window_and_kv_ignores_placeholder_dp_rank_inflation() {
+        use crate::worker::{RuntimeType, WorkerSpec};
+
+        let mut vllm_spec = WorkerSpec::new("grpc://d0:50051");
+        vllm_spec.runtime_type = RuntimeType::Vllm;
+        let mixed: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(vllm_spec)
+                .worker_type(WorkerType::Decode)
+                .status(WorkerStatus::Ready)
+                .label("max_running_requests", "100")
+                .build(),
+        );
+        let mixed_rep = WorkerLoadResponse {
+            dp_rank_count: 3,
+            dp_rank_count_unverified: true,
+            source: LoadReportSource::Events,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    is_placeholder: true,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 40,
+                    max_total_num_tokens: 100_000,
+                    token_usage: 0.98,
+                    active_token_usage: Some(0.95),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let snap =
+            LoadSnapshot::from_loads_for_test(vec![("grpc://d0:50051".into(), mixed_rep.clone())]);
+        let sw = serving_window_and_kv(&[Arc::clone(&mixed)], Some(&snap)).expect("window");
+        assert_eq!(
+            sw.kv,
+            Some(KvPressure {
+                active_kv_permille: 950,
+                extrapolated_running: 80,
+            })
+        );
+
+        let mut wide_spec = WorkerSpec::new("grpc://d1:50051");
+        wide_spec.dp_size = Some(4);
+        let wide: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(wide_spec)
+                .worker_type(WorkerType::Decode)
+                .status(WorkerStatus::Ready)
+                .label("max_running_requests", "100")
+                .build(),
+        );
+        let wide_snap = LoadSnapshot::from_loads_for_test(vec![(
+            "grpc://d1:50051".into(),
+            WorkerLoadResponse {
+                dp_rank_count: 4,
+                ..mixed_rep
+            },
+        )]);
+        let sw_wide =
+            serving_window_and_kv(&[Arc::clone(&wide)], Some(&wide_snap)).expect("wide window");
+        assert_eq!(
+            sw_wide.kv,
+            Some(KvPressure {
+                active_kv_permille: 950,
+                extrapolated_running: 160,
+            })
+        );
+
+        let scraped_rep = WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: true,
+            source: LoadReportSource::Scrape,
+            loads: vec![SchedulerLoadSnapshot {
+                num_running_reqs: 40,
+                token_usage: 0.95,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let scraped_snap =
+            LoadSnapshot::from_loads_for_test(vec![("grpc://d1:50051".into(), scraped_rep)]);
+        let sw_scraped =
+            serving_window_and_kv(&[Arc::clone(&wide)], Some(&scraped_snap)).expect("scraped");
+        assert_eq!(
+            sw_scraped.kv,
+            Some(KvPressure {
+                active_kv_permille: 950,
+                extrapolated_running: 40,
+            })
+        );
+
+        let pinned: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://d2:50051")
+                .dp_config(0, 4)
+                .worker_type(WorkerType::Decode)
+                .status(WorkerStatus::Ready)
+                .label("max_running_requests", "100")
+                .build(),
+        );
+        let pinned_snap = LoadSnapshot::from_loads_for_test(vec![(
+            pinned.url().to_owned(),
+            WorkerLoadResponse {
+                dp_rank_count: 1,
+                dp_rank_count_unverified: true,
+                source: LoadReportSource::Events,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 40,
+                    max_total_num_tokens: 100_000,
+                    token_usage: 0.98,
+                    active_token_usage: Some(0.95),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )]);
+        let sw_pinned = serving_window_and_kv(&[pinned], Some(&pinned_snap)).expect("pinned");
+        assert_eq!(
+            sw_pinned.kv,
+            Some(KvPressure {
+                active_kv_permille: 950,
+                extrapolated_running: 40,
+            })
+        );
+    }
+
+    #[test]
+    fn serving_window_and_kv_excludes_ambiguous_legacy_samples_and_keeps_explicit_zeros() {
+        let mk = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Decode)
+                    .status(WorkerStatus::Ready)
+                    .label("max_running_requests", "100")
+                    .build(),
+            )
+        };
+        let workers = vec![mk("http://d1:8000"), mk("http://d2:8000")];
+        let busy_measured = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                num_running_reqs: 5,
+                max_total_num_tokens: 100_000,
+                token_usage: 0.98,
+                active_token_usage: Some(0.95),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ambiguous = [
+            (
+                "omitted_token_usage_busy",
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        num_running_reqs: 8,
+                        num_used_tokens: 500,
+                        max_total_num_tokens: 1000,
+                        token_usage: 0.0,
+                        active_token_usage: None,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "omitted_token_usage_idle_used",
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        num_running_reqs: 0,
+                        num_used_tokens: 100,
+                        max_total_num_tokens: 1000,
+                        token_usage: 0.0,
+                        active_token_usage: None,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "legacy_idle_retained_prefix_cache",
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        num_running_reqs: 0,
+                        num_used_tokens: 92_000,
+                        max_total_num_tokens: 100_000,
+                        token_usage: 0.92,
+                        active_token_usage: None,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "scrape_missing_running_gauge",
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    dp_rank_count_unverified: true,
+                    source: LoadReportSource::Scrape,
+                    loads: vec![SchedulerLoadSnapshot {
+                        num_running_reqs: 0,
+                        token_usage: 0.95,
+                        active_token_usage: None,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (label, d2) in ambiguous {
+            let snap = LoadSnapshot::from_loads_for_test(vec![
+                ("http://d1:8000".into(), busy_measured.clone()),
+                ("http://d2:8000".into(), d2),
+            ]);
+            let sw = serving_window_and_kv(&workers, Some(&snap)).expect(label);
+            assert_eq!(
+                sw.kv,
+                Some(KvPressure {
+                    active_kv_permille: 950,
+                    extrapolated_running: 10,
+                }),
+                "case `{label}` must be excluded"
+            );
+        }
+
+        let explicit_zeros = [
+            (
+                "active_zero_with_prefix_cache",
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        num_running_reqs: 0,
+                        num_used_tokens: 92_000,
+                        max_total_num_tokens: 100_000,
+                        token_usage: 0.92,
+                        active_token_usage: Some(0.0),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "legacy_idle_zero",
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        num_running_reqs: 0,
+                        num_used_tokens: 0,
+                        max_total_num_tokens: 100_000,
+                        token_usage: 0.0,
+                        active_token_usage: None,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "core_only_pushed_idle_zero",
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    source: LoadReportSource::Events,
+                    loads: vec![SchedulerLoadSnapshot {
+                        num_running_reqs: 0,
+                        num_used_tokens: 500,
+                        max_total_num_tokens: 100_000,
+                        token_usage: 0.0,
+                        active_token_usage: None,
+                        kept: LoadTelemetry::USED_TOKENS,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "scrape_idle_zero",
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    dp_rank_count_unverified: true,
+                    source: LoadReportSource::Scrape,
+                    loads: vec![SchedulerLoadSnapshot {
+                        num_running_reqs: 0,
+                        token_usage: 0.0,
+                        active_token_usage: None,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (label, d2) in explicit_zeros {
+            let snap = LoadSnapshot::from_loads_for_test(vec![
+                ("http://d1:8000".into(), busy_measured.clone()),
+                ("http://d2:8000".into(), d2),
+            ]);
+            let sw = serving_window_and_kv(&workers, Some(&snap)).expect(label);
+            assert_eq!(
+                sw.kv,
+                Some(KvPressure {
+                    active_kv_permille: 475,
+                    extrapolated_running: 5,
+                }),
+                "case `{label}` must stay measured"
+            );
+        }
     }
 }

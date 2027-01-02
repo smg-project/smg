@@ -5,7 +5,10 @@ use std::{
     future::Future,
     num::NonZeroU32,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock, Weak,
+    },
     task::{ready, Context, Poll},
     time::Duration,
 };
@@ -20,8 +23,8 @@ use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use smg_worker::load::{
-    capacity::{serving_window, ServingWindow, WorkerCapacity},
-    state::LoadReceiver,
+    capacity::{serving_window, KvPressure, ServingWindow, WorkerCapacity},
+    state::{LoadReceiver, LoadSnapshot},
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -63,13 +66,15 @@ struct BoundInputs {
     applied: usize,
 }
 
-fn step_kv(cur: Option<u64>, (obs, active): (u16, u64), slot: u64, floor: u64) -> Option<u64> {
+// Uses running requests (conservative on Decode workers while KV transfers precede decode).
+fn step_kv(cur: Option<u64>, kv: KvPressure, slot: u64, floor: u64) -> Option<u64> {
     let cur = cur.map(|c| c.clamp(floor, slot));
-    let next = if obs >= KV_HIGH_WATER {
-        let raw = u128::from(active) * u128::from(KV_TARGET) / u128::from(obs);
+    let next = if kv.active_kv_permille >= KV_HIGH_WATER {
+        let raw = u128::from(kv.extrapolated_running) * u128::from(KV_TARGET)
+            / u128::from(kv.active_kv_permille);
         let target = u64::try_from(raw).unwrap_or(u64::MAX).clamp(floor, slot);
         cur.map_or(target, |c| if target < c { c.midpoint(target) } else { c })
-    } else if obs < KV_LOW_WATER {
+    } else if kv.active_kv_permille < KV_LOW_WATER {
         let c = cur?;
         c.saturating_add((c / KV_RECOVERY_DIVISOR).max(1))
     } else {
@@ -78,11 +83,39 @@ fn step_kv(cur: Option<u64>, (obs, active): (u16, u64), slot: u64, floor: u64) -
     (next < slot).then_some(next)
 }
 
+fn apply_serving(s: &mut BoundInputs, serving: Option<ServingWindow>, step_tick: bool) -> bool {
+    let valid = serving.filter(|w| w.window_sum > 0);
+    s.window_sum = valid.map(|w| w.window_sum);
+    if s.spec_holds || s.labeled_pools {
+        s.kv_bound = None;
+        return false;
+    }
+    s.kv_bound = valid.and_then(|w| {
+        let slot = ((u128::from(w.window_sum) * 9) / 10).max(1) as u64;
+        let floor = (u64::from(w.workers) * KV_FLOOR_PER_WORKER).clamp(1, slot);
+        let kv = w.kv?;
+        if step_tick {
+            step_kv(s.kv_bound, kv, slot, floor)
+        } else if let Some(c) = s.kv_bound.filter(|&c| c < slot) {
+            let clamped = c.max(floor);
+            (clamped < slot).then_some(clamped)
+        } else {
+            step_kv(None, kv, slot, floor)
+        }
+    });
+    s.kv_bound.is_some()
+        && valid.is_some_and(|w| {
+            w.kv.is_some_and(|k| k.active_kv_permille == 0 && k.extrapolated_running == 0)
+        })
+}
+
 /// Keeps `TokenBucket` and `smg_admission_inflight_limit` aligned with server windows and KV load.
 pub(crate) struct AutoAdmissionBound {
     bucket: Arc<TokenBucket>,
     fallback: usize,
     state: Mutex<BoundInputs>,
+    window_gen: AtomicU64,
+    sources: OnceLock<(Weak<WorkerRegistry>, Option<LoadReceiver>)>,
     capacity: OnceLock<Arc<WorkerCapacity>>,
     kv_task: OnceLock<JoinHandle<()>>,
 }
@@ -109,6 +142,8 @@ impl AutoAdmissionBound {
                 labeled_pools: false,
                 applied: if spec_holds { 0 } else { fallback },
             }),
+            window_gen: AtomicU64::new(0),
+            sources: OnceLock::new(),
             capacity: OnceLock::new(),
             kv_task: OnceLock::new(),
         })
@@ -119,18 +154,20 @@ impl AutoAdmissionBound {
         registry: Arc<WorkerRegistry>,
         loads: Option<LoadReceiver>,
     ) {
+        let entry = (Arc::downgrade(&registry), loads.clone());
+        if self.sources.set(entry).is_err() {
+            return;
+        }
         let weak = Arc::downgrade(self);
         let cap = WorkerCapacity::spawn_windows(Arc::clone(&registry), move |sum| {
             if let Some(this) = weak.upgrade() {
-                this.update(|s| s.window_sum = sum);
+                this.on_windows(sum);
             }
         });
-        if self.capacity.set(cap).is_err() {
-            return;
-        }
+        let _ = self.capacity.set(cap);
         let Some(mut rx) = loads else { return };
-        let sw = serving_window(&registry, Some(&rx.borrow_and_update().clone()));
-        let (mut cool, mut idle) = (sw.is_some_and(|w| w.kv.is_some()), self.apply_kv(sw));
+        let snap = rx.borrow_and_update().clone();
+        let (mut cool, mut idle) = self.apply_kv_snapshot(Some(&snap), false);
         let (weak_b, weak_r) = (Arc::downgrade(self), Arc::downgrade(&registry));
         #[expect(clippy::disallowed_methods, reason = "aborted on drop")]
         let task = tokio::spawn(async move {
@@ -144,12 +181,10 @@ impl AutoAdmissionBound {
                     rx.changed().await.is_ok()
                 };
                 let snap = ok.then(|| rx.borrow_and_update().clone());
-                match weak_b.upgrade().zip(weak_r.upgrade()) {
-                    Some((this, reg)) => {
-                        idle = this.apply_kv(serving_window(&reg, snap.as_deref()));
-                    }
-                    None => break,
-                }
+                let Some((this, _reg)) = weak_b.upgrade().zip(weak_r.upgrade()) else {
+                    break;
+                };
+                (_, idle) = this.apply_kv_snapshot(snap.as_deref(), true);
                 if !ok {
                     break;
                 }
@@ -158,21 +193,44 @@ impl AutoAdmissionBound {
         let _ = self.kv_task.set(task);
     }
 
-    fn apply_kv(&self, serving: Option<ServingWindow>) -> bool {
-        let mut idle = false;
-        self.update(|s| {
-            s.window_sum = serving.map(|w| w.window_sum).filter(|&w| w > 0);
-            s.kv_bound = serving.filter(|w| w.window_sum > 0).and_then(|w| {
-                let slot = ((u128::from(w.window_sum) * 9) / 10).max(1) as u64;
-                let floor = (u64::from(w.workers) * KV_FLOOR_PER_WORKER).clamp(1, slot);
-                w.kv.and_then(|kv| step_kv(s.kv_bound, kv, slot, floor))
-            });
-            idle = !s.spec_holds
-                && !s.labeled_pools
-                && s.kv_bound.is_some()
-                && serving.is_some_and(|w| w.kv == Some((0, 0)));
+    fn latest_snap(&self) -> Option<(Arc<WorkerRegistry>, Option<Arc<LoadSnapshot>>)> {
+        let (reg, loads) = self.sources.get()?;
+        let rx = loads.as_ref()?;
+        let reg = reg.upgrade()?;
+        Some((reg, rx.has_changed().is_ok().then(|| rx.borrow().clone())))
+    }
+
+    fn on_windows(&self, sum: Option<u64>) {
+        let serving = sum
+            .filter(|&w| w > 0)
+            .and_then(|_| self.latest_snap())
+            .map(|(reg, snap)| serving_window(&reg, snap.as_deref()));
+        self.try_update_at(None, |s| {
+            self.window_gen.fetch_add(1, Ordering::Release);
+            match serving {
+                Some(sw) => _ = apply_serving(s, sw, false),
+                None => s.window_sum = sum.filter(|&w| w > 0),
+            }
         });
-        idle
+    }
+
+    fn apply_kv_snapshot(&self, snap: Option<&LoadSnapshot>, step_tick: bool) -> (bool, bool) {
+        let Some(reg) = self.sources.get().and_then(|(r, _)| r.upgrade()) else {
+            return (false, false);
+        };
+        let mut out = (false, false);
+        loop {
+            let epoch = self.window_gen.load(Ordering::Acquire);
+            let sw = serving_window(&reg, snap);
+            if self.try_update_at(Some(epoch), |s| {
+                out = (
+                    sw.is_some_and(|w| w.kv.is_some()),
+                    apply_serving(s, sw, step_tick),
+                );
+            }) {
+                return out;
+            }
+        }
     }
 
     pub(crate) fn set_gateways(&self, gateways: NonZeroU32) {
@@ -180,15 +238,47 @@ impl AutoAdmissionBound {
     }
 
     pub(crate) fn set_spec(&self, spec_holds: bool, labeled_pools: bool) {
+        if !spec_holds && !labeled_pools {
+            while let Some((reg, snap)) = self.latest_snap() {
+                let epoch = self.window_gen.load(Ordering::Acquire);
+                let sw = serving_window(&reg, snap.as_deref());
+                if self.try_update_at(Some(epoch), |s| {
+                    let reenabled = s.spec_holds || s.labeled_pools;
+                    (s.spec_holds, s.labeled_pools) = (false, false);
+                    if reenabled {
+                        apply_serving(s, sw, false);
+                    }
+                }) {
+                    return;
+                }
+            }
+        }
         self.update(|s| {
-            s.spec_holds = spec_holds;
-            s.labeled_pools = labeled_pools;
+            (s.spec_holds, s.labeled_pools) = (spec_holds, labeled_pools);
         });
     }
 
     fn update(&self, mutate: impl FnOnce(&mut BoundInputs)) {
-        let (old, next, sum, gateways, spec_holds, labeled_pools) = {
+        self.try_update_at(None, mutate);
+    }
+
+    fn try_update_at(
+        &self,
+        expected_epoch: Option<u64>,
+        mutate: impl FnOnce(&mut BoundInputs),
+    ) -> bool {
+        let (kv_step, old, next, sum, kv_bound, gateways, spec_holds, labeled_pools) = {
             let mut s = self.state.lock();
+            if expected_epoch.is_some_and(|e| self.window_gen.load(Ordering::Acquire) != e) {
+                return false;
+            }
+            let prev = (
+                s.window_sum,
+                s.kv_bound.is_some(),
+                s.gateways,
+                s.spec_holds,
+                s.labeled_pools,
+            );
             mutate(&mut s);
             if s.spec_holds || s.labeled_pools || s.window_sum.unwrap_or(0) == 0 {
                 s.kv_bound = None;
@@ -205,22 +295,33 @@ impl AutoAdmissionBound {
                 _ => self.fallback,
             };
             if next == s.applied {
-                return;
+                return true;
             }
             let old = std::mem::replace(&mut s.applied, next);
             let cap = if next == 0 { self.fallback } else { next };
             let _ = self.bucket.set_bound(cap, Some(next == 0));
             Metrics::set_admission_inflight_limit(next);
+            let kv_step = prev.1
+                && s.kv_bound.is_some()
+                && (prev.0, prev.2, prev.3, prev.4)
+                    == (s.window_sum, s.gateways, s.spec_holds, s.labeled_pools);
             (
+                kv_step,
                 old,
                 next,
                 s.window_sum,
+                s.kv_bound,
                 s.gateways.get(),
                 s.spec_holds,
                 s.labeled_pools,
             )
         };
-        info!(old, new = next, reported_window_sum = ?sum, gateways, spec_holds, labeled_pools, "Admission bound updated");
+        if kv_step {
+            debug!(old, new = next, reported_window_sum = ?sum, kv_bound = ?kv_bound, gateways, spec_holds, labeled_pools, "Admission bound updated");
+        } else {
+            info!(old, new = next, reported_window_sum = ?sum, kv_bound = ?kv_bound, gateways, spec_holds, labeled_pools, "Admission bound updated");
+        }
+        true
     }
 }
 
