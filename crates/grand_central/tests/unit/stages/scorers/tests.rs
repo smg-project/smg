@@ -464,7 +464,7 @@ fn resident_work_is_the_resident_tokens_plus_the_request_price_of_every_request_
     };
     assert_eq!(
         cheap.reported_cost(pool[0].in_flight, &queued, 0, 0),
-        8_000.0
+        14_000.0
     );
 }
 
@@ -603,7 +603,7 @@ fn a_dispatch_is_credited_to_the_rank_it_went_to() {
 }
 
 #[test]
-fn the_mean_context_counts_the_queued_requests_with_the_running() {
+fn the_mean_context_comes_from_running_and_queued_waiters_add_queued_work() {
     let rw = ResidentWork::new(1_000);
     let busy = candidate(0, 5);
     let row = LoadRow {
@@ -612,8 +612,90 @@ fn the_mean_context_counts_the_queued_requests_with_the_running() {
     };
     assert_eq!(
         rw.reported_cost(busy.in_flight, &row, 0, 0),
-        8_000.0 + 2_000.0 + 5.0 * 1_000.0
+        8_000.0 + 4_000.0 + 8_000.0 + 5.0 * 1_000.0
     );
+}
+
+#[test]
+fn resident_work_breaks_away_from_a_worker_with_queued_waiters_toward_a_queue_free_peer() {
+    let rw = ResidentWork::new(1_024);
+    let mut pool = [candidate(0, 6), candidate(1, 4)];
+    pool[0].load = Some(LoadRow {
+        queued: 4,
+        ..resident(2, 16_000)
+    });
+    pool[1].load = Some(resident(4, 32_000));
+    assert_eq!(
+        resident_scores(&rw, &pool),
+        [0.0, 1.0],
+        "worker with 4 queued waiters must lose to busier queue-free peer"
+    );
+
+    let zero_price = ResidentWork::new(0);
+    let mut equal_running = [candidate(0, 3), candidate(1, 1)];
+    equal_running[0].load = Some(LoadRow {
+        queued: 2,
+        ..resident(1, 8_000)
+    });
+    equal_running[1].load = Some(resident(1, 8_000));
+    assert_eq!(
+        resident_scores(&zero_price, &equal_running),
+        [0.0, 1.0],
+        "queued waiters break ties even when request_tokens == 0"
+    );
+
+    let mut prealloc_stalled = [candidate(0, 3), candidate(1, 1)];
+    prealloc_stalled[0].load = Some(LoadRow {
+        queued: 3,
+        ..resident(0, 0)
+    });
+    prealloc_stalled[1].load = Some(resident(1, 2_000));
+    assert_eq!(
+        resident_scores(&rw, &prealloc_stalled),
+        [0.0, 1.0],
+        "worker with 0 running and 3 queued waiters loses to light queue-free peer"
+    );
+
+    let big_queue = LoadRow {
+        queued: 1,
+        waiting_uncached_tokens: 24_000,
+        ..resident(1, 2_000)
+    };
+    assert_eq!(
+        ResidentWork::new(1_000).reported_cost(2, &big_queue, 0, 0),
+        2_000.0 + 24_000.0 + 2.0 * 1_000.0
+    );
+
+    for running in [0, 1, 4] {
+        for resident_tokens in [0, 8_000] {
+            for waiting_uncached_tokens in [0, 8_000] {
+                let row = LoadRow {
+                    waiting_uncached_tokens,
+                    ..resident(running, resident_tokens)
+                };
+                for in_flight in [0, 2, 6] {
+                    let expected = {
+                        let reported = u64::from(running);
+                        let unaccounted = u64::from(in_flight).saturating_sub(reported + 1);
+                        let mean = if reported > 0 {
+                            resident_tokens as f32 / reported as f32
+                        } else {
+                            DEFAULT_MEAN_PREFILL_TOKENS as f32
+                        };
+                        resident_tokens as f32
+                            + 500.0
+                            + unaccounted as f32 * mean
+                            + 1_024.0 * (reported + 1 + unaccounted) as f32
+                    };
+                    assert_eq!(
+                        rw.reported_cost(in_flight, &row, 500, 1).to_bits(),
+                        expected.to_bits(),
+                        "queued == 0 must stay bit-identical: running={running} resident={resident_tokens}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -754,15 +836,23 @@ fn reported_cost_reference(
     let reported = u64::from(r.running) + u64::from(r.queued);
     let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
     let resident = r.resident_tokens as f32;
-    let mean_context = if reported > 0 {
-        resident / reported as f32
+    let mean_prefill = rw.mean_prefill_tokens as f32;
+    let mean_context = if r.running > 0 {
+        resident / r.running as f32
     } else {
-        rw.mean_prefill_tokens as f32
+        mean_prefill
+    };
+    let unaccounted_work = unaccounted as f32 * mean_context;
+    let queued_work = if r.queued > 0 {
+        let queued_floor = u64::from(r.queued) as f32 * mean_context.max(mean_prefill);
+        (r.waiting_uncached_tokens as f32).max(queued_floor)
+    } else {
+        0.0
     };
     let requests = reported + credit_requests + unaccounted;
     resident
         + credit_tokens as f32
-        + unaccounted as f32 * mean_context
+        + (unaccounted_work + queued_work)
         + rw.request_tokens as f32 * requests as f32
 }
 
@@ -772,10 +862,15 @@ fn reported_cost_is_bit_identical_to_its_reference() {
         .into_iter()
         .flat_map(|running| {
             [0, 1, 8_191, u32::MAX].into_iter().flat_map(move |queued| {
-                [0, 1, 3_000, u32::MAX].map(move |resident_tokens| LoadRow {
-                    queued,
-                    ..resident(running, resident_tokens)
-                })
+                [0, 1, 3_000, u32::MAX]
+                    .into_iter()
+                    .flat_map(move |resident_tokens| {
+                        [0, 8_192, u32::MAX].map(move |waiting_uncached_tokens| LoadRow {
+                            queued,
+                            waiting_uncached_tokens,
+                            ..resident(running, resident_tokens)
+                        })
+                    })
             })
         })
         .collect();
@@ -818,7 +913,7 @@ fn fold_word(digest: u64, word: u64) -> u64 {
 
 #[test]
 fn resident_work_scores_are_bit_identical_seed_for_seed() {
-    const PINNED: u64 = 0xdbae_817d_b9d5_1195;
+    const PINNED: u64 = 0xb610_08fd_4f8a_57dd;
     let mut digest = 0xcbf2_9ce4_8422_2325;
     for seed in 0..64u64 {
         let mut draw = Draw::new(seed);

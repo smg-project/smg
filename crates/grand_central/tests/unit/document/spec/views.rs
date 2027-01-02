@@ -207,6 +207,103 @@ fn a_host_denied_priority_header_is_refused_where_a_document_reads_it() {
     );
 }
 
+#[test]
+fn a_priority_header_in_view_headers_without_view_priority_or_a_reader_is_refused() {
+    let refused = spec_with_view(r#"{"headers":["x-smg-priority"]}"#)
+        .validate()
+        .expect_err("unreferenced x-smg-priority in view.headers without view.priority");
+    assert_eq!(refused.field_path(), "view.headers[0]");
+    let message = refused.to_string();
+    assert!(
+        message.contains("view.headers[0]") && message.contains("view.priority"),
+        "{message}"
+    );
+
+    let second = spec_with_view(r#"{"headers":["x-session-id","x-smg-priority"]}"#)
+        .validate()
+        .expect_err("unreferenced x-smg-priority at index 1");
+    assert_eq!(second.field_path(), "view.headers[1]");
+
+    let queued_with_header: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1",
+            "view":{"headers":["x-smg-priority"]},
+            "profiles":{"p":{"pick":"random"}},
+            "admissions":{"sla":{
+                "load_limits":{"single":[{"limit":10,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":5},
+                    "queues":[{"priority":100,"size":10,"timeout_ms":1000},
+                              {"priority":0,"size":10,"timeout_ms":1000}]}}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"sla"}]}"#,
+    )
+    .expect("well-formed json");
+    #[cfg(feature = "in-process")]
+    {
+        let holding = StageRegistry::builtin().holding_requests();
+        let err = queued_with_header
+            .validate_in(&holding, &[])
+            .expect_err("queue spec listing x-smg-priority only in view.headers is refused");
+        assert_eq!(err.field_path(), "view.headers[0]");
+    }
+    #[cfg(not(feature = "in-process"))]
+    {
+        let err = queued_with_header
+            .validate()
+            .expect_err("queue spec listing x-smg-priority only in view.headers is refused");
+        assert_eq!(err.field_path(), "view.headers[0]");
+    }
+
+    let with_priority = spec_with_view(
+        r#"{"headers":["x-smg-priority"],"priority":{"values":{"high":100,"low":-100}}}"#,
+    );
+    assert_eq!(
+        with_priority.validate().is_ok(),
+        cfg!(feature = "in-process")
+    );
+
+    let matched: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1",
+            "view":{"headers":["x-smg-priority"]},
+            "profiles":{"p":{"pick":"random"}},
+            "bindings":[{"match":{"model":"*","header":{"name":"x-smg-priority","values":["fast"]}},"profile":"p"}]}"#,
+    )
+    .expect("binding header match");
+    assert!(matched.validate().is_ok());
+
+    let canary: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1",
+            "view":{"headers":["x-smg-priority"]},
+            "profiles":{"p":{"pick":"random"},"c":{"pick":"random"}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","canary":{"profile":"c","header":{"name":"x-smg-priority","values":["fast"]}}}]}"#,
+    )
+    .expect("canary header match");
+    assert!(canary.validate().is_ok());
+
+    let keyed: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1",
+            "view":{"headers":["x-smg-priority"],"routing_key":{"sources":[{"header":"x-smg-priority"}]}},
+            "profiles":{"p":{"pick":"random"}}}"#,
+    )
+    .expect("routing key header");
+    assert!(keyed.validate().is_ok());
+
+    #[cfg(feature = "in-process")]
+    {
+        let queued_clean: PolicySpec = serde_json::from_str(
+            r#"{"apiVersion":"smg.policy/v1",
+                "profiles":{"p":{"pick":"random"}},
+                "admissions":{"sla":{
+                    "load_limits":{"single":[{"limit":10,"metrics":[{"name":"sent.requests"}]}]},
+                    "scheduler":{"retry_after_s":{"min":1,"max":5},
+                        "queues":[{"priority":100,"size":10,"timeout_ms":1000},
+                                  {"priority":0,"size":10,"timeout_ms":1000}]}}},
+                "bindings":[{"match":{"model":"*"},"profile":"p","admission":"sla"}]}"#,
+        )
+        .expect("queue spec using stock view.priority");
+        let holding = StageRegistry::builtin().holding_requests();
+        assert!(queued_clean.validate_in(&holding, &[]).is_ok());
+    }
+}
+
 #[cfg(not(feature = "in-process"))]
 #[test]
 fn a_build_without_the_placing_engine_refuses_the_priority_words() {

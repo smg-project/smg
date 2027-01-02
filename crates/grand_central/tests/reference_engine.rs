@@ -290,17 +290,31 @@ fn normalized(costs: Vec<f64>) -> (Vec<f64>, f64) {
 fn resident_work(pool: &[Candidate], rows: &[usize], request_tokens: f64) -> Vec<f64> {
     let counted = |row: &Candidate| row.load.filter(|report| report.resident_counted);
     let reported_cost = |row: &Candidate, report: LoadRow| {
-        let reported = report.running + report.queued;
-        let unaccounted = row.in_flight.saturating_sub(reported);
+        let known = u64::from(report.running);
+        let seen = known + u64::from(report.queued);
+        let requests = seen.max(u64::from(row.in_flight));
+        let unresident = requests - known;
         let resident = f64::from(report.resident_tokens);
-        let mean_context = if reported > 0 {
-            resident / f64::from(reported)
+        let unresident_work = if unresident > 0 {
+            let mean_context = if report.running > 0 {
+                resident / f64::from(report.running)
+            } else {
+                MEAN_PREFILL_TOKENS
+            };
+            let queued = u64::from(report.queued);
+            let unaccounted = unresident - queued;
+            let unaccounted_work = unaccounted as f64 * mean_context;
+            let queued_work = if queued > 0 {
+                let queued_floor = queued as f64 * mean_context.max(MEAN_PREFILL_TOKENS);
+                f64::from(report.waiting_uncached_tokens).max(queued_floor)
+            } else {
+                0.0
+            };
+            unaccounted_work + queued_work
         } else {
-            MEAN_PREFILL_TOKENS
+            0.0
         };
-        resident
-            + f64::from(unaccounted) * mean_context
-            + request_tokens * f64::from(reported + unaccounted)
+        resident + unresident_work + request_tokens * requests as f64
     };
     let own: Vec<Option<f64>> = rows
         .iter()

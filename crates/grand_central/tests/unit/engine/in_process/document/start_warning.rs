@@ -495,6 +495,72 @@ fn the_values_above_every_cap_are_warned_of_at_the_start() {
 }
 
 #[test]
+fn a_scheduler_queue_above_every_reachable_priority_is_warned_of_at_the_start() {
+    let warned = |said: &str| {
+        said.lines()
+            .filter(|line| line.contains("sits above the highest priority reachable"))
+            .count()
+    };
+    let checked = |more: &str, queues: &str| {
+        let written = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{"p":{{"pick":"random"}}}},
+                "admissions":{{"sla":{{
+                    "load_limits":{{"single":[{{"limit":10,"metrics":[{{"name":"sent.requests"}}]}}]}},
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":5}},"queues":[{queues}]}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"sla"}}]{more}}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&written).expect("well-formed document");
+        let host = StageRegistry::builtin()
+            .stating_tenants()
+            .holding_requests();
+        AppliedSpec::validate_in(&document, &host, &[]).expect("document validates")
+    };
+    let three_bands = r#"{"priority":100,"size":10,"timeout_ms":1000},
+        {"priority":0,"size":10,"timeout_ms":1000},
+        {"priority":-100,"size":10,"timeout_ms":1000}"#;
+
+    let capped = checked(r#","tenants":{"*":{"max_priority":0}}"#, three_bands);
+    let at_door = logged(|| InProcess::warn_of_start(&capped));
+    assert_eq!(warned(&at_door), 1, "warn_of_start: {at_door}");
+    for expected in ["WARN", "generation=1", "highest=0", "admissions=sla"] {
+        assert!(at_door.contains(expected), "{expected}: {at_door}");
+    }
+    let at_start = logged(|| _ = InProcess::new(capped));
+    assert_eq!(warned(&at_start), 1, "InProcess::new: {at_start}");
+
+    let low_table = checked(
+        r#","view":{"priority":{"values":{"default":0,"bulk":-100}}}"#,
+        three_bands,
+    );
+    let said = logged(|| InProcess::warn_of_start(&low_table));
+    assert_eq!(warned(&said), 1, "low view.priority table: {said}");
+
+    let reachable_open = checked("", three_bands);
+    assert_eq!(
+        warned(&logged(|| InProcess::warn_of_start(&reachable_open))),
+        0
+    );
+
+    let reachable_vip = checked(
+        r#","tenants":{"*":{"max_priority":0},"vip":{"max_priority":100}}"#,
+        three_bands,
+    );
+    assert_eq!(
+        warned(&logged(|| InProcess::warn_of_start(&reachable_vip))),
+        0
+    );
+
+    let two_bands = r#"{"priority":100,"size":10,"timeout_ms":1000},
+        {"priority":-100,"size":10,"timeout_ms":1000}"#;
+    let zero_reaches_top = checked(r#","tenants":{"*":{"max_priority":0}}"#, two_bands);
+    assert_eq!(
+        warned(&logged(|| InProcess::warn_of_start(&zero_reaches_top))),
+        0
+    );
+}
+
+#[test]
 fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
     fn bucket_rows(said: &str) -> Vec<&str> {
         said.lines()

@@ -249,6 +249,29 @@ impl InForce {
         );
     }
 
+    fn warn_of_unreached_queues(spec: &AppliedSpec) {
+        if !spec
+            .engine()
+            .admitted()
+            .is_some_and(|on| on.queues_requests())
+        {
+            return;
+        }
+        let (highest, cut) =
+            spec.engine()
+                .queues_out_of_reach(0, std::iter::empty::<&str>(), |_| Some(0));
+        let admissions: Vec<&str> = cut.collect();
+        if admissions.is_empty() {
+            return;
+        }
+        warn!(
+            generation = spec.generation(),
+            highest,
+            admissions = %admissions.join(", "),
+            "a scheduler queue sits above the highest priority reachable under `view.priority` and `tenants`: check `view.priority` and `tenants.*.max_priority`, or lower the queue's priority"
+        );
+    }
+
     fn warn_of_unreached_preemptible(spec: &AppliedSpec) {
         let paths = spec.unreached_preemptible();
         if paths.is_empty() {
@@ -769,6 +792,7 @@ impl InProcess {
         InForce::warn_of_pairs_behind_singles(spec);
         InForce::warn_of_hidden_bindings(spec);
         InForce::warn_of_unclaimed_priorities(spec);
+        InForce::warn_of_unreached_queues(spec);
         InForce::warn_of_unreached_preemptible(spec);
         InForce::say_of_one_host_alone(spec);
     }

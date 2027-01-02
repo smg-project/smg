@@ -105,7 +105,7 @@ A request whose prompt size is not known when it is sent counts as `mean_prefill
 | `mean_prefill_tokens` | 1024; on `single` workers, reported running and unreported in-flight requests beside reporting peers count a quarter of this, while unsized queued or sent requests and other roles count it whole |
 | `default_throughput` | 2000 tokens a second, always used for `single` and `decode` workers; other roles without a live rate use the eligible peer mean, falling back to this default |
 
-**`resident-work`** adds a worker's resident tokens and `request_tokens` for each of its requests.
+**`resident-work`** adds a worker's resident tokens, queued token work when requests wait, and `request_tokens` for each of its requests.
 When no report counts resident tokens, it uses the counts of requests in flight.
 
 **`least-cost`** adds each named value times its coefficient.

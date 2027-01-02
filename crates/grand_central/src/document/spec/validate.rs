@@ -16,16 +16,14 @@ use self::{
 };
 use super::{
     routing_key::{BindingSources, KeySources},
-    selector, Admission, Assignment, BindingSpec, Bounds, HashDepth, HashDepths, HeaderMatch,
-    IndexKind, IndexSpec, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
-    PolicySpec, PrioritySpec, ProfileNames, ProfileSpec, RoutingKeySpec, SessionsSpec, ShadowSpec,
-    SignalSpec, SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS,
-    MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES,
-    MAX_LABELS, MAX_PRIORITY_VALUES, MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES,
-    SIDES, STOCK,
+    selector, Admission, Assignment, BindingSpec, Bounds, FilterSpec, HashDepth, HashDepths,
+    HeaderMatch, IndexKind, IndexSpec, NamedPlugin, Needs, OverloadSpec, Override, PickSpec,
+    PlanName, PluginFailure, PolicySpec, PrioritySpec, ProfileNames, ProfileSpec, RoutingKeySpec,
+    ScoreSpec, SessionsSpec, ShadowSpec, SignalSpec, SpecError, ViewSpec, API_VERSION,
+    DENIED_HEADERS, DENIED_KEY_HEADERS, FILTERS, MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES,
+    MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS, MAX_PRIORITY_VALUES, MAX_SIGNALS,
+    MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, PICKERS, PRIORITY_HEADER, SCORERS, SIDES, STOCK,
 };
-#[cfg(feature = "in-process")]
-use super::{FilterSpec, PickSpec, ScoreSpec, FILTERS, PICKERS, SCORERS};
 use crate::{
     document::{Build, BuildFor},
     engine::{
@@ -1752,6 +1750,7 @@ impl PolicySpec {
             });
         }
         check_view(&self.view, denied_headers)?;
+        self.check_priority_header_in_view_headers(&purpose)?;
         check_index(&self.index, &self.view)?;
         check_signals(&self.signals)?;
         let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
@@ -2105,9 +2104,58 @@ impl PolicySpec {
         }
         Ok((engine, depth, signal_columns))
     }
+
+    fn check_priority_header_in_view_headers(
+        &self,
+        purpose: &BuildFor<'_, Engine>,
+    ) -> Result<(), SpecError> {
+        if self.for_copies
+            || matches!(purpose, BuildFor::Override(_))
+            || self.view.headers.is_empty()
+            || !self.view.priority.is_default()
+        {
+            return Ok(());
+        }
+        let Some(index) = self
+            .view
+            .headers
+            .iter()
+            .position(|header| header == PRIORITY_HEADER)
+        else {
+            return Ok(());
+        };
+        let key_reads = self.view.routing_key.as_ref().is_some_and(|block| {
+            block
+                .sources
+                .iter()
+                .any(|source| source.header.as_deref() == Some(PRIORITY_HEADER))
+        });
+        let read_as_header = !self.plugins.is_empty()
+            || uses_added_stage(&self.profiles)
+            || key_reads
+            || self.bindings.iter().any(|binding| {
+                binding
+                    .matcher
+                    .header
+                    .as_ref()
+                    .is_some_and(|header| header.name == PRIORITY_HEADER)
+                    || binding
+                        .canary
+                        .as_ref()
+                        .and_then(|canary| canary.header.as_ref())
+                        .is_some_and(|header| header.name == PRIORITY_HEADER)
+            });
+        if read_as_header {
+            return Ok(());
+        }
+        Err(SpecError::BadField {
+            path: format!("view.headers[{index}]"),
+            value: PRIORITY_HEADER.to_owned(),
+            reason: "read by any binding match, canary, routing key, or plugin: configure request priorities under `view.priority` instead of `view.headers`",
+        })
+    }
 }
 
-#[cfg(feature = "in-process")]
 fn uses_added_stage(profiles: &BTreeMap<String, ProfileSpec>) -> bool {
     profiles.values().any(|profile| {
         profile.filter.iter().any(|stage| match stage {
