@@ -50,7 +50,7 @@ const WITHIN: Duration = Duration::from_secs(20);
 async fn until(what: &str, mut reached: impl FnMut() -> bool) {
     let waited = tokio::time::timeout(WITHIN, async {
         while !reached() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     });
     waited
@@ -165,7 +165,7 @@ async fn answer_at(control: SocketAddr) -> (String, bool, String) {
             let acks = answer.expect("the spec read call").into_inner().acks;
             match acks.as_slice() {
                 [said] => break (said.gateway_id.clone(), said.accepted, said.error.clone()),
-                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                _ => tokio::task::yield_now().await,
             }
         }
     };
@@ -439,7 +439,7 @@ async fn a_gateway_under_a_controller_asks_it_for_a_pairs_workers() {
                         assert_eq!(named, decode, "the decode the controller knows");
                         placed += 1;
                     }
-                    None => tokio::time::sleep(Duration::from_millis(5)).await,
+                    None => tokio::task::yield_now().await,
                 }
             }
         });
@@ -584,7 +584,7 @@ where
             let before = sent();
             let (status, controllers) = chat().await;
             if !controllers {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
                 continue;
             }
             assert_eq!(status, StatusCode::OK, "{row}");
@@ -718,7 +718,7 @@ async fn a_controller_decodes_a_pair_of_the_pair_route_by_the_key_of_its_own_bin
                         };
                         match controllers_pair_of(&router, inputs, || None).await {
                             Some((decode, _let_go)) => break decode.url().to_owned(),
-                            None => tokio::time::sleep(Duration::from_millis(5)).await,
+                            None => tokio::task::yield_now().await,
                         }
                     }
                 };
@@ -779,7 +779,7 @@ async fn chat_once(router: &PDRouter, tenant: &str, asked: &mut u64) -> bool {
     *asked += 1;
     assert_eq!(status, StatusCode::OK, "chat {asked}");
     if !answered {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::task::yield_now().await;
     }
     answered
 }
@@ -940,7 +940,7 @@ async fn a_pair_its_controller_refused_takes_no_place_in_the_admission() {
                 match selected.await.map(drop).map_err(|failure| *failure) {
                     Err(PdSelectionFailure::QueueFull) => {
                         // Decided here without an answer, it meets the full queue without awaiting.
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        tokio::task::yield_now().await;
                     }
                     Err(PdSelectionFailure::QueueTimeout) => panic!("a refused pair waited"),
                     Err(refusal) => break refusal,
@@ -1054,7 +1054,7 @@ async fn pinned_a_pair_of_two_contracts_is_refused_by_the_gateways_own_index_und
             loop {
                 match placed_by_the_controller(&router, &booked).await {
                     Some(named) => break named,
-                    None => tokio::time::sleep(Duration::from_millis(5)).await,
+                    None => tokio::task::yield_now().await,
                 }
             }
         });
@@ -1122,7 +1122,7 @@ async fn a_pair_its_controller_cannot_partner_is_refused_with_no_word_of_a_contr
                 if read.status != StatusCode::OK {
                     break read;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
             }
         });
         let refused = refused
@@ -1181,7 +1181,7 @@ async fn the_controller_hears_the_release_of_a_decode_calls_answer_that_is_not_p
                 })
                 .await;
                 let Some((_, guards)) = controllers_pair(&router).await else {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
                     continue;
                 };
                 let _sent = guards.prefill.sent();
@@ -1383,7 +1383,7 @@ async fn a_controllers_pair_asks_its_controller_for_the_decode_again_behind_the_
             while placed < 4 {
                 until("the controller's file to stand empty", || read() == (0, 0)).await;
                 let Some((named, guards)) = controllers_pair(&router).await else {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
                     continue;
                 };
                 assert_eq!(named.url(), decode, "the decode the controller knows");
@@ -1505,7 +1505,7 @@ async fn two_pairs_of_one_session_at_once_each_ask_their_decode_under_their_own_
                 let first = controllers_pair_of(&router, inputs, own(&ids[0]));
                 let second = controllers_pair_of(&router, inputs, own(&ids[1]));
                 let (Some((_, first)), Some((_, second))) = tokio::join!(first, second) else {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
                     continue;
                 };
                 let _sent = (first.prefill.sent(), second.prefill.sent());
@@ -1592,7 +1592,7 @@ async fn two_pairs_of_one_session_at_once_are_each_asked_under_their_own_id() {
                     break;
                 }
                 turn += 2;
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
             }
         });
         both.await
@@ -1945,7 +1945,7 @@ async fn a_pair_is_charged_once_in_a_limit_its_controller_counts() {
                 until("the controller's file to stand empty", || read() == (0, 0)).await;
                 asked += 1;
                 let Some((_, guards)) = controllers_pair(&router).await else {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
                     continue;
                 };
                 placed += 1;
@@ -1980,7 +1980,7 @@ async fn a_pair_is_charged_once_in_a_limit_its_controller_counts() {
                 if counted > behind {
                     break counted;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
             }
         });
         let counted = counted.await.expect("the chat's pair is charged");
@@ -2072,7 +2072,7 @@ async fn controller_held(admin: SocketAddr) -> u64 {
 async fn wait_controller_held(admin: SocketAddr, expected: u64) {
     let waited = tokio::time::timeout(WITHIN, async {
         while controller_held(admin).await < expected {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await;

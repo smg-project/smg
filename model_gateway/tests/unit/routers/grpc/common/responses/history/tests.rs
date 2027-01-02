@@ -508,7 +508,11 @@ async fn a_function_call_added_to_the_conversation_reloads_under_the_rows_id() {
         .expect("the row is created");
     stores
         .conversation_items
-        .link_item(&conv_id, &row.id, chrono::Utc::now())
+        .link_item(
+            &conv_id,
+            &row.id,
+            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        )
         .await
         .expect("the row is linked");
     let items = replayed_items(&stores, "go on").await;
@@ -526,12 +530,14 @@ async fn a_conversation_item_the_client_added_keeps_its_parts_for_the_refusal() 
         {"type": "input_image", "file_id": "file_1"},
         {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
     ]);
-    for (response_id, expected) in [
+    for (linked_at, response_id, expected) in [
         (
+            1,
             None,
             vec!["input_text", "input_file", "input_image", "input_image"],
         ),
         (
+            2,
             Some("resp_0".to_string()),
             vec!["input_text", "input_image"],
         ),
@@ -549,9 +555,10 @@ async fn a_conversation_item_the_client_added_keeps_its_parts_for_the_refusal() 
             })
             .await
             .expect("the row is created");
+        let linked_at = chrono::DateTime::from_timestamp(linked_at, 0).expect("a fixed instant");
         stores
             .conversation_items
-            .link_item(&conv_id, &row.id, chrono::Utc::now())
+            .link_item(&conv_id, &row.id, linked_at)
             .await
             .expect("the row is linked");
         let items = replayed_items(&stores, "go on").await;
@@ -810,7 +817,7 @@ fn message_and_reasoning_rows_rebuild_their_items() {
         role: role.map(str::to_string),
         content,
         status: Some("completed".to_string()),
-        created_at: chrono::Utc::now(),
+        created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
         tenant: None,
     };
 
@@ -1439,7 +1446,7 @@ fn stored_content_of_the_wrong_type_is_logged_without_its_text() {
             role: None,
             content,
             status: None,
-            created_at: chrono::Utc::now(),
+            created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
             tenant: None,
         };
         assert!(conversation_item_as_input(item).is_none());
