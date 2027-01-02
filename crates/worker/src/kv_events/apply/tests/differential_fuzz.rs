@@ -80,12 +80,14 @@ struct RefGroupSpec {
     placed: u64,
 }
 
+type GroupTierCopies = BTreeMap<u32, (u8, u8)>;
+
 #[derive(Default)]
 struct RefHybrid {
     groups: Vec<RefGroupSpec>,
-    by_engine: BTreeMap<SequenceHash, (SequenceHash, BTreeMap<u32, u8>)>,
-    lingering: BTreeMap<SequenceHash, (SequenceHash, BTreeMap<u32, u8>)>,
-    pending: BTreeMap<SequenceHash, BTreeSet<u32>>,
+    by_engine: BTreeMap<SequenceHash, (SequenceHash, GroupTierCopies)>,
+    lingering: BTreeMap<SequenceHash, (SequenceHash, GroupTierCopies)>,
+    pending: BTreeMap<SequenceHash, BTreeMap<u32, IndexedTier>>,
     incomplete: bool,
 }
 
@@ -133,9 +135,8 @@ impl RefHybrid {
                 .map(|(_, m)| m)
                 .unwrap_or_default();
             if let Some(wait) = self.pending.remove(&hash) {
-                for g in wait {
-                    let count = held.entry(g).or_insert(0);
-                    *count = count.saturating_add(1).min(COPIES_CAP);
+                for (g, tier) in wait {
+                    inc_group(&mut held, g, tier);
                     if let Some(spec) = self.groups.iter_mut().find(|s| s.index == g) {
                         spec.placed += 1;
                     }
@@ -156,7 +157,9 @@ impl RefHybrid {
         }
     }
 
-    fn group_stored(&mut self, group: u32, hashes: &[SequenceHash]) {
+    // `apply_group_removed`/`WorkerGroups` count copies per `(hash, group)` across Device and Host;
+    // track held tiers here so removals and drains always target a tier that holds a copy.
+    fn group_stored(&mut self, group: u32, hashes: &[SequenceHash], tier: IndexedTier) {
         let mut placed = 0u64;
         for &h in hashes {
             if let Some((_, held)) = self
@@ -164,11 +167,14 @@ impl RefHybrid {
                 .get_mut(&h)
                 .or_else(|| self.lingering.get_mut(&h))
             {
-                let count = held.entry(group).or_insert(0);
-                *count = count.saturating_add(1).min(COPIES_CAP);
+                inc_group(held, group, tier);
                 placed += 1;
             } else {
-                self.pending.entry(h).or_default().insert(group);
+                self.pending
+                    .entry(h)
+                    .or_default()
+                    .entry(group)
+                    .or_insert(tier);
             }
         }
         if let Some(spec) = self.groups.iter_mut().find(|s| s.index == group) {
@@ -176,12 +182,12 @@ impl RefHybrid {
         }
     }
 
-    fn group_removed(&mut self, group: u32, hashes: &[SequenceHash]) {
+    fn group_removed(&mut self, group: u32, hashes: &[SequenceHash], tier: IndexedTier) {
         for &h in hashes {
             if let Some((_, held)) = self.by_engine.get_mut(&h) {
-                dec_group(held, group);
+                dec_group(held, group, tier);
             } else if let Some((_, held)) = self.lingering.get_mut(&h) {
-                dec_group(held, group);
+                dec_group(held, group, tier);
                 if held.is_empty() {
                     self.lingering.remove(&h);
                 }
@@ -289,10 +295,26 @@ impl RefHybrid {
     }
 }
 
-fn dec_group(held: &mut BTreeMap<u32, u8>, group: u32) {
-    if let Some(c) = held.get_mut(&group) {
-        *c -= 1;
-        if *c == 0 {
+fn inc_group(held: &mut GroupTierCopies, group: u32, tier: IndexedTier) {
+    let pair = held.entry(group).or_insert((0, 0));
+    if pair.0.saturating_add(pair.1) < COPIES_CAP {
+        match tier {
+            IndexedTier::Device => pair.0 += 1,
+            IndexedTier::Host => pair.1 += 1,
+        }
+    }
+}
+
+fn dec_group(held: &mut GroupTierCopies, group: u32, tier: IndexedTier) {
+    if let Some(pair) = held.get_mut(&group) {
+        let slot = match tier {
+            IndexedTier::Device => &mut pair.0,
+            IndexedTier::Host => &mut pair.1,
+        };
+        if *slot > 0 {
+            *slot -= 1;
+        }
+        if pair.0 == 0 && pair.1 == 0 {
             held.remove(&group);
         }
     }
@@ -592,8 +614,8 @@ struct ApplyCoverage {
     shrunk_by_mamba: u64,
     span2_caps: u64,
     clears: u64,
-    eviction_drains: u64,
-    clear_drains: u64,
+    eviction_drained_blocks: u64,
+    clear_drained_blocks: u64,
     shared_block_checks: u64,
     cross_ns_isolation_checks: u64,
 }
@@ -714,7 +736,15 @@ impl<'a> ApplyHarness<'a> {
         } else {
             0
         };
-        let end = start + self.rng.range(1, (prompt.blocks.len() - start).min(3));
+        let cfg = self.cfgs[w];
+        let min_len = if cfg.enabled && self.cluster.workers[w].hybrid.is_none() {
+            (cfg.win_width as usize / BLOCK_SIZE).max(1)
+        } else {
+            1
+        };
+        let avail = prompt.blocks.len() - start;
+        let max_len = avail.min(3).max(min_len.min(avail));
+        let end = start + self.rng.range(min_len.min(max_len), max_len);
         let parent = (start > 0).then(|| prompt.blocks[start - 1].0);
         let level = via_level.then_some(i32::from(tier == IndexedTier::Host));
         let kv_blocks: Vec<KvBlock> = prompt.blocks[start..end]
@@ -725,7 +755,6 @@ impl<'a> ApplyHarness<'a> {
             .iter()
             .map(|(h, _, c)| (*h, *c))
             .collect();
-        let cfg = self.cfgs[w];
         let main_ev = make_main_stored(kv_blocks, parent, tier, via_level, &prompt.ns, cfg.enabled);
         let mut batch = Vec::new();
         let mut deferred = Vec::new();
@@ -733,18 +762,10 @@ impl<'a> ApplyHarness<'a> {
         if cfg.enabled && (self.cluster.workers[w].hybrid.is_none() || self.rng.chance(70)) {
             self.ensure_hybrid_ref(w);
             let span1 = (cfg.win_width as usize / BLOCK_SIZE).max(1);
-            let mut g1: Vec<SequenceHash> = (start..end)
+            let g1: Vec<SequenceHash> = (start..end)
                 .filter(|&i| (i + 1) % span1 == 0)
                 .map(|i| prompt.blocks[i].0)
                 .collect();
-            if g1.is_empty()
-                && self.cluster.workers[w]
-                    .hybrid
-                    .as_ref()
-                    .is_some_and(|h| h.groups.is_empty())
-            {
-                g1.push(prompt.blocks[start].0);
-            }
             if !g1.is_empty() {
                 batch.push(make_group_stored(
                     1,
@@ -795,7 +816,7 @@ impl<'a> ApplyHarness<'a> {
         if let Some(h) = &mut self.cluster.workers[w].hybrid {
             for (g, kind, width, hashes) in deferred {
                 h.learn(g, kind, width);
-                h.group_stored(g, &hashes);
+                h.group_stored(g, &hashes, tier);
             }
         }
     }
@@ -839,7 +860,8 @@ impl<'a> ApplyHarness<'a> {
         let p_idx = self.rng.below(self.prompts.len());
         let prompt = self.prompts[p_idx].clone();
         let tier = self.pick_tier();
-        let held_hash = self.cluster.workers[w].blocks.keys().next().copied();
+        let held_keys: Vec<SequenceHash> = self.cluster.workers[w].blocks.keys().copied().collect();
+        let held_hash = (!held_keys.is_empty()).then(|| held_keys[self.rng.below(held_keys.len())]);
         if let Some(existing) = held_hash.filter(|_| self.rng.chance(40)) {
             let missing = SequenceHash(0xBAD0_0000 + step as u64);
             let ev = make_main_stored(
@@ -1022,34 +1044,42 @@ impl<'a> ApplyHarness<'a> {
         };
         if self.rng.chance(55) {
             let target = self.cluster.workers[w].hybrid.as_ref().and_then(|h| {
-                let cands: Vec<SequenceHash> = h
+                let cands: Vec<(SequenceHash, u8, u8)> = h
                     .by_engine
                     .iter()
                     .chain(h.lingering.iter())
-                    .filter(|(_, (_, m))| m.contains_key(&group))
-                    .map(|(&hash, _)| hash)
+                    .filter_map(|(&hash, (_, m))| m.get(&group).map(|&(d, ho)| (hash, d, ho)))
                     .collect();
                 (!cands.is_empty()).then(|| cands[self.rng.below(cands.len())])
             });
-            if let Some(hash) = target {
+            if let Some((hash, dev, host)) = target {
+                let tier = if dev > 0 && (host == 0 || self.rng.chance(50)) {
+                    IndexedTier::Device
+                } else {
+                    IndexedTier::Host
+                };
                 self.trace.push(format!(
-                    "step {step}: w={w} rm_group g={group} hash={}",
+                    "step {step}: w={w} rm_group g={group} hash={} tier={tier:?}",
                     hash.0
                 ));
                 apply_events(
-                    &[make_group_removed(group, &[hash], IndexedTier::Device)],
+                    &[make_group_removed(group, &[hash], tier)],
                     self.ids[w],
                     self.indexer,
                     &mut self.states[w],
                 );
                 if let Some(h) = &mut self.cluster.workers[w].hybrid {
-                    h.group_removed(group, &[hash]);
+                    h.group_removed(group, &[hash], tier);
                 }
                 cov.group_removals += 1;
             }
         } else {
             let p_idx = self.rng.below(self.prompts.len());
-            let b_idx = self.rng.below(self.prompts[p_idx].blocks.len());
+            let span = (width as usize / BLOCK_SIZE).max(1);
+            let aligned: Vec<usize> = (0..self.prompts[p_idx].blocks.len())
+                .filter(|&i| (i + 1) % span == 0)
+                .collect();
+            let b_idx = aligned[self.rng.below(aligned.len())];
             let hash = self.prompts[p_idx].blocks[b_idx].0;
             if self.cluster.workers[w].hybrid.as_ref().is_some_and(|h| {
                 !h.by_engine.contains_key(&hash) && !h.lingering.contains_key(&hash)
@@ -1065,7 +1095,7 @@ impl<'a> ApplyHarness<'a> {
             apply_events(&[ev], self.ids[w], self.indexer, &mut self.states[w]);
             if let Some(h) = &mut self.cluster.workers[w].hybrid {
                 h.learn(group, kind, width);
-                h.group_stored(group, &[hash]);
+                h.group_stored(group, &[hash], tier);
             }
         }
     }
@@ -1318,8 +1348,9 @@ impl<'a> ApplyHarness<'a> {
     }
 
     fn drain_and_verify(&mut self, seed: u64, by_eviction: bool, cov: &mut ApplyCoverage) {
+        let live_before = self.indexer.current_size() as u64;
         if by_eviction {
-            cov.eviction_drains += 1;
+            cov.eviction_drained_blocks += live_before;
             for w in 0..self.ids.len() {
                 let copies: Vec<(SequenceHash, u8, u8)> = self.cluster.workers[w]
                     .copies
@@ -1327,64 +1358,48 @@ impl<'a> ApplyHarness<'a> {
                     .map(|(&h, &(d, ho))| (h, d, ho))
                     .collect();
                 for (h, d, ho) in copies {
-                    for _ in 0..d {
-                        apply_events(
-                            &[make_main_removed(
-                                &[h],
-                                IndexedTier::Device,
-                                false,
-                                self.cfgs[w].enabled,
-                            )],
-                            self.ids[w],
-                            self.indexer,
-                            &mut self.states[w],
-                        );
-                        self.cluster.workers[w].remove_main(&[h], IndexedTier::Device);
-                    }
-                    for _ in 0..ho {
-                        apply_events(
-                            &[make_main_removed(
-                                &[h],
-                                IndexedTier::Host,
-                                false,
-                                self.cfgs[w].enabled,
-                            )],
-                            self.ids[w],
-                            self.indexer,
-                            &mut self.states[w],
-                        );
-                        self.cluster.workers[w].remove_main(&[h], IndexedTier::Host);
+                    for (tier, count) in [(IndexedTier::Device, d), (IndexedTier::Host, ho)] {
+                        for _ in 0..count {
+                            let ev = make_main_removed(&[h], tier, false, self.cfgs[w].enabled);
+                            apply_events(&[ev], self.ids[w], self.indexer, &mut self.states[w]);
+                            self.cluster.workers[w].remove_main(&[h], tier);
+                        }
                     }
                 }
                 if let Some(ref_h) = &self.cluster.workers[w].hybrid {
-                    let group_rm: Vec<(u32, SequenceHash, u8)> = ref_h
-                        .lingering
-                        .iter()
-                        .flat_map(|(&h, (_, m))| m.iter().map(move |(&g, &c)| (g, h, c)))
-                        .chain(
-                            ref_h
-                                .pending
-                                .iter()
-                                .flat_map(|(&h, gs)| gs.iter().map(move |&g| (g, h, 1))),
-                        )
-                        .collect();
-                    for (g, h, count) in group_rm {
+                    let group_rm: Vec<(u32, SequenceHash, IndexedTier, u8)> =
+                        ref_h
+                            .lingering
+                            .iter()
+                            .flat_map(|(&h, (_, m))| {
+                                m.iter().flat_map(move |(&g, &(d, ho))| {
+                                    [
+                                        (g, h, IndexedTier::Device, d),
+                                        (g, h, IndexedTier::Host, ho),
+                                    ]
+                                })
+                            })
+                            .chain(ref_h.pending.iter().flat_map(|(&h, gs)| {
+                                gs.iter().map(move |(&g, &tier)| (g, h, tier, 1))
+                            }))
+                            .collect();
+                    for (g, h, tier, count) in group_rm {
                         for _ in 0..count {
                             apply_events(
-                                &[make_group_removed(g, &[h], IndexedTier::Device)],
+                                &[make_group_removed(g, &[h], tier)],
                                 self.ids[w],
                                 self.indexer,
                                 &mut self.states[w],
                             );
                             if let Some(ref_h) = &mut self.cluster.workers[w].hybrid {
-                                ref_h.group_removed(g, &[h]);
+                                ref_h.group_removed(g, &[h], tier);
                             }
                         }
                     }
                 }
             }
         } else {
-            cov.clear_drains += 1;
+            cov.clear_drained_blocks += live_before;
             let clear = clear_event();
             for w in 0..self.ids.len() {
                 apply_events(
@@ -1541,13 +1556,16 @@ fn worker_apply_differential_fuzz_multi_worker_and_hybrid() {
     assert!(cov.shrunk_by_window > 50 && cov.shrunk_by_mamba > 50 && cov.span2_caps > 20);
     assert!(cov.clears > 200 && cov.shared_block_checks > 200);
     assert!(cov.cross_ns_isolation_checks > 200);
-    assert_eq!((cov.eviction_drains, cov.clear_drains), (300, 300));
+    assert!(cov.eviction_drained_blocks > 500 && cov.clear_drained_blocks > 500);
 }
 
 #[test]
 fn worker_apply_differential_fuzz_coupled_hybrid_and_restart() {
     let mut coupled_caps = 0u64;
-    let mut restart_shrunk = 0u64;
+    let mut part_a_evicted_groups = 0u64;
+    let mut restart_groups_hit = 0u32;
+    let mut restart_host_shrunk = 0u64;
+    let mut restart_depth_lost = 0u64;
 
     // Part A: 60 seeds of 3-group coupled capping + twin shared_holders on WorkerGroups.
     let indexer_a = small_index();
@@ -1635,11 +1653,11 @@ fn worker_apply_differential_fuzz_coupled_hybrid_and_restart() {
         ref_h.learn(1, GroupKind::SlidingWindow { window: 8 }, 4);
         ref_h.learn(2, GroupKind::State, 4);
         ref_h.learn(3, GroupKind::SlidingWindow { window: 12 }, 8);
-        ref_h.group_stored(1, &twin_a);
-        ref_h.group_stored(2, &twin_a);
-        ref_h.group_stored(3, &span2_a);
-        ref_h.group_stored(1, &twin_b);
-        ref_h.group_stored(3, &span2_b);
+        ref_h.group_stored(1, &twin_a, IndexedTier::Device);
+        ref_h.group_stored(2, &twin_a, IndexedTier::Device);
+        ref_h.group_stored(3, &span2_a, IndexedTier::Device);
+        ref_h.group_stored(1, &twin_b, IndexedTier::Device);
+        ref_h.group_stored(3, &span2_b, IndexedTier::Device);
 
         for step in 0..16usize {
             let group = [1u32, 2, 3][rng.below(3)];
@@ -1657,7 +1675,7 @@ fn worker_apply_differential_fuzz_coupled_hybrid_and_restart() {
                     indexer,
                     &mut wb,
                 );
-                ref_h.group_removed(group, &[hash]);
+                ref_h.group_removed(group, &[hash], IndexedTier::Device);
             } else {
                 let (k, w, wid) = match group {
                     1 => ("sliding_window", Some(8), 4),
@@ -1677,7 +1695,7 @@ fn worker_apply_differential_fuzz_coupled_hybrid_and_restart() {
                     indexer,
                     &mut wb,
                 );
-                ref_h.group_stored(group, &[hash]);
+                ref_h.group_stored(group, &[hash], IndexedTier::Device);
             }
             let view = wb.groups.as_ref().expect("coupled view");
             assert_eq!(
@@ -1718,9 +1736,10 @@ fn worker_apply_differential_fuzz_coupled_hybrid_and_restart() {
             let group_rm: Vec<(u32, SequenceHash, u8)> = ref_h
                 .lingering
                 .iter()
-                .flat_map(|(&h, (_, m))| m.iter().map(move |(&g, &c)| (g, h, c)))
+                .flat_map(|(&h, (_, m))| m.iter().map(move |(&g, &(d, _))| (g, h, d)))
                 .collect();
             for (g, h, count) in group_rm {
+                part_a_evicted_groups += u64::from(count);
                 for _ in 0..count {
                     apply_events(
                         &[make_group_removed(g, &[h], IndexedTier::Device)],
@@ -1728,7 +1747,7 @@ fn worker_apply_differential_fuzz_coupled_hybrid_and_restart() {
                         indexer,
                         &mut wb,
                     );
-                    ref_h.group_removed(g, &[h]);
+                    ref_h.group_removed(g, &[h], IndexedTier::Device);
                 }
             }
         } else {
@@ -1826,8 +1845,8 @@ fn worker_apply_differential_fuzz_coupled_hybrid_and_restart() {
             GroupKind::SlidingWindow { window: win },
             BLOCK_SIZE as u32,
         );
-        ref_h.group_stored(group, &hashes);
-        ref_h.group_stored(group, &[hashes[0]]);
+        ref_h.group_stored(group, &hashes, tier);
+        ref_h.group_stored(group, &[hashes[0]], tier);
 
         let view = wb.groups.clone().expect("restarted view");
         assert!(view.is_complete(), "seed={seed}: view complete");
@@ -1843,7 +1862,7 @@ fn worker_apply_differential_fuzz_coupled_hybrid_and_restart() {
             indexer,
             &mut wb,
         );
-        ref_h.group_removed(group, &[hashes[cut]]);
+        ref_h.group_removed(group, &[hashes[cut]], tier);
         let shrunk = view.cap(&prefixes, n as u32, BLOCK_SIZE);
         assert_eq!(
             shrunk,
@@ -1854,7 +1873,9 @@ fn worker_apply_differential_fuzz_coupled_hybrid_and_restart() {
             shrunk.depth < n as u32 && shrunk.by == Some(group),
             "seed={seed}: post-restart removal must shrink cap (got {shrunk:?})"
         );
-        restart_shrunk += 1;
+        restart_groups_hit |= 1u32 << group;
+        restart_host_shrunk += u64::from(tier == IndexedTier::Host);
+        restart_depth_lost += u64::from(n as u32 - shrunk.depth);
         apply_events(&[clear_event()], w1, indexer, &mut wb);
         assert_eq!(
             (indexer.current_size(), indexer.chain.entry_count()),
@@ -1862,6 +1883,6 @@ fn worker_apply_differential_fuzz_coupled_hybrid_and_restart() {
         );
     }
 
-    assert!(coupled_caps > 100);
-    assert_eq!(restart_shrunk, 60);
+    assert!(coupled_caps > 100 && part_a_evicted_groups > 100);
+    assert!(restart_groups_hit == 0b1110 && restart_host_shrunk > 10 && restart_depth_lost > 60);
 }

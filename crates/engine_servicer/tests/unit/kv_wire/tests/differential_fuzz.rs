@@ -562,8 +562,9 @@ struct RelayCoverage {
     post_gap_checked: u64,
     suppressed_group_drops: u64,
     snap_rehash_checked: u64,
-    eviction_drains: u64,
-    clear_drains: u64,
+    vllm_eviction_drained_copies: u64,
+    sglang_eviction_drained_copies: u64,
+    clear_drained_copies: u64,
     foreign_or_remote_drops: u64,
     stepped_snapshots: u64,
     abandoned_snapshots: u64,
@@ -1296,6 +1297,7 @@ impl RelayHarness {
             }
         }
         let mut seen: BTreeMap<Option<i32>, BTreeSet<i64>> = BTreeMap::new();
+        let mut emitted_parents: BTreeMap<(i32, i32, i64), Option<i64>> = BTreeMap::new();
         for chunk in &chunks {
             let live_set = live_main.get(&chunk.dp_rank);
             let seen_set = seen.entry(chunk.dp_rank).or_default();
@@ -1306,6 +1308,7 @@ impl RelayHarness {
                 if s.blocks.is_empty() || s.blocks.iter().any(|b| b.token_ids.is_empty()) {
                     continue;
                 }
+                let tier = s.tier.unwrap_or(KvCacheTier::Device as i32);
                 let mut parent = s.parent_block_hash;
                 for b in &s.blocks {
                     if parent.is_some_and(|p| live_set.is_some_and(|ls| ls.contains(&p))) {
@@ -1315,11 +1318,36 @@ impl RelayHarness {
                             "seed={seed}: child before parent {p}"
                         );
                     }
+                    if let Some(rank) = chunk.dp_rank {
+                        let key = (rank, tier, b.block_hash);
+                        if let Some(&prev) = emitted_parents.get(&key) {
+                            assert_eq!(prev, parent, "seed={seed}: copy parent drift for {key:?}");
+                        } else {
+                            emitted_parents.insert(key, parent);
+                        }
+                    }
                     seen_set.insert(b.block_hash);
                     parent = Some(b.block_hash);
                 }
             }
         }
+        let expected_parents: BTreeMap<(i32, i32, i64), Option<i64>> = self
+            .model
+            .ranks
+            .iter()
+            .enumerate()
+            .flat_map(|(rank, r)| {
+                r.main
+                    .iter()
+                    .map(move |(&(tier, hash), b)| ((rank as i32, tier, hash), b.parent))
+            })
+            .collect();
+        assert_eq!(
+            emitted_parents,
+            expected_parents,
+            "seed={seed}: emitted main parents vs RelayRef\n{}",
+            self.trace.join("\n")
+        );
 
         let replayed = replay_chunks(&chunks);
         let replayed_snap = replayed.snapshot();
@@ -1394,8 +1422,13 @@ impl RelayHarness {
 
     fn drain_and_verify(&mut self, seed: u64, by_eviction: bool, cov: &mut RelayCoverage) {
         let expect = StepExpect::default();
+        let live_before = self.state.blocks();
         if by_eviction {
-            cov.eviction_drains += 1;
+            if self.engine == EngineHash::VllmSha256Cbor {
+                cov.vllm_eviction_drained_copies += live_before;
+            } else {
+                cov.sglang_eviction_drained_copies += live_before;
+            }
             for rank in 0..RANKS {
                 let main_rm: Vec<_> = self.model.ranks[rank]
                     .main
@@ -1438,7 +1471,7 @@ impl RelayHarness {
                 }
             }
         } else {
-            cov.clear_drains += 1;
+            cov.clear_drained_copies += live_before;
             for rank in 0..RANKS {
                 self.model.clear_rank(rank);
                 let evs = vec![WireEvent::AllBlocksCleared { ownership: None }];
@@ -1554,7 +1587,7 @@ fn relay_differential_fuzz_vllm_and_sglang() {
             cov.sglang_checked += h.normalizer.counts().hash_checked;
         }
         h.verify_snapshot_replay(seed, &mut cov);
-        h.drain_and_verify(seed, seed % 2 == 0, &mut cov);
+        h.drain_and_verify(seed, (seed / 2).is_multiple_of(2), &mut cov);
     }
 
     assert!(cov.vllm_checked > 500 && cov.sglang_checked > 500 && cov.snap_rehash_checked > 500);
@@ -1567,7 +1600,8 @@ fn relay_differential_fuzz_vllm_and_sglang() {
     assert!(cov.clears > 100 && cov.gap_clears > 50);
     assert!(cov.post_gap_extends > 30 && cov.post_gap_checked > 30);
     assert!(cov.stepped_snapshots > 400 && cov.abandoned_snapshots > 40);
-    assert_eq!((cov.eviction_drains, cov.clear_drains), (300, 300));
+    assert!(cov.vllm_eviction_drained_copies > 200 && cov.sglang_eviction_drained_copies > 200);
+    assert!(cov.clear_drained_copies > 200);
 }
 
 fn next_tokens(next_tok: &mut u32) -> Vec<u32> {
@@ -1749,12 +1783,12 @@ fn relay_rank_isolation_fuzz() {
 
 #[test]
 fn relay_window_only_snapshot_and_hash_mismatch_detection() {
-    let mut quad_counts = [0u64; 4];
-    let (mut total_win_only, mut total_checked) = (0u64, 0u64);
+    let (mut quad_win_only, mut quad_checked) = ([0u64; 4], [0u64; 4]);
+    let mut quad_post_group = [0u64; 2];
     for seed in 0..60u64 {
         let engine = engine_for(seed);
         let transition_to_main = (seed / 2) % 2 == 1;
-        quad_counts[(seed % 4) as usize] += 1;
+        let quad = (seed % 4) as usize;
         let mut rng = Rng::new(0x9190_0000 + seed);
         let (mut norm, mut state) = (Normalizer::with_hash_check(engine), LiveState::new());
         let (mut eid, mut seq, mut next_tok) = (0u64, 0u64, 1u32);
@@ -1783,13 +1817,14 @@ fn relay_window_only_snapshot_and_hash_mismatch_detection() {
                 && !(transition_to_main && step == 3 && win_blocks.len() == 1)
                 && rng.chance(30)
             {
-                let h = if !post_group_blocks.is_empty() && rng.chance(50) {
-                    let h = *post_group_blocks.iter().next().expect("post group");
-                    post_group_blocks.remove(&h);
-                    h
-                } else {
-                    win_blocks.swap_remove(rng.below(win_blocks.len())).0
-                };
+                let h =
+                    if !post_group_blocks.is_empty() && (win_blocks.is_empty() || rng.chance(50)) {
+                        let h = *post_group_blocks.iter().next().expect("post group");
+                        post_group_blocks.remove(&h);
+                        h
+                    } else {
+                        win_blocks.swap_remove(rng.below(win_blocks.len())).0
+                    };
                 wire_removed(h, group_tail(engine, KvCacheTier::Device, 1, None, None))
             } else {
                 let parent = (!main_shown && !win_blocks.is_empty() && rng.chance(50)).then(|| {
@@ -1832,8 +1867,11 @@ fn relay_window_only_snapshot_and_hash_mismatch_detection() {
             "seed={seed}: window-only counts"
         );
         assert!(exp_win_only > 0 && exp_checked > 0);
-        total_win_only += exp_win_only;
-        total_checked += exp_checked;
+        quad_win_only[quad] += exp_win_only;
+        quad_checked[quad] += exp_checked;
+        if transition_to_main {
+            quad_post_group[quad - 2] += post_group_blocks.len() as u64;
+        }
 
         let dev = KvCacheTier::Device as i32;
         let win_grp = (Some(1), Some("sliding_window".to_owned()), Some(16));
@@ -1869,8 +1907,9 @@ fn relay_window_only_snapshot_and_hash_mismatch_detection() {
             "seed={seed}: replay"
         );
     }
-    assert_eq!(quad_counts, [15, 15, 15, 15]);
-    assert!(total_win_only > 150 && total_checked > 180);
+    assert!(quad_win_only.iter().all(|&n| n > 20));
+    assert!(quad_checked.iter().all(|&n| n > 20));
+    assert!(quad_post_group.iter().all(|&n| n > 10));
 
     for engine in [EngineHash::VllmSha256Cbor, EngineHash::Sglang] {
         let toks = vec![10, 20, 30, 40];

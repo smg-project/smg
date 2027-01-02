@@ -60,6 +60,7 @@ def nothing_of_the_launchers_in_the_environment():
     from smg_grpc_servicer import sglang, tokenspeed, vllm
     from smg_grpc_servicer.sglang import start_defaults as sglang_start_defaults
     from smg_grpc_servicer.sglang import warmup as sglang_warmup
+    from smg_grpc_servicer.tokenspeed import start_defaults as tokenspeed_start_defaults
     from smg_grpc_servicer.tokenspeed import warmup as tokenspeed_warmup
     from smg_grpc_servicer.vllm import start_defaults as vllm_start_defaults
     from smg_grpc_servicer.vllm import warmup as vllm_warmup
@@ -71,6 +72,8 @@ def nothing_of_the_launchers_in_the_environment():
         sglang.METRICS_PORT_ENV,
         sglang_start_defaults.START_DEFAULTS_ENV,
         tokenspeed.SERVICER_IMPL_ENV,
+        tokenspeed.METRICS_PORT_ENV,
+        tokenspeed_start_defaults.START_DEFAULTS_ENV,
         sglang.HANDSHAKE_ENV,
         sglang.ENGINE_INDEX_ENV,
         vllm.MULTIPROC_METHOD_ENV,
