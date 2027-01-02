@@ -865,6 +865,105 @@ async fn zmq_load_stream_stays_unarmed_and_preserves_liveness_veto() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn zmq_vllm_synthetic_heartbeat_preserves_unreachable_and_skips_records_stopped() {
+    use crate::{load::monitor::WorkerMonitor, test_support::LoadReaders, worker::RuntimeType};
+
+    let (engine, mut connects) = ChannelEngine::new();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("tcp://zv1:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Zmq)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .engine_connection(engine.clone())
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).unwrap();
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let weak_loads: Weak<dyn PushedLoadSink> = Arc::downgrade(&monitor) as Weak<dyn PushedLoadSink>;
+    let (task, leave) = spawn_subscription(&worker, None, Some(weak_loads));
+
+    let (_req, stream_tx) = tokio::time::timeout(Duration::from_secs(1), connects.recv())
+        .await
+        .expect("subscribe call lands")
+        .expect("channel open");
+
+    stream_tx.send(Ok(heartbeat_batch(0, 1))).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while {
+            monitor.flush_pushed_for_test();
+            monitor.load_snapshot().get(worker.url()).is_none()
+        } {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial genuine record reaches monitor");
+
+    let rt = worker.runtime_state().expect("runtime state");
+    assert!(
+        !rt.pushes_load_records(),
+        "direct-ZMQ vLLM must stay excluded from remote records_stopped freshness checks"
+    );
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    liveness::sweep_with(
+        &worker,
+        Duration::from_secs(15),
+        Duration::from_secs(60),
+        Duration::from_secs(20),
+    );
+    assert_eq!(worker.stall_reason(), None);
+
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+    let age_before = rt.contact_age();
+    let mut synthetic = heartbeat_batch(0, 2);
+    synthetic.replayed = true;
+    stream_tx.send(Ok(synthetic)).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while {
+            monitor.flush_pushed_for_test();
+            monitor
+                .load_snapshot()
+                .get(worker.url())
+                .is_none_or(|r| r.loads[0].num_running_reqs != 2)
+        } {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("synthetic heartbeat still updates monitor");
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "synthetic heartbeat must not clear Unreachable"
+    );
+    assert!(
+        rt.contact_age() >= age_before,
+        "synthetic heartbeat must not refresh last_contact_ms"
+    );
+
+    stream_tx.send(Ok(heartbeat_batch(0, 3))).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while worker.stall_reason().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("genuine engine output clears Unreachable");
+
+    leave.send(()).expect("task waits on shutdown");
+    task.await.expect("task ends cleanly");
+}
+
+#[tokio::test(start_paused = true)]
 async fn heartbeats_during_an_open_snapshot_keep_it_alive_until_silence_abandons_it() {
     let (engine, mut connects) = ChannelEngine::new();
     let worker = engine.worker(URL);

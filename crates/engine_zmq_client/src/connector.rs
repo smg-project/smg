@@ -2780,6 +2780,22 @@ enum Verdict {
     Dead,
 }
 
+fn sanitize_load(mut load: EngineLoad, prev: Option<EngineLoad>) -> Option<EngineLoad> {
+    let clamp = |v: f64| v.clamp(0.0, 1.0) + 0.0;
+    let u = load.kv_cache_usage;
+    load.kv_cache_usage = if u.is_finite() {
+        clamp(u)
+    } else {
+        prev?.kv_cache_usage
+    };
+    load.active_kv_usage = load.active_kv_usage.and_then(|v| {
+        v.is_finite()
+            .then(|| clamp(v))
+            .or_else(|| prev.and_then(|p| p.active_kv_usage))
+    });
+    Some(load)
+}
+
 impl<P: EngineProtocol> Dispatcher<P> {
     fn arm_window(&self, now: Instant) -> Instant {
         self.inner.registry.lock().next_tick(now)
@@ -2843,13 +2859,14 @@ impl<P: EngineProtocol> Dispatcher<P> {
                             rank.last_idle_report = None;
                         }
                     }
-                    routing.load.insert(
-                        batch.engine_index,
-                        ReceivedLoad {
+                    let prev = routing.load.get(&batch.engine_index).map(|r| r.load);
+                    if let Some(load) = sanitize_load(load, prev) {
+                        let received = ReceivedLoad {
                             load,
                             received_at: received_at.into_std(),
-                        },
-                    );
+                        };
+                        routing.load.insert(batch.engine_index, received);
+                    }
                 }
                 if let Some(transfers) = kv_transfer {
                     routing

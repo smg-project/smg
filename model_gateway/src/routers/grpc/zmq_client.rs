@@ -9,7 +9,9 @@ use llm_tokenizer::traits::Tokenizer;
 use smg_grpc_client::engine_labels::{ModelInfo, ServerInfo};
 use smg_worker::{
     identity::basic::CONTEXT_WINDOW_LABELS,
-    labels::{PEER_PREFIX_ENDPOINTS_LABEL, PEER_PREFIX_IDENTITY_LABEL},
+    labels::{
+        CACHE_PARTITION_FIELDS_LABEL, PEER_PREFIX_ENDPOINTS_LABEL, PEER_PREFIX_IDENTITY_LABEL,
+    },
 };
 
 use crate::routers::{common::placement::CountAtSend, grpc::proto_wrapper::ProtoGenerateRequest};
@@ -48,9 +50,13 @@ pub(crate) fn model_info(client: &ZmqEngineClient) -> ModelInfo {
     }
 }
 
-pub(crate) fn link_labels(client: &ZmqEngineClient) -> HashMap<String, String> {
+pub(crate) fn link_labels(
+    client: &ZmqEngineClient,
+    dp_rank: Option<usize>,
+) -> HashMap<String, String> {
     let info = model_info(client);
     let tokenspeed = matches!(info, ModelInfo::TokenSpeed(_));
+    let vllm = matches!(info, ModelInfo::Vllm(_));
     let mut labels = info.to_labels();
     labels.retain(|key, _| CONTEXT_WINDOW_LABELS.contains(&key.as_str()));
     if tokenspeed {
@@ -60,13 +66,55 @@ pub(crate) fn link_labels(client: &ZmqEngineClient) -> HashMap<String, String> {
             .map_or(0, |engine| engine.ready_response.max_num_seqs);
         labels.extend(tokenspeed_running_window(max_num_seqs, engines.len()));
         labels.extend(tokenspeed_peer_prefix(client.peer_prefix()));
+    } else if vllm {
+        labels.extend(vllm_link_labels(client, dp_rank));
     }
     labels
 }
 
-const LINK_OWNED_LABELS: [&str; 4] = [
+pub(crate) fn vllm_rank_window(client: &ZmqEngineClient, dp_rank: usize) -> Option<i32> {
+    let r = (client.dialect() == ZmqDialect::Vllm).then(|| u32::try_from(dp_rank).ok())??;
+    client
+        .ready_response_for_rank(r)
+        .map(|r| i32::try_from(r.max_num_seqs).unwrap_or(i32::MAX))
+}
+
+fn vllm_link_labels(client: &ZmqEngineClient, dp_rank: Option<usize>) -> HashMap<String, String> {
+    let ZmqServerInfo::Vllm(info) = client.server_info() else {
+        return HashMap::new();
+    };
+    let max_num_seqs = dp_rank
+        .and_then(|r| vllm_rank_window(client, r))
+        .unwrap_or(info.max_num_seqs);
+    let dp_size = i32::try_from(client.engine_count()).unwrap_or(i32::MAX);
+    let nums = [
+        ("dp_size", dp_size),
+        ("page_size", info.block_size),
+        ("max_num_seqs", max_num_seqs),
+    ];
+    let strs = [
+        ("model_dtype", info.model_dtype),
+        ("multimodal_encoder_dtype", info.multimodal_encoder_dtype),
+        (CACHE_PARTITION_FIELDS_LABEL, info.cache_partition_fields),
+    ];
+    nums.into_iter()
+        .filter(|&(_, v)| v > 0)
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .chain(
+            strs.into_iter()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(k, v)| (k.to_string(), v)),
+        )
+        .collect()
+}
+
+const LINK_OWNED_LABELS: [&str; 8] = [
     "max_num_seqs",
     "attn_dp_size",
+    "dp_size",
+    "page_size",
+    "model_dtype",
+    "multimodal_encoder_dtype",
     PEER_PREFIX_ENDPOINTS_LABEL,
     PEER_PREFIX_IDENTITY_LABEL,
 ];

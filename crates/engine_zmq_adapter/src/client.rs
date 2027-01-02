@@ -2575,15 +2575,18 @@ impl ZmqEngineClient {
 
     fn stamp_vllm_capacity(s: &mut SchedulerLoadSnapshot, r: &EngineCoreReadyResponse) {
         s.max_running_requests = i32::try_from(r.max_num_seqs).unwrap_or(i32::MAX);
-        s.max_total_num_tokens = r
-            .kv_cache_size_tokens
-            .map_or(0, |n| i32::try_from(n).unwrap_or(i32::MAX));
-        if s.max_total_num_tokens > 0 && s.token_usage.is_finite() {
-            let cap = f64::from(s.max_total_num_tokens);
-            s.num_used_tokens = (s.token_usage.clamp(0.0, 1.0) * cap).round() as i32;
-        }
         s.num_total_reqs = s.num_running_reqs.saturating_add(s.num_waiting_reqs);
-        s.utilization = s.token_usage;
+        if s.token_usage.is_finite() {
+            s.token_usage = s.token_usage.clamp(0.0, 1.0);
+            s.utilization = s.token_usage;
+            s.max_total_num_tokens = r
+                .kv_cache_size_tokens
+                .map_or(0, |n| i32::try_from(n).unwrap_or(i32::MAX));
+            if s.max_total_num_tokens > 0 {
+                s.num_used_tokens =
+                    (s.token_usage * f64::from(s.max_total_num_tokens)).round() as i32;
+            }
+        }
     }
 
     fn snapshot_of(engine_index: u32, load: EngineLoad) -> SchedulerLoadSnapshot {
@@ -7178,14 +7181,14 @@ mod tests {
         };
 
         let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
-        for (step, (running, waiting, kv, expected_active)) in [
-            (2_u64, 1_u64, 0.25_f64, Some(0.25)),
-            (0, 1, 0.15, Some(0.15)),
-            (1, 0, 0.0, Some(0.0)),
-            (1, 0, 1.0, Some(1.0)),
-            (2, 0, f64::NAN, None),
-            (3, 0, 1.5, None),
-            (4, 0, -0.1, None),
+        for (step, (running, waiting, kv, expected_kv, expected_active)) in [
+            (2_u64, 1_u64, 0.25_f64, 0.25_f64, Some(0.25)),
+            (0, 1, 0.15, 0.15, Some(0.15)),
+            (1, 0, 0.0, 0.0, Some(0.0)),
+            (1, 0, 1.0, 1.0, Some(1.0)),
+            (2, 0, f64::NAN, 1.0, None),
+            (3, 0, 1.5, 1.0, None),
+            (4, 0, -0.1, 0.0, None),
         ]
         .into_iter()
         .enumerate()
@@ -7207,11 +7210,9 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if let Some(snap) = client.rank_load(0) {
-                    let kv_matches = (kv.is_nan() && snap.token_usage.is_nan())
-                        || (snap.token_usage - kv).abs() < 1e-9;
                     if snap.num_running_reqs == running as i32
                         && snap.num_waiting_reqs == waiting as i32
-                        && kv_matches
+                        && (snap.token_usage - expected_kv).abs() < 1e-9
                     {
                         break;
                     }
@@ -7812,11 +7813,7 @@ mod tests {
         )
         .await;
         let mut updates = client.load_updates();
-        for (running, usage, expected_used) in [
-            (2_u64, 1.5_f64, 100_000_i32),
-            (3, -0.25, 0),
-            (4, f64::NAN, 0),
-        ] {
+        let make_frame = |running: u64, usage: f64| {
             let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
                 engine_index: 0,
                 scheduler_stats: Some(SchedulerStats {
@@ -7826,8 +7823,36 @@ mod tests {
                 }),
                 ..Default::default()
             });
+            bytes::Bytes::from(encode_msgpack(&batch).unwrap())
+        };
+
+        let before = client.last_output_at();
+        engine
+            .send_output(vec![make_frame(1, f64::NAN)])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.last_output_at() <= before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial NaN batch processed");
+        assert!(
+            client.get_loads().loads.is_empty(),
+            "initial NaN must not publish actionable load data"
+        );
+        assert!(client.rank_load_sample_by_rank(0).is_none());
+
+        for (running, usage, expected_usage, expected_used, expected_overloaded) in [
+            (2_u64, 0.95_f64, 0.95_f64, 95_000_i32, true),
+            (3, f64::NAN, 0.95, 95_000, true),
+            (4, f64::INFINITY, 0.95, 95_000, true),
+            (5, 1.5, 1.0, 100_000, true),
+            (6, -0.25, 0.0, 0, false),
+        ] {
             engine
-                .send_output(vec![bytes::Bytes::from(encode_msgpack(&batch).unwrap())])
+                .send_output(vec![make_frame(running, usage)])
                 .await
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -7849,7 +7874,11 @@ mod tests {
             );
             assert_eq!(sample.snapshot.max_total_num_tokens, 100_000);
             assert_eq!(sample.snapshot.num_used_tokens, expected_used);
-            assert_eq!(client.get_loads().loads[0].num_used_tokens, expected_used);
+            assert!((sample.snapshot.token_usage - expected_usage).abs() < 1e-9);
+            let polled = client.get_loads();
+            assert_eq!(polled.loads[0].num_used_tokens, expected_used);
+            assert!((polled.loads[0].token_usage - expected_usage).abs() < 1e-9);
+            assert_eq!(polled.loads[0].token_usage >= 0.90, expected_overloaded);
             let (obs, _) = client.observed_load(0).expect("observed");
             assert_eq!(obs.num_used_tokens, expected_used);
         }

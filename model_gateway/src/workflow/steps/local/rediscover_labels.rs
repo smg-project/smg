@@ -51,9 +51,10 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
             let BackendClient::Zmq(client) = link.as_ref() else {
                 return Ok(StepResult::Skip);
             };
+            let rank = (workers.len() == 1).then(|| worker.dp_rank()).flatten();
             let fresh = zmq_client::refreshed_labels(
                 &worker.metadata().discovered_labels,
-                zmq_client::link_labels(client),
+                zmq_client::link_labels(client, rank),
             );
             debug!(
                 worker_url = %worker.redacted_url(),

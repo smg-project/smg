@@ -16,20 +16,24 @@ use crate::middleware::request_start::clock_now;
 const HEARTBEAT: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
 const MIN_GAP: Duration = Duration::from_millis(20);
 
-type VllmStamp = (i32, i32, bool, Option<u64>, bool, Option<u64>, f64, f64);
-type VllmMeta = (u32, Option<i32>, Option<i32>, Duration, TokioInstant);
+type VllmStamp = ([i32; 2], [bool; 3], [Option<u64>; 2], [f64; 2]);
+type VllmMeta = (u32, [Option<i32>; 2], [bool; 2], Duration, TokioInstant);
+type VllmSlot = (
+    Option<VllmStamp>,
+    [Option<TokioInstant>; 2],
+    u32,
+    Option<Instant>,
+);
 
 fn stamp_changed(a: VllmStamp, b: VllmStamp) -> bool {
     let near = |x: f64, y: f64| x.is_finite() == y.is_finite() && (x - y).abs() <= 0.005;
-    (a.0, a.1, a.2, a.3, a.4, a.5) != (b.0, b.1, b.2, b.3, b.4, b.5)
-        || !near(a.6, b.6)
-        || !near(a.7, b.7)
+    (a.0, a.1, a.2) != (b.0, b.1, b.2) || !near(a.3[0], b.3[0]) || !near(a.3[1], b.3[1])
 }
 
 struct VllmHeartbeat {
     signal: LoadSignal,
     closed: watch::Receiver<bool>,
-    clocks: Vec<(Option<VllmStamp>, Option<TokioInstant>, u32)>,
+    clocks: Vec<VllmSlot>,
     last_read: Option<(TokioInstant, u64)>,
     wake_at: Option<TokioInstant>,
 }
@@ -91,30 +95,62 @@ impl ZmqLoads {
         ensure_alive(&self.client)?;
         let (c, now) = (&self.client, TokioInstant::now());
         hb.last_read = Some((now, seen));
-        let silence = c.output_silence();
-        let (sil, st) = (silence.map(|d| d.as_secs()), c.reports_steps());
-        let pp = (c.engine_count() == 1).then(|| c.prefill_pending_tokens());
+        let (silence, st, output_at) = (c.output_silence(), c.reports_steps(), c.last_output_at());
+        let sil = silence.map(|d| d.as_secs());
+        let pp_raw = c.prefill_pending_tokens();
+        let pp = (c.engine_count() == 1).then_some(pp_raw);
         let sil_at =
             silence.map(|d| now + Duration::from_millis(1_000 - u64::from(d.subsec_millis())));
         let mut wake_at: Option<TokioInstant> = None;
         let step = |idle: u32| HEARTBEAT[usize::from(idle >= 2)];
         for (slot, &(rank, index)) in self.ranks.iter().enumerate() {
-            let Some(sample) = c.rank_load_sample_by_rank(index) else {
+            let sample = c.rank_load_sample_by_rank(index);
+            let placeholder = sample.is_none();
+            let (last, [sent_at, seen_out], idle, seen_recv) = &mut hb.clocks[slot];
+            if placeholder && last.is_none() && silence.is_none() && pp_raw == 0 {
                 continue;
+            }
+            let (r, w, u, a) = match &sample {
+                Some(s) => (
+                    s.snapshot.num_running_reqs,
+                    s.snapshot.num_waiting_reqs,
+                    s.snapshot.token_usage,
+                    s.snapshot.active_token_usage,
+                ),
+                None => (0, 0, 0.0, None),
             };
-            let s = &sample.snapshot;
-            let (r, w) = (s.num_running_reqs, s.num_waiting_reqs);
-            let (u, a) = (s.token_usage, s.active_token_usage);
-            let stamp = (r, w, a.is_some(), sil, st, pp, u, a.unwrap_or(u));
-            let (last, sent_at, idle) = &mut hb.clocks[slot];
+            let stamp = (
+                [r, w],
+                [placeholder, a.is_some(), st],
+                [sil, pp],
+                [u, a.unwrap_or(u)],
+            );
             let changed = last.is_none_or(|prev| stamp_changed(stamp, prev));
             if changed || sent_at.is_none_or(|at| now.saturating_duration_since(at) >= step(*idle))
             {
                 *idle = if changed { 0 } else { idle.saturating_add(1) };
                 (*last, *sent_at) = (Some(stamp), Some(now));
-                let cap = (s.max_total_num_tokens > 0).then_some(s.max_total_num_tokens);
-                let used = cap.filter(|_| u.is_finite()).map(|_| s.num_used_tokens);
-                let win = u32::try_from(s.max_running_requests).unwrap_or(0);
+                let fresh = output_at > *seen_out
+                    || sample
+                        .as_ref()
+                        .is_some_and(|s| *seen_recv != Some(s.received_at));
+                *seen_out = output_at;
+                let meta = if let Some(s) = sample {
+                    *seen_recv = Some(s.received_at);
+                    let snap = &s.snapshot;
+                    let cap = (snap.max_total_num_tokens > 0).then_some(snap.max_total_num_tokens);
+                    let used = cap.filter(|_| u.is_finite()).map(|_| snap.num_used_tokens);
+                    let win = u32::try_from(snap.max_running_requests).unwrap_or(0);
+                    (win, [cap, used], [false, !fresh], s.age, s.measured_at)
+                } else {
+                    let ready = c.ready_response_for_rank(index);
+                    let win = ready.map_or(0, |r| u32::try_from(r.max_num_seqs).unwrap_or(0));
+                    let cap = ready
+                        .and_then(|r| r.kv_cache_size_tokens)
+                        .filter(|&n| n > 0)
+                        .map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+                    (win, [cap, None], [true, !fresh], Duration::ZERO, now)
+                };
                 let native = NativeLoad {
                     num_running: u64::try_from(r).unwrap_or(0),
                     num_waiting: u64::try_from(w).unwrap_or(0),
@@ -122,9 +158,8 @@ impl ZmqLoads {
                     active_kv_usage: a,
                     ..NativeLoad::default()
                 };
-                let meta = (win, cap, used, sample.age, sample.measured_at);
                 self.pending
-                    .push_back((rank, native, Some(meta), sample.received_at));
+                    .push_back((rank, native, Some(meta), clock_now()));
             }
             for at in sent_at.map(|at| at + step(*idle)).into_iter().chain(sil_at) {
                 wake_at = Some(wake_at.map_or(at, |p| p.min(at)));
@@ -142,24 +177,33 @@ impl ZmqLoads {
             }
             ensure_alive(&self.client)?;
             if let Some((rank, load, meta, received_at)) = self.pending.pop_front() {
-                let (max_running, max_tokens, used_tokens, age_ms) = meta.map_or_else(
-                    || (0, None, None, age_ms_since(received_at, clock_now())),
-                    |(w, c, u, age, at)| {
-                        let elapsed = age.saturating_add(at.elapsed());
-                        (
-                            w,
-                            c,
-                            u,
-                            u32::try_from(elapsed.as_nanos().div_ceil(1_000_000))
-                                .unwrap_or(u32::MAX),
-                        )
-                    },
-                );
+                let (max_running, [max_tokens, used_tokens], [placeholder, replayed], age_ms) =
+                    match meta {
+                        Some((w, t, f, age, at)) => {
+                            let ms = age
+                                .saturating_add(at.elapsed())
+                                .as_nanos()
+                                .div_ceil(1_000_000);
+                            (w, t, f, u32::try_from(ms).unwrap_or(u32::MAX))
+                        }
+                        None => (
+                            0,
+                            [None; 2],
+                            [false; 2],
+                            age_ms_since(received_at, clock_now()),
+                        ),
+                    };
+                let dp_rank_count = if placeholder {
+                    Some(0)
+                } else {
+                    u32::try_from(self.client.engine_count()).ok()
+                };
                 self.sample += 1;
                 return Ok(KvEventBatch {
                     sequence_number: 0,
                     timestamp: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
                     dp_rank: Some(rank),
+                    replayed,
                     load: Some(EngineLoad {
                         running_requests: u32::try_from(load.num_running).unwrap_or(u32::MAX),
                         waiting_requests: u32::try_from(load.num_waiting).unwrap_or(u32::MAX),
@@ -171,7 +215,7 @@ impl ZmqLoads {
                         max_running_requests: max_running,
                         num_used_tokens: used_tokens,
                         max_total_num_tokens: max_tokens,
-                        dp_rank_count: u32::try_from(self.client.engine_count()).ok(),
+                        dp_rank_count,
                         dp_rank_mask: self.dp_rank_mask,
                         num_resident_tokens: load.num_resident_tokens,
                         estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
@@ -233,10 +277,15 @@ pub(super) fn records(
     let ranks = client.load_rank_indices(dp_rank);
     let updates = client.load_updates();
     let seen = vec![None; ranks.len()];
+    let out_at = client.last_output_at();
+    let recv = |i| client.rank_load_sample_by_rank(i).map(|s| s.received_at);
     let heartbeat = (!client.has_load_heartbeat()).then(|| VllmHeartbeat {
         signal: client.load_signal(),
         closed: client.closed(),
-        clocks: vec![(None, None, 0); ranks.len()],
+        clocks: ranks
+            .iter()
+            .map(|&(_, i)| (None, [None, out_at], 0, recv(i)))
+            .collect(),
         last_read: None,
         wake_at: None,
     });
@@ -579,6 +628,7 @@ mod tests {
             .expect("initial batch")
             .expect("item")
             .expect("ok");
+        assert!(!first.replayed);
         assert_eq!(first.load.as_ref().unwrap().sample, 1);
 
         tokio::time::pause();
@@ -596,6 +646,7 @@ mod tests {
             }
             .expect("hb1")
             .expect("ok");
+            assert!(hb1.replayed);
             assert_eq!(hb1.load.as_ref().unwrap().sample, 2);
             assert_eq!(hb1.load.as_ref().unwrap().age_ms, 0);
         }
@@ -608,6 +659,7 @@ mod tests {
             let Poll::Ready(Some(Ok(hb2))) = futures::poll!(next.as_mut()) else {
                 panic!("hb2 must fire at 1s");
             };
+            assert!(hb2.replayed);
             assert_eq!(hb2.load.as_ref().unwrap().sample, 3);
             assert_eq!(hb2.load.as_ref().unwrap().age_ms, 0);
         }
@@ -623,6 +675,7 @@ mod tests {
             let Poll::Ready(Some(Ok(hb3))) = futures::poll!(next.as_mut()) else {
                 panic!("hb3 must fire at 5s");
             };
+            assert!(hb3.replayed);
             assert_eq!(hb3.load.as_ref().unwrap().sample, 4);
             assert_eq!(hb3.load.as_ref().unwrap().age_ms, 0);
         }
@@ -634,6 +687,7 @@ mod tests {
             .expect("changed batch arrives immediately")
             .expect("item")
             .expect("ok");
+        assert!(!changed.replayed);
         let load = changed.load.expect("EngineLoad");
         assert_eq!(load.running_requests, 3);
         assert_eq!(load.waiting_requests, 1);
@@ -654,6 +708,7 @@ mod tests {
             }
             .expect("backoff reset to 1s")
             .expect("ok");
+            assert!(reset_hb.replayed);
             assert_eq!(reset_hb.load.as_ref().unwrap().running_requests, 3);
         }
 
@@ -956,6 +1011,7 @@ mod tests {
             worker::{ConnectionMode, WorkerStatus, WorkerType},
         };
         use smg_worker::{
+            health::overload::OverloadThresholds,
             identity::basic::Worker,
             load::monitor::WorkerMonitor,
             test_support::{no_health_check, LoadReaders},
@@ -1041,18 +1097,183 @@ mod tests {
                 .load
                 .expect("load");
             assert_eq!(pushed.max_total_num_tokens, Some(100_000));
-            assert_eq!(
-                pushed.num_used_tokens, None,
-                "non-finite usage must leave USED_TOKENS unset"
+            assert_eq!(pushed.num_used_tokens, Some(100_000));
+            assert!(
+                (pushed.token_usage - 1.0).abs() < 1e-9,
+                "non-finite usage must preserve prior finite pressure, got {}",
+                pushed.token_usage
             );
             monitor.apply_pushed_load(&worker, 0, &pushed, Instant::now());
             monitor.flush_pushed_for_test();
-            assert_eq!(
-                monitor.load_snapshot().get(worker.url()).unwrap().loads[0].num_used_tokens,
-                100_000,
-                "keep_telemetry must preserve last valid num_used_tokens"
+            let snap = monitor.load_snapshot();
+            let published = snap.get(worker.url()).unwrap();
+            assert_eq!(published.loads[0].num_used_tokens, 100_000);
+            let overload = OverloadThresholds {
+                waiting_requests: None,
+                token_usage: Some(0.90),
+            };
+            assert!(
+                overload.is_overloaded(published),
+                "non-finite usage must not clear overload veto"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_vllm_cold_dispatch_emits_placeholder_and_marks_synthetic_replayed() {
+        use std::task::Poll;
+
+        use engine_zmq_client::protocol::vllm::output::{
+            EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+        };
+        use smg_grpc_client::vllm_proto::{self as vllm, generate_request::Input};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connect_vllm_ranks(
+            dir.path(),
+            vec![EngineCoreReadyResponse {
+                max_num_seqs: 64,
+                kv_cache_size_tokens: Some(100_000),
+                ..default_ready_response()
+            }],
+        )
+        .await;
+        let mut stream = records(&client, None).expect("vLLM load stream");
+        assert!(futures::poll!(stream.next()).is_pending());
+
+        let req = vllm::GenerateRequest {
+            request_id: "cold-o5".to_string(),
+            input: Some(Input::Tokenized(vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![1; 4_096],
+            })),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(4),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        let _gen = client.generate_vllm(req).await.expect("submit cold vllm");
+        let _inbound = engines[0].recv_request().await.expect("engine recv");
+
+        let ph = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("placeholder emitted before any scheduler_stats")
+            .expect("item")
+            .expect("ok");
+        assert!(ph.replayed, "cold dispatch placeholder is local telemetry");
+        let load = ph.load.expect("EngineLoad");
+        assert_eq!(ph.dp_rank, Some(0));
+        assert_eq!(load.dp_rank_count, Some(0));
+        assert_eq!(load.dp_rank_mask, Some(0b1));
+        assert_eq!(load.max_running_requests, 64);
+        assert_eq!(load.max_total_num_tokens, Some(100_000));
+        assert_eq!(load.num_used_tokens, None);
+        assert_eq!(load.prefill_pending_tokens, Some(4_096));
+        assert!(load.engine_silence_ms.is_some());
+
+        tokio::time::pause();
+        {
+            let mut next = std::pin::pin!(stream.next());
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(1_050)).await;
+            let Poll::Ready(Some(Ok(tick))) = futures::poll!(next.as_mut()) else {
+                panic!("cold silence tick must fire at 1s");
+            };
+            assert!(tick.replayed, "local silence tick is not engine contact");
+            let tick_load = tick.load.expect("tick load");
+            assert_eq!(tick_load.dp_rank_count, Some(0));
+            assert!(tick_load.engine_silence_ms.is_some_and(|ms| ms >= 1_000));
+        }
+
+        tokio::time::resume();
+        let tok = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "cold-o5".into(),
+                new_token_ids: vec![7],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        engines[0]
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&tok).unwrap())])
+            .await
+            .unwrap();
+        let cleared = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("token output clears placeholder prefill_pending")
+            .expect("item")
+            .expect("ok");
+        assert!(!cleared.replayed, "token output is genuine engine contact");
+        let cleared_load = cleared.load.expect("cleared load");
+        assert_eq!(cleared_load.dp_rank_count, Some(0));
+        assert_eq!(cleared_load.prefill_pending_tokens, Some(0));
+
+        // Unchanged-stamp token between ticks still makes the next heartbeat genuine contact.
+        let tok2 = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "cold-o5".into(),
+                new_token_ids: vec![8],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let before_tok2 = client.last_output_at();
+        engines[0]
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&tok2).unwrap())])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.last_output_at() <= before_tok2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second token processed");
+        tokio::time::pause();
+        {
+            let mut next = std::pin::pin!(stream.next());
+            let hb = match futures::poll!(next.as_mut()) {
+                Poll::Ready(item) => item,
+                Poll::Pending => {
+                    tokio::time::advance(Duration::from_millis(1_050)).await;
+                    match futures::poll!(next.as_mut()) {
+                        Poll::Ready(item) => item,
+                        Poll::Pending => panic!("heartbeat after mid-interval token must fire"),
+                    }
+                }
+            }
+            .expect("hb")
+            .expect("ok");
+            assert!(
+                !hb.replayed,
+                "heartbeat carrying unseen token output must count as genuine contact"
+            );
+        }
+
+        tokio::time::resume();
+        send_vllm_stats(&mut engines[0], 0, 0, 0, 0.0).await;
+        let verified = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("first stats promotes placeholder")
+            .expect("item")
+            .expect("ok");
+        assert!(!verified.replayed, "new stats batch is genuine contact");
+        assert_eq!(verified.load.expect("verified").dp_rank_count, Some(1));
+
+        let mut reopened = records(&client, None).expect("reopen vllm stream");
+        let cached = tokio::time::timeout(Duration::from_secs(5), reopened.next())
+            .await
+            .expect("reopened stream replays cached sample")
+            .expect("item")
+            .expect("ok");
+        assert!(
+            cached.replayed,
+            "reopened stream must mark cached replay as replayed"
+        );
     }
 
     #[tokio::test]
