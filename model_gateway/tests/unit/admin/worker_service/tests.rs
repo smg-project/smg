@@ -2766,3 +2766,128 @@ async fn a_reservation_only_delete_keeps_a_worker_that_adopts_its_id_during_admi
         }
     }
 }
+
+#[tokio::test]
+async fn zmq_worker_patch_disabling_health_checks_is_rejected_with_bad_request() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let zmq_ipc_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("ipc:///tmp/zmq-patch-reject.ipc")
+                .connection_mode(ConnectionMode::Zmq)
+                .build(),
+        ))
+        .expect("ZMQ ipc worker");
+    let zmq_tcp_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://zmq-patch-reject:50052")
+                .connection_mode(ConnectionMode::Zmq)
+                .build(),
+        ))
+        .expect("ZMQ tcp worker");
+    let zmq_dp_url = "ipc:///tmp/zmq-dp-patch-reject.ipc";
+    let mut zmq_rank0_id = None;
+    for rank in 0..2 {
+        let id = registry
+            .register(Arc::new(
+                BasicWorkerBuilder::new(zmq_dp_url)
+                    .connection_mode(ConnectionMode::Zmq)
+                    .dp_config(rank, 2)
+                    .build(),
+            ))
+            .expect("ZMQ DP rank");
+        if rank == 0 {
+            zmq_rank0_id = Some(id);
+        }
+    }
+    let zmq_dp_group_id = registry.reserve_id_for_url(zmq_dp_url);
+    let zmq_rank0_id = zmq_rank0_id.expect("rank 0 registered");
+
+    let http_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://http-patch-allow:8000")
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        ))
+        .expect("HTTP worker");
+    let grpc_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://grpc-patch-allow:50051")
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        ))
+        .expect("gRPC worker");
+    let grpc_dp_url = "grpc://grpc-dp-patch-allow:50051";
+    for rank in 0..2 {
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::new(grpc_dp_url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .dp_config(rank, 2)
+                    .build(),
+            ))
+            .expect("gRPC DP rank");
+    }
+    let grpc_dp_group_id = registry.reserve_id_for_url(grpc_dp_url);
+
+    let service = make_service(registry);
+    let disable_bodies = [
+        json!({"health": {"disable_health_check": true}}),
+        json!({"health": {"disable_health_check": true, "timeout_secs": 7}}),
+    ];
+
+    for (label, id) in [
+        ("zmq-ipc", &zmq_ipc_id),
+        ("zmq-tcp", &zmq_tcp_id),
+        ("zmq-dp-group", &zmq_dp_group_id),
+        ("zmq-dp-rank", &zmq_rank0_id),
+    ] {
+        for body in &disable_bodies {
+            let patch: WorkerUpdateRequest =
+                serde_json::from_value(body.clone()).expect("valid update");
+            let err = service
+                .update_worker(id.as_str(), patch)
+                .await
+                .expect_err("ZMQ disable_health_check=true must fail");
+            assert_eq!(
+                err.status_code(),
+                StatusCode::BAD_REQUEST,
+                "{label} {body}: expected 400 BadRequest, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("disable_health_check"),
+                "{label}: {err}"
+            );
+        }
+        for allowed in [
+            json!({"health": {"timeout_secs": 7}}),
+            json!({"health": {"disable_health_check": false}}),
+        ] {
+            let patch: WorkerUpdateRequest =
+                serde_json::from_value(allowed.clone()).expect("valid update");
+            assert!(
+                matches!(
+                    service.update_worker(id.as_str(), patch).await,
+                    Err(WorkerServiceError::QueueNotInitialized)
+                ),
+                "{label} {allowed} should pass validation and reach the job queue"
+            );
+        }
+    }
+
+    for (label, id) in [
+        ("http", &http_id),
+        ("grpc", &grpc_id),
+        ("grpc-dp-group", &grpc_dp_group_id),
+    ] {
+        let patch: WorkerUpdateRequest =
+            serde_json::from_value(json!({"health": {"disable_health_check": true}}))
+                .expect("valid update");
+        assert!(
+            matches!(
+                service.update_worker(id.as_str(), patch).await,
+                Err(WorkerServiceError::QueueNotInitialized)
+            ),
+            "{label} should still allow disable_health_check=true"
+        );
+    }
+}

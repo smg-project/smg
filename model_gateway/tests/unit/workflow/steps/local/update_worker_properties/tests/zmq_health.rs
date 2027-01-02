@@ -1,32 +1,13 @@
-use smg_worker::connection::engine::{EngineConnectError, EngineConnector, ZmqLink};
+use smg_worker::{
+    connection::engine::EngineConnector, identity::basic::worker_to_info,
+    test_support::ScriptedConnector,
+};
 
 use super::*;
 use crate::workflow::steps::FindWorkerToUpdateStep;
 
-#[derive(Debug)]
-struct StubConnector;
-
-#[async_trait]
-impl EngineConnector for StubConnector {
-    async fn connect_grpc(
-        &self,
-        _base_url: &str,
-        _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-        Err(EngineConnectError::failed("stub"))
-    }
-
-    async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
-        Err("stub".to_string())
-    }
-
-    async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
-        Err("stub".to_string())
-    }
-}
-
 fn stub_connector() -> Arc<dyn EngineConnector> {
-    Arc::new(StubConnector)
+    Arc::new(ScriptedConnector::default())
 }
 
 fn health_patch_context(
@@ -182,6 +163,11 @@ async fn zmq_dp_group_patch_keeps_mandatory_health_checks_enabled_on_every_rank(
             "ZMQ DP rank {url} must keep health checks enabled"
         );
         assert_eq!(updated.metadata().health_config.timeout_secs, 9);
+        assert_eq!(worker_to_info(&updated).spec.health.timeout_secs, Some(9));
+        assert_eq!(
+            worker_to_info(&updated).spec.health.disable_health_check,
+            None
+        );
         assert_eq!(updated.status(), expected_status);
         assert!(updated.check_health_async().await.is_err());
         updated.abort_background_tasks();
@@ -330,4 +316,121 @@ async fn zmq_worker_patch_updates_health_intervals_and_thresholds_while_keeping_
         }
     );
     assert_eq!(partial.status(), WorkerStatus::NotReady);
+}
+
+#[tokio::test]
+async fn health_patch_updates_spec_overrides_returned_by_get_and_excludes_ignored_zmq_disable() {
+    for (mode, url) in [
+        (ConnectionMode::Http, "http://health-spec-get:8000"),
+        (ConnectionMode::Grpc, "grpc://health-spec-get:50051"),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = mode;
+        spec.health = HealthCheckUpdate {
+            timeout_secs: Some(3),
+            check_interval_secs: Some(10),
+            ..Default::default()
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let app_ctx = make_app_context(std::slice::from_ref(&worker));
+        let mut ctx = health_patch_context(
+            Arc::clone(&app_ctx),
+            Arc::clone(&worker),
+            Some(HealthCheckUpdate {
+                timeout_secs: Some(7),
+                ..Default::default()
+            }),
+        );
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+
+        let updated = app_ctx
+            .worker_registry
+            .get_by_url(url)
+            .expect("updated worker remains registered");
+        let info = worker_to_info(&updated);
+        assert_eq!(
+            info.spec.health.timeout_secs,
+            Some(7),
+            "{mode:?} GET spec.health must reflect patched timeout_secs"
+        );
+        assert_eq!(
+            info.spec.health.check_interval_secs,
+            Some(10),
+            "{mode:?} GET spec.health must preserve unspecified overrides"
+        );
+        assert_eq!(info.spec.health.disable_health_check, None);
+
+        let mut disable_ctx = health_patch_context(
+            Arc::clone(&app_ctx),
+            Arc::clone(&updated),
+            Some(HealthCheckUpdate {
+                disable_health_check: Some(true),
+                ..Default::default()
+            }),
+        );
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut disable_ctx).await);
+
+        let disabled = app_ctx
+            .worker_registry
+            .get_by_url(url)
+            .expect("disabled worker remains registered");
+        let disabled_info = worker_to_info(&disabled);
+        assert_eq!(disabled_info.spec.health.timeout_secs, Some(7));
+        assert_eq!(disabled_info.spec.health.check_interval_secs, Some(10));
+        assert_eq!(disabled_info.spec.health.disable_health_check, Some(true));
+    }
+
+    for (idx, initial_disable, patch_disable, expected_disable) in [
+        (0, None, Some(true), None),
+        (1, Some(false), Some(true), Some(false)),
+        (2, Some(true), None, None),
+    ] {
+        let url = format!("ipc:///tmp/zmq-spec-health-{idx}.ipc");
+        let mut spec = WorkerSpec::new(&url);
+        spec.connection_mode = ConnectionMode::Zmq;
+        spec.health = HealthCheckUpdate {
+            timeout_secs: Some(3),
+            check_interval_secs: Some(10),
+            disable_health_check: initial_disable,
+            ..Default::default()
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .engine_connector(stub_connector())
+                .health_config(HealthCheckConfig {
+                    timeout_secs: 3,
+                    check_interval_secs: 10,
+                    disable_health_check: false,
+                    ..Default::default()
+                })
+                .status(WorkerStatus::NotReady)
+                .build(),
+        );
+        let app_ctx = make_app_context(std::slice::from_ref(&worker));
+        let mut ctx = health_patch_context(
+            Arc::clone(&app_ctx),
+            Arc::clone(&worker),
+            Some(HealthCheckUpdate {
+                timeout_secs: Some(7),
+                disable_health_check: patch_disable,
+                ..Default::default()
+            }),
+        );
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+
+        let updated = app_ctx
+            .worker_registry
+            .get_by_url(&url)
+            .expect("updated ZMQ worker remains registered");
+        let info = worker_to_info(&updated);
+        assert_eq!(info.spec.health.timeout_secs, Some(7));
+        assert_eq!(info.spec.health.check_interval_secs, Some(10));
+        assert_eq!(info.spec.health.disable_health_check, expected_disable);
+        assert!(!updated.metadata().health_config.disable_health_check);
+        assert_eq!(updated.metadata().health_config.timeout_secs, 7);
+    }
 }

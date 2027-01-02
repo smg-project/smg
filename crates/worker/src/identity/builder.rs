@@ -35,8 +35,8 @@ use crate::{
     registry::event::WorkerSignal,
     settings::DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     worker::{
-        ConstrainedDecoding, HealthCheckConfig, OverloadUpdate, WorkerModels, WorkerSpec,
-        WorkerStatus,
+        ConstrainedDecoding, HealthCheckConfig, HealthCheckUpdate, OverloadUpdate, WorkerModels,
+        WorkerSpec, WorkerStatus,
     },
 };
 
@@ -244,6 +244,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// Add a single label.
     pub fn label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.spec.labels.insert(key.into(), value.into());
+        self
+    }
+
+    /// Set per-worker health check overrides carried on the spec and returned by GET /workers.
+    pub fn health(mut self, overrides: HealthCheckUpdate) -> Self {
+        self.spec.health = overrides;
         self
     }
 

@@ -15,7 +15,7 @@ use smg_service_discovery::{DISCOVERY_LABEL_PREFIX, DISCOVERY_PROVIDER_LABEL};
 use smg_worker::{
     health::manager::MAX_PROBE_DELAY,
     identity::{
-        basic::{merge_labels, worker_to_info, Worker, WorkerType},
+        basic::{merge_labels, worker_to_info, ConnectionMode, Worker, WorkerType},
         endpoint::Endpoint,
         metadata::check_worker_key,
     },
@@ -1063,6 +1063,36 @@ impl WorkerService {
             .map_err(|why| bad_request(why.to_owned()))
     }
 
+    fn refuse_zmq_disable_health_check(
+        &self,
+        url: &str,
+        worker: Option<&Arc<dyn Worker>>,
+        update: &WorkerUpdateRequest,
+    ) -> Result<(), WorkerServiceError> {
+        if update
+            .health
+            .as_ref()
+            .and_then(|health| health.disable_health_check)
+            != Some(true)
+        {
+            return Ok(());
+        }
+        let is_zmq = match worker {
+            Some(worker) => *worker.connection_mode() == ConnectionMode::Zmq,
+            None => find_workers_by_url(&self.worker_registry, url)
+                .iter()
+                .any(|rank| *rank.connection_mode() == ConnectionMode::Zmq),
+        };
+        if is_zmq {
+            return Err(bad_request(
+                "health.disable_health_check cannot be set to true for a ZMQ worker: \
+                 the ZMQ probe is mandatory to detect restarted engines and reconnect"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Update a worker by ID (submits async job)
     pub async fn update_worker(
         &self,
@@ -1091,6 +1121,7 @@ impl WorkerService {
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
             validate_merged_labels(&worker.metadata().spec.labels, labels)?;
         }
+        self.refuse_zmq_disable_health_check(&url, worker.as_ref(), &update)?;
         let job = Job::UpdateWorker {
             url: url.clone(),
             update: Box::new(update),
