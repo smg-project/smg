@@ -1,11 +1,14 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::RwLock;
 
-use crate::crdt_kv::operation::{CrdtChange, Operation, OperationLog};
+use crate::crdt_kv::{
+    operation::{CrdtChange, Operation, OperationLog},
+    replica::ReplicaId,
+};
 
 pub(super) struct OpLogKeeper {
     log: RwLock<OperationLog>,
@@ -75,8 +78,15 @@ impl OpLogKeeper {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn read(&self) -> RwLockReadGuard<'_, OperationLog> {
-        self.log.read()
+    /// Drops from `ids` every `(replica, timestamp)` the log already holds.
+    pub(super) fn retain_unseen(&self, ids: &mut HashSet<(ReplicaId, u64)>) {
+        let log = self.log.read();
+        for op in log.operations() {
+            if ids.is_empty() {
+                break;
+            }
+            ids.remove(&(op.replica_id(), op.timestamp()));
+        }
     }
 
     pub(super) fn export(&self) -> Vec<Operation> {

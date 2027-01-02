@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -944,6 +945,17 @@ class ShardTableTests(unittest.TestCase):
 class RunModeTests(unittest.TestCase):
     """`run <shard>` runs every invocation of the shard and fails at the end if any did."""
 
+    DEV_OPT0_SHARDS = ("bindings", "protocols", "grand-central-subsets")
+    MULTIMODAL_CFG_FLAGS = "--config profile.dev.package.llm-multimodal.opt-level=1"
+
+    @classmethod
+    def _shard_cfg_prefix(cls, shard: str) -> str:
+        if shard in cls.DEV_OPT0_SHARDS:
+            return f"{LintModeTests.LINT_CFG_FLAGS} "
+        if shard == "multimodal":
+            return f"{cls.MULTIMODAL_CFG_FLAGS} "
+        return ""
+
     def run_shard(
         self,
         failing_calls: set[int],
@@ -996,40 +1008,43 @@ class RunModeTests(unittest.TestCase):
     def test_unselected_shards_keep_cargo_even_when_nextest_is_available(self):
         for shard in ("protocols", "grand-central-subsets", "grand-central-example"):
             with self.subTest(shard=shard):
+                cfg = self._shard_cfg_prefix(shard)
                 done, calls = self.run_shard(set(), shard, SMG_CI_NEXTEST="1")
                 self.assertEqual(done.returncode, 0, done.stderr)
                 args = script("commands", shard).splitlines()
                 expected = [
-                    f"test --no-fail-fast {line.replace(' :: ', ' -- ', 1)}" for line in args
+                    f"test --no-fail-fast {cfg}{line.replace(' :: ', ' -- ', 1)}" for line in args
                 ]
                 self.assertEqual(calls, expected)
 
     def test_grand_central_subsets_runs_every_invocation_on_cargo_even_after_failure(self):
+        cfg = self._shard_cfg_prefix("grand-central-subsets")
         lines = script("commands", "grand-central-subsets").splitlines()
         built, build_calls = self.run_shard(set(), "grand-central-subsets", mode="build")
         self.assertEqual(built.returncode, 0, built.stderr)
         self.assertEqual(
             build_calls,
-            [f"test {line.split(' :: ', 1)[0]} --no-run" for line in lines],
+            [f"test {cfg}{line.split(' :: ', 1)[0]} --no-run" for line in lines],
         )
         done, calls = self.run_shard(
             {1}, "grand-central-subsets", SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4"
         )
         self.assertEqual(done.returncode, 101, done.stderr)
-        expected = [f"test --no-fail-fast {line.replace(' :: ', ' -- ', 1)}" for line in lines]
+        expected = [f"test --no-fail-fast {cfg}{line.replace(' :: ', ' -- ', 1)}" for line in lines]
         self.assertEqual(calls, expected)
 
     def test_implicit_doctests_run_even_if_nextest_fails(self):
         for shard in ("tokenizer", "multimodal", "symphony", "engine", "kv", "grand-central"):
             with self.subTest(shard=shard):
+                cfg = self._shard_cfg_prefix(shard)
                 args = script("commands", shard).splitlines()
                 done, calls = self.run_shard(set(), shard)
                 self.assertEqual(done.returncode, 0, done.stderr)
-                self.assertEqual(calls, [f"test --no-fail-fast {line}" for line in args])
+                self.assertEqual(calls, [f"test --no-fail-fast {cfg}{line}" for line in args])
                 expected = []
                 for line in args:
-                    expected.append(f"nextest run --no-fail-fast --test-threads=4 {line}")
-                    expected.append(f"test --no-fail-fast --doc {line}")
+                    expected.append(f"nextest run --no-fail-fast --test-threads=4 {cfg}{line}")
+                    expected.append(f"test --no-fail-fast --doc {cfg}{line}")
                 for failing in ({1}, {2}):
                     done, calls = self.run_shard(
                         failing, shard, SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4"
@@ -1086,30 +1101,175 @@ class RunModeTests(unittest.TestCase):
                             expected.append(f"test --no-fail-fast {docs}")
                         self.assertEqual(calls.read_text().splitlines(), expected)
 
-    def test_bindings_shard_disables_dep_optimization_in_build_and_run(self):
+    def test_cold_build_dominated_shards_pass_matching_opt0_cfg_to_build_and_run(self):
         cfg = LintModeTests.LINT_CFG_FLAGS
-        done_build, build_calls = self.run_shard(set(), "bindings", mode="build")
-        self.assertEqual(done_build.returncode, 0, done_build.stderr)
-        self.assertEqual(build_calls, [f"test {cfg} -p smg-python --no-run"])
+        self.assertEqual(script("commands", "bindings").splitlines(), ["-p smg-python"])
+        for shard in self.DEV_OPT0_SHARDS:
+            with self.subTest(shard=shard):
+                lines = script("commands", shard).splitlines()
+                done_build, build_calls = self.run_shard(set(), shard, mode="build")
+                self.assertEqual(done_build.returncode, 0, done_build.stderr)
+                self.assertEqual(
+                    build_calls,
+                    [f"test {cfg} {line.split(' :: ', 1)[0]} --no-run" for line in lines],
+                )
+                for extra_env in ({}, {"SMG_CI_NEXTEST": "1"}):
+                    done_run, run_calls = self.run_shard(set(), shard, mode="run", **extra_env)
+                    self.assertEqual(done_run.returncode, 0, done_run.stderr)
+                    self.assertEqual(
+                        run_calls,
+                        [
+                            f"test --no-fail-fast {cfg} {line.replace(' :: ', ' -- ', 1)}"
+                            for line in lines
+                        ],
+                    )
 
-        for extra_env in ({}, {"SMG_CI_NEXTEST": "1"}):
-            with self.subTest(extra_env=extra_env):
-                done_run, run_calls = self.run_shard(set(), "bindings", mode="run", **extra_env)
-                self.assertEqual(done_run.returncode, 0, done_run.stderr)
-                self.assertEqual(run_calls, [f"test --no-fail-fast {cfg} -p smg-python"])
-
-        # Other shards retain default workspace dependency optimization in both modes.
-        for shard in ("tokenizer", "protocols"):
+        # Other non-multimodal shards retain default workspace profile optimization in both modes.
+        for shard in (
+            "gateway-unit",
+            "tokenizer",
+            "symphony",
+            "agentic",
+            "engine",
+            "kv",
+            "grand-central",
+            "grand-central-example",
+        ):
             with self.subTest(shard=shard):
                 done_build, calls_build = self.run_shard(set(), shard, mode="build")
                 self.assertEqual(done_build.returncode, 0, done_build.stderr)
                 self.assertTrue(calls_build)
-                self.assertTrue(all("opt-level=0" not in call for call in calls_build), calls_build)
+                self.assertTrue(all("--config" not in call for call in calls_build), calls_build)
 
                 done_run, calls_run = self.run_shard(set(), shard, mode="run")
                 self.assertEqual(done_run.returncode, 0, done_run.stderr)
                 self.assertTrue(calls_run)
-                self.assertTrue(all("opt-level=0" not in call for call in calls_run), calls_run)
+                self.assertTrue(all("--config" not in call for call in calls_run), calls_run)
+
+    def test_multimodal_shard_passes_matching_opt_level_to_build_nextest_and_doctests(self):
+        cfg = self.MULTIMODAL_CFG_FLAGS
+        done_build, build_calls = self.run_shard(set(), "multimodal", mode="build")
+        self.assertEqual(done_build.returncode, 0, done_build.stderr)
+        self.assertEqual(build_calls, [f"test {cfg} -p llm-multimodal --no-run"])
+
+        done_plain, plain_calls = self.run_shard(set(), "multimodal", mode="run")
+        self.assertEqual(done_plain.returncode, 0, done_plain.stderr)
+        self.assertEqual(plain_calls, [f"test --no-fail-fast {cfg} -p llm-multimodal"])
+
+        done_nextest, nextest_calls = self.run_shard(
+            set(), "multimodal", mode="run", SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4"
+        )
+        self.assertEqual(done_nextest.returncode, 0, done_nextest.stderr)
+        self.assertEqual(
+            nextest_calls,
+            [
+                f"nextest run --no-fail-fast --test-threads=4 {cfg} -p llm-multimodal",
+                f"test --no-fail-fast --doc {cfg} -p llm-multimodal",
+            ],
+        )
+
+    def _run_workflow_step(
+        self, workflow_path: Path, job_name: str, step_name: str
+    ) -> list[list[str]]:
+        doc = yaml.safe_load(workflow_path.read_text())
+        steps = doc["jobs"][job_name]["steps"]
+        step = next(s for s in steps if s.get("name") == step_name)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            (home / ".cargo").mkdir(parents=True)
+            (home / ".cargo" / "env").write_text("")
+            stubs = root / "bin"
+            stubs.mkdir()
+            calls = root / "calls"
+            calls.write_text("")
+            for tool in ("cargo", "strip"):
+                stub = stubs / tool
+                stub.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, os, sys\n"
+                    'with open(os.environ["STEP_STUB_CALLS"], "a", encoding="utf-8") as out:\n'
+                    f'    out.write(json.dumps([{tool!r}, *sys.argv[1:]]) + "\\n")\n'
+                )
+                stub.chmod(0o755)
+            done = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", step["run"]],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={
+                    # A shared-libpython interpreter finds libpython through the loader path.
+                    **{
+                        name: os.environ[name]
+                        for name in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
+                        if name in os.environ
+                    },
+                    "HOME": str(home),
+                    "PATH": f"{stubs}:/usr/bin:/bin",
+                    "STEP_STUB_CALLS": str(calls),
+                },
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return [json.loads(line) for line in calls.read_text().splitlines()]
+
+    def test_workflow_cold_dev_builds_and_aarch64_multimodal_tests_pass_matching_opt_levels(self):
+        opt0 = [
+            "--config",
+            'profile.dev.package."*".opt-level=0',
+            "--config",
+            "profile.dev.build-override.opt-level=0",
+        ]
+        cells_calls = self._run_workflow_step(
+            WORKFLOW, "gateway-cells", "Build the gateway, the mock worker and the harness"
+        )
+        self.assertEqual(
+            cells_calls,
+            [
+                [
+                    "cargo",
+                    "build",
+                    "--locked",
+                    *opt0,
+                    *"-p smg -p mock-worker -p gateway-e2e --bin smg --bin mock-worker --bin gateway-e2e".split(),
+                ],
+                [
+                    "cargo",
+                    "build",
+                    "--locked",
+                    *opt0,
+                    *"-p smg-grand-central --features controller,discovery --bin smg-grand-central".split(),
+                ],
+            ],
+        )
+
+        discovery_workflow = REPO / ".github" / "workflows" / "e2e-discovery.yml"
+        discovery_calls = self._run_workflow_step(
+            discovery_workflow, "build", "Build smg and mock-worker"
+        )
+        self.assertEqual(
+            discovery_calls,
+            [
+                ["cargo", "build", *opt0, *"-p smg -p mock-worker".split()],
+                ["strip", "--strip-debug", "target/debug/smg", "target/debug/mock-worker"],
+            ],
+        )
+
+        aarch64_calls = self._run_workflow_step(
+            WORKFLOW, "rust-aarch64", "Test the crates with AArch64-only code"
+        )
+        self.assertEqual(
+            aarch64_calls,
+            [
+                [
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "--config",
+                    "profile.dev.package.llm-multimodal.opt-level=1",
+                    *"-p llm-multimodal -p kv-index".split(),
+                ],
+            ],
+        )
 
 
 class LintModeTests(unittest.TestCase):

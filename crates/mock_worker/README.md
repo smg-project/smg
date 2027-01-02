@@ -493,9 +493,9 @@ fields stay `0` (`load: None`).
 
 In both modes, `return_logprob` and sampling fields beyond `max_new_tokens`
 and `n != 1` are ignored, and parse-time validation refuses `--zmq-lockstep`
-(TokenSpeed has no lockstep waves), `--zmq-step-ms`, `--zmq-add-delay-ms`,
-`--worker-type` (`prefill`, `decode`, `encode`), `--script`, and
-`--kv-events-zmq-base-port` on `--zmq-wire tokenspeed`.
+(TokenSpeed has no lockstep waves), `--zmq-disable-log-stats`, `--zmq-step-ms`,
+`--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`, `encode`),
+`--script`, and `--kv-events-zmq-base-port` on `--zmq-wire tokenspeed`.
 
 On `--zmq-wire sglang`, each rank serves canned whole-request traffic following
 the SGLang `v0.5.21` msgpack plugin (`zmq_plugin.py` / `zmq_msgpack.py` over
@@ -545,9 +545,10 @@ request-batch message and output counts (control replies are not counted, as on
 vLLM), and `POST /admin/zmq/zmq:<index>/engine-dead` sends
 `ENGINE_CORE_DEAD` and stops the rank (dropping any pending `flush_cache`).
 Parse-time validation refuses a last rank index (`--zmq-start-index` +
-`--zmq-count` - 1) above `u16::MAX`, `--zmq-lockstep` (SGLang has no lockstep waves), `--engine realistic`,
-`--zmq-step-ms`, `--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`,
-`encode`), `--script`, and `--kv-events-zmq-base-port` on `--zmq-wire sglang`.
+`--zmq-count` - 1) above `u16::MAX`, `--zmq-lockstep` (SGLang has no lockstep
+waves), `--zmq-disable-log-stats`, `--engine realistic`, `--zmq-step-ms`,
+`--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`, `encode`),
+`--script`, and `--kv-events-zmq-base-port` on `--zmq-wire sglang`.
 
 On the default `--zmq-wire vllm` wire, each rank takes `EngineCoreRequest`s and
 pushes `EngineCoreOutputs` with the engine's load as `scheduler_stats`. In its
@@ -579,7 +580,15 @@ prefill rank under `--prefill-engine false`, rejects an `Add` whose raw
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
-of one message per token;
+of one message per token; `--zmq-disable-log-stats <bool>` (default `false`;
+vLLM ZMQ ranks only, refused on `--zmq-wire tokenspeed`, `--zmq-wire sglang`,
+and workers without `--zmq-count`) omits `scheduler_stats` and per-output
+scheduling `events` on every batch from the first on in both realistic and
+canned modes (matching vLLM `--disable-log-stats`) while keeping
+`prefill_stats` and batch timestamps; while it is on, `POST
+/admin/load/zmq:<index>` does not bring `scheduler_stats` back on the ZMQ
+stream (the stated body still stands in `GET /admin/load/zmq:<index>` and on
+other surfaces), and `load-mute` keeps its existing meaning;
 `GET /admin/zmq/zmq:<index>` reads what the rank pushed since it connected,
 the messages that carried request outputs and the outputs in them
 (cumulative; a reset does not clear them). A frontend `Abort` frame cancels
@@ -1165,10 +1174,18 @@ engines do not expose:
   JSON object stand in every load report of the worker, in the place of its
   own counts, until a later statement replaces them all or `DELETE` clears
   them. It takes `num_running_reqs`, `num_waiting_reqs`,
-  `num_waiting_uncached_tokens`, `num_used_tokens`, `max_total_num_tokens`,
-  `max_running_requests`, `token_usage`, `active_token_usage`,
-  `num_resident_tokens` and `values`. Each named value has a `name` and a
-  `value`, with an optional `unit` and `age_ms`. Common fields apply to
+  `num_skipped_waiting_reqs`, `num_waiting_uncached_tokens`, `num_used_tokens`,
+  `max_total_num_tokens`, `max_running_requests`, `token_usage`,
+  `active_token_usage`, `num_resident_tokens` and `values`. On vLLM-dialect
+  ZMQ ranks, `num_skipped_waiting_reqs` sets
+  `scheduler_stats.num_skipped_waiting_reqs` alongside runnable
+  `num_waiting_reqs` (nothing is subtracted, and it defaults to `0` when
+  omitted); gRPC `GetLoads`/pushed records and HTTP `/v1/loads` accept the
+  statement and ignore `num_skipped_waiting_reqs` (they have no such field),
+  while TokenSpeed and SGLang ZMQ ranks take no stated load at all (their
+  `zmq:<index>` names are not registered, so `/admin/load/{worker}` answers
+  `404`). Each named
+  value has a `name` and a `value`, with an optional `unit` and `age_ms`. Common fields apply to
   every rank. An optional `ranks` array has one object per rank, in order,
   whose fields take precedence on that rank. A count is not negative. A
   body it cannot read is answered 400 with the field's name, and what was
@@ -1195,7 +1212,9 @@ script leaves out follow the worker's own load and its configured named values.
 A statement is laid over the report the load hooks leave: a stated field
 shows at once under `load-lag` and `load-freeze`, while `load-fail` still
 fails a poll and `load-mute` still stops the pushed reports. A ZMQ rank
-states its load on its request outputs alone. A canned rank sends no stats
+states its load on its request outputs alone, except that
+`--zmq-disable-log-stats true` suppresses `scheduler_stats` on that ZMQ stream
+even when load is stated. A canned rank sends no stats
 until a test first states its load. From then on every output of a rank
 carries its stats, the stated fields over its own counts, also after
 `DELETE`: a gateway keeps a rank's last stats until the next ones come. An

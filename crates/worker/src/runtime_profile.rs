@@ -97,7 +97,6 @@ impl HttpProbeProfile {
 #[cfg(any(test, feature = "workflow"))]
 #[derive(Debug, PartialEq, Eq)]
 struct WorkflowProfile {
-    runtime: RuntimeType,
     default_runtime: bool,
     http_fallback: bool,
     /// The gRPC wire accepts rank pins independently of its width report, as vLLM's does.
@@ -109,9 +108,16 @@ struct WorkflowProfile {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RuntimeProfile {
+    runtime: RuntimeType,
+    /// What `RuntimeType::as_str` answers; a parse also takes each of `aliases`, ASCII case ignored.
+    name: &'static str,
+    aliases: &'static [&'static str],
     encode_handoff: Option<EncodeHandoff>,
     #[cfg(any(test, feature = "runtime"))]
     self_hosted: bool,
+    /// The request fields the runtime's gRPC wire carries to partition its prefix cache.
+    #[cfg(any(test, feature = "runtime"))]
+    cache_partition_fields: &'static [&'static str],
     #[cfg(any(test, feature = "runtime"))]
     prefill_bootstrap: PrefillBootstrapPolicy,
     #[cfg(any(test, feature = "workflow"))]
@@ -121,9 +127,12 @@ pub(crate) struct RuntimeProfile {
 macro_rules! runtime_profiles {
     ($(
         RuntimeType::$variant:ident => {
+            name: $name:literal,
+            aliases: $aliases:expr,
             default_runtime: $default:expr,
             http_fallback: $http_fallback:expr,
             self_hosted: $self_hosted:expr,
+            cache_partition_fields: $cache_partition:expr,
             encode_handoff: $handoff:expr,
             prefill_bootstrap: $bootstrap:ident,
             grpc_dp_width_fallback: $dp_fallback:expr,
@@ -137,14 +146,18 @@ macro_rules! runtime_profiles {
         const PROFILE_COUNT: usize = 0 $(+ { let _ = ProfileSlot::$variant; 1 })+;
         const PROFILES: [RuntimeProfile; PROFILE_COUNT] = [
             $(RuntimeProfile {
+                runtime: RuntimeType::$variant,
+                name: $name,
+                aliases: $aliases,
                 encode_handoff: $handoff,
                 #[cfg(any(test, feature = "runtime"))]
                 self_hosted: $self_hosted,
                 #[cfg(any(test, feature = "runtime"))]
+                cache_partition_fields: $cache_partition,
+                #[cfg(any(test, feature = "runtime"))]
                 prefill_bootstrap: PrefillBootstrapPolicy::$bootstrap,
                 #[cfg(any(test, feature = "workflow"))]
                 workflow: WorkflowProfile {
-                    runtime: RuntimeType::$variant,
                     default_runtime: $default,
                     http_fallback: $http_fallback,
                     grpc_dp_width_fallback: $dp_fallback,
@@ -155,6 +168,9 @@ macro_rules! runtime_profiles {
             }),+
         ];
         impl RuntimeProfile {
+            #[cfg(any(test, feature = "runtime"))]
+            pub(crate) const COUNT: usize = PROFILE_COUNT;
+
             pub(crate) const fn of(runtime: RuntimeType) -> &'static Self {
                 let slot = match runtime {
                     $(RuntimeType::$variant => ProfileSlot::$variant as usize,)+
@@ -167,9 +183,12 @@ macro_rules! runtime_profiles {
 
 runtime_profiles! {
     RuntimeType::Unspecified => {
+        name: "unspecified",
+        aliases: &[],
         default_runtime: false,
         http_fallback: false,
         self_hosted: true,
+        cache_partition_fields: &[],
         encode_handoff: None,
         prefill_bootstrap: Always,
         grpc_dp_width_fallback: false,
@@ -178,9 +197,12 @@ runtime_profiles! {
         http_probe: None,
     },
     RuntimeType::Sglang => {
+        name: "sglang",
+        aliases: &[],
         default_runtime: true,
         http_fallback: false,
         self_hosted: true,
+        cache_partition_fields: &["cache_salt", "extra_key"],
         encode_handoff: Some(EncodeHandoff::PreparedInput),
         prefill_bootstrap: Always,
         grpc_dp_width_fallback: false,
@@ -196,9 +218,12 @@ runtime_profiles! {
         }),
     },
     RuntimeType::Vllm => {
+        name: "vllm",
+        aliases: &[],
         default_runtime: false,
         http_fallback: false,
         self_hosted: true,
+        cache_partition_fields: &["cache_salt"],
         encode_handoff: Some(EncodeHandoff::Push),
         prefill_bootstrap: MooncakeOnly,
         grpc_dp_width_fallback: true,
@@ -214,9 +239,12 @@ runtime_profiles! {
         }),
     },
     RuntimeType::Trtllm => {
+        name: "trtllm",
+        aliases: &["tensorrt-llm"],
         default_runtime: false,
         http_fallback: false,
         self_hosted: true,
+        cache_partition_fields: &[],
         encode_handoff: None,
         prefill_bootstrap: Always,
         grpc_dp_width_fallback: false,
@@ -225,9 +253,12 @@ runtime_profiles! {
         http_probe: None,
     },
     RuntimeType::Mlx => {
+        name: "mlx",
+        aliases: &[],
         default_runtime: false,
         http_fallback: false,
         self_hosted: true,
+        cache_partition_fields: &[],
         encode_handoff: None,
         prefill_bootstrap: Always,
         grpc_dp_width_fallback: false,
@@ -236,9 +267,12 @@ runtime_profiles! {
         http_probe: None,
     },
     RuntimeType::TokenSpeed => {
+        name: "tokenspeed",
+        aliases: &[],
         default_runtime: false,
         http_fallback: false,
         self_hosted: true,
+        cache_partition_fields: &[],
         encode_handoff: Some(EncodeHandoff::Rendezvous),
         prefill_bootstrap: Always,
         grpc_dp_width_fallback: false,
@@ -247,9 +281,12 @@ runtime_profiles! {
         http_probe: None,
     },
     RuntimeType::Generic => {
+        name: "generic",
+        aliases: &[],
         default_runtime: false,
         http_fallback: true,
         self_hosted: true,
+        cache_partition_fields: &[],
         encode_handoff: None,
         prefill_bootstrap: Always,
         grpc_dp_width_fallback: false,
@@ -258,9 +295,12 @@ runtime_profiles! {
         http_probe: None,
     },
     RuntimeType::External => {
+        name: "external",
+        aliases: &[],
         default_runtime: false,
         http_fallback: false,
         self_hosted: false,
+        cache_partition_fields: &[],
         encode_handoff: None,
         prefill_bootstrap: Always,
         grpc_dp_width_fallback: false,
@@ -276,6 +316,36 @@ impl RuntimeProfile {
     }
 }
 
+impl RuntimeType {
+    /// Static string form, identical to `Display`. For hot-path metric labels
+    /// that must avoid per-call allocation/interning.
+    pub fn as_str(self) -> &'static str {
+        RuntimeProfile::of(self).name
+    }
+}
+
+impl std::fmt::Display for RuntimeType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RuntimeType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        PROFILES
+            .iter()
+            .find(|profile| {
+                std::iter::once(&profile.name)
+                    .chain(profile.aliases)
+                    .any(|name| s.eq_ignore_ascii_case(name))
+            })
+            .map(|profile| profile.runtime)
+            .ok_or_else(|| format!("Unknown runtime type: {s}"))
+    }
+}
+
 #[cfg(any(test, feature = "runtime"))]
 impl RuntimeProfile {
     pub(crate) const fn is_self_hosted(&self) -> bool {
@@ -284,6 +354,10 @@ impl RuntimeProfile {
 
     pub(crate) const fn prefill_bootstrap_policy(&self) -> PrefillBootstrapPolicy {
         self.prefill_bootstrap
+    }
+
+    pub(crate) const fn cache_partition_fields(&self) -> &'static [&'static str] {
+        self.cache_partition_fields
     }
 }
 
@@ -294,20 +368,18 @@ impl RuntimeProfile {
     }
 
     pub(crate) const fn runtime(&self) -> RuntimeType {
-        self.workflow.runtime
+        self.runtime
     }
 
     pub(crate) fn by_str(id: &str) -> Option<&'static Self> {
-        PROFILES
-            .iter()
-            .find(|profile| profile.workflow.runtime.as_str() == id)
+        PROFILES.iter().find(|profile| profile.name == id)
     }
 
     pub(crate) const fn default_runtime() -> RuntimeType {
-        let (mut found, mut count, mut i) = (PROFILES[0].workflow.runtime, 0usize, 0);
+        let (mut found, mut count, mut i) = (PROFILES[0].runtime, 0usize, 0);
         while i < PROFILES.len() {
             if PROFILES[i].workflow.default_runtime {
-                found = PROFILES[i].workflow.runtime;
+                found = PROFILES[i].runtime;
                 count += 1;
             }
             i += 1;
@@ -317,10 +389,10 @@ impl RuntimeProfile {
     }
 
     pub(crate) const fn http_fallback_runtime() -> RuntimeType {
-        let (mut found, mut count, mut i) = (PROFILES[0].workflow.runtime, 0usize, 0);
+        let (mut found, mut count, mut i) = (PROFILES[0].runtime, 0usize, 0);
         while i < PROFILES.len() {
             if PROFILES[i].workflow.http_fallback {
-                found = PROFILES[i].workflow.runtime;
+                found = PROFILES[i].runtime;
                 count += 1;
             }
             i += 1;
@@ -368,7 +440,7 @@ impl RuntimeProfile {
                     GrpcOrder::Detection => ranks.detection,
                 } as usize;
                 assert!(idx < N && !seen[idx], "invalid gRPC runtime rank");
-                out[idx] = PROFILES[i].workflow.runtime;
+                out[idx] = PROFILES[i].runtime;
                 seen[idx] = true;
             }
             i += 1;
@@ -407,6 +479,32 @@ mod tests {
         }
         assert_eq!(RuntimeProfile::all().len(), 8);
         assert_eq!(RuntimeProfile::by_str("unknown"), None);
+    }
+
+    #[test]
+    fn runtime_names_display_and_parse_back_in_any_case() {
+        let named = [
+            (RuntimeType::Unspecified, "unspecified"),
+            (RuntimeType::Sglang, "sglang"),
+            (RuntimeType::Vllm, "vllm"),
+            (RuntimeType::Trtllm, "trtllm"),
+            (RuntimeType::Mlx, "mlx"),
+            (RuntimeType::TokenSpeed, "tokenspeed"),
+            (RuntimeType::Generic, "generic"),
+            (RuntimeType::External, "external"),
+        ];
+        assert_eq!(named.len(), RuntimeProfile::COUNT);
+        for (runtime, name) in named {
+            assert_eq!(runtime.as_str(), name);
+            assert_eq!(runtime.to_string(), name);
+            assert_eq!(name.parse(), Ok(runtime));
+            assert_eq!(name.to_uppercase().parse(), Ok(runtime));
+        }
+        assert_eq!("TensorRT-LLM".parse(), Ok(RuntimeType::Trtllm));
+        assert_eq!(
+            "tensorrt".parse::<RuntimeType>(),
+            Err("Unknown runtime type: tensorrt".to_owned())
+        );
     }
 
     #[test]
@@ -487,6 +585,14 @@ mod tests {
         assert_eq!(
             (zmq_sglang.order(), zmq_sglang.supports_disaggregation()),
             (2, false)
+        );
+        assert_eq!(
+            RuntimeProfile::of(RuntimeType::Sglang).cache_partition_fields(),
+            ["cache_salt", "extra_key"]
+        );
+        assert_eq!(
+            RuntimeProfile::of(RuntimeType::Vllm).cache_partition_fields(),
+            ["cache_salt"]
         );
         assert_eq!(RuntimeProfile::http_probe_count(), 2);
         let vllm_http = RuntimeProfile::of(RuntimeType::Vllm)

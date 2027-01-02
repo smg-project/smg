@@ -20,6 +20,7 @@ use crate::{
         prepared_input,
     },
     runtime::PoolRoutingSummary,
+    runtime_profile::RuntimeProfile,
     worker::ProviderType,
     UNKNOWN_MODEL_ID,
 };
@@ -40,19 +41,9 @@ type ProviderGroups = Vec<(ProviderGroup, Vec<Arc<dyn Worker>>)>;
 
 const PAIRED_UNPINNED: u8 = 1;
 const PAIRED_PINNED: u8 = 2;
-// One `by_runtime` bucket per `RuntimeType`. The match below stops compiling when a variant is
-// added; raise this bound with it, or `grpc_decode_windows` answers `None` past this many runtimes.
-const MAX_RUNTIME_BUCKETS: usize = 8;
-const _: fn(RuntimeType) -> usize = |rt| match rt {
-    RuntimeType::Unspecified => 0,
-    RuntimeType::Sglang => 1,
-    RuntimeType::Vllm => 2,
-    RuntimeType::Trtllm => 3,
-    RuntimeType::Mlx => 4,
-    RuntimeType::TokenSpeed => 5,
-    RuntimeType::Generic => 6,
-    RuntimeType::External => 7,
-};
+// One `by_runtime` bucket per `RuntimeType`, so `grpc_decode_windows` never answers `None` for
+// too many runtimes.
+const MAX_RUNTIME_BUCKETS: usize = RuntimeProfile::COUNT;
 
 #[derive(Debug, Default)]
 struct GrpcDecodeWindows {

@@ -4,13 +4,64 @@ on:
   pull_request:
     types: [closed]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
+  cancel-runs:
+    name: Cancel active PR runs
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    outputs:
+      closed: ${{ steps.cancel.outputs.closed }}
+    concurrency:
+      group: cancel-pr-workflows-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/cancel_pr_workflows.cjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        id: cancel
+        with:
+          retries: 3
+          retry-exempt-status-codes: 400,401,403,404,409,422
+          script: await require('./scripts/cancel_pr_workflows.cjs')({github, context, core});
+
+  # Comment-triggered reviews run under `issue_comment` on the default branch.
+  cancel-reviews:
+    name: ${{ matrix.workflow }}
+    needs: cancel-runs
+    if: ${{ always() && !cancelled() && needs.cancel-runs.outputs.closed == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - workflow: Claude Code Review
+            group: claude-review-{0}
+          - workflow: Codex Code Review
+            group: codex-review-{0}
+    concurrency:
+      group: ${{ format(matrix.group, github.event.pull_request.number) }}
+      cancel-in-progress: true
+    steps:
+      - name: Touch cancellation group
+        run: echo "Cancelled ${{ format(matrix.group, github.event.pull_request.number) }}"
+
+  # Fork `pull_request` tokens are read-only; enter concurrency groups instead.
   cancel:
     name: ${{ matrix.workflow }}
-    runs-on: ubuntu-latest
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
@@ -24,10 +75,6 @@ jobs:
             group: pr-validation-{0}
           - workflow: PR Labeler
             group: labeler-{0}
-          - workflow: Claude Code Review
-            group: claude-review-{0}
-          - workflow: Codex Code Review
-            group: codex-review-{0}
           - workflow: PR Grand Central Image
             group: pr-grand-central-image-{0}
           - workflow: E2E Discovery

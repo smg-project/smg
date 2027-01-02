@@ -73,6 +73,17 @@ impl StreamBundle {
         self.spooled_to_disk
     }
 
+    /// Holds the bytes to the fingerprint the stream sent, where it sent one.
+    fn check_fingerprint(&self) -> Result<(), String> {
+        if self.sha256.is_empty() || self.computed_sha256.eq_ignore_ascii_case(&self.sha256) {
+            return Ok(());
+        }
+        Err(format!(
+            "Bundle fingerprint mismatch: expected {}, got {}",
+            self.sha256, self.computed_sha256
+        ))
+    }
+
     fn open_reader(&self) -> io::Result<LockedSpool<'_>> {
         let mut guard = self
             .data
@@ -355,17 +366,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 pub fn validate_bundle_sha256(bundle: &StreamBundle) -> Result<(), String> {
-    if bundle.sha256.is_empty() {
-        return Ok(());
-    }
-
-    if !bundle.computed_sha256.eq_ignore_ascii_case(&bundle.sha256) {
-        return Err(format!(
-            "Bundle fingerprint mismatch: expected {}, got {}",
-            bundle.sha256, bundle.computed_sha256
-        ));
-    }
-    Ok(())
+    bundle.check_fingerprint()
 }
 
 fn checked_add_uncompressed_size(total: u64, entry_size: u64) -> Result<u64, String> {

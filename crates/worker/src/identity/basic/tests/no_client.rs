@@ -16,7 +16,7 @@ use crate::{
         },
         error::{WorkerError, WorkerResult},
     },
-    test_support::{BasicWorkerBuilder, RefusedAddress},
+    test_support::{BasicWorkerBuilder, RefusedAddress, Script, ScriptedEngine},
     worker::WorkerStatus,
 };
 
@@ -63,6 +63,31 @@ async fn each_admin_post_fails_with_the_cause() {
                 &error,
                 WorkerError::OperationFailed { operation, reason, .. }
                     if operation == call && reason == NO_CLIENT
+            ),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn each_engine_admin_call_is_refused_by_a_wire_without_admin_calls() {
+    let worker = ScriptedEngine::new(Script::Open).worker("grpc://engine:50051");
+    let answers = [
+        ("flush_cache", worker.flush_cache().await),
+        (
+            "start_profile",
+            worker.start_profile(&ProfileOptions::default()).await,
+        ),
+        ("stop_profile", worker.stop_profile().await),
+    ];
+    for (call, answer) in answers {
+        let error = answer.expect_err("the engine's wire carries no admin call");
+        let refusal = format!("{call} is not supported over this engine's ZMQ wire");
+        assert!(
+            matches!(
+                &error,
+                WorkerError::OperationFailed { operation, reason, .. }
+                    if operation == call && *reason == refusal
             ),
             "{error}"
         );

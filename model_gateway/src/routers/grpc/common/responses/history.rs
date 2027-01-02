@@ -543,7 +543,7 @@ async fn resolve_item_references(
                 .map(HeldOutput::new);
             at = held.as_mut().and_then(|held| held.position_of(id));
         }
-        let Some(candidate) = at.and_then(|at| held.as_ref()?.items.get(at)) else {
+        let Some(candidate) = at.and_then(|at| held.as_ref()?.item(at)) else {
             return Err(error::not_found(
                 ITEM_NOT_FOUND_CODE,
                 format!("Item with id '{id}' not found."),
@@ -651,6 +651,10 @@ impl HeldOutput {
         #[cfg(test)]
         HELD_OUTPUT_WALKED.set(HELD_OUTPUT_WALKED.get() + (self.ids.walked - walked));
         at
+    }
+
+    fn item(&self, at: usize) -> Option<&Value> {
+        self.items.get(at)
     }
 }
 
