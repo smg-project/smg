@@ -30,7 +30,6 @@ pub trait PolicyLabelHost {
 
     /// The engine accepted `generation` with `labels` model labels.
     fn applied(&self, generation: u64, labels: usize);
-
     /// The rebuilt spec matched the standing digest and needed no apply.
     fn unchanged(&self) {}
 
@@ -96,7 +95,6 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
             _ => false,
         }
     }
-
     pub fn refresh(&self, engine: &InProcess, changed: impl FnOnce() -> bool) -> bool {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);

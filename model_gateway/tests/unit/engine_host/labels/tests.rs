@@ -2224,9 +2224,11 @@ async fn pd_sync_panic_in_older_generation_continues_to_newer_generation() {
     let hold_sp = monitor.hold_reservation(sp.url()).await;
     ctx.worker_registry.remove_by_url(vp.url());
     let mut wait_g = Box::pin(sync_pd_runtime(&ctx));
+    let mut wait_g_late = Box::pin(sync_pd_runtime(&ctx));
     {
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(Future::poll(wait_g.as_mut(), &mut cx).is_pending());
+        assert!(Future::poll(wait_g_late.as_mut(), &mut cx).is_pending());
     }
     timeout(Duration::from_secs(2), async {
         while monitor.get_indexer("model-gen-d").is_some() || hold_sp.receiver_count() < 2 {
@@ -2282,9 +2284,65 @@ async fn pd_sync_panic_in_older_generation_continues_to_newer_generation() {
         .await
         .expect("newer generation G+1 waiter finished")
         .expect("newer generation G+1 must succeed on chained pass without retry");
+    let res_g_late = timeout(Duration::from_secs(2), wait_g_late)
+        .await
+        .expect("late-polled generation G waiter resolved");
+    assert!(
+        res_g_late.is_err(),
+        "successful chained G+1 pass must not hide generation G panic from late-polled waiter, got: {res_g_late:?}"
+    );
     assert!(
         monitor.get_indexer("model-gen-d").is_some(),
         "chained G+1 pass must upgrade decode to Events after G panicked"
     );
     monitor.stop().await;
+}
+
+#[tokio::test]
+async fn stream_sync_preserves_first_outcome_per_cohort_and_fails_all_on_abort() {
+    use super::{PassEnd, StreamSync};
+
+    let sync = StreamSync::default();
+    sync.0.lock().applied = 1;
+    let (g1, mut rx1, spawn1) = sync.claim().expect("cohort 1");
+    assert_eq!((g1, spawn1), (1, true));
+    sync.0.lock().applied = 2;
+    let (g2, mut rx2, spawn2) = sync.claim().expect("cohort 2");
+    assert_eq!((g2, spawn2), (2, false));
+
+    // Generation 1 panics and chains to 2, which succeeds before rx1 is polled.
+    assert_eq!(sync.finish(PassEnd::Panicked(1, "boom".into())), Some(2));
+    assert_eq!(sync.finish(PassEnd::Done(2)), None);
+    assert_eq!(
+        rx2.wait_for(Option::is_some).await.unwrap().as_ref(),
+        Some(&Ok(()))
+    );
+    assert_eq!(
+        rx1.wait_for(Option::is_some).await.unwrap().as_ref(),
+        Some(&Err("boom".into()))
+    );
+
+    // Abort stops the runner and fails all pending cohorts across generations.
+    sync.0.lock().applied = 3;
+    let (_, mut rx3, spawn3) = sync.claim().expect("cohort 3");
+    assert!(spawn3);
+    sync.0.lock().applied = 4;
+    let (_, mut rx4, spawn4) = sync.claim().expect("cohort 4");
+    assert!(!spawn4);
+    assert_eq!(sync.finish(PassEnd::Aborted("aborted".into())), None);
+    for rx in [&mut rx3, &mut rx4] {
+        assert_eq!(
+            rx.wait_for(Option::is_some).await.unwrap().as_ref(),
+            Some(&Err("aborted".into()))
+        );
+    }
+
+    // A later claim after abort spawns a fresh runner whose cohort does not see the old error.
+    let (g4, mut rx4_retry, spawn_retry) = sync.claim().expect("retry cohort 4");
+    assert_eq!((g4, spawn_retry), (4, true));
+    assert_eq!(sync.finish(PassEnd::Done(4)), None);
+    assert_eq!(
+        rx4_retry.wait_for(Option::is_some).await.unwrap().as_ref(),
+        Some(&Ok(()))
+    );
 }

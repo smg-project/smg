@@ -20,12 +20,17 @@ use crate::{policies::LentTrees, routers::common::snapshot::WorkerRegistry};
 
 type Pd = Option<&'static str>;
 type RespecOut = Result<(PolicySpec, AppliedSpec, Option<String>), String>;
-pub(crate) type SyncSnap = (u64, Option<(u64, u64, String)>);
+pub(crate) type SyncRx = watch::Receiver<Option<Result<(), String>>>;
 /// `labels` maps exact model IDs to policy preset names; the last argument is the generation.
 pub(crate) type Respec = Box<dyn Fn(&BTreeMap<String, String>, Pd, u64) -> RespecOut + Send + Sync>;
 
 pub(crate) type Labels = PolicyLabels<Host>;
 
+pub(crate) enum PassEnd {
+    Done(u64),
+    Panicked(u64, String),
+    Aborted(String),
+}
 #[derive(Default)]
 struct PdState {
     applied: Pd,
@@ -34,50 +39,49 @@ struct PdState {
     built_limited: bool,
     warning: Option<String>,
 }
-
 #[derive(Default)]
 struct SyncState {
     applied: u64,
     reconciled: u64,
     running: bool,
-    panic_seq: u64,
+    waiters: BTreeMap<u64, watch::Sender<Option<Result<(), String>>>>,
 }
-
-/// Coalesces PD stream sync into one runner. `claim` and `finish` share `state`, so each claim
-/// spawns or joins a runner covering its target (now or chained). A panic fails waiters up to the
-/// attempted generation and chains if newer work is pending; an abort stops and fails all.
-pub(crate) struct StreamSync {
-    state: Mutex<SyncState>,
-    tx: watch::Sender<SyncSnap>,
-}
-
+/// Coalesces PD stream sync into one runner under one lock, keeping each target's first covering
+/// outcome. A panic fails waiters up to its generation and chains newer work; an abort fails all.
+#[derive(Default, Clone)]
+pub(crate) struct StreamSync(Arc<Mutex<SyncState>>);
 impl StreamSync {
-    pub(crate) fn claim(&self) -> Option<(u64, u64, watch::Receiver<SyncSnap>, bool)> {
-        let mut st = self.state.lock();
-        (st.applied > st.reconciled).then(|| {
-            let spawn = !std::mem::replace(&mut st.running, true);
-            (st.applied, st.panic_seq, self.tx.subscribe(), spawn)
+    pub(crate) fn claim(&self) -> Option<(u64, SyncRx, bool)> {
+        let mut st = self.0.lock();
+        let (target, new) = (st.applied, || watch::channel(None).0);
+        (target > st.reconciled).then(|| {
+            let rx = st.waiters.entry(target).or_insert_with(new).subscribe();
+            (target, rx, !std::mem::replace(&mut st.running, true))
         })
     }
-
-    pub(crate) fn finish(&self, attempted: Option<u64>, err: Option<String>) -> Option<u64> {
-        let mut st = self.state.lock();
-        let failed = attempted.unwrap_or(st.applied);
-        let panic = err.map(|msg| {
-            error!(generation = failed, panic = %msg, "PD stream reconciliation failed");
-            st.panic_seq = st.panic_seq.saturating_add(1);
-            (st.panic_seq, failed, msg)
-        });
-        if let (None, Some(g)) = (&panic, attempted) {
-            st.reconciled = st.reconciled.max(g);
+    pub(crate) fn finish(&self, end: PassEnd) -> Option<u64> {
+        let mut st = self.0.lock();
+        let (limit, outcome) = match end {
+            PassEnd::Done(generation) => {
+                st.reconciled = st.reconciled.max(generation);
+                (Some(generation), Ok(()))
+            }
+            PassEnd::Panicked(generation, message) => (Some(generation), Err(message)),
+            PassEnd::Aborted(message) => (None, Err(message)),
+        };
+        if let Err(message) = &outcome {
+            let generation = limit.unwrap_or(st.applied);
+            error!(generation, panic = %message, "PD stream reconciliation failed");
         }
-        let next = attempted.is_some_and(|g| st.applied > g);
-        st.running = next;
-        let _ = self.tx.send((st.reconciled, panic));
-        next.then_some(st.applied)
+        let cut = limit.and_then(|g| g.checked_add(1));
+        let rest = cut.map_or_else(BTreeMap::new, |k| st.waiters.split_off(&k));
+        for (_, tx) in std::mem::replace(&mut st.waiters, rest) {
+            let _ = tx.send(Some(outcome.clone()));
+        }
+        st.running = limit.is_some_and(|g| st.applied > g);
+        st.running.then_some(st.applied)
     }
 }
-
 struct Maker {
     respec: Respec,
     workers: Arc<WorkerRegistry>,
@@ -94,17 +98,14 @@ impl Host {
     pub(crate) fn pd_changed(&self) -> bool {
         matches!(self.0.get(), Some(m) if pd_runtime(&m.workers) != m.pd.lock().applied)
     }
-
     pub(crate) fn stream_sync(&self) -> Option<&StreamSync> {
         self.0.get().map(|m| &m.stream_sync)
     }
-
     pub(crate) fn init_limits(&self, spec: &AppliedSpec) {
         if let Some(m) = self.0.get() {
             m.pd.lock().limited = spec.overload_switch() != OverloadSwitch::Off;
         }
     }
-
     /// A second installation leaves the first in place.
     pub(crate) fn set_respec(
         &self,
@@ -119,10 +120,7 @@ impl Host {
             trees,
             keep_sent,
             pd: Mutex::default(),
-            stream_sync: StreamSync {
-                state: Mutex::default(),
-                tx: watch::channel((0, None)).0,
-            },
+            stream_sync: StreamSync::default(),
         };
         if self.0.set(maker).is_err() {
             warn!("a maker of policy specs is already set: the second one is not taken");
@@ -137,7 +135,6 @@ fn pd_runtime(w: &WorkerRegistry) -> Pd {
     let mixed = rts.any(|w| w.metadata().spec.runtime_type != first);
     Some(if mixed { "mixed" } else { first.as_str() })
 }
-
 impl PolicyLabelHost for Host {
     /// A refused build leaves the active spec in force and logs one warning with the reason.
     fn respec(
@@ -183,26 +180,19 @@ impl PolicyLabelHost for Host {
         trees_under(&m.trees, &m.workers, document, spec, &m.keep_sent)
     }
 
-    fn unchanged(&self) {
-        if let Some(m) = self.0.get() {
-            let mut st = m.pd.lock();
-            (st.applied, st.warning) = (st.built, None);
-        }
-    }
-
     fn applied(&self, generation: u64, labels: usize) {
         let mut pd = None;
-        if let Some(m) = self.0.get() {
-            let mut st = m.pd.lock();
+        if let Some(maker) = self.0.get() {
+            let mut st = maker.pd.lock();
             let warn = st.warning.take().filter(|_| st.limited);
             (st.applied, pd, st.limited) = (st.built, st.built, st.built_limited);
             drop(st);
             if let Some(w) = warn {
                 warn!("Grand Central: {w}");
             }
-            m.workers.publish_again();
-            let mut s = m.stream_sync.state.lock();
-            s.applied = s.applied.max(generation);
+            maker.workers.publish_again();
+            let applied = &mut maker.stream_sync.0.lock().applied;
+            *applied = (*applied).max(generation);
         }
         info!(
             generation,
@@ -210,6 +200,12 @@ impl PolicyLabelHost for Host {
             pd_runtime = pd.unwrap_or("none"),
             "A policy spec is in force for the current workers and labels"
         );
+    }
+    fn unchanged(&self) {
+        if let Some(m) = self.0.get() {
+            let mut st = m.pd.lock();
+            (st.applied, st.warning) = (st.built, None);
+        }
     }
 
     fn stale(&self, followed: Option<PolicySpec>, refusal: &dyn fmt::Display) {

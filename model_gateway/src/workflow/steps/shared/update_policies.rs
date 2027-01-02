@@ -8,7 +8,7 @@ use smg_worker::{
     labels::{shadow_set, SHADOW_LABEL},
     registry::WorkerOrigin,
 };
-use tokio::{runtime::Handle, sync::watch::Receiver};
+use tokio::runtime::Handle;
 use tracing::{debug, warn};
 use wfaas::{
     StepExecutor, StepResult, WorkflowContext, WorkflowData, WorkflowError, WorkflowResult,
@@ -16,7 +16,7 @@ use wfaas::{
 
 use crate::{
     app_context::AppContext,
-    engine_host::labels::{cut_mark, SyncSnap},
+    engine_host::labels::{cut_mark, PassEnd, StreamSync, SyncRx},
     kv_events::event_monitor::KvEventMonitor,
     policies::PolicyRegistry,
     routers::common::snapshot::{WorkerMonitor, WorkerRegistry},
@@ -96,61 +96,50 @@ pub(crate) async fn follow_spec(
     }
 }
 
-struct RunnerGuard(Option<Arc<PolicyRegistry>>);
-
+struct RunnerGuard(Option<StreamSync>);
 impl Drop for RunnerGuard {
     fn drop(&mut self) {
-        if let Some(s) = self.0.take().as_ref().and_then(|p| p.pd_sync(false)) {
-            s.finish(None, Some("PD stream reconciliation task aborted".into()));
+        if let Some(s) = self.0.take() {
+            s.finish(PassEnd::Aborted("PD stream sync aborted".into()));
         }
     }
 }
-
-fn ensure_pd_sync(app: &AppContext, refresh: bool) -> Option<(u64, u64, Receiver<SyncSnap>)> {
-    let sync = app.policy_registry.pd_sync(refresh)?;
+fn ensure_pd_sync(app: &AppContext, refresh: bool) -> Option<SyncRx> {
+    let sync = app.policy_registry.pd_sync(refresh)?.clone();
     let (e, l) = (app.kv_event_monitor.clone()?, app.worker_monitor.clone()?);
-    let handle = Handle::try_current().ok()?;
-    let (target, seq, rx, spawn) = sync.claim()?;
+    let (handle, (mut g, rx, spawn)) = (Handle::try_current().ok()?, sync.claim()?);
     if spawn {
         let (p, w) = (app.policy_registry.clone(), app.worker_registry.clone());
-        let mut guard = RunnerGuard(Some(Arc::clone(&p)));
+        let mut guard = RunnerGuard(Some(sync.clone()));
         handle.spawn(async move {
-            if let Some(s) = p.pd_sync(false) {
-                let mut g = target;
-                while let Some(next) = {
-                    let err = AssertUnwindSafe(follow_spec(&e, &l, &p, &w))
-                        .catch_unwind()
-                        .await
-                        .err()
-                        .map(|err| {
-                            let s = err.downcast_ref::<String>().map(String::as_str);
-                            let m = err.downcast_ref::<&str>().copied().or(s).unwrap_or("panic");
-                            format!("PD stream reconciliation panicked: {m}")
-                        });
-                    s.finish(Some(g), err)
-                } {
-                    g = next;
-                }
+            loop {
+                let f = follow_spec(&e, &l, &p, &w);
+                let end = match AssertUnwindSafe(f).catch_unwind().await {
+                    Ok(()) => PassEnd::Done(g),
+                    Err(err) => {
+                        let s = err.downcast_ref::<String>().map(String::as_str);
+                        let m = err.downcast_ref::<&str>().copied().or(s).unwrap_or("panic");
+                        PassEnd::Panicked(g, format!("PD stream sync panicked: {m}"))
+                    }
+                };
+                let Some(next) = sync.finish(end) else { break };
+                g = next;
             }
             let _ = guard.0.take();
         });
     }
-    Some((target, seq, rx))
+    Some(rx)
 }
-
 pub(crate) async fn sync_pd_runtime(app: &AppContext) -> WorkflowResult<()> {
-    let Some((t, b, mut rx)) = ensure_pd_sync(app, true) else {
-        return Ok(());
-    };
-    let hit = |(r, p): &SyncSnap| *r >= t || p.as_ref().is_some_and(|(s, g, _)| *s > b && *g >= t);
-    let done = rx.wait_for(hit).await;
-    match done.as_deref() {
-        Ok((r, Some((_, g, m)))) if *r < t && *g >= t => Err(WorkflowError::StepFailed {
-            step_id: wfaas::StepId::new("pd_stream_sync"),
-            message: m.clone(),
-        }),
-        _ => Ok(()),
+    if let Some(mut rx) = ensure_pd_sync(app, true) {
+        if let Ok(Some(Err(message))) = rx.wait_for(Option::is_some).await.as_deref() {
+            return Err(WorkflowError::StepFailed {
+                step_id: wfaas::StepId::new("pd_stream_sync"),
+                message: message.clone(),
+            });
+        }
     }
+    Ok(())
 }
 
 pub(crate) fn retire_unstarted_stalls(app_context: &AppContext, workers: &[Arc<dyn Worker>]) {

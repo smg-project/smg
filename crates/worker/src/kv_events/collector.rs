@@ -191,6 +191,8 @@ pub struct KvEventCollector<H: KvEventHost> {
     before_lift_turn: LiftGate,
     #[cfg(test)]
     deferred_retires: Arc<watch::Sender<usize>>,
+    #[cfg(test)]
+    deferred_retires_queued: AtomicU64,
 }
 
 #[cfg(test)]
@@ -427,6 +429,22 @@ struct RetireOnDrop<'a, H: KvEventHost> {
     load_seq: Option<u64>,
     detached: bool,
 }
+struct PreTurn<'a, H: KvEventHost, F: FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>>(
+    Option<(RetireOnDrop<'a, H>, &'a Arc<dyn Worker>)>,
+    F,
+);
+impl<H: KvEventHost, F: FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>> Drop
+    for PreTurn<'_, H, F>
+{
+    fn drop(&mut self) {
+        if let Some((mut r, w)) = self.0.take() {
+            let none = (self.1)(w).is_none_or(|k| !KvEventCollector::<H>::supports_kind(w, k));
+            if none || r.detached {
+                (r.worker, r.detached, r.load_seq) = (Some(w), none, r.load_seq.filter(|_| none));
+            }
+        }
+    }
+}
 
 impl<H: KvEventHost> Drop for RetireOnDrop<'_, H> {
     fn drop(&mut self) {
@@ -481,6 +499,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             before_lift_turn: Arc::default(),
             #[cfg(test)]
             deferred_retires: Arc::new(watch::channel(0usize).0),
+            #[cfg(test)]
+            deferred_retires_queued: AtomicU64::new(0),
         }
     }
 
@@ -521,6 +541,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 Arc::clone(&self.worker_registry),
             );
             let detached_sink = detached.then(|| Arc::clone(&self.load_sink));
+            #[cfg(test)]
+            self.deferred_retires_queued.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
             let done = Arc::clone(&self.deferred_retires);
             handle.spawn(async move {
@@ -650,8 +672,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// Reconciles `worker`'s stream against `desired(worker)`, restarting or ending active streams
     /// on kind changes. `desired` runs under the slot lock on each turn without waiting or calling
     /// the collector. Unlike [`Self::on_worker_added`], unsupported kinds count as `None`; `None`
-    /// ends any stream, clears push/stall markers, and always calls `stream_retired`. Dropping
-    /// before joining retires unstarted engine stalls, matching [`Self::on_worker_added`].
+    /// ends any stream, clears push/stall markers, and calls `stream_retired`. On drop before the
+    /// first turn, `desired` runs unlocked: streamless forgets pushes and calls sink; else as added.
     pub async fn reconcile_worker(
         &self,
         worker: &Arc<dyn Worker>,
@@ -660,20 +682,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
         self.apply_worker_stream(worker, true, true, desired).await;
     }
 
-    /// Like [`Self::reconcile_worker`], for retryable callers that retire stalls on terminal end.
+    /// Like [`Self::reconcile_worker`], for retryable callers; only pre-turn streamless drops retire.
     pub async fn reconcile_worker_retrying(
         &self,
         worker: &Arc<dyn Worker>,
-        mut desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+        desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
     ) {
-        let none = desired(worker).is_none_or(|k| !Self::supports_kind(worker, k));
-        let mut guard = self.arm_retire(worker, none);
-        (guard.detached, guard.load_seq) = (none, none.then(|| worker_load_seq(worker)));
-        self.apply_worker_stream(worker, true, false, |w| {
-            guard.worker = None;
-            desired(w)
-        })
-        .await;
+        self.apply_worker_stream(worker, true, false, desired).await;
     }
 
     /// Restarts an active or ended `kind` subscription held by `worker`, or reconciles `worker` to
@@ -745,16 +760,18 @@ impl<H: KvEventHost> KvEventCollector<H> {
         worker: &Arc<dyn Worker>,
         reconcile_kind: bool,
         retire_on_drop: bool,
-        mut desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+        desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
     ) {
         let url = worker.url().to_string();
         let model_id = Self::normalize_model_id(worker.model_id());
         let mut retired = None::<Arc<AtomicBool>>;
 
-        let mut init_detach = reconcile_kind && retire_on_drop;
-        let mut retire_on_drop = self.arm_retire(worker, retire_on_drop);
-        retire_on_drop.detached = init_detach;
-        retire_on_drop.load_seq = init_detach.then(|| worker_load_seq(worker));
+        let arm = retire_on_drop;
+        let mut retire_on_drop = self.arm_retire(worker, !reconcile_kind && arm);
+        let mut r = self.arm_retire(worker, false);
+        (r.join_gen, r.detached, r.load_seq) =
+            (retire_on_drop.join_gen, arm, Some(worker_load_seq(worker)));
+        let mut probe = PreTurn(reconcile_kind.then_some((r, worker)), desired);
         loop {
             let mut handles = self.worker_handles.lock().await;
             // Under the slot lock, on every turn: a stopped collector starts
@@ -762,6 +779,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             // ended it.
             if self.stopped.load(Ordering::Relaxed) {
                 debug!(worker_url = %Endpoint::redacted_str(&url), "no KV event stream from a stopped collector");
+                probe.0 = None;
                 retire_on_drop.worker = None;
                 retire_worker_if_unjoined(
                     &handles,
@@ -775,6 +793,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             if !Self::still_held(&self.start(), worker) {
                 debug!(worker_url = %Endpoint::redacted_str(&url), "no KV event stream for a worker the registry no longer holds");
+                probe.0 = None;
                 retire_on_drop.worker = None;
                 return;
             }
@@ -787,11 +806,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let same_kind = filed
                 .as_deref()
                 .and_then(|k| handles.member_kind(k, worker));
-            let desired_kind = desired(worker).filter(|&k| Self::supports_kind(worker, k));
-            if init_detach && desired_kind.is_some() {
-                init_detach = false;
-                (retire_on_drop.detached, retire_on_drop.load_seq) = (false, None);
+            if probe.0.take().is_some() {
+                retire_on_drop.worker = arm.then_some(worker);
             }
+            let desired_kind = (probe.1)(worker).filter(|&k| Self::supports_kind(worker, k));
             let (slot_key, rank) = (Self::slot_key(worker), worker.dp_rank());
             let again = same_kind.is_some()
                 && desired_kind.is_some_and(|kind| {
@@ -5528,6 +5546,7 @@ mod tests {
         second.set_status(WorkerStatus::Ready);
         registry.register_or_replace(Arc::clone(&second));
         let before = *done.borrow();
+        let queued = collector.deferred_retires_queued.load(Ordering::Relaxed);
         let slot_guard = collector.worker_handles.lock().await;
         let mut fut = Box::pin(collector.reconcile_worker(&second, |_| None));
         std::future::poll_fn(|cx| {
@@ -5536,6 +5555,10 @@ mod tests {
         })
         .await;
         drop(fut);
+        assert_eq!(
+            collector.deferred_retires_queued.load(Ordering::Relaxed),
+            queued + 1
+        );
         drop(slot_guard);
         tokio::time::timeout(Duration::from_secs(2), done.wait_for(|&c| c > before))
             .await
@@ -5630,10 +5653,11 @@ mod tests {
             "sequence-checked cleanup must keep a newer load record"
         );
 
-        // 4. Streamed reconcile_worker_retrying canceled at initial lock keeps inherited wedge.
+        // 4. Streamed reconcile_worker_retrying canceled at initial lock queues no cleanup.
         let fifth = unconnected_grpc_worker_at(url);
         fifth.set_status(WorkerStatus::Ready);
         registry.register_or_replace(Arc::clone(&fifth));
+        let queued = collector.deferred_retires_queued.load(Ordering::Relaxed);
         let slot_guard = collector.worker_handles.lock().await;
         let mut fut = Box::pin(
             collector.reconcile_worker_retrying(&fifth, |_| Some(SubscriptionKind::Loads)),
@@ -5644,14 +5668,169 @@ mod tests {
         })
         .await;
         drop(fut);
+        assert_eq!(
+            collector.deferred_retires_queued.load(Ordering::Relaxed),
+            queued,
+            "streamed reconcile_worker_retrying drop must queue no deferred cleanup"
+        );
         drop(slot_guard);
-        tokio::task::yield_now().await;
         assert_eq!(
             fifth.stall_reason(),
             Some(StallReason::Wedged),
             "streamed reconcile_worker_retrying must keep inherited wedge before retry"
         );
         assert!(rt.engine_stalled());
+
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canceling_duplicate_loads_reconcile_during_non_carrier_leave_preserves_pushed_load() {
+        use std::{future::Future as _, task::Poll, time::Instant};
+
+        use crate::{
+            common_proto::EngineLoad, load::monitor::WorkerMonitor, test_support::LoadReaders,
+            worker::WorkerStatus,
+        };
+
+        let base = "grpc://cancel-dup-loads-switch.invalid:9000";
+        let host = Arc::new(RecordingHost::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let build_rank = |rank: usize| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(base)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .dp_config(rank, 2)
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+        let (rank0, rank1) = (build_rank(0), build_rank(1));
+        registry.register(Arc::clone(&rank0)).expect("rank0");
+        registry.register(Arc::clone(&rank1)).expect("rank1");
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Events))
+            .await;
+        wait_until("carrier rank0 opened Events slot", || {
+            host.calls().iter().any(|c| c.starts_with("enroll "))
+        })
+        .await;
+        collector
+            .reconcile_worker(&rank1, |_| Some(SubscriptionKind::Events))
+            .await;
+
+        let load = EngineLoad {
+            running_requests: 3,
+            waiting_requests: 2,
+            load_only: true,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&rank1, 1, &load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt1 = rank1.runtime_state().expect("rank1 runtime");
+        assert!(rt1.pushes_load_records());
+        assert!(monitor.load_snapshot().get(rank1.url()).is_some());
+        assert!(monitor.has_receipt(rank1.url(), 1));
+
+        // 1. Canceling a duplicate Some(Loads) call during leave_one preserves pushed loads.
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        *host.remove_gate.lock() = Some((entered_tx, release_rx));
+        let mut switch =
+            Box::pin(collector.reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads)));
+        std::future::poll_fn(|cx| {
+            assert!(switch.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("leave_one entered")
+            .expect("entered channel open");
+
+        let mut dup =
+            Box::pin(collector.reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads)));
+        std::future::poll_fn(|cx| {
+            assert!(dup.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(dup);
+
+        assert!(
+            rt1.pushes_load_records(),
+            "canceled duplicate Loads reconcile must not clear pushes_load_records"
+        );
+        assert!(
+            monitor.load_snapshot().get(rank1.url()).is_some(),
+            "canceled duplicate Loads reconcile must not withdraw pushed load report"
+        );
+        assert!(
+            monitor.has_receipt(rank1.url(), 1),
+            "canceled duplicate Loads reconcile must not withdraw pushed receipts"
+        );
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), switch)
+            .await
+            .expect("original switch finished");
+        {
+            let handles = collector.worker_handles.lock().await;
+            let key = handles.key_of(rank1.url()).expect("rank1 rejoined");
+            assert_eq!(
+                handles.member_kind(key, &rank1),
+                Some(SubscriptionKind::Loads)
+            );
+        }
+        assert!(rt1.pushes_load_records());
+        assert!(monitor.load_snapshot().get(rank1.url()).is_some());
+        assert!(monitor.has_receipt(rank1.url(), 1));
+
+        // 2. Canceling the call that actually detached the rank still performs handoff cleanup.
+        collector
+            .reconcile_worker(&rank1, |_| Some(SubscriptionKind::Events))
+            .await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        *host.remove_gate.lock() = Some((entered_tx, release_rx));
+        let mut detacher =
+            Box::pin(collector.reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads)));
+        std::future::poll_fn(|cx| {
+            assert!(detacher.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("second leave_one entered")
+            .expect("entered channel open");
+        drop(detacher);
+        let _ = release_tx.send(());
+        assert!(
+            !rt1.pushes_load_records(),
+            "canceling the detaching reconcile must still clear pushes_load_records"
+        );
+        assert!(
+            monitor.load_snapshot().get(rank1.url()).is_none(),
+            "canceling the detaching reconcile must still withdraw pushed load report"
+        );
 
         collector.stop().await;
     }

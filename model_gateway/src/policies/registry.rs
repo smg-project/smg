@@ -1362,7 +1362,6 @@ impl PolicyRegistry {
             self.refresh_text_needs();
         }
     }
-
     pub(crate) fn pd_sync(&self, refresh: bool) -> Option<&labels::StreamSync> {
         let sync = (!self.classic).then(|| self.host.labels.host().stream_sync())??;
         if refresh {

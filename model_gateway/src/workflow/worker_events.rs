@@ -18,18 +18,18 @@ use tracing::{info, warn};
 
 use super::{
     job_queue::Job,
-    steps::{
-        local::{
-            submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
-            ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
-        },
-        shared::sync_pd_runtime,
+    steps::local::{
+        submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
+        ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
     },
     tokenizer_registration::{
         DeferredReadyRecovery, PendingReadyRecovery, TokenizerCandidate, TokenizerConfigRequest,
     },
 };
-use crate::{app_context::AppContext, routers::common::snapshot::WorkerRegistry};
+use crate::{
+    app_context::AppContext, routers::common::snapshot::WorkerRegistry,
+    workflow::steps::shared::sync_pd_runtime,
+};
 
 #[derive(Clone, Copy)]
 enum ImportLoadMode {
