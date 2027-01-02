@@ -6538,15 +6538,16 @@ const fn placed_by(assignment: Assignment, by_assignment: bool) -> Assignment {
     }
 }
 
+#[inline(always)]
+fn single_session(b: &Binding, p: Phase, r: SessionRule) -> bool {
+    b.plan == Plan::Single || (p == Phase::Prefill && r.sides.covers(false))
+}
+
 #[cold]
 #[inline(never)]
 fn prefill_placing(b: &Binding, m: Marks, p: Phase) -> Assignment {
-    let f = |r: &&SessionRule| p == Phase::Prefill && r.sides.covers(false);
-    let d = b
-        .sessions
-        .as_ref()
-        .filter(f)
-        .map_or(Assignment::Delegate, |r| r.assignment);
+    let f = |r: SessionRule| single_session(b, p, r).then_some(r.assignment);
+    let d = b.sessions.and_then(f).unwrap_or(Assignment::Delegate);
     placed_by(d, m.by_assignment())
 }
 
@@ -9416,10 +9417,8 @@ impl Engine {
         }
         let marks = self.marks[at];
         let binding = &entry.binding;
-        let keyed = binding.sessions.as_ref().is_some_and(|r| {
-            !facts.session_key.is_none()
-                && (binding.plan == Plan::Single
-                    || (facts.phase == Phase::Prefill && r.sides.covers(false)))
+        let keyed = binding.sessions.is_some_and(|r| {
+            !facts.session_key.is_none() && single_session(binding, facts.phase, r)
         });
         let encode = matches!(
             (binding.plan, facts.phase),
@@ -10025,14 +10024,11 @@ impl Engine {
             }
             opened
         };
-        if let Some(rule) = binding.sessions.as_ref() {
-            if !facts.session_key.is_none()
-                && (binding.plan == Plan::Single
-                    || (facts.phase == Phase::Prefill && rule.sides.covers(false)))
-            {
+        if let Some(rule) = binding.sessions {
+            if !facts.session_key.is_none() && single_session(binding, facts.phase, rule) {
                 let p = p();
                 return self.decide_session::<false, KEEPS>(
-                    profile, index, rule, p, facts, pool, set, cx, scratch,
+                    profile, index, &rule, p, facts, pool, set, cx, scratch,
                 );
             }
         }
@@ -10429,9 +10425,7 @@ impl Engine {
             .scoped()
             .then(|| profile.open(facts, set.candidates, pool));
         if let Some(rule) = binding.sessions {
-            if binding.plan == Plan::Single
-                || (facts.phase == Phase::Prefill && rule.sides.covers(false))
-            {
+            if single_session(binding, facts.phase, rule) {
                 return self.decide_session::<false, KEEPS>(
                     profile, index, &rule, placing, facts, pool, set, cx, scratch,
                 );

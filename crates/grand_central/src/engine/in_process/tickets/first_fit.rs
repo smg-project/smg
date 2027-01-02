@@ -31,15 +31,10 @@ enum Kept {
 impl FirstFit {
     #[cold]
     #[inline(never)]
-    fn measured<'m>(
-        kept: &'m mut Kept,
-        room: &dyn Room,
-        band: i32,
-        pf: bool,
-    ) -> (&'m Measure, bool) {
+    fn measured<'m>(kept: &'m mut Kept, r: &dyn Room, band: i32, pf: bool) -> (&'m Measure, bool) {
         let moved = matches!(kept, Kept::Moved);
         let pools = [FIRST | DECODES, FIRST | PREFILL_ONLY][usize::from(pf)];
-        *kept = Kept::Read(room.measure(band, pools), pf);
+        *kept = Kept::Read(r.measure(band, pools), pf);
         match kept {
             Kept::Read(measure, _) => (measure, moved),
             // Not reached: `kept` was written above. `Measure::NONE` turns no part away.

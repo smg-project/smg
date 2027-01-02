@@ -42,7 +42,7 @@ use crate::{
     engine::{
         framework::{
             admission::{
-                booked::{Measure, PREFILL_ONLY},
+                booked::{Measure, FIRST, PREFILL_ONLY},
                 put_out::{Carried, PutOut},
                 BandEntries, BandTerms, DeferredPayloads, FirstPass, LoadDefer, LoadLimits, Part,
                 TicketEnd, DECODES,
@@ -115,8 +115,13 @@ pub(crate) trait Room {
     fn unstaffed(&self) -> bool;
     /// Reading clears it; the next pass of the load limits sets it again while it holds.
     fn unlisted(&self) -> bool;
-    fn free_on(&self, _pools: u8, unlisted: bool) -> bool {
-        (unlisted && self.unlisted()) || (!unlisted && self.unstaffed())
+    fn load_limits(&self) -> Option<&LoadLimits> {
+        None
+    }
+    fn free_on(&self, pools: u8, unlisted: bool) -> bool {
+        let l = self.load_limits();
+        (unlisted && l.map_or_else(|| self.unlisted(), |l| l.unlisted_on(pools)))
+            || (!unlisted && l.map_or_else(|| self.unstaffed(), |l| l.unstaffed_on(pools)))
     }
     /// A number no other room of the process has: a turn records its room by it.
     fn number(&self) -> u64;
@@ -202,8 +207,8 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).unlisted()
     }
 
-    fn free_on(&self, pools: u8, unlisted: bool) -> bool {
-        (**self).free_on(pools, unlisted)
+    fn load_limits(&self) -> Option<&LoadLimits> {
+        (**self).load_limits()
     }
 
     fn number(&self) -> u64 {
@@ -317,8 +322,8 @@ impl Room for Handed<'_> {
         self.room.unlisted()
     }
 
-    fn free_on(&self, pools: u8, unlisted: bool) -> bool {
-        self.room.free_on(pools, unlisted)
+    fn load_limits(&self) -> Option<&LoadLimits> {
+        Some(self.room)
     }
 
     fn number(&self) -> u64 {
@@ -2183,7 +2188,11 @@ impl File {
         lent: u64,
         now: Instant,
     ) {
-        if lent != self.under || !room.candidate(asked.part, asked.pools, band) {
+        let (p, pools) = (asked.part, asked.pools);
+        let d = (lent == self.under && pools & PREFILL_ONLY != 0)
+            .then(|| room.load_limits()?.defers_behind(p, pools, band))
+            .flatten();
+        if lent != self.under || !d.unwrap_or_else(|| room.candidate(p, pools, band)) {
             return;
         }
         let Some(held) = self.held.get_mut(asked.admission) else {
@@ -2194,6 +2203,9 @@ impl File {
         };
         if order.first().is_none_or(|at| at.0 != Reverse(band)) {
             return;
+        }
+        if d.is_some() {
+            return self.turned.defer_order(order, &self.tickets);
         }
         // Only this pass moves `held.waiting` under the file lock; stay inside `band`.
         let before = held.waiting;

@@ -165,10 +165,6 @@ impl LoadLimits {
     ///
     /// The word is a pair's two pools': a load limit of the encoders
     /// counts no sends, so their pool says it to nobody.
-    pub(crate) fn unlisted(&self) -> bool {
-        self.unlisted_on(FIRST | DECODES)
-    }
-
     pub(crate) fn unlisted_on(&self, pools: u8) -> bool {
         let mask = self.queue_pools & if pools & PREFILL_ONLY != 0 { FIRST } else { !0 };
         let mut said = false;
@@ -257,11 +253,6 @@ impl LoadLimits {
                     || sized_on & bit == 0
                     || self.exact_summary_fits(pool, level, part).unwrap_or(true))
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn candidate(&self, part: impl Booked) -> bool {
-        self.candidate_on(part, FIRST | DECODES)
     }
 
     #[inline(never)]
@@ -522,12 +513,13 @@ impl LoadLimits {
         let mut whole = f64::INFINITY;
         let mut best: Option<(f64, f64, f64, f64)> = None;
         let exact = self.exact_rule[rule.pool] == Some(at);
+        // `exact_rule` admits no `capacity`, so every member of an exact pool caps at `rule.bound`.
         if exact {
             match sizing.min_load(level, self, rule.pool) {
                 f64::NEG_INFINITY => return None,
                 min if min.is_finite() => {
                     let m = self.hold.entries.ceiling_of(level, rule.bound);
-                    let r = (m - min).min([f64::INFINITY, 0.0][usize::from(reaches(min, m, 0.0))]);
+                    let r = left_under(min, m);
                     (whole, best) = (rule.bound, Some((r, f64::INFINITY, r, m)));
                 }
                 _ => {}
@@ -573,11 +565,7 @@ impl LoadLimits {
                 continue;
             }
             let load = used + added;
-            let room = if reaches(load, mark, 0.0) {
-                (mark - load).min(0.0)
-            } else {
-                mark - load
-            };
+            let room = left_under(load, mark);
             whole = whole.min(cap);
             keep(room, req, mark);
         }
@@ -595,11 +583,6 @@ impl LoadLimits {
             pool: 1 << rule.pool,
         };
         Some((most / mark, measure))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn measure(&self, level: usize) -> Measure {
-        self.measure_on(level, FIRST | DECODES)
     }
 
     #[inline(never)]
@@ -622,6 +605,13 @@ impl LoadLimits {
         let measures = rules.filter_map(|(at, rule)| self.room_on(level, at, rule));
         let tightest = measures.min_by(|a, b| a.0.total_cmp(&b.0));
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
+    }
+
+    pub(crate) fn defers_behind(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
+        let (e, level) = (&self.hold.entries, self.hold.entries.level_of(band));
+        let u = Under { part, level };
+        (self.exact_rule[0].is_none() && e.sizes(band) && self.checked_pools(pools) != 0)
+            .then(|| self.candidate_on(u, pools) && self.usable_beyond_turns(0, level))
     }
 
     #[inline(never)]
@@ -715,6 +705,13 @@ impl LoadLimits {
             .iter()
             .any(|member| self.takes(member, pool, asked, rejudge, plain))
     }
+}
+
+/// Room under `mark` at `load`; a load within the slack of the mark leaves none.
+#[inline(always)]
+fn left_under(load: f64, mark: f64) -> f64 {
+    let left = mark - load;
+    left.min(if reaches(load, mark, 0.0) { 0.0 } else { left })
 }
 
 #[inline(always)]

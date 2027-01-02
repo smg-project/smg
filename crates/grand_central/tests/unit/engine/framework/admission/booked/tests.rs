@@ -7,9 +7,24 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Bookings, LoadLimits, Part, Standing, WorkerLoad, SHARDS};
+use super::{
+    Admitted, Booked, Bookings, LoadLimits, Measure, Part, Standing, WorkerLoad, DECODES, FIRST,
+    SHARDS,
+};
 
 impl LoadLimits {
+    pub(crate) fn unlisted(&self) -> bool {
+        self.unlisted_on(FIRST | DECODES)
+    }
+
+    pub(crate) fn candidate(&self, part: impl Booked) -> bool {
+        self.candidate_on(part, FIRST | DECODES)
+    }
+
+    pub(crate) fn measure(&self, level: usize) -> Measure {
+        self.measure_on(level, FIRST | DECODES)
+    }
+
     pub(in crate::engine::framework::admission) fn takes_for_test(
         &self,
         load: &WorkerLoad,

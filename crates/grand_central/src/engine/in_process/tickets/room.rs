@@ -88,11 +88,11 @@ impl Room for LoadLimits {
     }
 
     fn unlisted(&self) -> bool {
-        Self::unlisted(self)
+        Self::unlisted_on(self, super::FIRST | super::DECODES)
     }
 
-    fn free_on(&self, pools: u8, unlisted: bool) -> bool {
-        (unlisted && self.unlisted_on(pools)) || (!unlisted && self.unstaffed_on(pools))
+    fn load_limits(&self) -> Option<&LoadLimits> {
+        Some(self)
     }
 
     fn number(&self) -> u64 {

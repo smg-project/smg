@@ -121,19 +121,14 @@ impl Chooses for BestFit {
         let head_prefill = if self.held > 0 {
             self.reach[0].pools & PREFILL_ONLY != 0
         } else {
-            order
-                .first()
-                .and_then(|&(_, id)| tickets.get(&id))
-                .is_some_and(|t| t.pools & PREFILL_ONLY != 0)
+            let first = order.first().and_then(|&(_, id)| tickets.get(&id));
+            first.is_some_and(|t| t.pools & PREFILL_ONLY != 0)
         };
         let (measure, limit) = if head_prefill {
             self.fill(order, tickets, asks);
-            let pair_at = self.reach[..self.held]
-                .iter()
-                .position(|r| r.pools & PREFILL_ONLY == 0);
-            let pair = pair_at.map(|_| room.measure(band, FIRST | DECODES));
-            let pf = FIRST | PREFILL_ONLY;
-            match (pair_at, pair) {
+            let (reach, pf) = (&self.reach[..self.held], FIRST | PREFILL_ONLY);
+            let at = reach.iter().position(|r| r.pools & PREFILL_ONLY == 0);
+            match (at, at.map(|_| room.measure(band, FIRST | DECODES))) {
                 (Some(_), Some(m)) if !m.full() => (m, self.held),
                 (Some(0), _) => return Look::End,
                 (at, _) => (room.measure(band, pf), at.unwrap_or(self.held)),

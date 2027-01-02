@@ -191,9 +191,8 @@ pub(super) fn single<'a>(
     let mut call = Call::default();
     let spec = &engine.document.spec;
     let named = if request.prefill_only {
-        number(engine, request)
-            .map_err(Unplaced::Refused)?
-            .map(|(n, _)| n)
+        let n = number(engine, request).map_err(Unplaced::Refused)?;
+        n.map(|(n, _)| n)
     } else if let Some(at) = engine.document.first_ask.every_single_target {
         carried(spec, at, request)
     } else {
