@@ -379,6 +379,18 @@ fn walk_readers_pinned_across_split_locked_reallocation() {
         false,
         "split/find",
     );
+    let expected_after_first: Vec<(u32, u32)> =
+        reference.find_matches(&long_chain).into_iter().collect();
+    assert_eq!(expected_after_first, vec![(w0, 3), (w1, 8)]);
+    let mut score_sorted = score_out;
+    score_sorted.sort_unstable();
+    assert_eq!(score_sorted, expected_after_first);
+    let mut deepest_sorted = deepest_out;
+    deepest_sorted.sort_unstable();
+    assert_eq!(deepest_sorted, expected_after_first);
+    let mut find_sorted = find_out;
+    find_sorted.sort_unstable();
+    assert_eq!(find_sorted, expected_after_first);
 
     // Concurrent smoke check: exercise `find_matches` (false/true) beside a second split at 2.
     let start = SyncGate::new(2);

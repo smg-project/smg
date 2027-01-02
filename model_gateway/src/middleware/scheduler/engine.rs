@@ -133,11 +133,11 @@ impl PriorityScheduler {
     pub async fn admit(
         self: &Arc<Self>,
         class: Class,
-        request_id: RequestId,
+        mut request_id: RequestId,
         cancel: CancellationToken,
     ) -> AdmitOutcome {
-        if let Some(permit) = self.acquire_inflight(class, request_id.clone()) {
-            return AdmitOutcome::Admitted(permit);
+        if self.slot_pool.try_acquire(class) {
+            return AdmitOutcome::Admitted(self.register_inflight(class, request_id));
         }
 
         if self.class_config[class as usize].can_preempt {
@@ -157,11 +157,12 @@ impl PriorityScheduler {
                     );
                     victim.cancel();
                     super::metrics::record_preemption(victim.class(), class);
-                    if let Some(permit) = self
-                        .wait_for_slot(class, request_id.clone(), &cancel, PREEMPTION_WAIT_BUDGET)
+                    match self
+                        .wait_for_slot(class, request_id, &cancel, PREEMPTION_WAIT_BUDGET)
                         .await
                     {
-                        return AdmitOutcome::Admitted(permit);
+                        Ok(permit) => return AdmitOutcome::Admitted(permit),
+                        Err(returned_id) => request_id = returned_id,
                     }
                     if cancel.is_cancelled() {
                         return AdmitOutcome::Rejected(RejectionReason::ClientCancelled);
@@ -267,18 +268,18 @@ impl PriorityScheduler {
         request_id: RequestId,
         cancel: &CancellationToken,
         budget: Duration,
-    ) -> Option<SchedulerPermit> {
+    ) -> Result<SchedulerPermit, RequestId> {
         let deadline = Instant::now() + budget;
         loop {
             if self.slot_pool.try_acquire(class) {
-                return Some(self.register_inflight(class, request_id));
+                return Ok(self.register_inflight(class, request_id));
             }
             if Instant::now() >= deadline {
-                return None;
+                return Err(request_id);
             }
             tokio::select! {
                 () = tokio::time::sleep(PREEMPTION_POLL_INTERVAL) => {}
-                () = cancel.cancelled() => return None,
+                () = cancel.cancelled() => return Err(request_id),
             }
         }
     }

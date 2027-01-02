@@ -496,115 +496,129 @@ fn token_tree_replay_attach_publish_before_credit_beside_evict_and_purge() {
 #[test]
 fn token_tree_split_boundary_three_thread_match_insert_purge_and_evict_idle() {
     for policy in [EvictionPolicy::Lru, EvictionPolicy::Lfu] {
-        let tree = TokenTree::with_policy(policy);
-        let shard_tenants = find_same_shard_tenants(&tree, "tt_split3", 3);
-        let t_keep = shard_tenants[0].clone();
-        let t_purge = shard_tenants[1].clone();
-        let t_split = shard_tenants[2].clone();
+        for force_split_first in [false, true] {
+            let tree = TokenTree::with_policy(policy);
+            let shard_tenants = find_same_shard_tenants(&tree, "tt_split3", 3);
+            let t_keep = shard_tenants[0].clone();
+            let t_purge = shard_tenants[1].clone();
+            let t_split = shard_tenants[2].clone();
 
-        let p0 = make_tokens(5_000, 1);
-        let mut long_path = p0.clone();
-        long_path.extend(make_tokens(5_100, 2));
-        let mut fork_path = p0.clone();
-        fork_path.extend(make_tokens(5_200, 1));
-        let idle_leaf = make_tokens(5_300, 1);
+            let p0 = make_tokens(5_000, 1);
+            let mut long_path = p0.clone();
+            long_path.extend(make_tokens(5_100, 2));
+            let mut fork_path = p0.clone();
+            fork_path.extend(make_tokens(5_200, 1));
+            let idle_leaf = make_tokens(5_300, 1);
 
-        tree.insert_tokens(&long_path, t_keep.as_ref());
-        tree.insert_tokens(&long_path, t_purge.as_ref());
-        tree.insert_tokens(&idle_leaf, t_keep.as_ref());
-        let cutoff = TokenTree::next_stamp();
-        tree.insert_tokens(&long_path, t_keep.as_ref());
+            tree.insert_tokens(&long_path, t_keep.as_ref());
+            tree.insert_tokens(&long_path, t_purge.as_ref());
+            tree.insert_tokens(&idle_leaf, t_keep.as_ref());
+            let cutoff = TokenTree::next_stamp();
+            tree.insert_tokens(&long_path, t_keep.as_ref());
 
-        let (_, long_node) = root_child_for(&tree, &p0);
-        let aborted = AtomicBool::new(false);
-        let at_select = SyncGate::new(2);
-        let release_select = SyncGate::new(2);
-        let start_race = SyncGate::new(3);
-        let select_fired = AtomicBool::new(false);
+            let (_, long_node) = root_child_for(&tree, &p0);
+            let aborted = AtomicBool::new(false);
+            let at_select = SyncGate::new(2);
+            let release_select = SyncGate::new(2);
+            let start_race = SyncGate::new(3);
+            let select_fired = AtomicBool::new(false);
 
-        thread::scope(|scope| {
-            let _abort = AbortOnPanic(&aborted);
-            let _gates = AbortUnfinishedGatesOnDrop(&[&at_select, &release_select, &start_race]);
-            let t1 = scope.spawn(|| {
-                let _guard = AbortOnPanic(&aborted);
-                let _g = AbortUnfinishedGatesOnDrop(&[&at_select, &release_select]);
-                let _ = tree.match_and_insert_with(&long_path, |_| {
-                    select_fired.store(true, Ordering::Release);
-                    at_select.wait();
-                    release_select.wait();
-                    Some(t_split.as_ref())
+            thread::scope(|scope| {
+                let _abort = AbortOnPanic(&aborted);
+                let _gates =
+                    AbortUnfinishedGatesOnDrop(&[&at_select, &release_select, &start_race]);
+                let t1 = scope.spawn(|| {
+                    let _guard = AbortOnPanic(&aborted);
+                    let _g = AbortUnfinishedGatesOnDrop(&[&at_select, &release_select]);
+                    let _ = tree.match_and_insert_with(&long_path, |_| {
+                        select_fired.store(true, Ordering::Release);
+                        at_select.wait();
+                        release_select.wait();
+                        Some(t_split.as_ref())
+                    });
+                    assert!(select_fired.load(Ordering::Acquire), "select did not fire");
                 });
-                assert!(select_fired.load(Ordering::Acquire), "select did not fire");
-            });
 
-            assert!(at_select.wait());
-            let tokens_hold = long_node.tokens.write();
-            let t2 = scope.spawn(|| {
-                let _guard = AbortOnPanic(&aborted);
-                let _g = AbortUnfinishedGatesOnDrop(&[&start_race]);
+                assert!(at_select.wait());
+                let tokens_hold = long_node.tokens.write();
+                let t2 = scope.spawn(|| {
+                    let _guard = AbortOnPanic(&aborted);
+                    let _g = AbortUnfinishedGatesOnDrop(&[&start_race]);
+                    start_race.wait();
+                    let _ = tree.match_and_insert(&fork_path, t_split.as_ref());
+                });
+                let t3 = scope.spawn(|| {
+                    let _guard = AbortOnPanic(&aborted);
+                    let _g = AbortUnfinishedGatesOnDrop(&[&start_race]);
+                    start_race.wait();
+                    tree.remove_tenant_all(&tenant(t_purge.as_ref()));
+                    tree.evict_idle(cutoff);
+                });
+
                 start_race.wait();
-                let _ = tree.match_and_insert(&fork_path, t_split.as_ref());
-            });
-            let t3 = scope.spawn(|| {
-                let _guard = AbortOnPanic(&aborted);
-                let _g = AbortUnfinishedGatesOnDrop(&[&start_race]);
-                start_race.wait();
-                tree.remove_tenant_all(&tenant(t_purge.as_ref()));
-                tree.evict_idle(cutoff);
+                // Wait until both `t3` (root stripped) and `t2` (cloned `long_node` before `tokens.read()`) park.
+                let both_parked = wait_until(&aborted, || {
+                    !tree.root.tenant_last_access_time.contains_key(&t_purge)
+                        && Arc::strong_count(&long_node) >= 4
+                });
+                if force_split_first {
+                    // Complete `t2`'s split before releasing `t1` so replay deterministically hits `LostEdge`.
+                    drop(tokens_hold);
+                    t2.join().expect("split thread");
+                    assert!(
+                        !node_parent_is(&long_node, &tree.root),
+                        "split thread must reparent long_node before t1 replays"
+                    );
+                    release_select.wait();
+                } else {
+                    release_select.wait();
+                    drop(tokens_hold);
+                    t2.join().expect("split thread");
+                }
+
+                t1.join().expect("match_and_insert thread");
+                t3.join().expect("purge+evict_idle thread");
+                assert!(
+                    both_parked,
+                    "split and purge threads did not both park on long_node.tokens"
+                );
             });
 
-            start_race.wait();
-            // Wait until both `t3` (root stripped) and `t2` (cloned `long_node` before `tokens.read()`) park.
-            let both_parked = wait_until(&aborted, || {
-                !tree.root.tenant_last_access_time.contains_key(&t_purge)
-                    && Arc::strong_count(&long_node) >= 4
-            });
-            release_select.wait();
-            drop(tokens_hold);
-
-            t1.join().expect("match_and_insert thread");
-            t2.join().expect("split thread");
-            t3.join().expect("purge+evict_idle thread");
-            assert!(
-                both_parked,
-                "split and purge threads did not both park on long_node.tokens"
+            assert_token_tree_invariants(
+                &tree,
+                &[t_keep.clone(), t_purge.clone(), t_split.clone()],
+                std::slice::from_ref(&t_purge),
+                CheckMode {
+                    forbid_all_zero_rows: true,
+                    forbid_empty_nodes: true,
+                },
             );
-        });
-
-        assert_token_tree_invariants(
-            &tree,
-            &[t_keep.clone(), t_purge.clone(), t_split.clone()],
-            std::slice::from_ref(&t_purge),
-            CheckMode {
-                forbid_all_zero_rows: true,
-                forbid_empty_nodes: true,
-            },
-        );
-        let long_hit = tree.match_prefix_with_counts(&long_path);
-        assert_eq!(long_hit.matched_token_count, 3 * PAGE_SIZE);
-        assert!(
-            long_hit
-                .matched_tenants
-                .iter()
-                .any(|t| t.as_ref() == t_split.as_ref()),
-            "t_split must own long_path after replay across concurrent split: {:?}",
-            long_hit.matched_tenants
-        );
-        assert_eq!(
-            tree.tenant_token_count.get(&t_split).map(|v| *v),
-            Some(4 * PAGE_SIZE),
-            "t_split must hold all 4 pages across long_path and fork_path"
-        );
-        assert_eq!(
-            tree.match_prefix_with_counts(&fork_path)
-                .matched_token_count,
-            2 * PAGE_SIZE
-        );
-        assert_eq!(
-            tree.match_prefix_with_counts(&idle_leaf)
-                .matched_token_count,
-            0
-        );
+            let long_hit = tree.match_prefix_with_counts(&long_path);
+            assert_eq!(long_hit.matched_token_count, 3 * PAGE_SIZE);
+            assert!(
+                long_hit
+                    .matched_tenants
+                    .iter()
+                    .any(|t| t.as_ref() == t_split.as_ref()),
+                "t_split must own long_path after replay across concurrent split: {:?}",
+                long_hit.matched_tenants
+            );
+            assert_eq!(
+                tree.tenant_token_count.get(&t_split).map(|v| *v),
+                Some(4 * PAGE_SIZE),
+                "t_split must hold all 4 pages across long_path and fork_path"
+            );
+            assert_eq!(
+                tree.match_prefix_with_counts(&fork_path)
+                    .matched_token_count,
+                2 * PAGE_SIZE
+            );
+            assert_eq!(
+                tree.match_prefix_with_counts(&idle_leaf)
+                    .matched_token_count,
+                0
+            );
+        }
     }
 }
 
@@ -649,7 +663,10 @@ fn token_tree_remove_tenant_all_inner_interleaved_with_split_and_survivor_attach
                     }
                 },
                 || {
-                    if shared_leaf_node.is_empty() && !survivor_fired.swap(true, Ordering::AcqRel) {
+                    if split_fired.load(Ordering::Acquire)
+                        && shared_leaf_node.is_empty()
+                        && !survivor_fired.swap(true, Ordering::AcqRel)
+                    {
                         at_remove.wait();
                         survivor_done.wait();
                     }

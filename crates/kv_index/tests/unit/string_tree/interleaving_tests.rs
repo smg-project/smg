@@ -509,9 +509,11 @@ fn string_tree_split_hooks_pinned_beside_reader_evict_idle_and_size_sweep() {
                 });
                 AFTER_SPLIT_ATTACH_HOOK.with(|c| {
                     *c.borrow_mut() = Some(Box::new(move || {
-                        hits_attach.fetch_add(1, Ordering::AcqRel);
-                        att_a.wait();
-                        att_r.wait();
+                        if hits_attach.load(Ordering::Acquire) > 0 {
+                            hits_attach.fetch_add(1, Ordering::AcqRel);
+                            att_a.wait();
+                            att_r.wait();
+                        }
                     }));
                 });
                 tree.insert_text("shared_prefix_other", t_new.as_ref());
@@ -724,6 +726,10 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
 
     assert!(evict_hook_fired.load(Ordering::Acquire));
     assert!(contend_hook_fired.load(Ordering::Acquire));
+    assert_eq!(
+        tree.prefix_match_tenant("base_extended", t0.as_ref()),
+        "base_extended"
+    );
     assert_string_tree_invariants(
         &tree,
         &[t0, t1],
