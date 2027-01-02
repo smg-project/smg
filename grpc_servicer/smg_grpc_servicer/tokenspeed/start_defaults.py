@@ -208,14 +208,19 @@ def _field_defaultable(args: Any, name: str, cur: Any, flag: str, stated: Any) -
 
 
 def detect_compute_capability() -> tuple[int, int] | None:
-    """Best-effort CUDA SM capability probe without initializing CUDA; ``None`` falls back to 48."""
+    """Best-effort CUDA SM probe (may initialize CUDA via platform); ``None`` falls back to 48."""
     try:
         try:
             cp = importlib.import_module("tokenspeed_kernel.platform").current_platform
         except ImportError:
             t = sys.modules.get("torch")
             c, hip = getattr(t, "cuda", None), getattr(getattr(t, "version", None), "hip", None)
-            cap = None if hip or not (c and c.is_available()) else c.get_device_capability()
+            init = getattr(c, "is_initialized", None)
+            cap = (
+                c.get_device_capability()
+                if not hip and c is not None and callable(init) and init() and c.is_available()
+                else None
+            )
         else:
             p = cp() if callable(cp) else cp
             nv = getattr(p, "is_nvidia", False)
@@ -230,18 +235,21 @@ def detect_compute_capability() -> tuple[int, int] | None:
 
 
 def default_prefill_interval_min_decoding(args: Any = None) -> int:
-    """Default ``--prefill-interval-min-decoding``: 64 on SM 10.0+ CUDA GPUs, 48 otherwise."""
+    """Default ``--prefill-interval-min-decoding``: 64 on SM 10.x CUDA GPUs, 48 otherwise."""
     low, high = DEFAULT_PREFILL_INTERVAL_MIN_DECODING, DEFAULT_PREFILL_INTERVAL_MIN_DECODING_SM100
     d = str(getattr(raw := getattr(args, "device", None), "value", raw) or "").strip().lower()
     non_cuda = d not in ("", "auto", "cuda", "gpu") and not d.startswith("cuda:")
     if args is not None and (_is_multinode(args) or non_cuda):
         return low
-    return high if (cap := detect_compute_capability()) and cap >= (10, 0) else low
+    return high if (cap := detect_compute_capability()) and cap[0] == 10 else low
 
 
 def _apply_min_decoding(args: Any, stated: Any, written: list[Any], log: Any) -> None:
     cur_min = getattr(args, _MIN_ATTR, False)
-    if not _field_defaultable(args, _MIN_ATTR, cur_min, _MIN_FLAG, stated):
+    # The threshold also gates --prefill-decode-min-interval; keep an explicit one unconditional.
+    if getattr(args, "prefill_decode_min_interval", 0) or not _field_defaultable(
+        args, _MIN_ATTR, cur_min, _MIN_FLAG, stated
+    ):
         return
     cur_max = getattr(args, _CONSEC_ATTR, None) if hasattr(args, _CONSEC_ATTR) else 1
     need_max = not (isinstance(cur_max, int) and type(cur_max) is not bool and cur_max > 0)
@@ -255,19 +263,27 @@ def _apply_min_decoding(args: Any, stated: Any, written: list[Any], log: Any) ->
                     return
                 break
         except ImportError as err:
-            if not (isinstance(err, ModuleNotFoundError) and err.name in (m, m.split(".")[0])):
-                return
+            parts = m.split(".")
+            if isinstance(err, ModuleNotFoundError) and err.name in {
+                ".".join(parts[: i + 1]) for i in range(len(parts))
+            }:
+                continue
+            raise ImportError(f"failed to import {m}: {err}", name=err.name) from err
     plan.append((_MIN_ATTR, cur_min, default_prefill_interval_min_decoding(args)))
     for attr, old_v, new_v in plan:
+        written.append((attr, old_v, new_v))
         try:
             setattr(args, attr, new_v)
         except (AttributeError, TypeError):
-            if len(written) > 1:
+            written.pop()
+            if getattr(args, attr, old_v) != old_v:
+                with suppress(AttributeError, TypeError):
+                    setattr(args, attr, old_v)
+            while len(written) > 1:
                 setattr(args, *written.pop()[:2])
             msg = "Start default --%s %s cannot be set on %s; keeping %r"
             log.warning(msg, attr.replace("_", "-"), new_v, type(args).__name__, old_v)
             return
-        written.append((attr, old_v, new_v))
 
 
 @contextmanager
@@ -353,9 +369,13 @@ def apply_start_defaults(
             cur, applied = getattr(args, "prefill_decode_interval", False), {}
             if enabled and _should_default_interval(args, cur, stated):
                 val, kept = DEFAULT_PREFILL_DECODE_INTERVAL, 0 if cur is None else cur
+                written: list[tuple[str, Any, Any]] = [("prefill_decode_interval", cur, val)]
                 try:
                     args.prefill_decode_interval = val
                 except (AttributeError, TypeError):
+                    if getattr(args, "prefill_decode_interval", cur) != cur:
+                        with suppress(AttributeError, TypeError):
+                            args.prefill_decode_interval = cur
                     cls = type(args).__name__
                     log.warning(
                         "Start default %s %s cannot be set on %s; keeping %r",
@@ -364,15 +384,20 @@ def apply_start_defaults(
                         cls,
                         cur,
                     )
+                except BaseException:
+                    if getattr(args, "prefill_decode_interval", cur) != cur:
+                        with suppress(AttributeError, TypeError):
+                            args.prefill_decode_interval = cur
+                    raise
                 else:
-                    written: list[tuple[str, Any, Any]] = [("prefill_decode_interval", cur, val)]
                     try:
                         _apply_min_decoding(args, stated, written, log)
                         if callable(validate := getattr(args, "validate_prefill_delay", None)):
                             validate()
                     except BaseException as error:
                         for attr, old_v, _ in reversed(written):
-                            setattr(args, attr, old_v)
+                            with suppress(AttributeError, TypeError):
+                                setattr(args, attr, old_v)
                         if not isinstance(error, ValueError):
                             raise
                         log.info("Skipping start default %s %s: %s", _FLAG, val, error)
