@@ -34,7 +34,10 @@ use tokio::{
 use crate::{
     config::Config,
     drain::InFlight,
-    engine::{Engine, GenEvent, LoadSnapshot, PassBatch, PassLease, PassLoad, PassReceiver},
+    engine::{
+        AdapterNamespace, Engine, GenEvent, LoadSnapshot, PassBatch, PassLease, PassLoad,
+        PassReceiver, RequestNamespace,
+    },
     kv_zmq,
     zmq::{
         close_kv, register_live_rank, register_output_counts, retire_live_rank, wait_dead,
@@ -122,7 +125,8 @@ struct LiveEntry {
 enum Work {
     Input(Result<Vec<Bytes>, Error>),
     Output(u64, Box<BatchTokenIDSlimOutput>),
-    Pass(Option<PassBatch>),
+    Pass(Option<(PassBatch, u64)>),
+    Reset(i64, Result<bool, oneshot::error::RecvError>),
     Joined,
 }
 
@@ -155,49 +159,79 @@ impl LoadTailCache {
 #[derive(Clone)]
 struct RealisticRank {
     engine: Engine,
-    block_size: u32,
     kv_capacity_tokens: u64,
 }
 
 impl RealisticRank {
     fn new(cfg: &Config, name: &str) -> (Self, PassReceiver) {
-        let params = cfg.engine_params_for(name);
-        let block_size = params.block_size;
+        let params = cfg.engine_for(name);
         let kv_capacity_tokens = params.kv_capacity_tokens;
         let (engine, pass_rx) = Engine::spawn_oracle_only_for_pass(params, name.to_string());
         (
             Self {
                 engine,
-                block_size,
                 kv_capacity_tokens,
             },
             pass_rx,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards request partition fields alongside pass sequence and receiver lease"
+    )]
     fn submit(
         &self,
         rid: String,
         input_ids: Vec<u32>,
         max_new: u32,
         seq: u64,
+        cache_salt: Option<String>,
+        namespace: Option<Arc<RequestNamespace>>,
         pass_rx: &PassReceiver,
     ) -> PassLease {
-        self.engine
-            .submit_for_pass(rid, input_ids, max_new, seq, pass_rx)
+        self.engine.submit_for_pass_partitioned(
+            rid, input_ids, max_new, seq, cache_salt, namespace, pass_rx,
+        )
     }
 
     fn abort(&self, rid: &str) {
         self.engine.abort(rid.to_string());
     }
 
-    async fn reset_prefix_cache(&self) -> Result<bool, oneshot::error::RecvError> {
-        self.engine.send_reset_prefix_cache(false).await
+    fn send_reset_prefix_cache(&self) -> oneshot::Receiver<bool> {
+        self.engine.send_reset_prefix_cache(false)
     }
 
     fn retire(&self) {
         self.engine.retire_from_oracle();
     }
+}
+
+/// Builds the engine's cache partition from an SGLang generate request.
+/// Matches SGLang v0.5.21 `Req.__init__` and `RadixKey`: empty strings normalize to `None`,
+/// non-empty `lora_id` concatenates onto `extra_key`, and `(extra_key, cache_salt)` stay distinct.
+fn sglang_cache_partition(
+    cache_salt: Option<&str>,
+    extra_key: Option<&str>,
+    lora_id: Option<&str>,
+) -> (Option<String>, Option<Arc<RequestNamespace>>) {
+    let salt = cache_salt.filter(|s| !s.is_empty()).map(str::to_string);
+    let extra = extra_key.filter(|s| !s.is_empty());
+    let lora = lora_id.filter(|s| !s.is_empty());
+    let combined = match (extra, lora) {
+        (Some(ek), Some(l)) => Some(format!("{ek}{l}")),
+        (Some(ek), None) => Some(ek.to_string()),
+        (None, Some(l)) => Some(l.to_string()),
+        (None, None) => None,
+    };
+    let namespace = combined.map(|name| {
+        Arc::new(RequestNamespace {
+            lora: Some(AdapterNamespace { id: None, name }),
+            media: Vec::new(),
+        })
+    });
+    (salt, namespace)
 }
 
 struct LiveRealistic {
@@ -280,20 +314,16 @@ fn ready_response(cfg: &Config, idx: u32, name: &str) -> EngineCoreReadyResponse
     }
 }
 
-/// Scales active (non-evictable) block pages to tokens, matching SGLang v0.5.21
-/// `PoolStatsObserver._get_token_info` (`max_total_num_tokens - (available_size + evictable_size)`).
-fn wire_load_from_pass(load: PassLoad, block_size: u32, kv_capacity_tokens: u64) -> WireLoad {
+/// Converts pre-retirement active (non-evictable) tokens to SGLang's wire load tail, clamping
+/// once in token units (`PoolStatsObserver._get_token_info`: `max_total_num_tokens - (available_size + evictable_size)`).
+fn wire_load_from_pass(load: PassLoad, active_tokens: u64, kv_capacity_tokens: u64) -> WireLoad {
     if kv_capacity_tokens == 0 || load.kv_total_pages == 0 {
         return WireLoad::default();
     }
-    let used = load
-        .kv_active_pages
-        .saturating_mul(u64::from(block_size))
-        .min(kv_capacity_tokens);
     WireLoad {
         num_running: load.num_running,
         num_waiting: load.num_waiting,
-        kv_used_tokens: used,
+        kv_used_tokens: active_tokens.min(kv_capacity_tokens),
         kv_total_tokens: kv_capacity_tokens,
     }
 }
@@ -388,7 +418,7 @@ fn abort_batch(
 fn build_pass_batch(
     idx: u32,
     batch: PassBatch,
-    block_size: u32,
+    active_tokens: u64,
     kv_capacity_tokens: u64,
     live: &mut HashMap<String, LiveEntry>,
     realistic_live: &mut HashMap<u64, LiveRealistic>,
@@ -464,7 +494,7 @@ fn build_pass_batch(
         return None;
     }
     let load = load_cache.sample(now, || {
-        wire_load_from_pass(batch.pass_load, block_size, kv_capacity_tokens)
+        wire_load_from_pass(batch.pass_load, active_tokens, kv_capacity_tokens)
     });
     let borrowed: Vec<Row<'_>> = rows
         .iter()
@@ -662,7 +692,7 @@ fn cancel_live(
     if let Some(handle) = inflight.remove(rid) {
         handle.abort();
     }
-    if let Some(rank) = realistic {
+    if let (Some(rank), Some(_)) = (realistic, entry) {
         rank.abort(rid);
     }
     entry
@@ -754,6 +784,7 @@ struct RankState<'a, O: RankOutput> {
     load_cache: LoadTailCache,
     dead_engine: bool,
     pending_flush: Option<(i64, Instant)>,
+    pending_reset: Option<(i64, oneshot::Receiver<bool>)>,
 }
 
 impl<O: RankOutput> RankState<'_, O> {
@@ -772,11 +803,9 @@ impl<O: RankOutput> RankState<'_, O> {
                 let snap = rank.engine.load();
                 let w = usize::try_from(snap.num_waiting_reqs.max(0)).unwrap_or(0);
                 let r = usize::try_from(snap.num_running_reqs.max(0)).unwrap_or(0);
-                if w + r > 0 {
-                    (w, r)
-                } else {
-                    (0, self.live.len())
-                }
+                // Live requests not yet reflected in the published snapshot are queued, not running.
+                let unreflected = self.live.len().saturating_sub(w.saturating_add(r));
+                (w.saturating_add(unreflected), r)
             }
             None => (0, self.live.len()),
         };
@@ -796,21 +825,35 @@ impl<O: RankOutput> RankState<'_, O> {
         push_control_reply(self.idx, self.output, &reply).await
     }
 
-    async fn complete_idle_flush(&mut self, call_id: i64) -> bool {
+    async fn start_idle_flush(&mut self, call_id: i64) -> bool {
         if let Some(rank) = self.realistic {
-            match rank.reset_prefix_cache().await {
-                Ok(true) => {}
-                Ok(false) => {
-                    let msg = self.busy_flush_message();
-                    return self.send_control(call_id, false, Some(msg)).await;
-                }
-                Err(_) => {
-                    self.dead_engine = true;
-                    return false;
-                }
-            }
+            let ack = rank.send_reset_prefix_cache();
+            self.pending_reset = Some((call_id, ack));
+            return true;
         }
         self.send_control(call_id, true, None).await
+    }
+
+    async fn finish_pending_reset(
+        &mut self,
+        call_id: i64,
+        result: Result<bool, oneshot::error::RecvError>,
+    ) -> bool {
+        match result {
+            Ok(true) => self.send_control(call_id, true, None).await,
+            Ok(false) => {
+                let msg = self.busy_flush_message();
+                self.send_control(call_id, false, Some(msg)).await
+            }
+            Err(error) => {
+                tracing::error!(
+                    "zmq sglang {}: realistic engine exited before flush_cache {call_id} reset ack: {error}",
+                    self.idx
+                );
+                self.dead_engine = true;
+                false
+            }
+        }
     }
 
     async fn check_pending_flush(&mut self) -> bool {
@@ -820,7 +863,7 @@ impl<O: RankOutput> RankState<'_, O> {
         let Some((call_id, _)) = self.pending_flush.take() else {
             return true;
         };
-        self.complete_idle_flush(call_id).await
+        self.start_idle_flush(call_id).await
     }
 
     async fn expire_pending_flush(&mut self) -> bool {
@@ -828,7 +871,7 @@ impl<O: RankOutput> RankState<'_, O> {
             return true;
         };
         if self.live.is_empty() {
-            return self.complete_idle_flush(call_id).await;
+            return self.start_idle_flush(call_id).await;
         }
         self.send_control(
             call_id,
@@ -843,7 +886,7 @@ impl<O: RankOutput> RankState<'_, O> {
             Ok(secs) => secs,
             Err(message) => return self.send_control(call_id, false, Some(message)).await,
         };
-        if self.pending_flush.is_some() {
+        if self.pending_flush.is_some() || self.pending_reset.is_some() {
             return self
                 .send_control(
                     call_id,
@@ -853,7 +896,7 @@ impl<O: RankOutput> RankState<'_, O> {
                 .await;
         }
         if self.live.is_empty() {
-            return self.complete_idle_flush(call_id).await;
+            return self.start_idle_flush(call_id).await;
         }
         if timeout_s <= 0.0 {
             let msg = self.busy_flush_message();
@@ -934,7 +977,20 @@ impl<O: RankOutput> RankState<'_, O> {
             let Some(rx) = pass_rx else {
                 return false;
             };
-            let lease = rank.submit(rid.clone(), req.input_ids, max_new, seq, rx);
+            let (cache_salt, namespace) = sglang_cache_partition(
+                req.cache_salt.as_deref(),
+                req.extra_key.as_deref(),
+                req.lora_id.as_deref(),
+            );
+            let lease = rank.submit(
+                rid.clone(),
+                req.input_ids,
+                max_new,
+                seq,
+                cache_salt,
+                namespace,
+                rx,
+            );
             self.realistic_live.insert(
                 seq,
                 LiveRealistic {
@@ -1107,14 +1163,14 @@ impl<O: RankOutput> RankState<'_, O> {
         true
     }
 
-    async fn flush_pass_batch(&mut self, batch: PassBatch) -> bool {
+    async fn flush_pass_batch(&mut self, batch: PassBatch, active_tokens: u64) -> bool {
         let Some(rank) = self.realistic else {
             return true;
         };
         let Some((slim, any_finished)) = build_pass_batch(
             self.idx,
             batch,
-            rank.block_size,
+            active_tokens,
             rank.kv_capacity_tokens,
             &mut self.live,
             &mut self.realistic_live,
@@ -1196,9 +1252,18 @@ pub(crate) fn run_rank_until(
     })
 }
 
-async fn recv_pass(rx: &mut Option<PassReceiver>) -> Option<PassBatch> {
+async fn recv_pass(rx: &mut Option<PassReceiver>) -> Option<(PassBatch, u64)> {
     match rx {
-        Some(rx) => rx.recv().await,
+        Some(rx) => rx.recv_with_active_tokens().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_reset(
+    pending: &mut Option<(i64, oneshot::Receiver<bool>)>,
+) -> (i64, Result<bool, oneshot::error::RecvError>) {
+    match pending {
+        Some((call_id, rx)) => (*call_id, rx.await),
         None => std::future::pending().await,
     }
 }
@@ -1260,6 +1325,7 @@ async fn serve_connected_with_realistic(
         load_cache: LoadTailCache::default(),
         dead_engine: false,
         pending_flush: None,
+        pending_reset: None,
     };
 
     const SHUTDOWN_INPUT_DRAIN_LIMIT: usize = 64;
@@ -1271,16 +1337,32 @@ async fn serve_connected_with_realistic(
             out_rx.is_empty() && forwarders.is_empty()
         };
         if stopped && drained {
-            // Last read before closing so buffered late Adds receive their shutdown abort; the
-            // bound stops steady input from holding the rank open.
-            for _ in 0..SHUTDOWN_INPUT_DRAIN_LIMIT {
+            // Last read before closing so buffered late Adds receive their shutdown abort; only
+            // inbound frames count against the limit so stale pass batches cannot starve them.
+            let mut input_drained = 0usize;
+            while input_drained < SHUTDOWN_INPUT_DRAIN_LIMIT {
                 let received = tokio::select! {
                     biased;
                     () = wait_dead(&mut die_rx) => { dead = true; break; }
+                    (call_id, res) = recv_reset(&mut state.pending_reset), if state.pending_reset.is_some() => {
+                        state.pending_reset = None;
+                        if !state.finish_pending_reset(call_id, res).await {
+                            closed = true;
+                            break;
+                        }
+                        continue;
+                    }
                     pass = recv_pass(&mut pass_rx), if pass_rx.is_some() => match pass {
-                        None => { dead = true; break; }
-                        Some(batch) => {
-                            if !state.flush_pass_batch(batch).await {
+                        None => {
+                            tracing::error!(
+                                "zmq sglang {idx}: realistic engine exited with {} live request(s)",
+                                state.live.len()
+                            );
+                            dead = true;
+                            break;
+                        }
+                        Some((batch, active_tokens)) => {
+                            if !state.flush_pass_batch(batch, active_tokens).await {
                                 closed = true;
                                 break;
                             }
@@ -1288,8 +1370,9 @@ async fn serve_connected_with_realistic(
                         }
                     },
                     r = input.recv_frames() => r,
-                    () = tokio::task::yield_now() => break,
+                    () = tokio::task::yield_now(), if state.pending_reset.is_none() => break,
                 };
+                input_drained += 1;
                 match received {
                     Err(Error::HandshakeTimeout { .. }) => {}
                     Err(error) => {
@@ -1306,6 +1389,19 @@ async fn serve_connected_with_realistic(
                                 closed = true;
                                 break;
                             }
+                        }
+                    }
+                }
+            }
+            while !dead && !closed && state.pending_reset.is_some() {
+                tokio::select! {
+                    biased;
+                    () = wait_dead(&mut die_rx) => { dead = true; break; }
+                    (call_id, res) = recv_reset(&mut state.pending_reset) => {
+                        state.pending_reset = None;
+                        if !state.finish_pending_reset(call_id, res).await {
+                            closed = true;
+                            break;
                         }
                     }
                 }
@@ -1335,6 +1431,9 @@ async fn serve_connected_with_realistic(
                     received = input.recv_frames() => Work::Input(received),
                     Some((seq, batch)) = out_rx.recv() => Work::Output(seq, Box::new(batch)),
                     pass = recv_pass(&mut pass_rx), if pass_rx.is_some() => Work::Pass(pass),
+                    (call_id, res) = recv_reset(&mut state.pending_reset), if state.pending_reset.is_some() => {
+                        Work::Reset(call_id, res)
+                    }
                     Some(_) = forwarders.join_next() => Work::Joined,
                 }
             } => work,
@@ -1363,26 +1462,47 @@ async fn serve_connected_with_realistic(
                     break;
                 }
             }
-            Work::Pass(Some(batch)) => {
-                if !state.flush_pass_batch(batch).await {
+            Work::Pass(Some((batch, active_tokens))) => {
+                if !state.flush_pass_batch(batch, active_tokens).await {
                     closed = true;
                     break;
                 }
             }
             Work::Pass(None) => {
+                tracing::error!(
+                    "zmq sglang {idx}: realistic engine exited with {} live request(s)",
+                    state.live.len()
+                );
                 dead = true;
                 break;
+            }
+            Work::Reset(call_id, res) => {
+                state.pending_reset = None;
+                if !state.finish_pending_reset(call_id, res).await {
+                    closed = true;
+                    break;
+                }
             }
             Work::Joined => {}
         }
     }
 
-    if state.dead_engine || retire_live_rank(name, die_rx) {
+    if retire_live_rank(name, die_rx) || state.dead_engine {
         dead = true;
     }
     if dead {
         forwarders.abort_all();
         while forwarders.join_next().await.is_some() {}
+        state.pending_reset = None;
+        state.pending_flush = None;
+        state.realistic_live.clear();
+        drop(pass_rx);
+        if let Some(rank) = &realistic {
+            for rid in state.live.drain().map(|(id, _)| id) {
+                rank.abort(&rid);
+            }
+            rank.retire();
+        }
         if let Err(error) = state
             .output
             .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
@@ -1392,12 +1512,26 @@ async fn serve_connected_with_realistic(
         }
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else if !closed {
-        // The clean exit path only runs once `stopped && out_rx.is_empty()` and
-        // `forwarders` and `state.live` are empty, so every queued row was already flushed.
+        // The clean exit path only runs once `stopped` and drained, so every queued row and
+        // pending flush reset was already answered before exiting.
         drop(state);
+        drop(pass_rx);
+        if let Some(rank) = &realistic {
+            rank.retire();
+        }
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else {
         forwarders.abort_all();
+        state.pending_reset = None;
+        state.pending_flush = None;
+        state.realistic_live.clear();
+        drop(pass_rx);
+        if let Some(rank) = &realistic {
+            for rid in state.live.drain().map(|(id, _)| id) {
+                rank.abort(&rid);
+            }
+            rank.retire();
+        }
         drop(state);
     }
     drop(output);
@@ -1405,7 +1539,11 @@ async fn serve_connected_with_realistic(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::{
+        collections::HashSet,
+        io::{sink as io_sink, Result as IoResult, Write},
+        sync::{atomic::AtomicBool, Mutex, OnceLock, PoisonError},
+    };
 
     use engine_zmq_client::{
         connect_handshake,
@@ -1420,6 +1558,7 @@ mod tests {
     };
     use tempfile::TempDir;
     use tokio::{task::JoinHandle, time::timeout};
+    use tracing::instrument::WithSubscriber as _;
     use zeromq::SocketRecv;
 
     use super::*;
@@ -1914,7 +2053,7 @@ mod tests {
                 kv_active_pages: 3,
                 kv_total_pages: 64,
             },
-            16,
+            48,
             0,
         );
         assert_eq!(zero_cap, WireLoad::default());
@@ -1929,7 +2068,7 @@ mod tests {
                 kv_active_pages: 5,
                 kv_total_pages: 64,
             },
-            16,
+            80,
             16 * 64,
         );
         assert_eq!(
@@ -1939,6 +2078,28 @@ mod tests {
                 num_waiting: 3,
                 kv_used_tokens: 80,
                 kv_total_tokens: 1024,
+            }
+        );
+
+        // Non-block-aligned capacity (24 with 2 referenced 16-token blocks -> 32 active tokens,
+        // clamped once in token units to 24/24 even though kv_total_pages == 1).
+        let unaligned = wire_load_from_pass(
+            PassLoad {
+                num_running: 1,
+                num_waiting: 0,
+                kv_active_pages: 1,
+                kv_total_pages: 1,
+            },
+            32,
+            24,
+        );
+        assert_eq!(
+            unaligned,
+            WireLoad {
+                num_running: 1,
+                num_waiting: 0,
+                kv_used_tokens: 24,
+                kv_total_tokens: 24,
             }
         );
 
@@ -2256,7 +2417,7 @@ mod tests {
         assert!(build_pass_batch(
             351,
             empty,
-            16,
+            144,
             1024,
             &mut live,
             &mut realistic_live,
@@ -2334,7 +2495,7 @@ mod tests {
         let (b1, fin1) = build_pass_batch(
             351,
             p1,
-            16,
+            48,
             1024,
             &mut live,
             &mut realistic_live,
@@ -2493,7 +2654,7 @@ mod tests {
             .expect("send rb");
         timeout(TEST_TIMEOUT, async {
             while engine.in_flight() < 2 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -2866,7 +3027,7 @@ mod tests {
         engine.stop_for_test();
         timeout(Duration::from_secs(1), async {
             while engine.is_live() {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -2955,7 +3116,7 @@ mod tests {
                 .expect("send sb");
             timeout(TEST_TIMEOUT, async {
                 while engine.in_flight() < 2 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -3087,7 +3248,7 @@ mod tests {
                 .expect("send pb");
             timeout(TEST_TIMEOUT, async {
                 while engine.in_flight() < 2 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -3165,9 +3326,8 @@ mod tests {
         let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
         let stop_engine = rank_handle.engine.clone();
 
-        // Queue flush_cache(0.0); HookedInput queues EngineMsg::StopForTest right as recv_frames
-        // hands flush_cache to serve_connected, so StopForTest sits ahead of ResetPrefixCache on
-        // the engine's FIFO queue and drops the reset ack inside complete_idle_flush.
+        // Ready shutdown enters the biased drain select (`recv_reset` before `recv_pass`), so
+        // StopForTest ahead of ResetPrefixCache deterministically sets `state.dead_engine = true`.
         in_tx
             .send(encode_test_flush_frames(94))
             .expect("queue flush");
@@ -3175,6 +3335,14 @@ mod tests {
             rx: in_rx,
             on_recv: Some(Box::new(move || stop_engine.stop_for_test())),
         };
+        let retired_before_sentinel = Arc::new(AtomicBool::new(false));
+        let retired_flag = Arc::clone(&retired_before_sentinel);
+        let check_name = name.clone();
+        let output = TestOutput::with_hook(out_tx, move |frames| {
+            if frames.len() == 1 && frames[0].as_ref() == ENGINE_CORE_DEAD_SENTINEL {
+                retired_flag.store(!send_engine_dead(&check_name), Ordering::SeqCst);
+            }
+        });
 
         timeout(
             TEST_TIMEOUT,
@@ -3183,9 +3351,9 @@ mod tests {
                 idx,
                 &name,
                 input,
-                TestOutput::new(out_tx),
+                output,
                 die_rx,
-                pin!(std::future::pending::<()>()),
+                pin!(std::future::ready(())),
                 Some((rank_handle, pass_rx)),
             ),
         )
@@ -3201,6 +3369,10 @@ mod tests {
             msgs,
             vec![vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]],
             "engine dying during idle flush_cache reset must emit only ENGINE_CORE_DEAD"
+        );
+        assert!(
+            retired_before_sentinel.load(Ordering::SeqCst),
+            "dead_engine exit must call retire_live_rank before sending ENGINE_CORE_DEAD"
         );
     }
 
@@ -3285,5 +3457,2093 @@ mod tests {
             Err(mpsc::error::TryRecvError::Disconnected) => {}
             other => panic!("expected closed output channel after clean drain, got {other:?}"),
         }
+    }
+
+    #[expect(
+        clippy::field_reassign_with_default,
+        reason = "avoid external crate struct literal in test helper"
+    )]
+    fn encode_partitioned_add(
+        rid: &str,
+        input_ids: Vec<u32>,
+        max_new_tokens: Option<u32>,
+        cache_salt: Option<&str>,
+        extra_key: Option<&str>,
+        lora_id: Option<&str>,
+        layout: SglangLayout,
+    ) -> Vec<Bytes> {
+        let mut req = TokenizedGenerateReqInput::default();
+        req.rid = rid.into();
+        req.input_ids = input_ids;
+        req.sampling_params.max_new_tokens = max_new_tokens;
+        req.stream = true;
+        req.cache_salt = cache_salt.map(str::to_string);
+        req.extra_key = extra_key.map(str::to_string);
+        req.lora_id = lora_id.map(str::to_string);
+        let (p, a) =
+            SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc add");
+        let mut frames = Vec::with_capacity(2 + a.len());
+        frames.push(SglangProtocol::add_frame());
+        frames.push(Bytes::from(p));
+        frames.extend(a);
+        frames
+    }
+
+    fn encode_abort_frames(rid: &str) -> Vec<Bytes> {
+        let body = SglangProtocol::encode_abort(rid).expect("enc abort");
+        vec![SglangProtocol::abort_frame(), Bytes::from(body)]
+    }
+
+    #[test]
+    fn sglang_cache_partition_normalizes_and_separates_salt_extra_key_and_lora() {
+        assert_eq!(sglang_cache_partition(None, None, None), (None, None));
+        assert_eq!(
+            sglang_cache_partition(Some(""), Some(""), Some("")),
+            (None, None)
+        );
+        let (salt, ns) = sglang_cache_partition(Some("s1"), None, None);
+        assert_eq!(salt.as_deref(), Some("s1"));
+        assert!(ns.is_none());
+
+        let (salt, ns) = sglang_cache_partition(None, Some("ek"), None);
+        assert!(salt.is_none());
+        assert_eq!(
+            ns.as_deref()
+                .and_then(|n| n.lora.as_ref())
+                .map(|a| a.name.as_str()),
+            Some("ek")
+        );
+
+        let (salt, ns) = sglang_cache_partition(None, None, Some("lora-a"));
+        assert!(salt.is_none());
+        assert_eq!(
+            ns.as_deref()
+                .and_then(|n| n.lora.as_ref())
+                .map(|a| a.name.as_str()),
+            Some("lora-a")
+        );
+
+        // Matches SGLang Req.__init__: lora_id concatenates onto extra_key, distinct from cache_salt.
+        let (salt, ns) = sglang_cache_partition(Some("s1"), Some("ek"), Some("lora-a"));
+        assert_eq!(salt.as_deref(), Some("s1"));
+        assert_eq!(
+            ns.as_deref()
+                .and_then(|n| n.lora.as_ref())
+                .map(|a| a.name.as_str()),
+            Some("eklora-a")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_cache_partition_isolates_salt_extra_key_and_lora() {
+        let idx = 371u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async move {
+                        let _ = stop_rx.await;
+                    }),
+                )
+                .await;
+            }
+        });
+
+        let prompt: Vec<u32> = (1..=20).collect();
+        type PartitionCase<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            u32,
+        );
+        let cases: &[PartitionCase<'_>] = &[
+            ("base-warm", None, None, None, 0),
+            ("base-empty-hit", Some(""), Some(""), Some(""), 16),
+            ("salt-a-warm", Some("salt-a"), None, None, 0),
+            ("salt-a-hit", Some("salt-a"), None, None, 16),
+            ("salt-b-miss", Some("salt-b"), None, None, 0),
+            ("ek-a-warm", None, Some("salt-a"), None, 0),
+            ("ek-a-hit", None, Some("salt-a"), None, 16),
+            ("ek-b-miss", None, Some("ek-b"), None, 0),
+            ("lora-1-warm", None, None, Some("lora-1"), 0),
+            ("lora-1-hit", None, None, Some("lora-1"), 16),
+            ("lora-2-miss", None, None, Some("lora-2"), 0),
+            ("pair-1-warm", Some("bc"), Some("a"), None, 0),
+            ("pair-1-hit", Some("bc"), Some("a"), None, 16),
+            ("pair-2-miss", Some("c"), Some("ab"), None, 0),
+            ("triple-1-warm", Some("s1"), Some("ek"), Some("l1"), 0),
+            ("triple-1-hit", Some("s1"), Some("ek"), Some("l1"), 16),
+            ("triple-2-miss", Some("s1"), Some("ek"), Some("l2"), 0),
+        ];
+
+        for &(rid, salt, ek, lora, want_cached) in cases {
+            in_tx
+                .send(encode_partitioned_add(
+                    rid,
+                    prompt.clone(),
+                    Some(1),
+                    salt,
+                    ek,
+                    lora,
+                    layout,
+                ))
+                .expect("send req");
+            let frames = timeout(TEST_TIMEOUT, out_rx.recv())
+                .await
+                .expect("recv timeout")
+                .expect("recv frame");
+            let batch = SglangProtocol::decode_batch(&frames, &layout).expect("decode");
+            assert_eq!(batch.outputs.len(), 1, "{rid}");
+            assert_eq!(batch.outputs[0].request_id.as_str(), rid);
+            assert_eq!(
+                batch.outputs[0].cached_tokens, want_cached,
+                "case {rid} (salt={salt:?}, ek={ek:?}, lora={lora:?})"
+            );
+        }
+
+        stop_tx.send(()).expect("rank still running");
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank exits")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_pending_reset_races_engine_dead_serves_input_and_completes()
+    {
+        // (a) Engine-dead while reset waits on a long pass: only ENGINE_CORE_DEAD is sent (no
+        // flush reply), rank retires from LIVE_RANKS, and oracle_only_engines() is cleared before
+        // sending ENGINE_CORE_DEAD (before OUTPUT_LINGER sleeps).
+        {
+            let idx = 372u32;
+            let name = format!("zmq:{idx}");
+            let cfg = realistic_unit_cfg(idx, 1, 64, 5_000.0, 0.0);
+            let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+            let (die_tx, die_rx) = watch::channel(false);
+            register_live_rank(&name, die_tx);
+            let (in_tx, in_rx) = mpsc::unbounded_channel();
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let oracle_clear_before_sentinel = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&oracle_clear_before_sentinel);
+            let check_name = name.clone();
+            let output = TestOutput::with_hook(out_tx, move |frames| {
+                if frames == [Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)] {
+                    let retired = crate::engine::oracle_only_engines()
+                        .iter()
+                        .all(|e| e.name() != check_name);
+                    flag.store(retired, Ordering::Release);
+                }
+            });
+
+            let task = spawn_test_rank({
+                let cfg = Arc::clone(&cfg);
+                let name = name.clone();
+                async move {
+                    serve_connected(
+                        cfg,
+                        idx,
+                        &name,
+                        TestInput(in_rx),
+                        output,
+                        die_rx,
+                        pin!(std::future::pending::<()>()),
+                    )
+                    .await;
+                }
+            });
+
+            in_tx
+                .send(encode_add_with_tokens(
+                    "long-a",
+                    (1..=14).collect(),
+                    Some(4),
+                    layout,
+                ))
+                .expect("send long-a");
+            // Wait for token 1; Engine::run now sleeps 5s in decode pass 2.
+            let f1 = timeout(TEST_TIMEOUT, out_rx.recv())
+                .await
+                .expect("tok1")
+                .expect("tok1 frame");
+            assert_eq!(
+                SglangProtocol::decode_batch(&f1, &layout)
+                    .expect("dec1")
+                    .outputs[0]
+                    .request_id
+                    .as_str(),
+                "long-a"
+            );
+
+            // Park flush_cache(30.0), abort long-a -> rank enqueues ResetPrefixCache which waits
+            // on the 5s pass, then fire engine-dead at +10ms.
+            in_tx
+                .send(encode_test_flush_with_timeout(101, 30.0))
+                .expect("send flush");
+            in_tx
+                .send(encode_abort_frames("long-a"))
+                .expect("send abort");
+            let fa = timeout(TEST_TIMEOUT, out_rx.recv())
+                .await
+                .expect("abort row")
+                .expect("abort frame");
+            assert_eq!(
+                SglangProtocol::decode_batch(&fa, &layout)
+                    .expect("dec abort")
+                    .outputs[0]
+                    .finish_reason
+                    .as_deref(),
+                Some("abort")
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(send_engine_dead(&name));
+
+            let dead_frame = timeout(Duration::from_secs(1), out_rx.recv())
+                .await
+                .expect("sentinel must arrive immediately during 5s pass")
+                .expect("sentinel frame");
+            assert_eq!(
+                dead_frame,
+                vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)],
+                "engine-dead during pending reset must emit only ENGINE_CORE_DEAD with no flush reply"
+            );
+            timeout(Duration::from_secs(2), task)
+                .await
+                .expect("rank exits")
+                .expect("rank join");
+            assert!(
+                oracle_clear_before_sentinel.load(Ordering::Acquire),
+                "engine must retire from oracle before sending ENGINE_CORE_DEAD"
+            );
+            assert!(
+                !send_engine_dead(&name),
+                "dead rank must be removed from LIVE_RANKS"
+            );
+            match out_rx.try_recv() {
+                Err(mpsc::error::TryRecvError::Disconnected) => {}
+                other => panic!("no flush reply or extra frame allowed after sentinel: {other:?}"),
+            }
+        }
+
+        // (b) & (c) While reset waits on a long 5s pass: a second flush_cache is refused
+        // immediately ("already in progress"), a new Add is accepted, then when the 5s pass ends
+        // the original flush_cache succeeds and the new Add completes on the cleared cache.
+        {
+            let idx = 373u32;
+            let name = format!("zmq:{idx}");
+            let cfg = realistic_unit_cfg(idx, 1, 64, 5_000.0, 0.0);
+            let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+            let (die_tx, die_rx) = watch::channel(false);
+            register_live_rank(&name, die_tx);
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let (in_tx, in_rx) = mpsc::unbounded_channel();
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+            let task = spawn_test_rank({
+                let cfg = Arc::clone(&cfg);
+                let name = name.clone();
+                async move {
+                    serve_connected(
+                        cfg,
+                        idx,
+                        &name,
+                        TestInput(in_rx),
+                        TestOutput::new(out_tx),
+                        die_rx,
+                        pin!(async move {
+                            let _ = stop_rx.await;
+                        }),
+                    )
+                    .await;
+                }
+            });
+
+            let prompt: Vec<u32> = (1..=20).collect();
+            in_tx
+                .send(encode_add_with_tokens(
+                    "long-b",
+                    prompt.clone(),
+                    Some(4),
+                    layout,
+                ))
+                .expect("send long-b");
+            let f1 = timeout(TEST_TIMEOUT, out_rx.recv())
+                .await
+                .expect("tok1")
+                .expect("tok1 frame");
+            assert_eq!(
+                SglangProtocol::decode_batch(&f1, &layout)
+                    .expect("dec1")
+                    .outputs[0]
+                    .request_id
+                    .as_str(),
+                "long-b"
+            );
+
+            in_tx
+                .send(encode_test_flush_with_timeout(102, 30.0))
+                .expect("send flush1");
+            in_tx
+                .send(encode_abort_frames("long-b"))
+                .expect("send abort");
+            let fa = timeout(TEST_TIMEOUT, out_rx.recv())
+                .await
+                .expect("abort row")
+                .expect("abort frame");
+            assert_eq!(
+                SglangProtocol::decode_batch(&fa, &layout)
+                    .expect("dec abort")
+                    .outputs[0]
+                    .finish_reason
+                    .as_deref(),
+                Some("abort")
+            );
+
+            // Second flush_cache during the 5s reset wait is refused immediately (< 1s).
+            in_tx
+                .send(encode_test_flush_frames(103))
+                .expect("send second flush");
+            let f_dup = timeout(Duration::from_secs(1), out_rx.recv())
+                .await
+                .expect("second flush must be answered while first reset waits")
+                .expect("second flush frame");
+            let dup_batch = SglangProtocol::decode_batch(&f_dup, &layout).expect("dec dup");
+            let util = dup_batch.utility.expect("dup utility");
+            assert_eq!(util.call_id, 103);
+            let entries = util
+                .outcome
+                .expect("outcome")
+                .as_map()
+                .expect("map")
+                .to_vec();
+            let ok = entries
+                .iter()
+                .find(|(k, _)| *k == OpaqueValue::from("success"))
+                .and_then(|(_, v)| v.as_bool());
+            let msg = entries
+                .iter()
+                .find(|(k, _)| *k == OpaqueValue::from("message"))
+                .and_then(|(_, v)| v.as_str());
+            assert_eq!(ok, Some(false));
+            assert_eq!(msg, Some("Another flush_cache is already in progress."));
+
+            // New Add queued during the reset wait runs after the reset clears the prefix cache.
+            in_tx
+                .send(encode_add_with_tokens(
+                    "after-reset",
+                    prompt,
+                    Some(1),
+                    layout,
+                ))
+                .expect("send after-reset");
+
+            let mut saw_flush_ok = false;
+            let mut saw_after_reset = false;
+            timeout(Duration::from_secs(10), async {
+                while !(saw_flush_ok && saw_after_reset) {
+                    let f = out_rx.recv().await.expect("frame");
+                    let b = SglangProtocol::decode_batch(&f, &layout).expect("dec");
+                    if b.utility.is_some() {
+                        assert!(decode_flush_success(&f, layout, 102));
+                        saw_flush_ok = true;
+                    } else {
+                        assert_eq!(b.outputs.len(), 1);
+                        assert_eq!(b.outputs[0].request_id.as_str(), "after-reset");
+                        assert_eq!(b.outputs[0].cached_tokens, 0);
+                        assert_eq!(b.outputs[0].finish_reason.as_deref(), Some("length"));
+                        saw_after_reset = true;
+                    }
+                }
+            })
+            .await
+            .expect("original flush completes and queued Add runs on cleared cache");
+
+            stop_tx.send(()).expect("rank still running");
+            timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("rank exits")
+                .expect("rank join");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_uses_local_tokenizer_output_table() {
+        let idx = 375u32;
+        let name = format!("zmq:{idx}");
+        let dir = TempDir::new().expect("tempdir");
+        let vocab: Vec<String> = (0..300).map(|id| format!(r#""w{id}":{id}"#)).collect();
+        let special = r#"{"id":300,"content":"</s>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}"#;
+        let model = format!(
+            r#"{{"type":"WordLevel","vocab":{{{}}},"unk_token":"w0"}}"#,
+            vocab.join(",")
+        );
+        let json = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{special}],"normalizer":null,"pre_tokenizer":{{"type":"Whitespace"}},"post_processor":null,"decoder":null,"model":{model}}}"#
+        );
+        std::fs::write(dir.path().join("tokenizer.json"), &json).expect("write tokenizer.json");
+
+        let mut cfg = (*realistic_unit_cfg(idx, 2, 64, 60.0, 0.0)).clone();
+        cfg.tokenizer_path = dir.path().display().to_string();
+        let cfg = Arc::new(cfg);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async move {
+                        let _ = stop_rx.await;
+                    }),
+                )
+                .await;
+            }
+        });
+
+        in_tx
+            .send(encode_add_with_tokens(
+                "tok-check",
+                vec![1, 2, 3, 4],
+                Some(12),
+                layout,
+            ))
+            .expect("send tok-check");
+
+        let mut emitted = Vec::new();
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                let f = out_rx.recv().await.expect("frame");
+                let b = SglangProtocol::decode_batch(&f, &layout).expect("dec");
+                emitted.extend_from_slice(&b.outputs[0].output_ids);
+                if b.outputs[0].finish_reason.is_some() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("tok-check completes");
+        assert_eq!(emitted.len(), 12);
+        assert!(
+            emitted.iter().all(|id| (100..300).contains(id)),
+            "all generated token ids must come from local tokenizer non-special vocab (100..300), got {emitted:?}"
+        );
+
+        stop_tx.send(()).expect("rank still running");
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank exits")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_non_block_aligned_kv_capacity_clamps_active_tokens_once() {
+        let idx = 376u32;
+        let name = format!("zmq:{idx}");
+        let mut cfg = (*realistic_unit_cfg(idx, 1, 1, 60.0, 0.0)).clone();
+        cfg.engine.block_size = 16;
+        cfg.engine.kv_capacity_tokens = 24;
+        let cfg = Arc::new(cfg);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async move {
+                        let _ = stop_rx.await;
+                    }),
+                )
+                .await;
+            }
+        });
+
+        // 17-token prompt reserves 2 blocks (32 active tokens) against 24-token capacity -> 24/24
+        // on both the pass-load path and the current-load path (rejected n=2 Add while live).
+        in_tx
+            .send(encode_add_with_tokens(
+                "unaligned",
+                (1..=17).collect(),
+                Some(2),
+                layout,
+            ))
+            .expect("send unaligned");
+        let f = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("recv")
+            .expect("frame");
+        let b = SglangProtocol::decode_batch(&f, &layout).expect("dec");
+        assert_eq!(b.outputs[0].request_id.as_str(), "unaligned");
+        assert_eq!(b.outputs[0].finish_reason, None);
+        let l = b.load.expect("decoded pass load");
+        assert_eq!((l.num_running, l.num_waiting), (1, 0));
+        assert!(
+            (l.kv_cache_usage - 1.0).abs() < 1e-12,
+            "pass path: 2 active 16-token blocks against 24-token capacity must report 24/24 (1.0), got {}",
+            l.kv_cache_usage
+        );
+
+        // Advance past the 50ms cache window (still inside a 500ms second pass would be safer;
+        // check current_wire_load directly at +55ms while unaligned is still running in pass 2).
+        // With decode_base_ms=60ms, at +55ms pass 2 has not retired yet and cache has expired.
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        #[expect(
+            clippy::field_reassign_with_default,
+            reason = "avoid external crate struct literal in test"
+        )]
+        let bad_req = {
+            let mut r = TokenizedGenerateReqInput::default();
+            r.rid = "bad-n2".into();
+            r.input_ids = vec![1, 2];
+            r.sampling_params.n = 2;
+            r
+        };
+        let (bp, ba) = SglangProtocol::encode_add(&SglangRequest::Generate(bad_req), &layout)
+            .expect("enc bad-n2");
+        let mut bad_frames = Vec::with_capacity(2 + ba.len());
+        bad_frames.push(SglangProtocol::add_frame());
+        bad_frames.push(Bytes::from(bp));
+        bad_frames.extend(ba);
+        in_tx.send(bad_frames).expect("send bad-n2");
+
+        let fc = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("recv bad-n2")
+            .expect("frame bad-n2");
+        let bc = SglangProtocol::decode_batch(&fc, &layout).expect("dec bad-n2");
+        assert_eq!(bc.outputs[0].request_id.as_str(), "bad-n2");
+        assert_eq!(bc.outputs[0].finish_reason.as_deref(), Some("abort"));
+        let lc = bc.load.expect("decoded current load");
+        assert_eq!((lc.num_running, lc.num_waiting), (1, 0));
+        assert!(
+            (lc.kv_cache_usage - 1.0).abs() < 1e-12,
+            "current-load path: same 2 active blocks against 24-token capacity must report 24/24 (1.0), got {}",
+            lc.kv_cache_usage
+        );
+
+        // Drain final token of unaligned before shutdown.
+        let f2 = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("recv tok2")
+            .expect("frame tok2");
+        assert_eq!(
+            SglangProtocol::decode_batch(&f2, &layout)
+                .expect("dec tok2")
+                .outputs[0]
+                .finish_reason
+                .as_deref(),
+            Some("length")
+        );
+
+        stop_tx.send(()).expect("rank still running");
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank exits")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_dead_path_releases_engine_and_oracle_before_linger() {
+        let idx = 374u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 10.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let rank_engine = rank_handle.engine.clone();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(std::future::pending::<()>()),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        // 1. Warm a unique 16-token prefix block on zmq:374 so a peer rank's oracle sees it.
+        let unique_prompt: Vec<u32> = (70_001..=70_020).collect();
+        in_tx
+            .send(encode_add_with_tokens(
+                "warm-374",
+                unique_prompt.clone(),
+                Some(1),
+                layout,
+            ))
+            .expect("send warm-374");
+        let fw = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("warm recv")
+            .expect("warm frame");
+        assert_eq!(
+            SglangProtocol::decode_batch(&fw, &layout)
+                .expect("dec warm")
+                .outputs[0]
+                .finish_reason
+                .as_deref(),
+            Some("length")
+        );
+
+        let query_fresh_peer = |peer_name: &str, id: &str| {
+            let peer = Engine::spawn_named(cfg.engine_for(peer_name), peer_name.to_string(), false);
+            let prompt = unique_prompt.clone();
+            let id = id.to_string();
+            async move {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                peer.submit(crate::engine::NewRequest {
+                    request_id: id.clone(),
+                    prompt_token_ids: prompt,
+                    max_new: 1,
+                    choice: 0,
+                    events: tx,
+                });
+                while let Some(ev) = timeout(TEST_TIMEOUT, rx.recv()).await.expect("peer recv") {
+                    if matches!(ev, GenEvent::Done { .. }) {
+                        break;
+                    }
+                }
+                crate::engine::records_since(0, usize::MAX)
+                    .into_iter()
+                    .find(|r| r.request_id == id)
+                    .expect("peer record")
+                    .oracle_tokens
+            }
+        };
+        assert_eq!(
+            query_fresh_peer("peer-374-before", "peer-before-dead-374").await,
+            16,
+            "peer arrival oracle must see zmq:374's cached prefix before death"
+        );
+
+        // 2. Start a live long request on zmq:374, then trigger engine-dead while it is running.
+        in_tx
+            .send(encode_add_with_tokens(
+                "live-374",
+                vec![80_001, 80_002, 80_003, 80_004],
+                Some(200),
+                layout,
+            ))
+            .expect("send live-374");
+        let fl = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("live tok1")
+            .expect("live frame");
+        assert_eq!(
+            SglangProtocol::decode_batch(&fl, &layout)
+                .expect("dec live")
+                .outputs[0]
+                .request_id
+                .as_str(),
+            "live-374"
+        );
+        assert_eq!(rank_engine.in_flight(), 1);
+        assert!(send_engine_dead(&name));
+
+        // 3. Receive ENGINE_CORE_DEAD while serve_connected is still sleeping in OUTPUT_LINGER!
+        let mut saw_dead = false;
+        timeout(Duration::from_millis(500), async {
+            while let Some(frames) = out_rx.recv().await {
+                if frames == [Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)] {
+                    saw_dead = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("ENGINE_CORE_DEAD must arrive immediately");
+        assert!(saw_dead);
+        assert!(
+            !task.is_finished(),
+            "rank must still be inside OUTPUT_LINGER right after sending ENGINE_CORE_DEAD"
+        );
+        assert!(
+            crate::engine::oracle_only_engines()
+                .iter()
+                .all(|e| e.name() != name),
+            "zmq:374 must retire from oracle_only_engines before OUTPUT_LINGER"
+        );
+        // Peer oracle must no longer see zmq:374's cached prefix while OUTPUT_LINGER runs.
+        assert_eq!(
+            query_fresh_peer("peer-374-after", "peer-after-dead-374").await,
+            0,
+            "peer oracle must not see dead rank's cached prefix during OUTPUT_LINGER"
+        );
+        // Engine must abort live-374 and drain to 0 in_flight before OUTPUT_LINGER ends.
+        timeout(Duration::from_millis(200), async {
+            while rank_engine.in_flight() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dead rank's engine must drop to 0 in_flight during OUTPUT_LINGER");
+        assert!(
+            !task.is_finished(),
+            "cleanup must have completed well before 1s OUTPUT_LINGER finished"
+        );
+
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("rank finishes linger")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_stale_pass_batches_do_not_exhaust_shutdown_input_drain() {
+        let idx = 377u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 1, 64, 1.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+
+        // Pre-fill pass_rx with 70 stale PassBatches (> SHUTDOWN_INPUT_DRAIN_LIMIT = 64) for a
+        // sequence that serve_connected has no live entry for.
+        let _lease = rank_handle.submit(
+            "stale-70".into(),
+            vec![1, 2, 3, 4],
+            70,
+            999,
+            None,
+            None,
+            &pass_rx,
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(rank_handle.engine.in_flight(), 0);
+
+        // Queue one buffered late Add before shutdown drain runs.
+        in_tx
+            .send(encode_add_with_tokens(
+                "late-after-stale",
+                vec![7, 8],
+                Some(2),
+                layout,
+            ))
+            .expect("queue late add");
+
+        timeout(
+            TEST_TIMEOUT,
+            serve_connected_with_realistic(
+                cfg,
+                idx,
+                &name,
+                TestInput(in_rx),
+                TestOutput::new(out_tx),
+                die_rx,
+                pin!(std::future::ready(())),
+                Some((rank_handle, pass_rx)),
+            ),
+        )
+        .await
+        .expect("shutdown drain must exit after answering late add");
+        drop(in_tx);
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(msgs.len(), 1);
+        let b = SglangProtocol::decode_batch(&msgs[0], &layout).expect("dec late abort");
+        assert_eq!(b.outputs.len(), 1);
+        assert_eq!(b.outputs[0].request_id.as_str(), "late-after-stale");
+        assert_eq!(b.outputs[0].finish_reason.as_deref(), Some("abort"));
+        assert_eq!(
+            b.outputs[0].finish_message.as_deref(),
+            Some("rank is shutting down")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_immediate_busy_flush_without_published_snapshot_counts_queued(
+    ) {
+        let idx = 378u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 1, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let engine = rank_handle.engine.clone();
+        engine.pause();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async move {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        // Two Adds with max_running=1 and immediate flush_cache(0.0) without forcing a snapshot
+        // publication: unreflected live requests must count as queued, never > max_running.
+        in_tx
+            .send(encode_add_with_tokens(
+                "q1",
+                (1..=14).collect(),
+                Some(1),
+                layout,
+            ))
+            .expect("send q1");
+        in_tx
+            .send(encode_add_with_tokens(
+                "q2",
+                (101..=114).collect(),
+                Some(1),
+                layout,
+            ))
+            .expect("send q2");
+        in_tx
+            .send(encode_test_flush_frames(95))
+            .expect("send busy flush");
+
+        let bf = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("busy flush")
+            .expect("busy flush frame");
+        let util = SglangProtocol::decode_batch(&bf, &layout)
+            .expect("dec busy flush")
+            .utility
+            .expect("utility");
+        assert_eq!(util.call_id, 95);
+        let entries = util
+            .outcome
+            .expect("outcome")
+            .as_map()
+            .expect("map")
+            .to_vec();
+        let ok = entries
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("success"))
+            .and_then(|(_, v)| v.as_bool());
+        let msg = entries
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("message"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("busy message");
+        assert_eq!(ok, Some(false));
+        assert!(
+            msg.contains("#queue-req: 2, #running-req: 0"),
+            "unreflected Adds must report #queue-req: 2, #running-req: 0, got {msg:?}"
+        );
+
+        engine.resume();
+        let mut done = HashSet::new();
+        timeout(TEST_TIMEOUT, async {
+            while done.len() < 2 {
+                let f = out_rx.recv().await.expect("frame");
+                let b = SglangProtocol::decode_batch(&f, &layout).expect("dec");
+                for o in b.outputs {
+                    if o.finish_reason.as_deref() == Some("length") {
+                        assert!(done.insert(o.request_id.as_str().to_string()));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("both finish");
+        assert_eq!(done, HashSet::from(["q1".to_string(), "q2".to_string()]));
+
+        stop_tx.send(()).expect("rank still running");
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank exits")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_waiting_flush_wakes_on_normal_pass_completion() {
+        let idx = 379u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        let prompt: Vec<u32> = (1..=20).collect();
+        in_tx
+            .send(encode_add_with_tokens(
+                "wake-1",
+                prompt.clone(),
+                Some(3),
+                layout,
+            ))
+            .expect("send wake-1");
+        let first = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("tok 1")
+            .expect("tok 1 frame");
+        assert_eq!(
+            SglangProtocol::decode_batch(&first, &layout)
+                .expect("dec tok 1")
+                .outputs[0]
+                .finish_reason,
+            None
+        );
+
+        let flush_sent = Instant::now();
+        in_tx
+            .send(encode_test_flush_with_timeout(109, 30.0))
+            .expect("send waiting flush");
+
+        let mut saw_finish = false;
+        let mut flush_reply_at = None;
+        timeout(Duration::from_secs(2), async {
+            while flush_reply_at.is_none() {
+                let f = out_rx.recv().await.expect("frame");
+                let b = SglangProtocol::decode_batch(&f, &layout).expect("dec");
+                if b.outputs
+                    .iter()
+                    .any(|o| o.request_id.as_str() == "wake-1" && o.finish_reason.is_some())
+                {
+                    saw_finish = true;
+                }
+                if let Some(util) = b.utility {
+                    assert_eq!(util.call_id, 109);
+                    let ok = util
+                        .outcome
+                        .expect("outcome")
+                        .as_map()
+                        .expect("map")
+                        .iter()
+                        .find(|(k, _)| *k == OpaqueValue::from("success"))
+                        .and_then(|(_, v)| v.as_bool());
+                    assert_eq!(ok, Some(true));
+                    flush_reply_at = Some(Instant::now());
+                }
+            }
+        })
+        .await
+        .expect("waiting flush must wake on normal completion well before 30s timeout");
+        assert!(saw_finish);
+        assert!(
+            flush_reply_at
+                .expect("reply time")
+                .duration_since(flush_sent)
+                < Duration::from_secs(1),
+            "flush_cache(30.0) must wake on final pass, not at deadline expiry"
+        );
+
+        in_tx
+            .send(encode_add_with_tokens("wake-2", prompt, Some(1), layout))
+            .expect("send wake-2");
+        let after = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("wake-2")
+            .expect("wake-2 frame");
+        let out2 = SglangProtocol::decode_batch(&after, &layout)
+            .expect("dec wake-2")
+            .outputs
+            .into_iter()
+            .next()
+            .expect("wake-2 row");
+        assert_eq!(out2.request_id.as_str(), "wake-2");
+        assert_eq!(
+            out2.cached_tokens, 0,
+            "woken flush_cache must clear engine prefix cache"
+        );
+
+        stop_tx.send(()).expect("rank still running");
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank exits")
+            .expect("rank join");
+    }
+
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> IoResult<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .write(bytes)
+        }
+
+        fn flush(&mut self) -> IoResult<()> {
+            Ok(())
+        }
+    }
+
+    impl Logged {
+        fn text(&self) -> String {
+            let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    }
+
+    fn with_captured_errors<F: Future>(fut: F) -> (impl Future<Output = F::Output>, Logged) {
+        // Keep one ERROR-level dispatcher alive for the process so tracing-core does not cache
+        // Interest::never() when an unsubscribed parallel test hits a callsite first.
+        static KEEP_CALLSITES_ENABLED: OnceLock<tracing::Dispatch> = OnceLock::new();
+        KEEP_CALLSITES_ENABLED.get_or_init(|| {
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::ERROR)
+                    .with_writer(io_sink)
+                    .finish(),
+            )
+        });
+
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::ERROR)
+                .with_ansi(false)
+                .without_time()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let wrapped = async move {
+            tracing::callsite::rebuild_interest_cache();
+            fut.await
+        }
+        .with_subscriber(dispatch);
+        (wrapped, logged)
+    }
+
+    type DropHook = Box<dyn FnOnce() + Send>;
+
+    struct DropHookOutput {
+        inner: TestOutput,
+        on_drop: Option<DropHook>,
+    }
+
+    impl DropHookOutput {
+        fn new(inner: TestOutput, on_drop: impl FnOnce() + Send + 'static) -> Self {
+            Self {
+                inner,
+                on_drop: Some(Box::new(on_drop)),
+            }
+        }
+    }
+
+    impl RankOutput for DropHookOutput {
+        async fn send_frames(&mut self, frames: Vec<Bytes>) -> engine_zmq_client::Result<()> {
+            self.inner.send_frames(frames).await
+        }
+    }
+
+    impl Drop for DropHookOutput {
+        fn drop(&mut self) {
+            if let Some(hook) = self.on_drop.take() {
+                hook();
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_live_aborts_only_tracked_live_requests() {
+        let idx = 380u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let (rank, pass_rx) = RealisticRank::new(&cfg, &name);
+        rank.engine.pause();
+
+        let lease = rank.submit(
+            "untracked".into(),
+            vec![1, 2, 3],
+            4,
+            1,
+            None,
+            None,
+            &pass_rx,
+        );
+        assert!(rank.engine.reset_prefix_cache(false).await);
+        assert_eq!(rank.engine.in_flight(), 1);
+
+        let mut live: HashMap<String, LiveEntry> = HashMap::new();
+        let mut inflight: HashMap<String, AbortHandle> = HashMap::new();
+        let mut realistic_live: HashMap<u64, LiveRealistic> = HashMap::new();
+
+        // Untracked id is absent from `live`, so cancel_live must not send EngineMsg::Abort.
+        assert!(cancel_live(
+            "untracked",
+            &mut live,
+            &mut inflight,
+            &mut realistic_live,
+            Some(&rank),
+        )
+        .is_none());
+        assert!(rank.engine.reset_prefix_cache(false).await);
+        assert_eq!(
+            rank.engine.in_flight(),
+            1,
+            "cancel_live must not abort an engine request absent from live"
+        );
+
+        // Once tracked in `live`, cancel_live aborts it on the paused engine immediately.
+        live.insert(
+            "untracked".into(),
+            LiveEntry {
+                seq: 1,
+                prompt: 3,
+                waiting_for_mm_inputs: false,
+            },
+        );
+        realistic_live.insert(
+            1,
+            LiveRealistic {
+                rid: "untracked".into(),
+                finish_reason: "length",
+                emitted: 0,
+                _lease: lease,
+                _guard: InFlight::enter(),
+            },
+        );
+        assert!(cancel_live(
+            "untracked",
+            &mut live,
+            &mut inflight,
+            &mut realistic_live,
+            Some(&rank),
+        )
+        .is_some());
+        assert!(rank.engine.reset_prefix_cache(false).await);
+        assert_eq!(
+            rank.engine.in_flight(),
+            0,
+            "cancel_live must abort a tracked live request"
+        );
+        rank.retire();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_logs_error_on_main_loop_premature_engine_exit() {
+        let idx = 381u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let stop_engine = rank_handle.engine.clone();
+
+        in_tx
+            .send(encode_add_with_tokens(
+                "live-381",
+                (1..=16).collect(),
+                Some(10),
+                layout,
+            ))
+            .expect("send live-381");
+        let stopped_once = Arc::new(AtomicBool::new(false));
+        let output = TestOutput::with_hook(out_tx, move |_| {
+            if !stopped_once.swap(true, Ordering::SeqCst) {
+                stop_engine.stop_for_test();
+            }
+        });
+
+        let shutdown = pin!(std::future::pending::<()>());
+        let (run, logged) = with_captured_errors(serve_connected_with_realistic(
+            cfg,
+            idx,
+            &name,
+            TestInput(in_rx),
+            output,
+            die_rx,
+            shutdown,
+            Some((rank_handle, pass_rx)),
+        ));
+        timeout(TEST_TIMEOUT, run)
+            .await
+            .expect("rank exits after main-loop premature engine exit");
+        drop(in_tx);
+
+        let mut last = None;
+        while let Some(frames) = out_rx.recv().await {
+            last = Some(frames);
+        }
+        assert_eq!(
+            last,
+            Some(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        );
+        let text = logged.text();
+        assert!(
+            text.contains("zmq sglang 381: realistic engine exited with 1 live request(s)"),
+            "expected main-loop premature-exit error log, got: {text:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_logs_error_on_shutdown_drain_premature_engine_exit() {
+        let idx = 382u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let engine = rank_handle.engine.clone();
+
+        engine.stop_for_test();
+        timeout(Duration::from_secs(1), async {
+            while engine.is_live() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("engine stopped");
+
+        let shutdown = pin!(std::future::ready(()));
+        let (run, logged) = with_captured_errors(serve_connected_with_realistic(
+            cfg,
+            idx,
+            &name,
+            TestInput(in_rx),
+            TestOutput::new(out_tx),
+            die_rx,
+            shutdown,
+            Some((rank_handle, pass_rx)),
+        ));
+        timeout(TEST_TIMEOUT, run)
+            .await
+            .expect("rank exits after shutdown-drain premature engine exit");
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(
+            msgs,
+            vec![vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]]
+        );
+        let text = logged.text();
+        assert!(
+            text.contains("zmq sglang 382: realistic engine exited with 0 live request(s)"),
+            "expected shutdown-drain premature-exit error log, got: {text:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_logs_error_on_flush_reset_engine_exit() {
+        let idx = 383u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let stop_engine = rank_handle.engine.clone();
+
+        in_tx
+            .send(encode_test_flush_frames(383))
+            .expect("queue flush");
+        let input = HookedInput {
+            rx: in_rx,
+            on_recv: Some(Box::new(move || stop_engine.stop_for_test())),
+        };
+
+        let shutdown = pin!(std::future::ready(()));
+        let (run, logged) = with_captured_errors(serve_connected_with_realistic(
+            cfg,
+            idx,
+            &name,
+            input,
+            TestOutput::new(out_tx),
+            die_rx,
+            shutdown,
+            Some((rank_handle, pass_rx)),
+        ));
+        timeout(TEST_TIMEOUT, run)
+            .await
+            .expect("rank exits after flush reset engine exit");
+        drop(in_tx);
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(
+            msgs,
+            vec![vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]]
+        );
+        let text = logged.text();
+        assert!(
+            text.contains(
+                "zmq sglang 383: realistic engine exited before flush_cache 383 reset ack:"
+            ),
+            "expected flush-reset premature-exit error log with call_id, got: {text:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_closed_exit_aborts_live_and_retires_before_output_drop() {
+        let idx = 384u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        drop(out_rx);
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let rank_engine = rank_handle.engine.clone();
+        rank_engine.pause();
+
+        let retired_before_output_drop = Arc::new(AtomicBool::new(false));
+        let retired_flag = Arc::clone(&retired_before_output_drop);
+        let check_name = name.clone();
+        let output = DropHookOutput::new(TestOutput::new(out_tx), move || {
+            let retired = crate::engine::oracle_only_engines()
+                .iter()
+                .all(|e| e.name() != check_name);
+            retired_flag.store(retired, Ordering::SeqCst);
+        });
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    output,
+                    die_rx,
+                    pin!(std::future::pending::<()>()),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        // Wait until the paused engine enqueues the Add before sending a busy flush whose reply
+        // hits the closed output channel, so PassLease drop alone cannot remove it from waiting.
+        in_tx
+            .send(encode_add_with_tokens(
+                "closed-384",
+                (1..=16).collect(),
+                Some(3),
+                layout,
+            ))
+            .expect("send closed-384");
+        timeout(TEST_TIMEOUT, async {
+            while rank_engine.in_flight() < 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("closed-384 enqueued on paused engine");
+
+        in_tx
+            .send(encode_test_flush_frames(384))
+            .expect("send busy flush");
+        timeout(TEST_TIMEOUT, task)
+            .await
+            .expect("rank exits on closed output")
+            .expect("rank join");
+        drop(in_tx);
+
+        assert!(
+            retired_before_output_drop.load(Ordering::SeqCst),
+            "closed-output exit must retire rank from arrival oracle before dropping output"
+        );
+        assert!(rank_engine.reset_prefix_cache(false).await);
+        assert_eq!(
+            rank_engine.in_flight(),
+            0,
+            "closed-output exit must abort live requests on the paused engine"
+        );
+        assert_eq!(rank_engine.load().num_waiting_reqs, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_clean_exit_drops_pass_rx_and_retires_before_linger() {
+        let idx = 385u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let rank_engine = rank_handle.engine.clone();
+        rank_engine.pause();
+
+        // Submit a direct pass probe tied to `pass_rx` while paused; once clean exit drops
+        // `pass_rx` before OUTPUT_LINGER, resuming retires it on its first pass.
+        let _probe_lease = rank_engine.submit_for_pass(
+            "probe-pass-rx-385".into(),
+            vec![1, 2, 3, 4],
+            100,
+            999,
+            &pass_rx,
+        );
+        assert!(rank_engine.reset_prefix_cache(false).await);
+        assert_eq!(rank_engine.in_flight(), 1);
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(std::future::ready(())),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !task.is_finished(),
+            "rank must still be inside OUTPUT_LINGER at +50ms"
+        );
+        assert!(
+            crate::engine::oracle_only_engines()
+                .iter()
+                .all(|e| e.name() != name),
+            "clean exit must retire rank from arrival oracle before OUTPUT_LINGER"
+        );
+
+        rank_engine.resume();
+        timeout(Duration::from_millis(250), async {
+            while rank_engine.in_flight() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("clean exit must drop pass_rx before OUTPUT_LINGER so pass-bound work retires");
+        assert!(
+            !task.is_finished(),
+            "pass_rx drop and probe retirement must finish before 1s OUTPUT_LINGER ends"
+        );
+
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("rank finishes linger")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_cancelled_rank_task_retires_from_oracle() {
+        let idx = 386u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(std::future::pending::<()>()),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        let prompt: Vec<u32> = (93_861..=93_880).collect();
+        in_tx
+            .send(encode_add_with_tokens(
+                "cancel-386",
+                prompt,
+                Some(200),
+                layout,
+            ))
+            .expect("send cancel-386");
+        let first = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("first tok")
+            .expect("first frame");
+        assert_eq!(
+            SglangProtocol::decode_batch(&first, &layout)
+                .expect("dec first")
+                .outputs[0]
+                .request_id
+                .as_str(),
+            "cancel-386"
+        );
+        assert!(
+            crate::engine::oracle_only_engines()
+                .iter()
+                .any(|e| e.name() == name),
+            "live rank must be registered in arrival oracle before cancellation"
+        );
+
+        task.abort();
+        let err = task.await.expect_err("aborted task must fail with cancel");
+        assert!(err.is_cancelled());
+        drop(in_tx);
+
+        assert!(
+            crate::engine::oracle_only_engines()
+                .iter()
+                .all(|e| e.name() != name),
+            "OracleGuard drop must retire cancelled realistic rank from arrival oracle"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_dead_path_aborts_paused_live_request_before_linger() {
+        let idx = 387u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let rank_engine = rank_handle.engine.clone();
+        rank_engine.pause();
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(std::future::pending::<()>()),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        in_tx
+            .send(encode_add_with_tokens(
+                "paused-dead-387",
+                (1..=16).collect(),
+                Some(10),
+                layout,
+            ))
+            .expect("send paused-dead-387");
+        timeout(TEST_TIMEOUT, async {
+            while rank_engine.in_flight() < 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("paused-dead-387 enqueued while paused");
+
+        assert!(send_engine_dead(&name));
+        let dead_frame = timeout(Duration::from_millis(500), out_rx.recv())
+            .await
+            .expect("ENGINE_CORE_DEAD arrives immediately")
+            .expect("dead frame");
+        assert_eq!(
+            dead_frame,
+            vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]
+        );
+        assert!(!task.is_finished(), "rank must still be in OUTPUT_LINGER");
+
+        // While paused, PassLease/PassReceiver drops alone do not remove waiting requests;
+        // explicit rank.abort(&rid) on the dead path must clear in_flight before linger ends.
+        assert!(rank_engine.reset_prefix_cache(false).await);
+        assert_eq!(
+            rank_engine.in_flight(),
+            0,
+            "dead path must abort live requests on the paused engine before linger ends"
+        );
+        assert_eq!(rank_engine.load().num_waiting_reqs, 0);
+        assert!(
+            !task.is_finished(),
+            "abort must finish before 1s OUTPUT_LINGER"
+        );
+
+        drop(in_tx);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("rank finishes linger")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_dead_path_drops_pass_rx_before_linger() {
+        let idx = 388u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+        let rank_engine = rank_handle.engine.clone();
+        rank_engine.pause();
+
+        let _probe_lease = rank_engine.submit_for_pass(
+            "probe-pass-rx-388".into(),
+            vec![1, 2, 3, 4],
+            100,
+            999,
+            &pass_rx,
+        );
+        assert!(rank_engine.reset_prefix_cache(false).await);
+        assert_eq!(rank_engine.in_flight(), 1);
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(std::future::pending::<()>()),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(send_engine_dead(&name));
+        let dead_frame = timeout(Duration::from_millis(500), out_rx.recv())
+            .await
+            .expect("ENGINE_CORE_DEAD arrives immediately")
+            .expect("dead frame");
+        assert_eq!(
+            dead_frame,
+            vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]
+        );
+        assert!(!task.is_finished(), "rank must still be in OUTPUT_LINGER");
+
+        rank_engine.resume();
+        timeout(Duration::from_millis(250), async {
+            while rank_engine.in_flight() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dead path must drop pass_rx before OUTPUT_LINGER so pass-bound work retires");
+        assert!(
+            !task.is_finished(),
+            "pass_rx drop must retire probe before 1s OUTPUT_LINGER finishes"
+        );
+
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("rank finishes linger")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_shutdown_drain_waits_for_64th_frame_flush_reset() {
+        let idx = 389u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 60.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+
+        // 63 no-op aborts + idle flush_cache as the 64th frame spend SHUTDOWN_INPUT_DRAIN_LIMIT
+        // with pending_reset still open, exercising the trailing wait loop.
+        for _ in 0..63 {
+            in_tx
+                .send(encode_abort_frames("no-such-rid"))
+                .expect("queue no-op abort");
+        }
+        in_tx
+            .send(encode_test_flush_frames(389))
+            .expect("queue 64th-frame flush");
+
+        timeout(
+            TEST_TIMEOUT,
+            serve_connected_with_realistic(
+                cfg,
+                idx,
+                &name,
+                TestInput(in_rx),
+                TestOutput::new(out_tx),
+                die_rx,
+                pin!(std::future::ready(())),
+                Some((rank_handle, pass_rx)),
+            ),
+        )
+        .await
+        .expect("rank finishes drain and trailing reset wait");
+        drop(in_tx);
+
+        let frame = out_rx
+            .recv()
+            .await
+            .expect("64th-frame flush_cache must receive its ControlReplySlim");
+        let util = SglangProtocol::decode_batch(&frame, &layout)
+            .expect("dec flush reply")
+            .utility
+            .expect("utility reply");
+        assert_eq!(util.call_id, 389);
+        let ok = util
+            .outcome
+            .expect("outcome")
+            .as_map()
+            .expect("map")
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("success"))
+            .and_then(|(_, v)| v.as_bool());
+        assert_eq!(ok, Some(true));
+        assert!(out_rx.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_shutdown_drain_serves_late_add_while_reset_pending() {
+        let idx = 391u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 5_000.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        // Start a 5s decode pass then abort the request so live is empty while the engine cannot
+        // answer ResetPrefixCache until the 5s pass ends.
+        in_tx
+            .send(encode_add_with_tokens(
+                "hold-pass-391",
+                (1..=16).collect(),
+                Some(2),
+                layout,
+            ))
+            .expect("send hold-pass-391");
+        let tok1 = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("tok1")
+            .expect("tok1 frame");
+        assert_eq!(
+            SglangProtocol::decode_batch(&tok1, &layout)
+                .expect("dec tok1")
+                .outputs[0]
+                .finish_reason,
+            None
+        );
+        in_tx
+            .send(encode_abort_frames("hold-pass-391"))
+            .expect("abort hold-pass-391");
+        let ab = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("abort row")
+            .expect("abort frame");
+        assert_eq!(
+            SglangProtocol::decode_batch(&ab, &layout)
+                .expect("dec abort")
+                .outputs[0]
+                .finish_reason
+                .as_deref(),
+            Some("abort")
+        );
+
+        // Enqueue idle flush_cache and trigger shutdown so the rank enters the drain loop with
+        // pending_reset open for ~5s, then send a late Add mid-wait.
+        in_tx
+            .send(encode_test_flush_frames(391))
+            .expect("send flush 391");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        stop_tx.send(()).expect("trigger shutdown");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        in_tx
+            .send(encode_add_with_tokens(
+                "late-during-reset-391",
+                (1..=8).collect(),
+                Some(1),
+                layout,
+            ))
+            .expect("send late Add during pending reset");
+        let late_frame = timeout(Duration::from_millis(500), out_rx.recv())
+            .await
+            .expect("drain loop must stay open for late Add while reset is pending")
+            .expect("late abort frame");
+        let late_out = SglangProtocol::decode_batch(&late_frame, &layout)
+            .expect("dec late abort")
+            .outputs
+            .into_iter()
+            .next()
+            .expect("late row");
+        assert_eq!(late_out.request_id.as_str(), "late-during-reset-391");
+        assert_eq!(late_out.finish_reason.as_deref(), Some("abort"));
+        assert_eq!(
+            late_out.finish_message.as_deref(),
+            Some("rank is shutting down")
+        );
+
+        let flush_frame = timeout(Duration::from_secs(10), out_rx.recv())
+            .await
+            .expect("flush completes after 5s pass")
+            .expect("flush frame");
+        let util = SglangProtocol::decode_batch(&flush_frame, &layout)
+            .expect("dec flush")
+            .utility
+            .expect("utility");
+        assert_eq!(util.call_id, 391);
+        let ok = util
+            .outcome
+            .expect("outcome")
+            .as_map()
+            .expect("map")
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("success"))
+            .and_then(|(_, v)| v.as_bool());
+        assert_eq!(ok, Some(true));
+
+        drop(in_tx);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("rank exits cleanly")
+            .expect("rank join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_connected_realistic_trailing_pending_reset_wait_wakes_on_engine_dead() {
+        let idx = 392u32;
+        let name = format!("zmq:{idx}");
+        let cfg = realistic_unit_cfg(idx, 2, 64, 5_000.0, 0.0);
+        let layout = SglangProtocol::read_layout(&ready_response(&cfg, idx, &name));
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (rank_handle, pass_rx) = RealisticRank::new(&cfg, &name);
+
+        let task = spawn_test_rank({
+            let cfg = Arc::clone(&cfg);
+            let name = name.clone();
+            async move {
+                serve_connected_with_realistic(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    pin!(async {
+                        let _ = stop_rx.await;
+                    }),
+                    Some((rank_handle, pass_rx)),
+                )
+                .await;
+            }
+        });
+
+        // Hold a 5s pass open while `live` is empty so ResetPrefixCache stays pending.
+        in_tx
+            .send(encode_add_with_tokens(
+                "hold-pass-392",
+                (1..=16).collect(),
+                Some(2),
+                layout,
+            ))
+            .expect("send hold-pass-392");
+        let tok1 = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("tok1")
+            .expect("tok1 frame");
+        assert_eq!(
+            SglangProtocol::decode_batch(&tok1, &layout)
+                .expect("dec tok1")
+                .outputs[0]
+                .finish_reason,
+            None
+        );
+        in_tx
+            .send(encode_abort_frames("hold-pass-392"))
+            .expect("abort hold-pass-392");
+        let ab = timeout(TEST_TIMEOUT, out_rx.recv())
+            .await
+            .expect("abort row")
+            .expect("abort frame");
+        assert_eq!(
+            SglangProtocol::decode_batch(&ab, &layout)
+                .expect("dec abort")
+                .outputs[0]
+                .finish_reason
+                .as_deref(),
+            Some("abort")
+        );
+
+        // Start idle flush_cache, trigger shutdown, and spend all 64 drain frames with no-op
+        // aborts so the rank sits in the trailing pending_reset wait loop.
+        in_tx
+            .send(encode_test_flush_frames(392))
+            .expect("send flush 392");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        stop_tx.send(()).expect("trigger shutdown");
+        for _ in 0..64 {
+            in_tx
+                .send(encode_abort_frames("no-such-rid"))
+                .expect("send no-op abort");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !task.is_finished(),
+            "rank must be parked in trailing pending_reset wait"
+        );
+
+        assert!(send_engine_dead(&name));
+        let frame = timeout(Duration::from_millis(500), out_rx.recv())
+            .await
+            .expect("ENGINE_CORE_DEAD must arrive immediately without waiting for 5s reset")
+            .expect("dead frame");
+        assert_eq!(
+            frame,
+            vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)],
+            "trailing reset wait must emit only ENGINE_CORE_DEAD with no flush reply"
+        );
+        assert!(
+            !task.is_finished(),
+            "rank must still be sleeping in OUTPUT_LINGER right after ENGINE_CORE_DEAD"
+        );
+
+        drop(in_tx);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("rank finishes linger")
+            .expect("rank join");
+        assert!(
+            out_rx.recv().await.is_none(),
+            "dropped flush must send no reply after ENGINE_CORE_DEAD"
+        );
     }
 }

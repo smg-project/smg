@@ -530,18 +530,28 @@ cumulative
 `completion_tokens`, `cached_tokens = 0`, and `kv_total_tokens = 0` (along with
 zero running, waiting, and used-token counts) so `SglangProtocol::decode_batch`
 reports no load (`None`). In `--engine realistic` mode, each rank runs its own
-oracle-only `Engine` (`--max-running`, `--max-batched-tokens`, `--kv-tokens`/
-`--kv-blocks`, prefix cache, timing model, and `--request-overhead-ms`), emits
+oracle-only `Engine` via `Config::engine_for` (attaching the local tokenizer's
+output table when configured, plus `--max-running`, `--max-batched-tokens`,
+`--kv-tokens`/`--kv-blocks`, prefix cache, timing model, and
+`--request-overhead-ms`), partitions its prefix cache by `cache_salt`,
+`extra_key`, and `lora_id` (matching SGLang `v0.5.21` `Req.__init__` and
+`RadixKey`: empty strings normalize to absent, non-empty `lora_id` appends onto
+`extra_key`, and `(extra_key, cache_salt)` stay distinct), emits
 at most one multi-row `BatchTokenIDSlimOutput` per scheduler pass (joining each
 finishing request's final token and `"length"`/`"stop"` reason into one row,
 skipping empty passes, reporting the engine's `cached_tokens`), and attaches
 the four token-unit load-tail fields (`num_running`, `num_waiting`,
 `kv_used_tokens` = active non-evictable tokens of blocks held by running
-requests excluding idle cached blocks, `kv_total_tokens` = token capacity, or
+requests excluding idle cached blocks, clamped once in token units to
+`kv_total_tokens`, `kv_total_tokens` = token capacity, or
 all zeros when KV capacity is `0`), captured per pass before finished requests
-retire and cached for 50 ms matching `zmq_msgpack.py::LOAD_TAIL_REFRESH_S`; if
-the engine exits prematurely, delayed overhead batches are dropped and the rank
-emits `ENGINE_CORE_DEAD` (dropping any waiting `flush_cache`). Realistic SGLang
+retire and cached for 50 ms matching `zmq_msgpack.py::LOAD_TAIL_REFRESH_S`;
+idle `flush_cache` enqueues the engine prefix-cache reset asynchronously inside
+the rank's select loop so input, concurrent-flush refusals, and `engine-dead`
+stay live while the reset waits, and on `engine-dead` or premature engine exit
+the rank releases its leases, aborts live requests, retires from the arrival
+oracle, drops any delayed overhead batches or pending `flush_cache`, and emits
+`ENGINE_CORE_DEAD`. Realistic SGLang
 ranks are not registered in the fault fleet (`/admin/fault/zmq:<index>/*`
 returns `404`), and the three live-engine unknowns (whether a running abort
 carries a final token, exact 50 ms refresh timing / idle `HealthCheckOutput`,

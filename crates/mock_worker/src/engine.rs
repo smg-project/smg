@@ -719,12 +719,16 @@ impl Drop for PassLease {
 /// this engine closed at once. It ends when the engine's actor does, which drops batches still
 /// waiting out `request_overhead_ms`, so hold an `Engine` handle until the last batch is read.
 pub(crate) struct PassReceiver {
-    rx: mpsc::UnboundedReceiver<PassBatch>,
+    rx: mpsc::UnboundedReceiver<(PassBatch, u64)>,
     closed: Arc<AtomicBool>,
 }
 
 impl PassReceiver {
     pub(crate) async fn recv(&mut self) -> Option<PassBatch> {
+        self.rx.recv().await.map(|(batch, _)| batch)
+    }
+
+    pub(crate) async fn recv_with_active_tokens(&mut self) -> Option<(PassBatch, u64)> {
         self.rx.recv().await
     }
 }
@@ -750,7 +754,10 @@ enum EventSink {
 
 enum DeliverItem {
     Plain(mpsc::UnboundedSender<GenEvent>, GenEvent),
-    Pass(mpsc::WeakUnboundedSender<PassBatch>, PassBatch),
+    Pass(
+        mpsc::WeakUnboundedSender<(PassBatch, u64)>,
+        (PassBatch, u64),
+    ),
 }
 
 #[cfg(test)]
@@ -1558,7 +1565,7 @@ impl Engine {
         params: EngineParams,
         name: String,
         register: bool,
-        pass_tx: Option<mpsc::UnboundedSender<PassBatch>>,
+        pass_tx: Option<mpsc::UnboundedSender<(PassBatch, u64)>>,
     ) -> Engine {
         let (tx, rx) = mpsc::unbounded_channel();
         let (kv_tx, _) = broadcast::channel(params.kv_broadcast_capacity.max(1));
@@ -1671,8 +1678,34 @@ impl Engine {
         seq: u64,
         pass_rx: &PassReceiver,
     ) -> PassLease {
+        self.submit_for_pass_partitioned(
+            request_id,
+            prompt_token_ids,
+            max_new,
+            seq,
+            None,
+            None,
+            pass_rx,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pass-batched equivalent of submit_partitioned with sequence and receiver lease"
+    )]
+    pub(crate) fn submit_for_pass_partitioned(
+        &self,
+        request_id: String,
+        prompt_token_ids: Vec<u32>,
+        max_new: u32,
+        seq: u64,
+        cache_salt: Option<String>,
+        namespace: Option<Arc<RequestNamespace>>,
+        pass_rx: &PassReceiver,
+    ) -> PassLease {
         let req_closed = Arc::new(AtomicBool::new(false));
         let lease = PassLease(Arc::clone(&req_closed));
+        let cache_salt = normalize_salt(cache_salt);
         let _ = self.tx.send(EngineMsg::Request(
             QueuedRequest {
                 request_id,
@@ -1686,8 +1719,8 @@ impl Engine {
                 }),
             },
             None,
-            None,
-            None,
+            cache_salt,
+            namespace,
         ));
         lease
     }
@@ -2361,7 +2394,7 @@ async fn run(
     params: EngineParams,
     mut rx: mpsc::UnboundedReceiver<EngineMsg>,
     shared: Arc<EngineShared>,
-    pass_tx: Option<mpsc::UnboundedSender<PassBatch>>,
+    pass_tx: Option<mpsc::UnboundedSender<(PassBatch, u64)>>,
 ) {
     let mut state = SchedulerState::new();
     let mut schedule = PassSchedule::default();
@@ -2470,6 +2503,7 @@ async fn run(
             release_kv_batch(&shared, batch, step.spans);
         }
         let pass_load = step.pass_load;
+        let pass_active_tokens = step.pass_active_tokens;
         let overhead =
             (params.request_overhead_ms > 0.0).then(|| ms_to_duration(params.request_overhead_ms));
         let at = overhead.map(|d| Instant::now() + d);
@@ -2491,16 +2525,19 @@ async fn run(
         });
         if !pass_events.is_empty() {
             if let Some(tx) = &pass_tx {
-                let batch = PassBatch {
-                    events: pass_events,
-                    pass_load,
-                };
+                let item = (
+                    PassBatch {
+                        events: pass_events,
+                        pass_load,
+                    },
+                    pass_active_tokens,
+                );
                 if let Some(at) = at {
                     let _ = shared
                         .deliver_tx
-                        .send((at, DeliverItem::Pass(tx.downgrade(), batch)));
+                        .send((at, DeliverItem::Pass(tx.downgrade(), item)));
                 } else {
-                    let _ = tx.send(batch);
+                    let _ = tx.send(item);
                 }
             }
         }
@@ -3139,6 +3176,7 @@ struct Step {
     spans: Vec<(usize, Vec<u32>)>,
     snapshot: LoadSnapshot,
     pass_load: PassLoad,
+    pass_active_tokens: u64,
     inserted: Vec<(u64, u8)>,
     evicted: Vec<u64>,
     #[cfg(test)]
@@ -3887,6 +3925,11 @@ impl SchedulerState {
         // Capture pre-retirement load after this pass's admissions/preemptions and
         // before finished requests release their active blocks.
         let pass_load = self.pass_load(p);
+        let pass_active_tokens = if p.kv_capacity_tokens > 0 {
+            self.active_tokens(p)
+        } else {
+            0
+        };
         let mut running = std::mem::take(&mut self.running);
         running.retain_mut(|r| {
             if r.finished() || r.events.is_closed() {
@@ -3962,6 +4005,7 @@ impl SchedulerState {
             // `finish_pass` fills in the waiting uncached count after the pass's tier write.
             snapshot: self.snapshot_with(p, 0),
             pass_load,
+            pass_active_tokens,
             inserted,
             evicted,
             #[cfg(test)]
@@ -19685,5 +19729,67 @@ mod tests {
             next.is_none(),
             "ended engine must drop delayed batches and close pass_rx"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_for_pass_partitioned_isolates_cache_and_reports_unclamped_active_tokens() {
+        let mut p = base_params(16, 24, 256, 1);
+        p.prefix_cache = true;
+        p.timing = TimingModel::Linear {
+            prefill_tps: 100_000.0,
+            decode_base_ms: 10.0,
+            decode_per_req_ms: 0.0,
+        };
+        let (engine, mut pass_rx) =
+            Engine::spawn_named_for_pass(p, "test-pass-partitioned".into(), false);
+
+        // 17-token prompt reserves 2 blocks (32 active tokens) while kv_total_pages == 1 (24 / 16).
+        let prompt: Vec<u32> = (1..=17).collect();
+        let _l1 = engine.submit_for_pass_partitioned(
+            "a".into(),
+            prompt.clone(),
+            1,
+            1,
+            Some("salt-a".into()),
+            None,
+            &pass_rx,
+        );
+        let (b1, active1) = pass_rx.recv_with_active_tokens().await.expect("pass 1");
+        assert_eq!(active1, 32, "active tokens reported before page clamping");
+        assert_eq!(b1.pass_load.kv_active_pages, 1);
+        assert_eq!(b1.pass_load.kv_total_pages, 1);
+
+        // Same salt hits the 16-token cached prefix block; different salt misses.
+        let _l2 = engine.submit_for_pass_partitioned(
+            "b".into(),
+            prompt.clone(),
+            1,
+            2,
+            Some("salt-a".into()),
+            None,
+            &pass_rx,
+        );
+        let (b2, _) = pass_rx.recv_with_active_tokens().await.expect("pass 2");
+        let cached_b = b2.events.iter().find_map(|(_, ev)| match ev {
+            GenEvent::Done { cached_tokens, .. } => Some(*cached_tokens),
+            GenEvent::Token { .. } => None,
+        });
+        assert_eq!(cached_b, Some(16));
+
+        let _l3 = engine.submit_for_pass_partitioned(
+            "c".into(),
+            prompt,
+            1,
+            3,
+            Some("salt-b".into()),
+            None,
+            &pass_rx,
+        );
+        let (b3, _) = pass_rx.recv_with_active_tokens().await.expect("pass 3");
+        let cached_c = b3.events.iter().find_map(|(_, ev)| match ev {
+            GenEvent::Done { cached_tokens, .. } => Some(*cached_tokens),
+            GenEvent::Token { .. } => None,
+        });
+        assert_eq!(cached_c, Some(0));
     }
 }
