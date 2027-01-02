@@ -65,7 +65,7 @@ use super::{
 };
 use crate::{
     config::{types::RetryConfig, GroupedDpSticky},
-    middleware::{ReportedRefusal, TenantRequestMeta},
+    middleware::{concurrency::release_wildcard_admission, ReportedRefusal, TenantRequestMeta},
     observability::{
         cache_trace,
         metrics::{bool_to_static_str, metrics_labels, Metrics},
@@ -893,6 +893,9 @@ impl RequestPipeline {
                 }
 
                 let next_attempt = attempt + 1;
+                if refused.is_none() {
+                    release_wildcard_admission();
+                }
                 let delay = BackoffCalculator::calculate_delay(config, attempt);
                 if let Some(endpoint) = metrics_endpoint {
                     self.record_retry(endpoint);

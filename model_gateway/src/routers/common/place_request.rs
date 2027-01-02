@@ -398,6 +398,7 @@ mod tests {
             missed: None,
             paid_admission: None,
             paid_admission_kept: None,
+            decode_places: None,
             one_decode_room: Default::default(),
         };
         let stated = Stated::of_limit(Some(256)).sized(48);

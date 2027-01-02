@@ -555,6 +555,12 @@ impl AppContextBuilder {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn auto_bound(mut self, auto_bound: Arc<AutoAdmissionBound>) -> Self {
+        self.auto_bound = Some(auto_bound);
+        self
+    }
+
     /// Sets the tenant rate limiter to one the caller built, instead of one built from the
     /// configuration.
     pub fn rate_limit_manager(mut self, rate_limit_manager: Option<Arc<RateLimitManager>>) -> Self {

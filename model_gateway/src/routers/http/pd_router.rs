@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -273,6 +273,23 @@ enum PdSelectionFailure {
     Incompatible(String),
     QueueFull,
     QueueTimeout,
+}
+
+impl PdSelectionFailure {
+    fn is_candidate_loss(&self) -> bool {
+        match self {
+            Self::Unavailable(_) | Self::Incompatible(_) => true,
+            Self::ShedUnder(_, reason) => {
+                reason.contains(" under healthy") || reason.contains(" under admits")
+            }
+            Self::Shed(_)
+            | Self::NoPlanBound(_)
+            | Self::DecisionFailed(_)
+            | Self::Refused(_)
+            | Self::QueueFull
+            | Self::QueueTimeout => false,
+        }
+    }
 }
 
 impl From<PrefillAcquireError<Box<PairFailure>>> for PdSelectionFailure {
@@ -944,7 +961,7 @@ impl PDRouter {
             .await;
         let ((prefill, decode), guards) = match selected {
             Ok(admitted) => admitted,
-            Err(_) if pinned => return SelectStep::RetryUnpinned,
+            Err(e) if pinned && e.is_candidate_loss() => return SelectStep::RetryUnpinned,
             Err(e) => {
                 return SelectStep::Respond(self.report_refusal(
                     "PDRouter::execute_dual_dispatch_attempt",
@@ -1016,28 +1033,39 @@ impl PDRouter {
         let (policies, caller) = (&self.policy_registry, context.caller);
         // Copied out: the selection may wait for admission.
         let tried_before = tried.lock().clone();
-        let paid_admission = context
+        let mut paid_admission: Option<Arc<str>> = context
             .paid_admission
-            .as_ref()
+            .clone()
             .filter(|_| tried_before.is_empty());
+        let mode = self.policy_registry.pd_pairing_mode();
         let mut pinned_model: Option<String> = None;
         let ((prefill, decode), guards) = loop {
             let pinned = pinned_model.take();
-            let select_model = pinned
-                .as_deref()
-                .filter(|m| self.pd_pairs(m).can_pair())
-                .unwrap_or(model_id);
-            let pinned_admits = |worker: &dyn Worker| {
-                ledger.admits(worker)
-                    && pinned.as_deref().is_none_or(|m| {
-                        *worker.worker_type() != WorkerType::Decode || worker.model_id() == m
-                    })
+            let (select_model, decode_places) = match pinned.as_deref() {
+                Some(m)
+                    if self
+                        .worker_registry
+                        .model_routing_snapshot(m)
+                        .is_some_and(|s| s.routing().has_http_pd_pairs(mode)) =>
+                {
+                    (m, None)
+                }
+                Some(m) => {
+                    let places = self
+                        .worker_registry
+                        .get_routing_snapshot(model_id)
+                        .routing()
+                        .http_pd_decode_places(m)
+                        .cloned();
+                    let Some(places) = places else {
+                        release_wildcard_admission();
+                        continue;
+                    };
+                    (model_id, Some(places))
+                }
+                None => (model_id, None),
             };
-            let attempt_filter: Option<CandidateFilter<'_>> = if attempt == 0 && pinned.is_none() {
-                None
-            } else {
-                Some(&pinned_admits)
-            };
+            let kept = OnceLock::new();
             let inputs = PlacementInputs {
                 text: text.as_deref(),
                 tokens: tokens.as_deref(),
@@ -1048,17 +1076,18 @@ impl PDRouter {
                 rid: rid_key.as_deref(),
                 cache_namespace,
                 prefill_image_prefix: None,
-                candidate_filter: attempt_filter,
+                candidate_filter,
                 tried: &tried_before,
                 attempt: Some(attempt),
                 hold: None,
                 asked_again: false,
                 missed: None,
-                paid_admission,
-                paid_admission_kept: None,
+                paid_admission: paid_admission.as_ref(),
+                paid_admission_kept: paid_admission.is_none().then_some(&kept),
+                decode_places: decode_places.as_deref(),
                 one_decode_room: placement::OneDecodeRoom::Never,
             };
-            match self
+            let step = self
                 .select_and_admit_pd_attempt(
                     select_model,
                     pinned.is_some(),
@@ -1073,10 +1102,16 @@ impl PDRouter {
                     },
                     move || lease.with_view(|view| view.request.rid().map(str::to_owned)),
                 )
-                .await
-            {
+                .await;
+            if paid_admission.is_none() {
+                paid_admission = kept.into_inner();
+            }
+            match step {
                 SelectStep::Ready(admitted) => break admitted,
-                SelectStep::RetryUnpinned => continue,
+                SelectStep::RetryUnpinned => {
+                    release_wildcard_admission();
+                    continue;
+                }
                 SelectStep::Wait(chosen, wait) => {
                     if let Err(resp) = wait.await {
                         return resp;

@@ -909,13 +909,17 @@ impl Router {
         attempt: &TypedAttempt<'_, T>,
     ) -> Response {
         let mut pinned_model: Option<String> = None;
+        let mut paid_admission: Option<Arc<str>> = None;
         let (placed, served, mut decision_adapter) = loop {
             match self
-                .select_and_admit_typed_attempt(attempt, pinned_model.take())
+                .select_and_admit_typed_attempt(attempt, pinned_model.take(), &mut paid_admission)
                 .await
             {
                 SelectStep::Ready(admitted) => break admitted,
-                SelectStep::RetryUnpinned => continue,
+                SelectStep::RetryUnpinned => {
+                    release_wildcard_admission();
+                    continue;
+                }
                 SelectStep::Wait(chosen, wait) => {
                     if let Err(response) = wait.await {
                         return response;
@@ -951,6 +955,7 @@ impl Router {
         &self,
         attempt: &TypedAttempt<'a, T>,
         pinned: Option<String>,
+        paid_admission: &mut Option<Arc<str>>,
     ) -> SelectStep<(
         placement::Placed,
         Cow<'a, str>,
@@ -965,27 +970,26 @@ impl Router {
         let named_by;
         let mut carried_placed = None;
         let mut reselect = false;
-        let mut paid_admission = None;
         if own.0.is_some() {
             if route_id == UNKNOWN_MODEL_ID {
                 named_by = self.worker_of_the_served_model();
                 let named = named_by.as_deref();
                 served = named.map_or(route_id, |worker| worker.model_id());
             }
-            match self.carried_handback(attempt, served) {
+            match self.carried_handback(attempt, served, paid_admission) {
                 Some(Carried::Answer(answer)) => return SelectStep::Respond(answer),
                 Some(Carried::Placed(placed)) => carried_placed = Some(placed),
                 Some(Carried::Reselect) => reselect = true,
-                Some(Carried::Paid(paid)) => paid_admission = Some(paid),
                 None => {}
             }
         }
+        let kept = OnceLock::new();
         let reask = if reselect {
             Reask::Reselect
         } else if let Some(paid) = paid_admission.as_ref() {
             Reask::Paid(paid)
         } else {
-            Reask::Fresh
+            Reask::FreshKeeping(&kept)
         };
         let selected = if let Some(placed) = carried_placed {
             Ok(placed)
@@ -1015,12 +1019,20 @@ impl Router {
                 };
             }
         };
+        if paid_admission.is_none() {
+            *paid_admission = kept.into_inner();
+        }
         let site = "Router::route_typed_request";
-        let placed = match self.selected_or_refusal(site, route_id, served, attempt.scope, selected)
-        {
+        let placed = match selected {
             Ok(placed) => placed,
-            Err(_) if pinned_route.is_some() => return SelectStep::RetryUnpinned,
-            Err(refusal) => return SelectStep::Respond(refusal),
+            Err(miss) => {
+                let (refusal, candidate_loss) =
+                    self.classify_selection_miss(route_id, served, attempt.scope, miss);
+                if pinned_route.is_some() && candidate_loss {
+                    return SelectStep::RetryUnpinned;
+                }
+                return SelectStep::Respond(self.selection_answer(site, route_id, refusal));
+            }
         };
         let worker = placed.worker();
 
@@ -1141,12 +1153,18 @@ impl Router {
         }
     }
 
-    fn carried_handback<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Carried> {
+    fn carried_handback<T>(
+        &self,
+        attempt: &TypedAttempt<'_, T>,
+        served: &str,
+        paid_out: &mut Option<Arc<str>>,
+    ) -> Option<Carried> {
         let carried = attempt.caller?.extension::<HandedBack>()?;
         let (outcome, preemptible, paid) = carried.take_all();
-        let Some(outcome) = outcome else {
-            return paid.map(Carried::Paid);
-        };
+        if paid_out.is_none() {
+            *paid_out = paid;
+        }
+        let outcome = outcome?;
         let mut answer = if carried.model.as_ref() == served {
             match outcome {
                 HandedBackOutcome::Placed(placed) => {
@@ -1185,13 +1203,13 @@ impl Router {
                 }
                 HandedBackOutcome::Paid => {
                     drop(preemptible);
-                    return paid.map(Carried::Paid);
+                    return None;
                 }
             }
         } else {
             drop((outcome, preemptible));
             if self.has_selection_candidates(served, attempt.scope) {
-                return paid.map(Carried::Paid);
+                return None;
             }
             let model = attempt.model_id;
             let response = placement_response(model, attempt.scope, PlacementFailure::NoCandidates);
@@ -1228,13 +1246,13 @@ impl Router {
         })
     }
 
-    fn selection_refusal(
+    fn classify_selection_miss(
         &self,
         model_id: &str,
         drew_from: &str,
         scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
-    ) -> SelectionRefusal {
+    ) -> (SelectionRefusal, bool) {
         use placement::MissVerdict;
 
         let pool = self.selection_candidates(drew_from, scope);
@@ -1251,15 +1269,30 @@ impl Router {
         let shedding = self.worker_registry.overload_shed_enabled();
         let (slice, sum) = (pool.as_slice(), pool.summary());
         let failure = match placement::classify_miss(miss, slice, sum, named, shedding) {
-            MissVerdict::AllOverloaded(block) => return SelectionRefusal::AllOverloaded(block),
+            MissVerdict::AllOverloaded(block) => {
+                return (SelectionRefusal::AllOverloaded(block), false);
+            }
             MissVerdict::Other(failure) => failure,
         };
+        let candidate_loss = is_pinned_candidate_loss(&failure);
         let answer = placement_response(model_id, scope, failure);
-        if shed {
+        let refusal = if shed {
             SelectionRefusal::OfModel(answer)
         } else {
             SelectionRefusal::Ready(answer)
-        }
+        };
+        (refusal, candidate_loss)
+    }
+
+    fn selection_refusal(
+        &self,
+        model_id: &str,
+        drew_from: &str,
+        scope: Option<&InferencePoolScope>,
+        miss: placement::SingleMiss,
+    ) -> SelectionRefusal {
+        self.classify_selection_miss(model_id, drew_from, scope, miss)
+            .0
     }
 
     fn selection_answer(
@@ -1285,10 +1318,11 @@ impl Router {
         reask: Reask<'_>,
         place: impl FnOnce(PlacementInputs<'_>, &T) -> R,
     ) -> R {
-        let (asked_again, paid_admission) = match reask {
-            Reask::Fresh => (false, None),
-            Reask::Reselect => (true, None),
-            Reask::Paid(paid) => (false, Some(paid)),
+        let (asked_again, paid_admission, paid_admission_kept) = match reask {
+            Reask::Fresh => (false, None, None),
+            Reask::FreshKeeping(kept) => (false, None, Some(kept)),
+            Reask::Reselect => (true, None, None),
+            Reask::Paid(paid) => (false, Some(paid), None),
         };
         attempt.lease.with_view(|view| {
             let tried = attempt.tried.lock();
@@ -1308,7 +1342,8 @@ impl Router {
                     asked_again,
                     missed: None,
                     paid_admission,
-                    paid_admission_kept: None,
+                    paid_admission_kept,
+                    decode_places: None,
                     one_decode_room: Default::default(),
                 };
                 place(inputs, view.request)
@@ -1834,21 +1869,38 @@ impl Router {
     async fn select_and_admit_transcription(
         &self,
         attempt: &TranscriptionAttempt<'_>,
+        pinned: Option<String>,
+        paid_admission: &mut Option<Arc<str>>,
     ) -> SelectStep<placement::Placed> {
         let outcome = attempt.outcome;
         let own = placement::OwnPlacer(self.policy_registry.engine());
+        let pinned_route = pinned
+            .as_deref()
+            .filter(|m| self.has_selection_candidates(m, attempt.scope));
+        let route_id = pinned_route.unwrap_or(attempt.model_id);
+        let kept = OnceLock::new();
+        let reask = if let Some(paid) = paid_admission.as_ref() {
+            Reask::Paid(paid)
+        } else {
+            Reask::FreshKeeping(&kept)
+        };
         let selected = if own.0.is_none() {
-            self.select_transcription_worker_for_attempt(attempt, own, None)
+            self.select_transcription_worker_for_attempt(attempt, route_id, own, None, Reask::Fresh)
         } else {
             let decider = own.decider(&self.policy_registry);
             let mut hold = placement::RequestHold::default();
             loop {
                 let selected = match &decider {
-                    placement::Decider::Here(own) => {
-                        self.select_transcription_worker_for_attempt(attempt, *own, Some(&hold))
-                    }
+                    placement::Decider::Here(own) => self.select_transcription_worker_for_attempt(
+                        attempt,
+                        route_id,
+                        *own,
+                        Some(&hold),
+                        reask,
+                    ),
                     placement::Decider::Controller(asking) => {
-                        let asked = self.ask_transcription_worker(attempt, asking, &hold);
+                        let asked =
+                            self.ask_transcription_worker(attempt, route_id, asking, &hold, reask);
                         asked.await
                     }
                 };
@@ -1858,13 +1910,30 @@ impl Router {
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
-                    Err(refusal) => break Err(refusal),
+                    Err(refusal) => {
+                        outcome.pre_send_error(&refusal);
+                        return SelectStep::Respond(refusal);
+                    }
                 };
             }
         };
+        if paid_admission.is_none() {
+            *paid_admission = kept.into_inner();
+        }
         let placed = match selected {
             Ok(placed) => placed,
-            Err(refusal) => {
+            Err(TranscriptionRefusal::CandidateLoss(_)) if pinned_route.is_some() => {
+                return SelectStep::RetryUnpinned;
+            }
+            Err(
+                TranscriptionRefusal::CandidateLoss(refusal)
+                | TranscriptionRefusal::Terminal(refusal),
+            ) => {
+                let refusal = self.report_refusal(
+                    "Router::route_multipart_transcription",
+                    route_id,
+                    *refusal,
+                );
                 outcome.pre_send_error(&refusal);
                 return SelectStep::Respond(refusal);
             }
@@ -1873,14 +1942,10 @@ impl Router {
 
         if let Some(resp) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
-            attempt.model_id,
+            route_id,
             self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
-            let resp = self.report_refusal(
-                "Router::route_multipart_transcription",
-                attempt.model_id,
-                resp,
-            );
+            let resp = self.report_refusal("Router::route_multipart_transcription", route_id, resp);
             outcome.pre_send_error(&resp);
             return SelectStep::Respond(resp);
         }
@@ -1903,16 +1968,25 @@ impl Router {
         moves: bool,
     ) -> Response {
         let outcome = attempt.outcome;
+        let mut pinned_model: Option<String> = None;
+        let mut paid_admission: Option<Arc<str>> = None;
         let placed = loop {
-            match self.select_and_admit_transcription(attempt).await {
+            match self
+                .select_and_admit_transcription(attempt, pinned_model.take(), &mut paid_admission)
+                .await
+            {
                 SelectStep::Ready(placed) => break placed,
-                SelectStep::RetryUnpinned => continue,
+                SelectStep::RetryUnpinned => {
+                    release_wildcard_admission();
+                    continue;
+                }
                 SelectStep::Respond(resp) => return resp,
-                SelectStep::Wait(_, wait) => {
+                SelectStep::Wait(chosen, wait) => {
                     if let Err(resp) = wait.await {
                         outcome.pre_send_error(&resp);
                         return resp;
                     }
+                    pinned_model = Some(chosen);
                 }
             }
         };
@@ -2013,21 +2087,24 @@ impl Router {
     fn select_transcription_worker_for_attempt(
         &self,
         attempt: &TranscriptionAttempt<'_>,
+        model_id: &str,
         own: placement::OwnPlacer,
         hold: Option<&placement::RequestHold>,
-    ) -> Result<placement::Placed, Response> {
-        Self::with_transcription_inputs(attempt, |inputs| {
+        reask: Reask<'_>,
+    ) -> Result<placement::Placed, TranscriptionRefusal> {
+        Self::with_transcription_inputs(attempt, reask, |inputs| {
             let inputs = PlacementInputs { hold, ..inputs };
-            self.select_transcription_worker(
+            self.select_transcription_worker_step(
                 own,
                 attempt.caller,
-                attempt.model_id,
+                model_id,
                 inputs,
                 attempt.scope,
             )
         })
     }
 
+    #[cfg(test)]
     fn select_transcription_worker(
         &self,
         own: placement::OwnPlacer,
@@ -2036,6 +2113,25 @@ impl Router {
         inputs: PlacementInputs<'_>,
         scope: Option<&InferencePoolScope>,
     ) -> Result<placement::Placed, Response> {
+        self.select_transcription_worker_step(own, caller, model_id, inputs, scope)
+            .map_err(|err| {
+                let refusal = match err {
+                    TranscriptionRefusal::CandidateLoss(r) | TranscriptionRefusal::Terminal(r) => {
+                        *r
+                    }
+                };
+                self.report_refusal("Router::route_multipart_transcription", model_id, refusal)
+            })
+    }
+
+    fn select_transcription_worker_step(
+        &self,
+        own: placement::OwnPlacer,
+        caller: Option<&TenantRequestMeta>,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        scope: Option<&InferencePoolScope>,
+    ) -> Result<placement::Placed, TranscriptionRefusal> {
         let _pool_hold = placement::arm_pool_hold(
             inputs.hold,
             &self.policy_registry,
@@ -2050,16 +2146,16 @@ impl Router {
                 .inference_pool(pool.key())
                 .is_none_or(|c| c.http() == 0)
             {
-                return Err(self.report_refusal(
-                    "Router::route_multipart_transcription",
-                    model_id,
+                return Err(TranscriptionRefusal::CandidateLoss(Box::new(
                     pool_unavailable(format!(
                         "No eligible workers in InferencePool {pool} for model '{model_id}'"
                     )),
-                ));
+                )));
             }
         } else if all_workers.is_empty() {
-            return Err(self.no_transcription_pool(model_id));
+            return Err(TranscriptionRefusal::CandidateLoss(Box::new(
+                error::model_not_found(model_id),
+            )));
         }
         let (workers, policies) = (&self.worker_registry, &self.policy_registry);
         let (pool, stated) = (RoutingPool::HttpRegular, placement::Stated::nothing);
@@ -2070,18 +2166,22 @@ impl Router {
             )
         });
         if inputs.hold.is_some_and(placement::RequestHold::waits) {
-            return Err(placement::decision_failed(model_id));
+            return Err(TranscriptionRefusal::Terminal(Box::new(
+                placement::decision_failed(model_id),
+            )));
         }
-        placed.map_err(|miss| self.transcription_refusal(model_id, &snapshot, pool, scope, miss))
+        placed
+            .map_err(|miss| self.transcription_refusal_step(model_id, &snapshot, pool, scope, miss))
     }
 
     async fn ask_transcription_worker(
         &self,
         attempt: &TranscriptionAttempt<'_>,
+        model_id: &str,
         asking: &placement::Asking,
         hold: &placement::RequestHold,
-    ) -> Result<placement::Placed, Response> {
-        let model_id = attempt.model_id;
+        reask: Reask<'_>,
+    ) -> Result<placement::Placed, TranscriptionRefusal> {
         let pool = RoutingPool::HttpRegular;
         let hold = Some(hold);
         let ask = {
@@ -2093,18 +2193,18 @@ impl Router {
                     .inference_pool(scope.key())
                     .is_none_or(|c| c.http() == 0)
                 {
-                    return Err(self.report_refusal(
-                        "Router::route_multipart_transcription",
-                        model_id,
+                    return Err(TranscriptionRefusal::CandidateLoss(Box::new(
                         pool_unavailable(format!(
                             "No eligible workers in InferencePool {scope} for model '{model_id}'"
                         )),
-                    ));
+                    )));
                 }
             } else if pool_workers.is_empty() && hold.is_none_or(|h| h.stated().is_none()) {
-                return Err(self.no_transcription_pool(model_id));
+                return Err(TranscriptionRefusal::CandidateLoss(Box::new(
+                    error::model_not_found(model_id),
+                )));
             }
-            Self::with_transcription_inputs(attempt, |inputs| {
+            Self::with_transcription_inputs(attempt, reask, |inputs| {
                 let stated = placement::Stated::nothing();
                 let callers = self.policy_registry.callers();
                 let stated = callers.states(stated, attempt.caller);
@@ -2119,7 +2219,7 @@ impl Router {
         // since laid again, under the address it left.
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let (workers, policies) = (&self.worker_registry, &self.policy_registry);
-        let placed = Self::with_transcription_inputs(attempt, |inputs| {
+        let placed = Self::with_transcription_inputs(attempt, reask, |inputs| {
             let (stated, answer) = (placement::Stated::nothing, Some(asked));
             let stated = placement::stating(policies, attempt.caller, stated);
             let inputs = PlacementInputs { hold, ..inputs };
@@ -2130,17 +2230,26 @@ impl Router {
             })
         });
         if hold.is_some_and(placement::RequestHold::waits) {
-            return Err(placement::decision_failed(model_id));
+            return Err(TranscriptionRefusal::Terminal(Box::new(
+                placement::decision_failed(model_id),
+            )));
         }
         placed.map_err(|miss| {
-            self.transcription_refusal(model_id, &snapshot, pool, attempt.scope, miss)
+            self.transcription_refusal_step(model_id, &snapshot, pool, attempt.scope, miss)
         })
     }
 
     fn with_transcription_inputs<R>(
         attempt: &TranscriptionAttempt<'_>,
+        reask: Reask<'_>,
         place: impl FnOnce(PlacementInputs<'_>) -> R,
     ) -> R {
+        let (asked_again, paid_admission, paid_admission_kept) = match reask {
+            Reask::Fresh => (false, None, None),
+            Reask::FreshKeeping(kept) => (false, None, Some(kept)),
+            Reask::Reselect => (true, None, None),
+            Reask::Paid(paid) => (false, Some(paid), None),
+        };
         let routing = attempt.routing;
         let tried = attempt.tried.lock();
         attempt.ledger.with_candidate_filter(|candidate_filter| {
@@ -2156,23 +2265,17 @@ impl Router {
                 tried: &tried,
                 attempt: None,
                 hold: None,
-                asked_again: false,
+                asked_again,
                 missed: None,
-                paid_admission: None,
-                paid_admission_kept: None,
+                paid_admission,
+                paid_admission_kept,
+                decode_places: None,
                 one_decode_room: Default::default(),
             })
         })
     }
 
-    fn no_transcription_pool(&self, model_id: &str) -> Response {
-        self.report_refusal(
-            "Router::route_multipart_transcription",
-            model_id,
-            error::model_not_found(model_id),
-        )
-    }
-
+    #[cfg(test)]
     fn transcription_refusal(
         &self,
         model_id: &str,
@@ -2181,6 +2284,20 @@ impl Router {
         scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
     ) -> Response {
+        let refusal = match self.transcription_refusal_step(model_id, snapshot, pool, scope, miss) {
+            TranscriptionRefusal::CandidateLoss(r) | TranscriptionRefusal::Terminal(r) => *r,
+        };
+        self.report_refusal("Router::route_multipart_transcription", model_id, refusal)
+    }
+
+    fn transcription_refusal_step(
+        &self,
+        model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+        scope: Option<&InferencePoolScope>,
+        miss: placement::SingleMiss,
+    ) -> TranscriptionRefusal {
         let all_workers = snapshot.pool(pool);
         let scoped_workers: Option<Vec<Arc<dyn Worker>>> = if let Some(pool) = scope {
             let filtered: Vec<Arc<dyn Worker>> = all_workers
@@ -2189,13 +2306,9 @@ impl Router {
                 .cloned()
                 .collect();
             if filtered.is_empty() {
-                return self.report_refusal(
-                    "Router::route_multipart_transcription",
-                    model_id,
-                    pool_unavailable(format!(
-                        "No eligible workers in InferencePool {pool} for model '{model_id}'"
-                    )),
-                );
+                return TranscriptionRefusal::CandidateLoss(Box::new(pool_unavailable(format!(
+                    "No eligible workers in InferencePool {pool} for model '{model_id}'"
+                ))));
             }
             Some(filtered)
         } else {
@@ -2213,13 +2326,15 @@ impl Router {
                 "All workers are unavailable (circuit breaker open or unhealthy)"
             }
         };
-        let resp = match placement::miss_failure(
+        let failure = placement::miss_failure(
             miss,
             candidates,
             summary,
             model_id,
             self.worker_registry.overload_shed_enabled(),
-        ) {
+        );
+        let candidate_loss = is_pinned_candidate_loss(&failure);
+        let resp = match failure {
             PlacementFailure::AllOverloaded(refusal)
             | PlacementFailure::NoPlanBound(refusal)
             | PlacementFailure::DecisionFailed(refusal)
@@ -2234,7 +2349,11 @@ impl Router {
             | PlacementFailure::NoCompatiblePair { .. }
             | PlacementFailure::PrefillAtCapacity => placement::no_available_workers(unavailable()),
         };
-        self.report_refusal("Router::route_multipart_transcription", model_id, resp)
+        if candidate_loss {
+            TranscriptionRefusal::CandidateLoss(Box::new(resp))
+        } else {
+            TranscriptionRefusal::Terminal(Box::new(resp))
+        }
     }
 
     #[expect(
@@ -3016,16 +3135,30 @@ enum HandedBackOutcome {
     Paid,
 }
 
+fn is_pinned_candidate_loss(failure: &PlacementFailure) -> bool {
+    matches!(
+        failure,
+        PlacementFailure::NoCandidates
+            | PlacementFailure::Unavailable
+            | PlacementFailure::ShedUnder("healthy" | "admits")
+    )
+}
+
+enum TranscriptionRefusal {
+    CandidateLoss(Box<Response>),
+    Terminal(Box<Response>),
+}
+
 enum Carried {
     Placed(placement::Placed),
     Answer(Response),
     Reselect,
-    Paid(Arc<str>),
 }
 
 #[derive(Clone, Copy)]
 enum Reask<'a> {
     Fresh,
+    FreshKeeping(&'a OnceLock<Arc<str>>),
     Reselect,
     Paid(&'a Arc<str>),
 }

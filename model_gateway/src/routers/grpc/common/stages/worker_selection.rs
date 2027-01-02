@@ -12,7 +12,7 @@ use axum::{
     response::Response,
 };
 use futures::{future::Either, FutureExt};
-use openai_protocol::common::CachePartition;
+use openai_protocol::{common::CachePartition, UNKNOWN_MODEL_ID};
 use parking_lot::Mutex;
 use smg_grand_central::{
     engine::{Demands, EncodeItems, Identity, InProcess, MediaCounts, References, UnmetDemand},
@@ -40,7 +40,13 @@ use super::{
 use crate::observability::log_throttle::KeyedLogThrottle;
 use crate::{
     engine_host::hash_ring::HashRing,
-    middleware::{tenant_resolution::AcceptedAt, SHED_RETRY_AFTER_SECS},
+    middleware::{
+        concurrency::{
+            admit_selected_model, release_wildcard_admission, SelectedAdmission, SelectedWait,
+        },
+        tenant_resolution::AcceptedAt,
+        SHED_RETRY_AFTER_SECS,
+    },
     observability::{
         metrics::{metrics_labels, Metrics},
         selection_tag,
@@ -546,6 +552,36 @@ impl WorkerSelectionStage {
     }
 }
 
+fn selected_model_of(workers: &WorkerSelection) -> &str {
+    match workers {
+        WorkerSelection::Single { worker } => worker.model_id(),
+        WorkerSelection::Disaggregated { decode, .. } => decode.model_id(),
+    }
+}
+
+fn is_grpc_pinned_candidate_loss(resp: &Response) -> bool {
+    use crate::routers::{
+        common::placement::{refusal_reason, MODEL_NOT_FOUND_CODE, NO_AVAILABLE_WORKERS_CODE},
+        error::extract_error_code_from_response,
+    };
+    match extract_error_code_from_response(resp) {
+        MODEL_NOT_FOUND_CODE | "no_compatible_pd_pair" | "inference_pool_unavailable" => true,
+        NO_AVAILABLE_WORKERS_CODE => refusal_reason(resp).is_none_or(|r| {
+            !r.contains("Grand Central shed")
+                || r.contains(" under healthy")
+                || r.contains(" under admits")
+        }),
+        _ => false,
+    }
+}
+
+struct SelectRetry<'a> {
+    model: Option<&'a str>,
+    decode_places: Option<&'a [u32]>,
+    paid_admission: Option<&'a Arc<str>>,
+    paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
+}
+
 struct SelectionInputs<'a> {
     intermediate: Option<&'a multimodal::MultimodalIntermediate>,
     media_refs: bool,
@@ -799,6 +835,8 @@ impl<'a> SelectionInputs<'a> {
     fn placement<'b>(
         &'b self,
         candidate_filter: Option<CandidateFilter<'b>>,
+        paid_admission_kept: Option<&'b OnceLock<Arc<str>>>,
+        decode_places: Option<&'b [u32]>,
     ) -> PlacementInputs<'b> {
         PlacementInputs {
             text: self.text,
@@ -815,7 +853,8 @@ impl<'a> SelectionInputs<'a> {
             asked_again: false,
             missed: None,
             paid_admission: self.paid_admission.as_ref(),
-            paid_admission_kept: None,
+            paid_admission_kept,
+            decode_places,
             one_decode_room: self.one_decode_room,
         }
     }
@@ -838,7 +877,120 @@ fn state_caller(
 }
 
 impl WorkerSelectionStage {
-    async fn select(&self, ctx: &mut RequestContext) -> Result<(), Response> {
+    fn pinned_grpc_route<'a>(
+        &self,
+        pinned: &'a str,
+        fallback: &'a str,
+        scope: Option<&InferencePoolScope>,
+    ) -> Option<(&'a str, Option<Arc<[u32]>>)> {
+        if self.mode == WorkerSelectionMode::Regular {
+            let has_model = self
+                .worker_registry
+                .model_routing_snapshot(pinned)
+                .is_some_and(|s| match scope {
+                    Some(pool) => s
+                        .routing()
+                        .inference_pool(pool.key())
+                        .is_some_and(|c| c.grpc() > 0),
+                    None => !s.pool(RoutingPool::GrpcPipelineRegular).is_empty(),
+                });
+            return has_model.then_some((pinned, None));
+        }
+        let mode = self.policy_registry.pd_pairing_mode();
+        let has_model_pairs = self
+            .worker_registry
+            .model_routing_snapshot(pinned)
+            .is_some_and(|s| {
+                s.routing().has_grpc_pd_pairs(mode)
+                    && (self.mode != WorkerSelectionMode::EncodePrefillDecode
+                        || !s.pool(RoutingPool::GrpcEncode).is_empty())
+            });
+        if has_model_pairs {
+            return Some((pinned, None));
+        }
+        self.worker_registry
+            .get_routing_snapshot(fallback)
+            .routing()
+            .grpc_pd_decode_places(pinned)
+            .cloned()
+            .map(|places| (fallback, Some(places)))
+    }
+
+    fn select<'a>(
+        &'a self,
+        ctx: &'a mut RequestContext,
+    ) -> impl Future<Output = Result<(), Response>> + Send + 'a {
+        self.select_once(ctx, None)
+    }
+
+    #[cold]
+    async fn select_after_wait(
+        &self,
+        ctx: &mut RequestContext,
+        first_chosen: String,
+        first_wait: SelectedWait,
+        mut paid_admission: Option<Arc<str>>,
+    ) -> Result<(), Response> {
+        first_wait.await?;
+        let mut pinned_model = Some(first_chosen);
+        loop {
+            let pinned = pinned_model.take();
+            let scope = scope_of_meta(ctx.input.tenant_request_meta.as_ref());
+            let (model_override, decode_places) = match pinned.as_deref() {
+                Some(m) => match self.pinned_grpc_route(m, &ctx.input.model_id, scope) {
+                    Some((select_model, places)) => (Some(select_model.to_owned()), places),
+                    None => {
+                        release_wildcard_admission();
+                        continue;
+                    }
+                },
+                None => (None, None),
+            };
+            let kept = OnceLock::new();
+            let retry = SelectRetry {
+                model: model_override.as_deref(),
+                decode_places: decode_places.as_deref(),
+                paid_admission: paid_admission.as_ref(),
+                paid_admission_kept: paid_admission.is_none().then_some(&kept),
+            };
+            let result = self.select_once(ctx, Some(&retry)).await;
+            if paid_admission.is_none() {
+                paid_admission = kept.into_inner();
+            }
+            if let Err(resp) = result {
+                if pinned.is_some() && is_grpc_pinned_candidate_loss(&resp) {
+                    release_wildcard_admission();
+                    continue;
+                }
+                return Err(resp);
+            }
+            let Some(workers) = ctx.state.workers.take() else {
+                return Ok(());
+            };
+            let prefill_guard = ctx.state.pd_prefill_guard.take();
+            let chosen = selected_model_of(&workers);
+            match admit_selected_model(chosen, ctx.input.tenant_request_meta.as_ref()) {
+                SelectedAdmission::Ready => {
+                    ctx.state.pd_prefill_guard = prefill_guard;
+                    ctx.state.workers = Some(workers);
+                    return Ok(());
+                }
+                SelectedAdmission::Shed(resp) => return Err(resp),
+                SelectedAdmission::Wait(wait) => {
+                    let chosen = chosen.to_owned();
+                    drop((workers, prefill_guard));
+                    wait.await?;
+                    pinned_model = Some(chosen);
+                }
+            }
+        }
+    }
+
+    async fn select_once(
+        &self,
+        ctx: &mut RequestContext,
+        retry: Option<&SelectRetry<'_>>,
+    ) -> Result<(), Response> {
         if let Some(scope) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
             if self.mode != WorkerSelectionMode::Regular {
                 return Err(pool_unsupported_mode(format!(
@@ -860,7 +1012,11 @@ impl WorkerSelectionStage {
             "WorkerSelectionStage::execute",
         )?;
         let compiled_reading = ctx.state.reading.as_ref().is_some_and(|reading| reading.1);
-        let inputs = SelectionInputs::gather(
+        let first_kept = (retry.is_none()
+            && ctx.input.model_id == UNKNOWN_MODEL_ID
+            && self.policy_registry.engine().is_some())
+        .then(|| Box::new(OnceLock::new()));
+        let mut inputs = SelectionInputs::gather(
             self,
             &ctx.input,
             prep,
@@ -873,6 +1029,18 @@ impl WorkerSelectionStage {
             },
             compiled_reading,
         );
+        if let Some(r) = retry {
+            if let Some(m) = r.model {
+                inputs.model_id = m;
+            }
+            if let Some(paid) = r.paid_admission {
+                inputs.paid_admission = Some(Arc::clone(paid));
+            }
+        }
+        let paid_kept = retry
+            .and_then(|r| r.paid_admission_kept)
+            .or(first_kept.as_deref());
+        let decode_places = retry.and_then(|r| r.decode_places);
         ctx.state.sticky_key = self
             .policy_registry
             .sticky_key(inputs.headers, inputs.rid_key.as_deref())
@@ -946,7 +1114,7 @@ impl WorkerSelectionStage {
                                 &snapshot,
                                 RoutingPool::GrpcPipelineRegular,
                                 inputs.wire,
-                                &inputs.placement(None),
+                                &inputs.placement(None, None, None),
                                 caller().limited(inputs.context_requirements.output_tokens()),
                             );
                             let asked = self.admit_within_budget(ctx, accepted, ask.map(Ok));
@@ -961,7 +1129,7 @@ impl WorkerSelectionStage {
                     };
                     let mut hold = placement::RequestHold::default();
                     loop {
-                        let selected = self.select_regular(
+                        let selected = self.select_regular_keeping(
                             inputs.model_id,
                             inputs.context_requirements,
                             inputs.media,
@@ -980,6 +1148,7 @@ impl WorkerSelectionStage {
                             answer.take(),
                             Some(&hold),
                             inputs.paid_admission.as_ref(),
+                            paid_kept,
                         );
                         let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                             break selected;
@@ -998,7 +1167,7 @@ impl WorkerSelectionStage {
                                 inputs.wire,
                                 &PlacementInputs {
                                     hold: Some(&hold),
-                                    ..inputs.placement(None)
+                                    ..inputs.placement(None, None, None)
                                 },
                                 caller().limited(inputs.context_requirements.output_tokens()),
                             );
@@ -1055,7 +1224,11 @@ impl WorkerSelectionStage {
                     let lent = self.lends_a_pair_hold().then_some(&hold);
                     let placement = || PlacementInputs {
                         hold: lent,
-                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                        ..inputs.placement(
+                            inputs.media_refs.then_some(&accepts_refs),
+                            paid_kept,
+                            decode_places,
+                        )
                     };
                     let admitted = self
                         .admit_selection_within_budget(
@@ -1121,7 +1294,11 @@ impl WorkerSelectionStage {
                     let lent = self.lends_a_pair_hold().then_some(&hold);
                     let placement = || PlacementInputs {
                         hold: lent,
-                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                        ..inputs.placement(
+                            inputs.media_refs.then_some(&accepts_refs),
+                            paid_kept,
+                            decode_places,
+                        )
                     };
                     let admitting = self.admit_selection_within_budget(
                         ctx,
@@ -1171,9 +1348,6 @@ impl WorkerSelectionStage {
                 )
             }
         };
-        if let Some(guard) = prefill_guard {
-            ctx.state.pd_prefill_guard = Some(guard);
-        }
         // Push and prepared-input encoders process media references themselves;
         // rendezvous encoders require router-processed items.
         if self.mode == WorkerSelectionMode::EncodePrefillDecode
@@ -1212,8 +1386,28 @@ impl WorkerSelectionStage {
         }
         ensure_selection_meets_partition(&workers, inputs.partition, inputs.model_id)?;
 
-        ctx.state.workers = Some(workers);
-        Ok(())
+        if retry.is_some() {
+            ctx.state.pd_prefill_guard = prefill_guard;
+            ctx.state.workers = Some(workers);
+            return Ok(());
+        }
+        let chosen = selected_model_of(&workers);
+        match admit_selected_model(chosen, ctx.input.tenant_request_meta.as_ref()) {
+            SelectedAdmission::Ready => {
+                ctx.state.pd_prefill_guard = prefill_guard;
+                ctx.state.workers = Some(workers);
+                Ok(())
+            }
+            SelectedAdmission::Shed(resp) => Err(resp),
+            SelectedAdmission::Wait(wait) => {
+                let chosen = chosen.to_owned();
+                let paid = inputs
+                    .paid_admission
+                    .or_else(|| first_kept.and_then(|b| b.into_inner()));
+                drop((workers, prefill_guard));
+                Box::pin(self.select_after_wait(ctx, chosen, wait, paid)).await
+            }
+        }
     }
 }
 
@@ -1262,6 +1456,91 @@ impl WorkerSelectionStage {
         ctx: &mut DispatchContext,
         plan: &ExecutionPlan,
     ) -> Result<(), Response> {
+        let (workers, prefill_guard) = self.reselect_workers_once(ctx, plan, None, None).await?;
+        let chosen = selected_model_of(&workers);
+        match admit_selected_model(chosen, ctx.caller.as_ref()) {
+            SelectedAdmission::Ready => {
+                if let Some(guard) = prefill_guard {
+                    ctx.pd_prefill_guard = Some(guard);
+                }
+                ctx.workers = Some(workers);
+                Ok(())
+            }
+            SelectedAdmission::Shed(resp) => Err(resp),
+            SelectedAdmission::Wait(wait) => {
+                let chosen = chosen.to_owned();
+                drop((workers, prefill_guard));
+                Box::pin(self.reselect_after_wait(ctx, plan, chosen, wait)).await
+            }
+        }
+    }
+
+    #[cold]
+    async fn reselect_after_wait(
+        &self,
+        ctx: &mut DispatchContext,
+        plan: &ExecutionPlan,
+        first_chosen: String,
+        first_wait: SelectedWait,
+    ) -> Result<(), Response> {
+        first_wait.await?;
+        let mut pinned_model = Some(first_chosen);
+        loop {
+            let pinned = pinned_model.take();
+            let scope = scope_of_meta(ctx.caller.as_ref());
+            let (model_override, decode_places) = match pinned.as_deref() {
+                Some(m) => match self.pinned_grpc_route(m, &ctx.model_id, scope) {
+                    Some((select_model, places)) => (Some(select_model.to_owned()), places),
+                    None => {
+                        release_wildcard_admission();
+                        continue;
+                    }
+                },
+                None => (None, None),
+            };
+            let (workers, prefill_guard) = match self
+                .reselect_workers_once(
+                    ctx,
+                    plan,
+                    model_override.as_deref(),
+                    decode_places.as_deref(),
+                )
+                .await
+            {
+                Ok(selected) => selected,
+                Err(resp) if pinned.is_some() && is_grpc_pinned_candidate_loss(&resp) => {
+                    release_wildcard_admission();
+                    continue;
+                }
+                Err(refusal) => return Err(refusal),
+            };
+            let chosen = selected_model_of(&workers);
+            match admit_selected_model(chosen, ctx.caller.as_ref()) {
+                SelectedAdmission::Ready => {
+                    if let Some(guard) = prefill_guard {
+                        ctx.pd_prefill_guard = Some(guard);
+                    }
+                    ctx.workers = Some(workers);
+                    return Ok(());
+                }
+                SelectedAdmission::Shed(resp) => return Err(resp),
+                SelectedAdmission::Wait(wait) => {
+                    let chosen = chosen.to_owned();
+                    drop((workers, prefill_guard));
+                    wait.await?;
+                    pinned_model = Some(chosen);
+                }
+            }
+        }
+    }
+
+    async fn reselect_workers_once(
+        &self,
+        ctx: &mut DispatchContext,
+        plan: &ExecutionPlan,
+        model_override: Option<&str>,
+        decode_places: Option<&[u32]>,
+    ) -> Result<(WorkerSelection, Option<PrefillAhead>), Response> {
         if let Some(scope) = scope_of_meta(ctx.caller.as_ref()) {
             if self.mode != WorkerSelectionMode::Regular {
                 return Err(pool_unsupported_mode(format!(
@@ -1289,7 +1568,7 @@ impl WorkerSelectionStage {
             .derive_rid_key(ctx.routing.rid.as_deref());
         let cache_namespace = ctx.routing.cache_namespace;
         let headers = ctx.headers.as_ref();
-        let model_id = ctx.model_id.as_str();
+        let model_id = model_override.unwrap_or(ctx.model_id.as_str());
         let context_requirements = ctx.routing.context_requirements;
         let wire = Some(ctx.wire);
         let media_refs = ctx.wire.requires_media_refs;
@@ -1305,7 +1584,7 @@ impl WorkerSelectionStage {
                 && partition.met_by(worker)
         };
 
-        let workers = match self.mode {
+        let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
                 let (policies, caller, charged) = (
                     &self.policy_registry,
@@ -1380,7 +1659,7 @@ impl WorkerSelectionStage {
                                 )));
                             }
                         }
-                        WorkerSelection::Single { worker: w }
+                        (WorkerSelection::Single { worker: w }, None)
                     }
                     Err(miss) => {
                         // Held again: `reselect` turns the hold and selects again.
@@ -1440,6 +1719,7 @@ impl WorkerSelectionStage {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    decode_places,
                     one_decode_room,
                     ..Default::default()
                 };
@@ -1509,14 +1789,15 @@ impl WorkerSelectionStage {
                     {
                         return Err(Self::workers_unavailable(model_id));
                     }
-                    ctx.pd_prefill_guard = Some(guard);
-                    ctx.workers = Some(WorkerSelection::Disaggregated {
-                        encode_assignments: Some(assignments),
-                        prefill: p,
-                        decode: d,
-                        runtime_type,
-                    });
-                    return Ok(());
+                    return Ok((
+                        WorkerSelection::Disaggregated {
+                            encode_assignments: Some(assignments),
+                            prefill: p,
+                            decode: d,
+                            runtime_type,
+                        },
+                        Some(guard),
+                    ));
                 }
                 let (pair, guard) = self
                     .admit_pd_pair(
@@ -1543,14 +1824,12 @@ impl WorkerSelectionStage {
                         restated,
                     )
                     .await?;
-                ctx.pd_prefill_guard = Some(guard);
-                disaggregated(pair)
+                (disaggregated(pair), Some(guard))
             }
         };
         ensure_selection_meets_partition(&workers, partition, model_id)?;
 
-        ctx.workers = Some(workers);
-        Ok(())
+        Ok((workers, prefill_guard))
     }
 
     pub(crate) fn decode_again(
@@ -3274,6 +3553,56 @@ impl WorkerSelectionStage {
         hold: Option<&placement::RequestHold>,
         paid_admission: Option<&Arc<str>>,
     ) -> Result<Placed, placement::SingleMiss> {
+        self.select_regular_keeping(
+            model_id,
+            context,
+            media,
+            admits,
+            scope,
+            text,
+            tokens,
+            headers,
+            rid_key,
+            rid,
+            cache_namespace,
+            wire,
+            tried,
+            restated,
+            own,
+            answer,
+            hold,
+            paid_admission,
+            None,
+        )
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "selection threads every routing input the policy consumes"
+    )]
+    fn select_regular_keeping(
+        &self,
+        model_id: &str,
+        context: ContextRequirements,
+        media: MediaDemands,
+        admits: Option<CandidateFilter<'_>>,
+        scope: Option<&InferencePoolScope>,
+        text: Option<&str>,
+        tokens: Option<&[u32]>,
+        headers: Option<&HeaderMap>,
+        rid_key: Option<&str>,
+        rid: Option<&str>,
+        cache_namespace: Option<CacheNamespace>,
+        wire: Option<WireConstraint>,
+        tried: &[String],
+        restated: impl FnOnce() -> placement::Stated,
+        own: placement::OwnPlacer,
+        answer: Option<placement::AskedSingle<'_>>,
+        hold: Option<&placement::RequestHold>,
+        paid_admission: Option<&Arc<str>>,
+        paid_admission_kept: Option<&OnceLock<Arc<str>>>,
+    ) -> Result<Placed, placement::SingleMiss> {
         let _pool_hold = placement::arm_pool_hold(
             hold,
             &self.policy_registry,
@@ -3316,6 +3645,7 @@ impl WorkerSelectionStage {
             answer,
             hold,
             paid_admission,
+            paid_admission_kept,
         )
     }
 
@@ -3352,6 +3682,7 @@ impl WorkerSelectionStage {
             None,
             None,
             None,
+            None,
         )
         .ok()
         .map(Placed::into_worker)
@@ -3380,6 +3711,7 @@ impl WorkerSelectionStage {
         answer: Option<placement::AskedSingle<'_>>,
         hold: Option<&placement::RequestHold>,
         paid_admission: Option<&Arc<str>>,
+        paid_admission_kept: Option<&OnceLock<Arc<str>>>,
     ) -> Result<Placed, placement::SingleMiss> {
         let media = MediaDemands::NONE.with_wire(wire);
         let pinned = |worker: &dyn Worker| {
@@ -3415,7 +3747,8 @@ impl WorkerSelectionStage {
                 asked_again: false,
                 missed: None,
                 paid_admission,
-                paid_admission_kept: None,
+                paid_admission_kept,
+                decode_places: None,
                 one_decode_room: OneDecodeRoom::Never,
             },
             stated,

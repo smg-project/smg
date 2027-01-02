@@ -166,6 +166,8 @@ pub(crate) struct PlacementInputs<'a> {
     pub missed: Option<&'a OnceLock<ByHost>>,
     pub paid_admission: Option<&'a Arc<str>>,
     pub paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
+    /// Optional sorted positions into `PdPairIndex::decode_pool` restricting decode selection.
+    pub decode_places: Option<&'a [u32]>,
     pub one_decode_room: OneDecodeRoom,
 }
 
@@ -3281,7 +3283,9 @@ fn relaxed_pair(
                 continue;
             }
             let Some(decode) = overload::least_loaded_uniform(
-                pairs.partners[i].iter().filter(|d| routable(d)),
+                pairs.partners[i].iter().filter(|d| {
+                    decode_place_allowed(pairs, inputs.decode_places, d) && routable(d)
+                }),
                 &mut rng,
             ) else {
                 continue;
@@ -3618,18 +3622,34 @@ fn classic_pair(
             }
             Err(PairMiss::NobodyOpen(failure) | PairMiss::Final(failure)) => return Err(failure),
         };
-        let failed_pool: &[Arc<dyn Worker>] = if matches!(failure.role, WorkerRole::Prefill) {
-            &pairs.prefill
+        let came_free = if matches!(failure.role, WorkerRole::Decode) {
+            match inputs.decode_places {
+                Some(places) => places.iter().any(|&pos| {
+                    pairs.decode_pool.get(pos as usize).is_some_and(|w| {
+                        w.is_available()
+                            && WireConstraint::admits(wire, w.as_ref())
+                            && inputs
+                                .candidate_filter
+                                .is_none_or(|accepts| accepts(w.as_ref()))
+                    })
+                }),
+                None => pairs.decode_pool.iter().any(|w| {
+                    w.is_available()
+                        && WireConstraint::admits(wire, w.as_ref())
+                        && inputs
+                            .candidate_filter
+                            .is_none_or(|accepts| accepts(w.as_ref()))
+                }),
+            }
         } else {
-            &pairs.decode_pool
+            pairs.prefill.iter().any(|w| {
+                w.is_available()
+                    && WireConstraint::admits(wire, w.as_ref())
+                    && inputs
+                        .candidate_filter
+                        .is_none_or(|accepts| accepts(w.as_ref()))
+            })
         };
-        let came_free = failed_pool.iter().any(|w| {
-            w.is_available()
-                && WireConstraint::admits(wire, w.as_ref())
-                && inputs
-                    .candidate_filter
-                    .is_none_or(|accepts| accepts(w.as_ref()))
-        });
         if !came_free {
             return Err(failure);
         }
@@ -3849,7 +3869,10 @@ fn with_pair_request<'e, R>(
         Some(claimed) => claimed,
         None => &gates,
     };
-    let lists = PairLists::of(prefill, decode, classes, admission);
+    let mut lists = PairLists::of(prefill, decode, classes, admission);
+    if let Some(places) = inputs.decode_places {
+        lists.decode_places = Some(places);
+    }
     let mut tried = TriedIds::new();
     if retained.is_some() {
         use smg_grand_central::engine::WorkerId;
@@ -3915,7 +3938,7 @@ fn with_pair_request<'e, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
-    if inputs.paid_admission.is_some() {
+    if inputs.paid_admission.is_some() || inputs.paid_admission_kept.is_some() {
         request.paid_admission = Some(&paid);
     }
     let targeted = request.pair_already_targeted;
@@ -3933,14 +3956,21 @@ fn with_pair_request<'e, R>(
     request.asked_again = again;
     // An ask made again states no ticket: the first ask handed the turn back.
     request.ticket = inputs.hold.filter(|_| !again).and_then(RequestHold::stated);
-    if engine.issues_session_ids() {
+    let answer = if engine.issues_session_ids() {
         let own = request.explain_id_header.unwrap_or_default();
         let issued = IssuedSession::over(request.headers, own);
         request.issued_session = Some(&issued);
         let answer = ask(&mut request);
-        return says(answer, &issued);
+        says(answer, &issued)
+    } else {
+        ask(&mut request)
+    };
+    if let Some(kept) = inputs.paid_admission_kept {
+        if let Some(name) = paid.into_inner() {
+            let _ = kept.set(name);
+        }
     }
-    ask(&mut request)
+    answer
 }
 
 #[inline(never)]
@@ -4232,11 +4262,10 @@ fn pair_came_free(
         return false;
     }
     let unfiltered = wire.is_none() && inputs.candidate_filter.is_none();
-    let open = |pool: &[Arc<dyn Worker>], side: PairSide| {
-        if unfiltered {
-            return overload::any_available_with(pool, pairs.side_summary(side));
-        }
-        pool.iter().any(|worker| {
+    let prefill_open = if unfiltered {
+        overload::any_available_with(&pairs.prefill, pairs.side_summary(PairSide::Prefill))
+    } else {
+        pairs.prefill.iter().any(|worker| {
             overload::scan_step();
             WireConstraint::admits(wire, worker.as_ref())
                 && inputs
@@ -4245,7 +4274,32 @@ fn pair_came_free(
                 && worker.is_available()
         })
     };
-    open(&pairs.prefill, PairSide::Prefill) && open(&pairs.decode_pool, PairSide::Decode)
+    if !prefill_open {
+        return false;
+    }
+    match inputs.decode_places {
+        None if unfiltered => {
+            overload::any_available_with(&pairs.decode_pool, pairs.side_summary(PairSide::Decode))
+        }
+        None => pairs.decode_pool.iter().any(|worker| {
+            overload::scan_step();
+            WireConstraint::admits(wire, worker.as_ref())
+                && inputs
+                    .candidate_filter
+                    .is_none_or(|accepts| accepts(worker.as_ref()))
+                && worker.is_available()
+        }),
+        Some(places) => places.iter().any(|&pos| {
+            pairs.decode_pool.get(pos as usize).is_some_and(|worker| {
+                overload::scan_step();
+                WireConstraint::admits(wire, worker.as_ref())
+                    && inputs
+                        .candidate_filter
+                        .is_none_or(|accepts| accepts(worker.as_ref()))
+                    && worker.is_available()
+            })
+        }),
+    }
 }
 
 fn stated_before(stated: Stated) -> impl FnOnce() -> Stated {
@@ -4606,6 +4660,23 @@ enum PairMiss {
     Final(Box<PairFailure>),
 }
 
+fn decode_place_allowed(
+    pairs: &PdPairIndex,
+    places: Option<&[u32]>,
+    worker: &Arc<dyn Worker>,
+) -> bool {
+    let Some(places) = places else {
+        return true;
+    };
+    let (_, decode_pool_kind) = pairs.wire.pools();
+    pairs
+        .generation()
+        .pool_member_index(decode_pool_kind)
+        .and_then(|idx| idx.position_of(&pairs.decode_pool, worker))
+        .and_then(|pos| u32::try_from(pos).ok())
+        .is_some_and(|pos| places.binary_search(&pos).is_ok())
+}
+
 fn pair_pass(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -4621,6 +4692,8 @@ fn pair_pass(
                 .candidate_filter
                 .is_none_or(|accepts| accepts(w.as_ref()))
     };
+    let decode_admitted =
+        |w: &Arc<dyn Worker>| admitted(w) && decode_place_allowed(pairs, inputs.decode_places, w);
     let shedding = registry.overload_shed_enabled();
     let vetoed_alone = |pool: &[Arc<dyn Worker>]| {
         pool.iter()
@@ -4638,7 +4711,23 @@ fn pair_pass(
     let lift_prefill = !shedding
         && prefill_policy.balances_load_against_affinity()
         && vetoed_alone(&pairs.prefill);
-    let lift_decode = lifted(&pairs.decode_pool);
+    let lift_decode = match inputs.decode_places {
+        Some(places) => {
+            !shedding
+                && !places.iter().any(|&pos| {
+                    pairs
+                        .decode_pool
+                        .get(pos as usize)
+                        .is_some_and(|w| admitted(w) && w.is_available())
+                })
+                && places.iter().any(|&pos| {
+                    pairs.decode_pool.get(pos as usize).is_some_and(|w| {
+                        admitted(w) && overload::vetoed_by_overload_alone(w.as_ref())
+                    })
+                })
+        }
+        None => lifted(&pairs.decode_pool),
+    };
     let eligible = |w: &Arc<dyn Worker>, lift: bool| {
         admitted(w)
             && (w.is_available() || (lift && overload::vetoed_by_overload_alone(w.as_ref())))
@@ -4670,14 +4759,28 @@ fn pair_pass(
     }
 
     let partner_open = |d: &Arc<dyn Worker>, runtime: Option<RuntimeType>| {
-        eligible(d, lift_decode) && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
+        decode_admitted(d)
+            && (d.is_available() || (lift_decode && overload::vetoed_by_overload_alone(d.as_ref())))
+            && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
     };
     // Two caches: one prefill can ask for its own runtime and then for any.
     let mut any_open = [LastList::new(), LastList::new()];
     let mut can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
         let partners = &pairs.partners[i];
         any_open[usize::from(runtime.is_some())].get_or_ask(partners, runtime, || {
-            partners.iter().any(|d| partner_open(d, runtime))
+            if let Some(places) = inputs
+                .decode_places
+                .filter(|_| Arc::ptr_eq(partners, &pairs.decode_pool))
+            {
+                places.iter().any(|&pos| {
+                    pairs.decode_pool.get(pos as usize).is_some_and(|d| {
+                        eligible(d, lift_decode)
+                            && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
+                    })
+                })
+            } else {
+                partners.iter().any(|d| partner_open(d, runtime))
+            }
         })
     };
     if !pairs.prefill.iter().any(&prefill_eligible) {
@@ -4723,7 +4826,15 @@ fn pair_pass(
         } else {
             (WorkerRole::Decode, &pairs.decode_pool)
         };
-        let admitted = admitted_pool(failed_pool, wire, inputs);
+        let admitted = match (role, inputs.decode_places) {
+            (WorkerRole::Decode, Some(places)) => places
+                .iter()
+                .filter_map(|&pos| pairs.decode_pool.get(pos as usize))
+                .filter(|w| admitted(w))
+                .cloned()
+                .collect(),
+            _ => admitted_pool(failed_pool, wire, inputs),
+        };
         if let Some(pair) = relaxed_pair(
             registry,
             model_id,
