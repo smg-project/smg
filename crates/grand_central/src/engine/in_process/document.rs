@@ -27,6 +27,7 @@ use crate::{
         view::{fingerprint, Phase},
     },
     names::{numbered, ProfileCollapses},
+    stages::Lifecycle,
     store::{GatewayId, StaleGeneration},
     tracking::{
         lease::{EventKind, EventSet, Membership},
@@ -336,7 +337,7 @@ impl InForce {
         // [`InForce::hears`]: a limit's true-up takes the end of a lease.
         let hears = spec.engine().hears_untrued();
         let hears_beside_table = spec.engine().hears_beside_table();
-        let tells_ends = spec.engine().hears_sends().contains(EventKind::Completed);
+        let tells_ends = spec.engine().hears().contains(EventKind::Completed);
         let counts_ended = spec.engine().counting_ended().next().is_some();
         let needs = spec.needs();
         let seat_flags = spec.engine().seat_flags();
@@ -785,6 +786,7 @@ impl InProcess {
         let standing = self.document.load_full();
         let (stood, offered) = (standing.spec.generation(), spec.generation());
         if offered <= stood {
+            spec.engine().retire_claims(None);
             self.spec_rejected();
             return Err(StaleGeneration {
                 standing: stood,
@@ -871,9 +873,8 @@ impl InProcess {
         }
         self.keep_bookings(&next);
         self.document.store(next);
-        standing
-            .spec
-            .retire_claims(Some(&self.document.load().spec));
+        let (old, cur) = (standing.spec.engine(), self.document.load());
+        old.retire_claims(Some(cur.spec.engine()));
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();

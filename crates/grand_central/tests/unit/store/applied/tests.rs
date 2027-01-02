@@ -2284,11 +2284,65 @@ bindings:
     #[test]
     fn removing_profile_with_panicking_forwards_to_completes_apply_and_retires_claim() {
         #[derive(Debug)]
-        struct PanicsInForwardsTo;
+        struct PanicsInForwardsTo(Arc<AtomicBool>, Arc<AtomicBool>);
 
         impl Lifecycle for PanicsInForwardsTo {
             fn forwards_to<'a>(&'a self, _: &mut Forwarding<'a>) {
                 panic!("forwards_to must not run during claim retirement")
+            }
+
+            fn hears(&self) -> EventSet {
+                assert!(
+                    !self.0.load(Ordering::Acquire),
+                    "hears must not run during claim retirement"
+                );
+                EventSet::NONE
+            }
+
+            fn stable_hears(&self) -> EventSet {
+                assert!(
+                    !self.0.load(Ordering::Acquire),
+                    "stable_hears must not run during claim retirement"
+                );
+                EventSet::NONE
+            }
+
+            fn keeps_loads(&self) -> bool {
+                assert!(
+                    !self.0.load(Ordering::Acquire),
+                    "keeps_loads must not run during claim retirement"
+                );
+                false
+            }
+
+            fn needs_lifecycle(&self) -> bool {
+                assert!(
+                    !self.0.load(Ordering::Acquire),
+                    "needs_lifecycle must not run during claim retirement"
+                );
+                false
+            }
+
+            fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+                assert!(
+                    !self.1.load(Ordering::Acquire),
+                    "lasting_part must not run during engine teardown"
+                );
+                None
+            }
+
+            fn on_membership(&self, _: &Membership<'_>) {
+                assert!(
+                    !self.0.load(Ordering::Acquire),
+                    "on_membership must not run during claim retirement"
+                );
+            }
+
+            fn on_signal(&self, _: &Signal<'_>) {
+                assert!(
+                    !self.0.load(Ordering::Acquire),
+                    "on_signal must not run during claim retirement"
+                );
             }
         }
 
@@ -2308,11 +2362,19 @@ bindings:
             }
         }
 
+        let armed = Arc::new(AtomicBool::new(false));
+        let teardown_armed = Arc::new(AtomicBool::new(false));
         let shared = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
         let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
         catalog.plugin(&shared).expect("register shared-p");
+        let (armed_cb, teardown_cb) = (Arc::clone(&armed), Arc::clone(&teardown_armed));
         catalog
-            .scorer("panic-forwards", || Box::new(PanicsInForwardsTo))
+            .scorer("panic-forwards", move || {
+                Box::new(PanicsInForwardsTo(
+                    Arc::clone(&armed_cb),
+                    Arc::clone(&teardown_cb),
+                ))
+            })
             .expect("register panic-forwards");
 
         let doc1: PolicySpec = serde_yaml::from_str(
@@ -2372,30 +2434,200 @@ bindings:
         assert!(!copy.engine().hears().contains(EventKind::Membership));
 
         let spec2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("valid gen 2");
+        armed.store(true, Ordering::Release);
         store
             .apply(spec2)
-            .expect("removing profile with panicking forwards_to must publish cleanly");
+            .expect("removing profile with panicking lifecycle must publish cleanly");
         assert_eq!(store.snapshot().spec().generation(), 2);
         assert!(
             copy.engine().hears().contains(EventKind::Membership),
-            "removed profile claim must retire without invoking forwards_to"
+            "removed profile claim must retire without invoking stage callbacks"
         );
         copy.engine()
             .on_membership(&Membership::Added(WorkerId(99)));
         assert_eq!(shared.counts(), (1, 1, 0));
         drop(old);
 
+        armed.store(false, Ordering::Release);
         let spec_drop = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("valid drop gen");
         let engine_drop = InProcess::new(spec_drop);
         let copy_drop =
             engine_drop.spec().copies_validator()(&copy_doc, &catalog, &[]).expect("copy drop");
         assert!(!copy_drop.engine().hears().contains(EventKind::Membership));
         let _ = engine_drop.limits_rates();
+        armed.store(true, Ordering::Release);
+        teardown_armed.store(true, Ordering::Release);
         drop(engine_drop);
         assert!(copy_drop.engine().hears().contains(EventKind::Membership));
         copy_drop
             .engine()
             .on_membership(&Membership::Added(WorkerId(100)));
         assert_eq!(shared.counts(), (1, 2, 0));
+
+        armed.store(false, Ordering::Release);
+        teardown_armed.store(false, Ordering::Release);
+        let spec_retire = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("valid retire gen");
+        let engine_retire = InProcess::new(spec_retire);
+        let copy_retire =
+            engine_retire.spec().copies_validator()(&copy_doc, &catalog, &[]).expect("copy retire");
+        assert!(!copy_retire.engine().hears().contains(EventKind::Membership));
+        armed.store(true, Ordering::Release);
+        teardown_armed.store(true, Ordering::Release);
+        engine_retire.retire();
+        assert!(copy_retire.engine().hears().contains(EventKind::Membership));
+        copy_retire
+            .engine()
+            .on_membership(&Membership::Added(WorkerId(101)));
+        assert_eq!(shared.counts(), (1, 3, 0));
+    }
+
+    #[test]
+    fn standalone_shadow_engine_joining_live_spec_replaces_live_claim_with_copy_claim() {
+        let shared = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&shared).expect("register shared-p");
+
+        let make_doc = |generation: u64| -> PolicySpec {
+            let mut doc: PolicySpec = serde_yaml::from_str(
+                "\
+apiVersion: smg.policy/v1
+plugins:
+  shared-p: {}
+profiles:
+  shadowed:
+    score: [shared-p]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: shadowed
+    shadow: { percent: 100 }
+",
+            )
+            .expect("parse policy");
+            doc.generation = generation;
+            doc
+        };
+
+        let doc1 = make_doc(1);
+        let doc2 = make_doc(2);
+        let live_spec = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("live gen 1");
+        let live_engine = InProcess::new(live_spec);
+        let copy_gen1 =
+            AppliedSpec::validate_in(&doc1.for_copies().expect("copies 1"), &catalog, &[])
+                .expect("standalone copy gen 1");
+        let shadow_engine = InProcess::new(copy_gen1);
+
+        let copy_gen2 = live_engine.spec().copies_validator()(
+            &doc2.for_copies().expect("copies 2"),
+            &catalog,
+            &[],
+        )
+        .expect("copy gen 2");
+        shadow_engine.apply(copy_gen2).expect("apply copy gen 2");
+
+        assert!(
+            !shadow_engine
+                .spec()
+                .engine()
+                .hears()
+                .contains(EventKind::Membership),
+            "shadow engine joining a live spec must replace its standalone live claim with a copy claim"
+        );
+        let added_before = shared.counts().1;
+        live_engine.joined("http://w1:8000");
+        shadow_engine.joined("http://w1:8000");
+        assert_eq!(
+            shared.counts().1 - added_before,
+            1,
+            "joining live spec must deduplicate membership notifications across both engines"
+        );
+
+        drop(live_engine);
+        assert!(shadow_engine
+            .spec()
+            .engine()
+            .hears()
+            .contains(EventKind::Membership));
+        shadow_engine.joined("http://w2:8000");
+        assert_eq!(shared.counts().1 - added_before, 2);
+    }
+
+    #[test]
+    fn discarded_incoming_copy_profile_clone_cannot_silence_later_rebuilt_generation() {
+        let shadow_only = SharedPlugin::new("shadow-b", EventSet::of([EventKind::Membership]));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&shadow_only).expect("register shadow-b");
+
+        let plain_live_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+profiles:
+  p: { pick: random }
+bindings:
+  - match: { model: \"*\" }
+    profile: p
+",
+        )
+        .expect("parse plain live");
+        let make_copy = |generation: u64, weight: f32| -> PolicySpec {
+            let mut doc: PolicySpec = serde_yaml::from_str(&format!(
+                "\
+apiVersion: smg.policy/v1
+plugins:
+  shadow-b: {{}}
+profiles:
+  shadow-p:
+    score:
+      - shadow-b: {{ weight: {weight} }}
+    pick: best
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: shadow-p
+"
+            ))
+            .expect("parse copy");
+            doc.generation = generation;
+            doc
+        };
+
+        let live_spec =
+            AppliedSpec::validate_in(&plain_live_doc, &catalog, &[]).expect("valid live");
+        let validate = live_spec.copies_validator();
+        let gen1 = validate(&make_copy(1, 1.0), &catalog, &[]).expect("gen 1");
+        let copy_engine = InProcess::new(gen1);
+
+        let gen2 = validate(&make_copy(2, 1.0), &catalog, &[]).expect("gen 2");
+        let retained_gen2 = Arc::clone(&gen2.engine().profiles()[0]);
+        copy_engine.apply(gen2).expect("apply unchanged gen 2");
+
+        let gen3 = validate(&make_copy(3, 2.0), &catalog, &[]).expect("gen 3");
+        copy_engine.apply(gen3).expect("apply rebuilt gen 3");
+
+        assert!(
+            copy_engine
+                .spec()
+                .engine()
+                .hears()
+                .contains(EventKind::Membership),
+            "retained clone of discarded incoming gen 2 profile must not silence rebuilt gen 3"
+        );
+        copy_engine.joined("http://w1:8000");
+        assert_eq!(shadow_only.counts().1, 1);
+        drop(retained_gen2);
+
+        let stale = validate(&make_copy(3, 3.0), &catalog, &[]).expect("stale gen 3");
+        let retained_stale = Arc::clone(&stale.engine().profiles()[0]);
+        assert!(copy_engine.apply(stale).is_err());
+
+        let gen4 = validate(&make_copy(4, 4.0), &catalog, &[]).expect("gen 4");
+        copy_engine.apply(gen4).expect("apply rebuilt gen 4");
+        assert!(copy_engine
+            .spec()
+            .engine()
+            .hears()
+            .contains(EventKind::Membership));
+        copy_engine.joined("http://w2:8000");
+        assert_eq!(shadow_only.counts().1, 2);
+        drop(retained_stale);
     }
 }

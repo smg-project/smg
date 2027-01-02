@@ -20,7 +20,7 @@ use crate::engine::{
     Refusals,
 };
 #[cfg(feature = "in-process")]
-use crate::stages::{registry::ClaimHub, Lifecycle};
+use crate::stages::registry::ClaimHub;
 #[cfg(feature = "in-process")]
 use crate::sync_barrier::SyncBox;
 use crate::{
@@ -212,7 +212,8 @@ impl AppliedSpec {
     ) -> Result<Self, SpecError> {
         let mut checked = NamedBuilds::new();
         #[cfg(feature = "in-process")]
-        let track = (!document.plugins.is_empty()).then(|| prior.unwrap_or_else(ClaimTrack::live));
+        let track = (!document.plugins.is_empty())
+            .then(|| prior.unwrap_or_else(|| ClaimTrack::new(&Arc::default(), true)));
         #[cfg(not(feature = "in-process"))]
         let track = prior;
         let purpose = if cfg!(feature = "in-process") {
@@ -231,7 +232,7 @@ impl AppliedSpec {
             .then(|| document.for_copies())
             .flatten()
         {
-            let copy = track.as_ref().map(|t| ClaimTrack::copy(&t.0));
+            let copy = track.as_ref().map(|t| ClaimTrack::new(&t.0, false));
             let built = Self::build(&copies, catalog, denied_headers, None, copy)?;
             for (at, b) in document.bindings.iter().enumerate() {
                 let Some(shadow) = &b.shadow else {
@@ -250,8 +251,11 @@ impl AppliedSpec {
             spec
         };
         #[cfg(feature = "in-process")]
+        let mut spec = spec;
+        #[cfg(feature = "in-process")]
         if let Some(track) = track {
             let _ = spec.shared.1.set(Arc::clone(&track.0));
+            spec.engine.claim_retire = track.take_profiles();
         }
         Ok(spec)
     }
@@ -266,7 +270,8 @@ impl AppliedSpec {
         let claims = Arc::clone(self.shared.1.get_or_init(Arc::default));
         move |doc, catalog, denied| {
             ClaimHub::with_build_lock(&claims, |root| {
-                Self::build(doc, catalog, denied, None, Some(ClaimTrack::copy(root)))
+                let copy = ClaimTrack::new(root, false);
+                Self::build(doc, catalog, denied, None, Some(copy))
             })
         }
     }
@@ -552,30 +557,10 @@ impl AppliedSpec {
             read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
         };
         // Merge lineages before `Engine::keep_from` drops incoming profiles so copies cannot steal kept claims.
-        self.merge_claims_into(standing);
-        self.engine.keep_from(&standing.engine, same, true);
-    }
-
-    #[cfg(feature = "in-process")]
-    fn merge_claims_into(&self, standing: &Self) {
-        let prev = standing
-            .shared
-            .1
-            .get_or_init(|| self.shared.1.get().cloned().unwrap_or_default());
+        let cell = &standing.shared.1;
+        let prev = cell.get_or_init(|| self.shared.1.get().cloned().unwrap_or_default());
         ClaimHub::merge(self.shared.1.get_or_init(|| Arc::clone(prev)), prev);
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(crate) fn retire_claims(&self, kept: Option<&Self>) {
-        if self.built_from.plugins.is_empty() {
-            return;
-        }
-        for p in self.engine.profiles() {
-            if !kept.is_some_and(|k| k.engine.profiles().iter().any(|n| Arc::ptr_eq(p, n))) {
-                p.scorers.iter().for_each(|w| w.scorer.retire_claim());
-                p.picker.retire_claim();
-            }
-        }
+        self.engine.keep_from(&standing.engine, same, true);
     }
 
     /// Fallback block size in tokens when neither the request nor a record specifies one.

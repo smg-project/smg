@@ -1800,6 +1800,10 @@ impl PolicySpec {
         let overriding = override_at.is_some();
         let sent_checked = overriding || self.for_copies;
         for (name, profile) in &self.profiles {
+            #[cfg(feature = "in-process")]
+            if let Some(track) = claims {
+                track.begin_profile();
+            }
             let (built, by_key, asked, sizes_sends) = check_profile(
                 name,
                 profile,

@@ -244,7 +244,7 @@ pub struct InProcess {
 
 impl Drop for InProcess {
     fn drop(&mut self) {
-        self.document.load().spec.retire_claims(None);
+        self.document.load().spec.engine().retire_claims(None);
     }
 }
 

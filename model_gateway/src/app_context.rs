@@ -875,7 +875,10 @@ impl AppContextBuilder {
             spec.map_err(|refused| format!("Grand Central: {refused}"))?;
             let config = router_config.clone();
             let specs: CopySpecs = Box::new(move |own| {
-                let spec = config.hosted_policy_with(own, &stages, &validate_copies);
+                let denied = config.denied_view_headers();
+                let spec = own
+                    .writes_no_audit_profile()
+                    .and_then(|()| validate_copies(own, &stages, &denied));
                 spec.inspect_err(|error| warn!("A set of shadow workers gets no copies: {error}"))
                     .ok()
             });

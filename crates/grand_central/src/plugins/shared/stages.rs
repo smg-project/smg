@@ -264,7 +264,7 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
             self.observes,
             self.bound.sized_lease_events(),
             #[cfg(feature = "in-process")]
-            self.membership.is_some(),
+            self.membership.as_ref().map_or(0, MembershipClaim::role),
         );
     }
 }
@@ -620,13 +620,6 @@ macro_rules! forward_lifecycle {
                 self.fallback
                     .as_ref()
                     .map_or(forwards, |fallback| forwards.union(fallback.stable_hears()))
-            }
-
-            fn retire_claim(&self) {
-                #[cfg(feature = "in-process")]
-                if let Some(claim) = &self.forwards.membership {
-                    claim.retire();
-                }
             }
 
             // The plugin outlives the stage, and a fallback does not.
