@@ -1,4 +1,5 @@
 mod bounds;
+mod cross_tier_parent_lookup;
 mod differential_fuzz;
 mod shapes;
 mod zero_copy_hashes;
