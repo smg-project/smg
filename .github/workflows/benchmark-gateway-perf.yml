@@ -24,6 +24,8 @@ on:
       - '!model_gateway/**/*_test.rs'
       - '!model_gateway/**/test_*.rs'
       - '!model_gateway/benches/**'
+      - '!model_gateway/integration/**'
+      - '!model_gateway/test_harness/**'
       - '!crates/**/tests/**'
       - '!crates/**/*_test.rs'
       - '!crates/**/test_*.rs'
@@ -32,6 +34,10 @@ on:
       - '!crates/tokenizer/src/python_chat*'
       - '!crates/tokenizer/src/python_chat/**'
       - '!crates/engine_servicer/**'
+      - '!crates/gateway_api/**'
+      - '!crates/gateway_e2e/**'
+      - '!crates/grand_central_perf/**'
+      - '!crates/symphony/fuzz/**'
       - '!**/*.md'
   workflow_dispatch:
 
@@ -68,13 +74,10 @@ jobs:
           # carry line tables, and this job builds without them (the build step says why).
           cache: 'false'
 
-      # The pull request's side: the gateway ALONE first (building it together with
-      # another package changes its binary through feature unification; the base is built
-      # by the same line), then the mock engine, the client and the driver (the
-      # gateway-perf binary of crates/gateway_perf), which serve both sides. Each binary
-      # is copied the moment its build ends: the checkout of the base below replaces
-      # target/release/smg.
-      - name: Build the pull request's gateway, the mock engine, the client and the driver
+      # Both gateways build first, alone, so the base reuses target/release directly and an
+      # unchanged gateway image can skip the helper builds and the mock-bed run below.
+      - name: Build the pull request's gateway
+        id: pr
         timeout-minutes: 60
         env:
           # The release profile with frame pointers, the same on both sides of the comparison,
@@ -91,9 +94,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gateway-perf/pr" "$RUNNER_TEMP/gateway-perf/base"
           cargo build --release -p smg --bin smg
           cp target/release/smg "$RUNNER_TEMP/gateway-perf/pr/smg"
-          cargo build --release -p mock-worker --bin mock-worker --bin stress_load
-          cargo build --release -p gateway-perf
-          cp target/release/mock-worker target/release/stress_load target/release/gateway-perf "$RUNNER_TEMP/gateway-perf/"
 
       # The base: on a pull_request event the checkout is the merge ref, whose first parent is
       # the base branch's tip; on a dispatch it is the branch's tip itself, so the base is
@@ -121,6 +121,65 @@ jobs:
           cp target/release/smg "$RUNNER_TEMP/gateway-perf/base/smg"
           git checkout --quiet "$head"
 
+      # When a pull request without ci:full touches none of the bed's own files and both
+      # gateways load the same ELF image (scripts/bench_gate.py), skip the helper builds
+      # and the mock-bed run.
+      - name: Check whether the gateway binary changed
+        id: image
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          BASE_DESC: ${{ steps.base.outputs.desc }}
+        run: |
+          if ! git diff --quiet "$BASE_SHA" HEAD -- \
+            .github/workflows/benchmark-gateway-perf.yml \
+            .github/bench-gates/gateway-perf.toml \
+            scripts/bench/grpc_stress/bed.sh \
+            crates/gateway_perf/Cargo.toml \
+            crates/gateway_perf/src \
+            crates/mock_worker/Cargo.toml \
+            crates/mock_worker/src; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          same=$(python3 - "$RUNNER_TEMP/gateway-perf/base/smg" "$RUNNER_TEMP/gateway-perf/pr/smg" <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, "scripts")
+          import bench_gate
+
+          base, pr = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          if bench_gate.sha256_of(base) == bench_gate.sha256_of(pr):
+              print("true (byte-identical)")
+          else:
+              b_img, p_img = bench_gate.image_of(base), bench_gate.image_of(pr)
+              print("true (identical ELF loadable image)" if b_img is not None and b_img == p_img else "false")
+          PY
+          )
+          echo "gateway image match: $same"
+          case "$same" in
+            true*)
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Base = $BASE_SHA ($BASE_DESC), head = $(git rev-parse HEAD): [skip] compiled \`smg\` image identical ($same); skipping helper builds and mock-bed run." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Build the mock engine, the client and the driver
+        id: helpers
+        if: steps.image.outputs.skip != 'true'
+        timeout-minutes: 30
+        env:
+          # Match the gateway's release flags so Cargo reuses target/release dependencies.
+          RUSTFLAGS: -C force-frame-pointers=yes
+          CFLAGS: -fno-omit-frame-pointer
+        run: |
+          source "$HOME/.cargo/env"
+          cargo build --release -p mock-worker --bin mock-worker --bin stress_load
+          cargo build --release -p gateway-perf
+          cp target/release/mock-worker target/release/stress_load target/release/gateway-perf "$RUNNER_TEMP/gateway-perf/"
+
       # Three paths, 4,000 requests per cell at half the bed's rates (a hosted runner has
       # four cores for the gateway, four engines and the client together), three
       # interleaved repeats per side. The driver writes the tables to the step summary.
@@ -130,6 +189,7 @@ jobs:
       # some are missing and more once they are read back from disk.
       - name: Measure base against head on the mock bed
         id: measure
+        if: steps.image.outputs.skip != 'true'
         timeout-minutes: 30
         run: |
           for side in base pr; do
@@ -156,19 +216,30 @@ jobs:
           fi
 
       - name: Comment the tables on the pull request
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && hashFiles('gateway-perf/numbers.md') != ''
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && (hashFiles('gateway-perf/numbers.md') != '' || steps.image.outputs.skip == 'true')
         continue-on-error: true
         uses: actions/github-script@v9
         with:
           script: |
             const fs = require('fs');
             const marker = '<!-- benchmark-gateway-perf -->';
-            const numbers = fs.readFileSync('gateway-perf/numbers.md', 'utf8');
-            const gate = fs.existsSync('gateway-perf/gate.md') ? fs.readFileSync('gateway-perf/gate.md', 'utf8') : '';
-            const rc = '${{ steps.measure.outputs.gate_rc }}';
-            const body = `${marker}\n## Gateway perf (advisory, CPU mock bed)\n\nBase = ${{ steps.base.outputs.sha }} (${{ steps.base.outputs.desc }}), head = this pull request; medians of 3 interleaved repeats per side; the gate's exit code was ${rc} (advisory, never fails the job). [Run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})\n\n${numbers}\n\n<details><summary>verdicts</summary>\n\n${gate}\n</details>\n`;
+            const skipped = '${{ steps.image.outputs.skip }}' === 'true';
             const comments = await github.paginate(github.rest.issues.listComments, { ...context.repo, issue_number: context.issue.number, per_page: 100 });
             const mine = comments.find(c => c.user && c.user.type === 'Bot' && c.body && c.body.startsWith(marker));
+            if (skipped && !mine) return;
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            let body;
+            if (skipped) {
+              body = `${marker}\n## Gateway perf (advisory, CPU mock bed)\n\nBase = ${{ steps.base.outputs.sha }} (${{ steps.base.outputs.desc }}), head = this pull request: compiled \`smg\` ELF image is identical, so helper builds and the mock-bed run were skipped. [Run](${run})\n`;
+            } else {
+              const numbers = fs.readFileSync('gateway-perf/numbers.md', 'utf8');
+              const gate = fs.existsSync('gateway-perf/gate.md') ? fs.readFileSync('gateway-perf/gate.md', 'utf8') : '';
+              const rc = '${{ steps.measure.outputs.gate_rc }}';
+              body = `${marker}\n## Gateway perf (advisory, CPU mock bed)\n\nBase = ${{ steps.base.outputs.sha }} (${{ steps.base.outputs.desc }}), head = this pull request; medians of 3 interleaved repeats per side; the gate's exit code was ${rc} (advisory, never fails the job). [Run](${run})\n\n${numbers}\n\n<details><summary>verdicts</summary>\n\n${gate}\n</details>\n`;
+            }
             if (mine) {
               await github.rest.issues.updateComment({ ...context.repo, comment_id: mine.id, body });
             } else {
@@ -176,7 +247,7 @@ jobs:
             }
 
       - name: Upload the run
-        if: always()
+        if: always() && steps.image.outputs.skip != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: gateway-perf-${{ github.sha }}
