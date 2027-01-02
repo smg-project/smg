@@ -46,6 +46,14 @@ impl InflightHandle {
         &self.request_id
     }
 
+    /// Formats the request's class and id as the `Debug` of `owner`, such as its permit.
+    pub(super) fn fmt_as(&self, owner: &str, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(owner)
+            .field("class", &self.class)
+            .field("request_id", &self.request_id)
+            .finish()
+    }
+
     pub fn admitted_at(&self) -> Instant {
         self.admitted_at
     }

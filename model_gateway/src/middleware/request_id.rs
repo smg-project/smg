@@ -18,7 +18,7 @@ use rand::{Rng, RngExt};
 pub use smg_auth::RequestId;
 use tower::{Layer, Service};
 
-use super::messages_errors::wants_messages_envelope;
+use super::messages_route::wants_messages_envelope;
 
 const REQUEST_ID_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 const RANDOM_PART_LEN: usize = 24;

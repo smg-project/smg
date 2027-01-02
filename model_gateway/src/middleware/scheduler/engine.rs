@@ -19,11 +19,13 @@ use tracing::{info, warn};
 
 use super::{
     inflight::{AdmissionOrder, InflightHandle},
-    queue::{ClassQueue, FifoClassQueue, Waiter},
+    queue::{self, ClassQueue, FifoClassQueue},
     slots::SlotPool,
     Class, ClassRuntimeConfig, SchedulerSettings,
 };
 use crate::middleware::edge_body::Permit;
+
+type Waiter = queue::Waiter<SchedulerPermit>;
 
 const PREEMPTION_WAIT_BUDGET: Duration = Duration::from_millis(50);
 
@@ -52,7 +54,7 @@ pub enum RejectionReason {
 
 pub struct PriorityScheduler {
     slot_pool: SlotPool,
-    class_queues: [Arc<dyn ClassQueue>; 4],
+    class_queues: [Arc<dyn ClassQueue<SchedulerPermit>>; 4],
     inflight_registry: RwLock<[AdmissionOrder; 4]>,
     /// Count before registration and decrement only after removal or loss of eligibility.
     /// This upper bound lets victim search skip a class when its count is zero.
@@ -89,7 +91,8 @@ impl PriorityScheduler {
             });
         }
 
-        let class_queues: [Arc<dyn ClassQueue>; 4] = Class::ALL.map(|c| queue_for(settings, c));
+        let class_queues: [Arc<dyn ClassQueue<SchedulerPermit>>; 4] =
+            Class::ALL.map(|c| queue_for(settings, c));
         let class_config: [ClassRuntimeConfig; 4] =
             Class::ALL.map(|c| ClassRuntimeConfig::from_class_config(settings.class_config(c)));
 
@@ -181,7 +184,7 @@ impl PriorityScheduler {
         let (tx, rx) = oneshot::channel::<SchedulerPermit>();
         let waiter_cancel = cancel.child_token();
         let waiter = Waiter::new(class, waiter_cancel.clone(), request_id, tx);
-        let queue: &dyn ClassQueue = &*self.class_queues[class as usize];
+        let queue: &dyn ClassQueue<SchedulerPermit> = &*self.class_queues[class as usize];
         let Ok(ticket) = queue.try_enqueue(waiter) else {
             return AdmitOutcome::Rejected(RejectionReason::QueueFull);
         };
@@ -525,7 +528,7 @@ impl PriorityScheduler {
 struct QueuedWait<'a> {
     class: Class,
     enqueued_at: Instant,
-    queue: &'a dyn ClassQueue,
+    queue: &'a dyn ClassQueue<SchedulerPermit>,
     ticket: u64,
     admitted: bool,
     waiter_cancel: CancellationToken,
@@ -584,7 +587,7 @@ fn clamp_reservations_to_capacity(desired: [u16; 4], capacity: u16) -> [u16; 4] 
     out
 }
 
-fn queue_for(settings: &SchedulerSettings, class: Class) -> Arc<dyn ClassQueue> {
+fn queue_for(settings: &SchedulerSettings, class: Class) -> Arc<dyn ClassQueue<SchedulerPermit>> {
     Arc::new(FifoClassQueue::new(
         settings.class_config(class).queue_size as usize,
     ))
@@ -626,10 +629,7 @@ impl SchedulerPermit {
 
 impl std::fmt::Debug for SchedulerPermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SchedulerPermit")
-            .field("class", &self.handle.class())
-            .field("request_id", self.handle.request_id())
-            .finish()
+        self.handle.fmt_as("SchedulerPermit", f)
     }
 }
 

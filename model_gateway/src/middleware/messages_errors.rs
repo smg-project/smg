@@ -8,12 +8,14 @@ use std::{
     task::{ready, Context, Poll},
 };
 
+#[cfg(test)]
+use axum::http::HeaderMap;
 use axum::{
     body::{Body, Bytes},
     extract::Request,
     http::{
         header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
-        HeaderMap, HeaderName, HeaderValue, StatusCode,
+        HeaderValue, StatusCode,
     },
     response::Response,
 };
@@ -23,22 +25,11 @@ use pin_project_lite::pin_project;
 use serde_json::Value;
 use tower::{Layer, Service};
 
+pub use super::messages_route::{is_messages_route, wants_messages_envelope};
 use super::request_id::{generate_request_id, RequestId};
 
 /// If an error body exceeds 1 MiB, derive the error from the status alone.
 const ERROR_BODY_LIMIT: usize = 1 << 20;
-
-const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
-
-pub fn is_messages_route(path: &str) -> bool {
-    path == "/v1/messages" || path.starts_with("/v1/messages/")
-}
-
-/// Messages paths qualify even without `anthropic-version`. Anthropic SDKs send that header
-/// on every call, including model lookups and unknown paths.
-pub fn wants_messages_envelope(headers: &HeaderMap, path: &str) -> bool {
-    is_messages_route(path) || headers.contains_key(ANTHROPIC_VERSION)
-}
 
 /// Returns the Anthropic Messages error type for `status`, such as `timeout_error` for `504`.
 pub fn messages_error_type(status: StatusCode) -> &'static str {
