@@ -480,9 +480,14 @@ def test_explicit_kv_events_boundary_port_65535_and_wildcard_at_dp1(monkeypatch)
         )
 
 
-def test_quiet_log_is_silent_logger_with_full_interface(caplog):
+def test_quiet_log_is_silent_logger_with_full_interface(monkeypatch, caplog):
     """_QUIET_LOG implements the full logging.Logger API without emitting."""
     assert isinstance(kv_events._QUIET_LOG, logging.Logger)
+    monkeypatch.setattr(
+        kv_events._QUIET_LOG,
+        "handlers",
+        [*kv_events._QUIET_LOG.handlers, caplog.handler],
+    )
     with caplog.at_level(logging.DEBUG):
         kv_events._QUIET_LOG.debug("d")
         kv_events._QUIET_LOG.info("i")
@@ -493,6 +498,7 @@ def test_quiet_log_is_silent_logger_with_full_interface(caplog):
         resolved = kv_events.resolve_kv_events_config(_Args(kv_events_config=cfg), log=False)
     assert resolved is not None and resolved.endpoint == "tcp://*:20005"
     assert caplog.records == []
+    assert not kv_events._QUIET_LOG.isEnabledFor(logging.CRITICAL)
 
 
 @pytest.mark.parametrize(
