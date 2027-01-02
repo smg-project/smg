@@ -88,11 +88,9 @@ impl<'a> PromScrape<'a> {
     }
 
     pub(super) fn parse(text: &'a str) -> Self {
-        let mut samples = HashMap::new();
-        Self::each_sample(text, |k, _, v| {
-            fold_sample(samples.entry(k).or_default(), v);
-        });
-        Self { samples }
+        let mut s = HashMap::new();
+        Self::each_sample(text, |k, _, v| fold_sample(s.entry(k).or_default(), v));
+        Self { samples: s }
     }
 
     /// Sum across label-set samples (0.0 if absent), for additive counts across DP ranks.
@@ -116,11 +114,11 @@ impl<'a> PromScrape<'a> {
 static PREEMPTIONS_LABELS: LazyLock<[Arc<str>; 2]> =
     LazyLock::new(|| [Arc::from("num_preemptions_total"), Arc::from("preemptions")]);
 type Row<'a> = (LabelKey<'a>, [((f64, usize), usize); 2]);
-type BLists = [[Vec<usize>; 2]; 2];
+type Pair = [Vec<usize>; 2];
+type B2 = [Pair; 2];
 type Two = [Option<usize>; 2];
 type TC = (Two, (usize, usize), u8);
-type Cell = (Vec<usize>, TC);
-type Set = HashSet<usize>;
+type Map = HashMap<usize, usize>;
 const TIERS: usize = 12;
 const NO_AMBIG: u8 = TIERS as u8;
 const MAX_CLASH: u8 = 64;
@@ -143,161 +141,183 @@ fn labels_clash(a: &[(&str, &str)], b: &[(&str, &str)]) -> bool {
     let kv = a.iter().any(|&(k, v)| label(b, k).is_some_and(|w| w != v));
     kv || matches!((cmodel(a), cmodel(b)), (Some(x), Some(y)) if x != y)
 }
+fn sides<'a>(a: &'a [usize], b: &'a [usize]) -> impl Iterator<Item = (usize, usize)> + 'a {
+    a.iter().map(|&i| (0, i)).chain(b.iter().map(|&i| (1, i)))
+}
 #[derive(Default)]
 struct KvMatcher {
-    buckets: Vec<(BLists, bool)>,
-    cells: HashMap<(usize, u8), Cell>,
+    buckets: Vec<(B2, u8)>,
+    cells: HashMap<(usize, u8), (Vec<usize>, TC)>,
     tcur: HashMap<usize, TC>,
-    watched_by: HashMap<usize, Vec<(u8, usize)>>,
+    bcur: Map,
+    rev: HashMap<usize, Vec<(u8, usize)>>,
     ambig: HashMap<usize, u8>,
     visits: usize,
 }
 impl KvMatcher {
     fn wb(&self, x: usize, t: u8) -> impl Iterator<Item = usize> + '_ {
-        let it = self.watched_by.get(&x).into_iter().flatten();
+        let it = self.rev.get(&x).into_iter().flatten();
         it.filter_map(move |&(w, z)| (w == t).then_some(z))
     }
-    fn init(&mut self, t: u8, x: usize, ls: &mut [Vec<usize>; TIERS], r: &[Row<'_>]) {
+    fn refresh(&mut self, t: u8, x: usize, ls: &mut [Vec<usize>; TIERS], r: &[Row<'_>]) {
         let ([w0, w1], cap) = self.scan(t, x, r, None);
-        let _ = (w1.is_some() || cap).then(|| self.update_ambig(x));
+        let b = |c: &(_, TC)| c.1 .0[1].is_some() || c.1 .2 >= MAX_CLASH;
+        let n = (0..NO_AMBIG).find(|&k| self.cells.get(&(x, k)).is_some_and(b));
+        let n = n.unwrap_or(NO_AMBIG);
+        let o = self.ambig.insert(x, n).unwrap_or(NO_AMBIG);
+        (o..if o < n { (n + 1).min(NO_AMBIG) } else { o }).for_each(|k| ls[k as usize].push(x));
         ls[t as usize].extend((w0.is_some() && w1.is_none() && !cap).then_some(x));
     }
-    fn push<'a>(&mut self, t: u8, b: &BLists, r: &[Row<'a>]) {
-        let ne = |v: &[usize], g: &[usize]| !v.is_empty() && !g.is_empty();
-        let ps = [(0, 0), (0, 1), (1, 0)].map(|(f, o)| (&b[0][f], &b[1][o]));
-        for (v, g) in ps.into_iter().filter(|(v, g)| ne(v, g)) {
-            let mut kv: HashMap<&str, [(Option<&str>, usize); 2]> = HashMap::new();
-            for (s, i) in v.iter().map(|&i| (0, i)).chain(g.iter().map(|&i| (1, i))) {
-                for &(k, val) in &r[i].0 {
-                    let e = &mut kv.entry(k).or_default()[s];
-                    (e.0, e.1) = ((e.1 == 0 || e.0 == Some(val)).then_some(val), e.1 + 1);
+    fn push<'a>(&mut self, t: u8, b: &[Pair; 2], r: &[Row<'a>]) {
+        let ne = |p: &Pair| !p[0].is_empty() && !p[1].is_empty();
+        let mut bud = 64 * b.iter().flatten().map(Vec::len).sum::<usize>();
+        let ps = [(0, 0), (0, 1), (1, 0)].map(|(f, o)| [b[0][f].clone(), b[1][o].clone()]);
+        let mut work: Vec<_> = ps.into_iter().filter(ne).collect();
+        while let Some(p) = work.pop() {
+            let (mut fl, l) = (0u8, [p[0].len(), p[1].len()]);
+            if l[0] > 1 || l[1] > 1 {
+                let (mut vc, mut ks) = (HashMap::new(), HashMap::<Option<&str>, [usize; 3]>::new());
+                for (s, i) in sides(&p[0], &p[1]) {
+                    for c in r[i].0.chunk_by(|x, y| x.0 == y.0) {
+                        vc.entry((Some(c[0].0), c[0].1)).or_insert([0; 2])[s] += 1;
+                    }
+                    let _ = cmodel(&r[i].0).map(|w| vc.entry((None, w)).or_insert([0; 2])[s] += 1);
                 }
-            }
-            let cl = |(k, [(a, c), (b, d)]): (&'a str, [(Option<&'a str>, usize); 2])| {
-                (c > 0 && d > 0 && (a.is_none() || a != b)).then_some((c * d, k))
-            };
-            let mut sh: Vec<_> = kv.into_iter().filter_map(cl).collect();
-            let trunc = sh.len() > 5;
-            sh.sort_unstable_by(|a, b| b.cmp(a));
-            let mut gp: [HashMap<u8, Vec<usize>>; 2] = Default::default();
-            for (s, i) in v.iter().map(|&i| (0, i)).chain(g.iter().map(|&i| (1, i))) {
-                let m0 = u8::from(cmodel(&r[i].0).is_some()) << 5;
-                let f = |m, (b, &(_, k))| m | (u8::from(label(&r[i].0, k).is_some()) << b);
-                let mk = sh.iter().take(5).enumerate().fold(m0, f);
-                gp[s].entry(mk).or_default().push(i);
-            }
-            let pairs = gp[0].iter().flat_map(|a| gp[1].iter().map(move |b| (a, b)));
-            for ((&mv, vs), (&mg, gs)) in pairs {
-                let (im, mut by): (_, HashMap<_, [Vec<usize>; 2]>) = (mv & mg, HashMap::new());
-                for (s, i) in vs.iter().map(|&i| (0, i)).chain(gs.iter().map(|&i| (1, i))) {
-                    let lb = |b: usize| sh.get(b).and_then(|x| label(&r[i].0, x.1));
-                    let mut k = [0, 1, 2, 3, 4, 5].map(|b| (im >> b & 1 != 0).then(|| lb(b)));
-                    k[5] = (im >> 5 & 1 != 0).then(|| cmodel(&r[i].0));
-                    by.entry(k).or_default()[s].push(i);
+                for ((k, _), [a, b]) in vc {
+                    let e = ks.entry(k).or_default();
+                    *e = [e[0] + a, e[1] + b, e[2] + a * b];
                 }
-                for p in by.into_values().filter(|p| ne(&p[0], &p[1])) {
-                    let (bi, l) = (self.buckets.len(), [p[0].len(), p[1].len()]);
-                    let c = trunc && l[0] * l[1] > usize::from(MAX_CLASH) * (l[0] + l[1]);
-                    let mut add = |&x| self.cells.entry((x, t)).or_default().0.push(bi);
-                    p.iter().flatten().for_each(&mut add);
-                    self.buckets.push(([p, l.map(|n| (0..n).collect())], c));
+                let (mut best, ok) = (None, bud > 0);
+                for (k, [a, b, s]) in ks {
+                    best = best.max((a * b > s).then_some((a * b - s, [a, b] == l, k)));
                 }
+                if let Some((_, _, bk)) = best.filter(|&(_, u, _)| ok && (l[0] * l[1] > 16 || u)) {
+                    bud = bud.saturating_sub(l[0] + l[1]);
+                    let (mut by, mut hs): (HashMap<_, Pair>, Pair) = Default::default();
+                    for (s, i) in sides(&p[0], &p[1]) {
+                        let w = bk.map_or_else(|| cmodel(&r[i].0), |k| label(&r[i].0, k));
+                        by.entry(w).or_default()[s].push(i);
+                        let _ = w.map(|_| hs[s].push(i));
+                    }
+                    let no = by.remove(&None).unwrap_or_default();
+                    work.extend(by.into_values().filter(ne));
+                    for [a, b] in [[&hs[0], &no[1]], [&no[0], &hs[1]], [&no[0], &no[1]]] {
+                        let ok = !a.is_empty() && !b.is_empty();
+                        work.extend(ok.then(|| [a.clone(), b.clone()]));
+                    }
+                    continue;
+                }
+                let big = l[0] * l[1] > usize::from(MAX_CLASH) * (l[0] + l[1]);
+                fl = (u8::from(best.is_none()) << 1) | u8::from(best.is_some() && big);
             }
+            let (bi, cl) = (self.buckets.len(), &mut self.cells);
+            sides(&p[0], &p[1]).for_each(|(_, x)| cl.entry((x, t)).or_default().0.push(bi));
+            self.buckets.push(([p, l.map(|n| (0..n).collect())], fl));
         }
     }
-    fn scan(&mut self, t: u8, i: usize, r: &[Row<'_>], s: Option<&Set>) -> (Two, bool) {
+    fn scan(&mut self, t: u8, i: usize, r: &[Row<'_>], s: Option<(&Map, bool)>) -> (Two, bool) {
         let Some(c) = self.cells.get(&(i, t)) else {
             return ([None, None], false);
         };
         let (cw, mut cur, mut cl) = s.and_then(|_| self.tcur.get(&i)).copied().unwrap_or(c.1);
         let (opp, blen) = (usize::from(r[i].1[0].0 .1 > 0), c.0.len());
-        let ok = |j| unpaired(&r[j]).is_some() && !s.is_some_and(|x| x.contains(&j));
+        let ok = |j| unpaired(&r[j]).is_some() && !s.is_some_and(|(x, _)| x.contains_key(&j));
         let mut w = [cw[0].filter(|&j| ok(j)), cw[1].filter(|&j| ok(j))];
         w = if w[0].is_none() { [w[1], None] } else { w };
-        while cl < MAX_CLASH && w[1].is_none() && cur.0 < blen {
-            let ([bs, nx], cap) = &mut self.buckets[self.cells[&(i, t)].0[cur.0]];
-            let (list, next, mut k, mut p) = (&bs[opp], &mut nx[opp], cur.1, cur.1);
-            while k < list.len() && (next[k] != k || unpaired(&r[list[k]]).is_none()) {
-                (k, self.visits) = (next[k].max(k + 1), self.visits + 1);
+        while cl < MAX_CLASH && w[usize::from(!s.is_some_and(|x| x.1))].is_none() && cur.0 < blen {
+            let bi = self.cells[&(i, t)].0[cur.0];
+            let ([bs, nx], fl) = &mut self.buckets[bi];
+            let mut b0 = self.bcur.get(&((bi << 1) | opp)).copied().unwrap_or(0);
+            while s.is_some() && b0 < bs[opp].len() && !ok(bs[opp][b0]) {
+                (b0, self.visits) = (nx[opp][b0].max(b0 + 1), self.visits + 1);
+                self.bcur.insert((bi << 1) | opp, b0);
             }
-            while p < k {
-                (next[p], p) = (k, next[p].max(p + 1));
+            let (mut k, mut p) = (cur.1.max(b0), cur.1);
+            while k < bs[opp].len() && (nx[opp][k] != k || !ok(bs[opp][k])) {
+                (k, self.visits) = (nx[opp][k].max(k + 1), self.visits + 1);
             }
-            if let Some(&j) = list.get(k) {
+            while s.is_none() && p < k {
+                (nx[opp][p], p) = (k, nx[opp][p].max(p + 1));
+            }
+            if let Some(&j) = bs[opp].get(k) {
                 (cur.1, self.visits) = (k + 1, self.visits + 1);
-                if ok(j) && Some(j) != w[0] && labels_clash(&r[i].0, &r[j].0) {
-                    cl += u8::from(*cap);
-                } else if ok(j) && Some(j) != w[0] {
+                if Some(j) != w[0] && (*fl & 2 == 0) && labels_clash(&r[i].0, &r[j].0) {
+                    cl += *fl & 1;
+                } else if Some(j) != w[0] {
                     w[usize::from(w[0].is_some())] = Some(j);
-                    let wb = &mut self.watched_by;
-                    let _ = s.is_none().then(|| wb.entry(j).or_default().push((t, i)));
+                    let _ = (s.is_none()).then(|| self.rev.entry(j).or_default().push((t, i)));
                 }
             } else {
                 cur = (cur.0 + 1, 0);
             }
         }
-        if s.is_some() {
-            self.tcur.insert(i, (w, cur, cl));
-        } else if let Some(c) = self.cells.get_mut(&(i, t)) {
-            c.1 = (w, cur, cl);
+        match s {
+            Some(_) => _ = self.tcur.insert(i, (w, cur, cl)),
+            None => _ = self.cells.get_mut(&(i, t)).map(|c| c.1 = (w, cur, cl)),
         }
         (w, cl >= MAX_CLASH)
     }
-    fn update_ambig(&mut self, i: usize) -> (u8, u8) {
-        let b = |c: &Cell| c.1 .0[1].is_some() || c.1 .2 >= MAX_CLASH;
-        let n = (0..NO_AMBIG).find(|&t| self.cells.get(&(i, t)).is_some_and(b));
-        let n = n.unwrap_or(NO_AMBIG);
-        (self.ambig.insert(i, n).unwrap_or(NO_AMBIG), n)
-    }
     fn peel_tier(&mut self, t: u8, mut q: Vec<usize>, r: &[Row<'_>]) -> Vec<(usize, usize)> {
-        self.tcur.clear();
-        let amb = |m: &Self, x| m.ambig.get(&x).copied().unwrap_or(NO_AMBIG);
-        let (mut tent, mut bad, mut exp) = (Set::new(), Set::new(), Set::new());
-        let (mut tw, mut p): (HashMap<_, Vec<_>>, HashMap<_, _>) = Default::default();
-        while let Some(u) = q.pop() {
-            if tent.contains(&u) || bad.contains(&u) || unpaired(&r[u]).is_none() {
-                continue;
+        let (mut bad, mut exp, mut done_b) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let (mut tw, mut wo): (HashMap<_, Vec<_>>, HashMap<_, Vec<_>>) = Default::default();
+        let (mut p, mut chk, mut bq) = (Map::new(), Vec::new(), Vec::new());
+        loop {
+            while let Some(u) = q.pop() {
+                if p.contains_key(&u) || bad.contains(&u) || unpaired(&r[u]).is_none() {
+                    continue;
+                }
+                match self.scan(t, u, r, Some((&p, false))) {
+                    ([Some(a), Some(b)], false) => {
+                        let _ = [a, b].map(|k| tw.entry(k).or_default().push(u));
+                        let ws = exp.insert(u).then(|| self.wb(u, t)).into_iter().flatten();
+                        q.extend([a, b].into_iter().chain(ws).filter(|z| !exp.contains(z)));
+                    }
+                    ([Some(v), None], false) => {
+                        let a = |x| self.ambig.get(&x).is_some_and(|&a| a < t);
+                        let blk = bad.contains(&v) || self.cells[&(v, t)].1 .2 >= MAX_CLASH;
+                        if blk || a(u) || a(v) {
+                            bad.extend([u, v]);
+                        } else {
+                            let _ = (p.insert(u, v), p.insert(v, u), chk.extend([u, v]));
+                            for e in [u, v] {
+                                chk.extend(wo.remove(&e).into_iter().flatten());
+                                let ts = tw.remove(&e).into_iter().flatten();
+                                q.extend(self.wb(e, t).chain(ts).filter(|z| !p.contains_key(z)));
+                            }
+                        }
+                    }
+                    _ => _ = bad.insert(u),
+                }
             }
-            match self.scan(t, u, r, Some(&tent)) {
-                ([Some(a), Some(b)], false) => {
-                    let _ = [a, b].map(|k| tw.entry(k).or_default().push(u));
-                    let ws = exp.insert(u).then(|| self.wb(u, t)).into_iter().flatten();
-                    q.extend([a, b].into_iter().chain(ws).filter(|z| !exp.contains(z)));
-                }
-                ([Some(v), None], false) => {
-                    if amb(self, u) < t || amb(self, v) < t || self.cells[&(v, t)].1 .2 >= MAX_CLASH
-                    {
-                        bad.extend([u, v]);
-                        continue;
-                    }
-                    let _ = (tent.extend([u, v]), p.insert(u, v), p.insert(v, u));
-                    for e in [u, v] {
-                        let ts = tw.remove(&e).into_iter().flatten();
-                        q.extend(self.wb(e, t).chain(ts).filter(|z| !tent.contains(z)));
-                    }
-                }
-                _ => _ = bad.insert(u),
+            let Some(x) = chk.pop() else { break };
+            let ([w0, _], cap) = self.scan(t, x, r, Some((&p, true)));
+            bq.extend(cap.then_some(x));
+            if let Some(w) = w0.filter(|_| !cap) {
+                wo.entry(w).or_default().push(x);
+                q.extend((!bad.contains(&w) && !exp.contains(&w)).then_some(w));
             }
         }
-        let mut more = !tent.is_empty();
-        while more {
-            self.tcur.clear();
-            let mut bq = Vec::new();
-            for &x in &tent {
-                let ([w0, _], cap) = self.scan(t, x, r, Some(&tent));
-                let (wb, k) = (&mut self.watched_by, (t + NO_AMBIG, x));
-                w0.iter().for_each(|&w| wb.entry(w).or_default().push(k));
-                bq.extend((cap || w0.is_some()).then_some(x));
-            }
-            more = !bq.is_empty();
-            while let Some(x) = bq.pop() {
-                if tent.remove(&x) {
-                    bq.extend(p.get(&x).copied().into_iter().chain(self.wb(x, t)));
+        for (w, xs) in wo {
+            let e = (bq.extend(&xs), self.rev.entry(w).or_default()).1;
+            e.extend(xs.into_iter().map(|x| (t + NO_AMBIG, x)));
+        }
+        while let Some(x) = bq.pop() {
+            let Some(y) = p.remove(&x) else { continue };
+            let opp = (bq.push(y), usize::from(r[x].1[0].0 .1 > 0)).1;
+            for &bi in self.cells.get(&(x, t)).map_or(&[][..], |c| &c.0) {
+                let ([bs, nx], fl) = &self.buckets[bi];
+                let (cf, ls, nx) = (fl & 2 != 0, &bs[opp], &nx[opp]);
+                let mut k = usize::from(cf && !done_b.insert((bi << 1) | opp)) * ls.len();
+                while k < ls.len() && !p.is_empty() {
+                    let (z, d) = (ls[k], nx[k] != k || unpaired(&r[ls[k]]).is_none());
+                    (k, self.visits) = (if d { nx[k].max(k + 1) } else { k + 1 }, self.visits + 1);
+                    let clash = !cf && labels_clash(&r[x].0, &r[z].0);
+                    bq.extend((!d && p.contains_key(&z) && !clash).then_some(z));
                 }
             }
         }
-        let keep = |&(u, _): &(usize, usize)| tent.contains(&u) && r[u].1[0].0 .1 > 0;
-        p.into_iter().filter(keep).collect()
+        let _ = (self.tcur.clear(), self.bcur.clear());
+        p.into_iter().filter(|&(u, _)| r[u].1[0].0 .1 > 0).collect()
     }
 }
 fn pair_kv_rows(r: &mut [Row<'_>]) -> (usize, usize) {
@@ -305,66 +325,51 @@ fn pair_kv_rows(r: &mut [Row<'_>]) -> (usize, usize) {
     for (i, row) in r.iter().enumerate() {
         let rk = ["dp_rank", "dp", "engine", "engine_id", "rank"].map(|k| label(&row.0, k));
         let mask = (0..5).fold(0usize, |m, b| m | (usize::from(rk[b].is_some()) << b));
-        let s = unpaired(row).filter(|_| mask != 0);
-        s.into_iter().for_each(|s| by_mask[s][mask].push(i));
+        let _ = (mask != 0).then(|| unpaired(row).map(|s| by_mask[s][mask].push(i)));
         meta.push((rk, cmodel(&row.0), usize::from(mask != 0)));
     }
     let mut m = KvMatcher::default();
     for (pv, pg) in (1..32).flat_map(|pv| (1..32).map(move |pg| (pv, pg))) {
         let (im, v0, g0) = (pv & pg, &by_mask[0][pv], &by_mask[1][pg]);
-        if im == 0 || v0.is_empty() || g0.is_empty() {
-            continue;
+        if im != 0 && !v0.is_empty() && !g0.is_empty() {
+            let (b0, mut by) = (10 - 2 * im.count_ones() as u8, HashMap::<_, B2>::new());
+            for (s, i) in sides(v0, g0) {
+                let (rk, md, _) = meta[i];
+                let kr = [0, 1, 2, 3, 4].map(|b| (im >> b & 1 != 0).then_some(rk[b]).flatten());
+                let _ = md.map(|n| by.entry((b0, kr, Some(n))).or_default()[s][0].push(i));
+                by.entry((b0 + 1, kr, None)).or_default()[s][usize::from(md.is_some())].push(i);
+            }
+            by.into_iter().for_each(|((t, ..), b)| m.push(t, &b, r));
         }
-        let (base, mut by) = (10 - 2 * im.count_ones() as u8, HashMap::<_, BLists>::new());
-        for (s, &i) in v0.iter().map(|x| (0, x)).chain(g0.iter().map(|x| (1, x))) {
-            let (rk, md, _) = meta[i];
-            let kr = [0, 1, 2, 3, 4].map(|b| (im >> b & 1 != 0).then_some(rk[b]).flatten());
-            let mut a = |n| by.entry((base, kr, Some(n))).or_default()[s][0].push(i);
-            md.into_iter().for_each(&mut a);
-            by.entry((base + 1, kr, None)).or_default()[s][usize::from(md.is_some())].push(i);
-        }
-        by.into_iter().for_each(|((t, ..), b)| m.push(t, &b, r));
     }
-    let (mut leaves, mut built) = (<[Vec<usize>; TIERS]>::default(), [false; TIERS]);
+    let (mut leaves, mut built, mut t) = (<[Vec<usize>; TIERS]>::default(), [false; TIERS], 0);
     let (ks, ls): (Vec<_>, _) = (m.cells.keys().copied().collect(), &mut leaves);
-    ks.into_iter().for_each(|(x, t)| m.init(t, x, ls, r));
-    'outer: loop {
-        for t in 0..NO_AMBIG {
-            if t >= NO_AMBIG - 2 && !std::mem::replace(&mut built[t as usize], true) {
-                let mut by: HashMap<Option<&str>, BLists> = HashMap::new();
-                let fb = (t == NO_AMBIG - 1).then_some(None);
-                for (i, w) in r.iter().enumerate() {
-                    if let (Some(s), Some(k)) = (unpaired(w), fb.or_else(|| meta[i].1.map(Some))) {
-                        by.entry(k).or_default()[s][meta[i].2].push(i);
-                    }
-                }
-                by.into_values().for_each(|b| m.push(t, &b, r));
-                (0..r.len()).for_each(|x| m.init(t, x, &mut leaves, r));
+    ks.into_iter().for_each(|(x, t)| m.refresh(t, x, ls, r));
+    while t < NO_AMBIG {
+        if t >= NO_AMBIG - 2 && !std::mem::replace(&mut built[t as usize], true) {
+            let (mut by, fb) = (HashMap::<_, B2>::new(), (t == NO_AMBIG - 1).then_some(None));
+            for (i, w) in r.iter().enumerate() {
+                let f = |(s, k): (usize, _)| by.entry(k).or_default()[s][meta[i].2].push(i);
+                let _ = unpaired(w).zip(fb.or_else(|| meta[i].1.map(Some))).map(f);
             }
-            let ps = m.peel_tier(t, std::mem::take(&mut leaves[t as usize]), r);
-            if !ps.is_empty() {
-                let (mut ws, mut touched, cl) = (Vec::new(), Set::new(), &mut m.cells);
-                for (vi, gi) in ps {
-                    (r[vi].1[1], r[gi].1[1]) = (r[gi].1[1], ((0.0, 0), 0));
-                    for x in [vi, gi] {
-                        let cs = (0..NO_AMBIG).filter_map(|k| Some((k, cl.remove(&(x, k))?.1 .0)));
-                        cs.for_each(|(k, w)| leaves[k as usize].extend(w.into_iter().flatten()));
-                        ws.extend(m.watched_by.remove(&x).into_iter().flatten());
-                    }
-                }
-                for (t2, u) in ws.into_iter().filter(|&(_, u)| unpaired(&r[u]).is_some()) {
-                    let _ = (t2 < NO_AMBIG).then(|| (m.scan(t2, u, r, None), touched.insert(u)));
-                    leaves[(t2 % NO_AMBIG) as usize].push(u);
-                }
-                for u in touched {
-                    let (o, n) = m.update_ambig(u);
-                    let hi = if o < n { n + 1 } else { o }.min(NO_AMBIG);
-                    (o..hi).for_each(|k| leaves[k as usize].push(u));
-                }
-                continue 'outer;
+            by.into_values().for_each(|b| m.push(t, &b, r));
+            (0..r.len()).for_each(|x| m.refresh(t, x, &mut leaves, r));
+        }
+        let ps = m.peel_tier(t, std::mem::take(&mut leaves[t as usize]), r);
+        t = if ps.is_empty() { t + 1 } else { 0 };
+        let (mut ws, cl) = (Vec::new(), &mut m.cells);
+        for (vi, gi) in ps {
+            (r[vi].1[1], r[gi].1[1]) = (r[gi].1[1], ((0.0, 0), 0));
+            for x in [vi, gi] {
+                let cs = (0..NO_AMBIG).filter_map(|k| Some((k, cl.remove(&(x, k))?.1 .0)));
+                cs.for_each(|(k, w)| leaves[k as usize].extend(w.into_iter().flatten()));
+                ws.extend(m.rev.remove(&x).into_iter().flatten());
             }
         }
-        break;
+        for (t2, u) in ws.into_iter().filter(|&(_, u)| unpaired(&r[u]).is_some()) {
+            let _ = (t2 < NO_AMBIG).then(|| m.refresh(t2, u, &mut leaves, r));
+            leaves[(t2 % NO_AMBIG) as usize].push(u);
+        }
     }
     (m.cells.len(), m.visits)
 }
@@ -373,18 +378,17 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
     let (mut kv_rows, mut seq) = (HashMap::<_, [((f64, usize), usize); 2]>::new(), 0usize);
     let (mut wait, mut waiting) = (HashMap::<LabelKey<'_>, (f64, f64)>::new(), 0.0);
     PromScrape::each_sample(text, |name, head, v| {
-        let kind = match name.strip_prefix("vllm:") {
-            Some("num_requests_running") => return fold_sample(&mut agg[0], v),
-            Some("num_requests_waiting") => 6,
-            Some("num_requests_waiting_by_reason") if v > 0.0 => 7,
-            Some("gpu_prefix_cache_hit_rate") => return fold_sample(&mut agg[1], v),
-            Some("num_preemptions_total") if v >= 0.0 => return fold_sample(&mut agg[2], v + 0.0),
-            Some("kv_cache_usage_perc") => 4,
-            Some("gpu_cache_usage_perc") => 5,
-            Some("prefix_cache_hits_total") if v >= 0.0 => 0,
-            Some("prefix_cache_queries_total") if v >= 0.0 => 1,
-            Some("gpu_prefix_cache_hits_total") if v >= 0.0 => 2,
-            Some("gpu_prefix_cache_queries_total") if v >= 0.0 => 3,
+        let n = name.strip_prefix("vllm:").unwrap_or("");
+        let (g, s) = n.strip_prefix("gpu_").map_or((0, n), |s| (1, s));
+        let kind = match (g, s) {
+            (0, "num_requests_running") => return fold_sample(&mut agg[0], v),
+            (0, "num_requests_waiting") => 6,
+            (0, "num_requests_waiting_by_reason") if v > 0.0 => 7,
+            (1, "prefix_cache_hit_rate") => return fold_sample(&mut agg[1], v),
+            (0, "num_preemptions_total") if v >= 0.0 => return fold_sample(&mut agg[2], v + 0.0),
+            (0, "kv_cache_usage_perc") | (1, "cache_usage_perc") => 4 + g,
+            (_, "prefix_cache_hits_total") if v >= 0.0 => 2 * g,
+            (_, "prefix_cache_queries_total") if v >= 0.0 => 2 * g + 1,
             _ => return,
         };
         match (kind, parse_labels(head, kind >= 6)) {
@@ -400,27 +404,23 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
             _ => {}
         }
     });
-    let mut rows: Vec<Row<'_>> = kv_rows.into_iter().collect();
-    let ok_s = |s: ((f64, usize), usize)| finite_mean(s.0).is_some_and(|u| u >= 0.0);
-    if rows.iter().any(|r| r.1.into_iter().any(ok_s)) {
-        let ss = rows.iter_mut().flat_map(|r| &mut r.1);
-        ss.for_each(|s| *s = if ok_s(*s) { *s } else { ((0.0, 0), 0) });
-    }
+    let ok = |s: ((f64, usize), usize)| finite_mean(s.0).is_some_and(|u| u >= 0.0);
+    let c = kv_rows.values().flatten().copied().any(ok);
+    let f = |s| if !c || ok(s) { s } else { ((0.0, 0), 0) };
+    let mut rows: Vec<Row<'_>> = kv_rows.into_iter().map(|(k, r)| (k, r.map(f))).collect();
     pair_kv_rows(&mut rows);
     let (mut out, mut all_v1, mut acc) = ([Vec::new(), Vec::new()], true, (0.0, 0));
     let ok = |&(_, u): &(usize, f64)| (0.0..=1.0).contains(&u);
     for (_, [v, g]) in rows {
-        let [kv, lg] = [v, g].map(|x| finite_mean(x.0).map(|u| (x.1, u)));
-        let (v1, l1) = (kv.filter(ok), lg.filter(ok));
-        let (v2, l2) = (kv.filter(|e| e.1 > 1.0), lg.filter(|e| e.1 > 1.0));
+        let g = [v, g].map(|x| finite_mean(x.0).map(|u| (x.1, u)));
+        let ([v1, l1], [v2, l2]) = (g.map(|x| x.filter(ok)), g.map(|x| x.filter(|e| e.1 > 1.0)));
         let e = v1.or(l1).or(v2).or(l2);
         all_v1 &= e.is_none() || v1.is_some();
-        out[usize::from(e.is_none())].extend(e.or(kv).or(lg));
+        out[usize::from(e.is_none())].extend(e.or(g[0]).or(g[1]));
     }
-    let has_v = !out[0].is_empty();
-    let ch = &mut out[usize::from(!has_v)];
-    ch.sort_unstable_by_key(|&(p, _)| p);
-    ch.iter().for_each(|&(_, u)| fold_sample(&mut acc, u));
+    let (has_v, i) = (!out[0].is_empty(), usize::from(out[0].is_empty()));
+    out[i].sort_unstable_by_key(|&(p, _)| p);
+    out[i].iter().for_each(|&(_, u)| fold_sample(&mut acc, u));
     let token_usage = finite_mean(acc)?;
     let ratio = |h: usize, q: usize| {
         let ps = ctrs.values().filter_map(|r| r[h].zip(r[q]));
@@ -2258,6 +2258,285 @@ vllm:gpu_cache_usage_perc{pid=\"3\"} 1.0
         let snap = vllm(&body).expect("shared model with missing ranked counterpart pairs cleanly");
         assert_eq!(snap.token_usage, (0.875 + 0.5) / 2.0);
         assert_eq!(snap.active_token_usage, None);
+    }
+
+    #[test]
+    fn vllm_binary_shared_labels_do_not_outrank_mixed_pid_pod_keys() {
+        use std::fmt::Write;
+
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let n = 258usize;
+        let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let tags: Vec<String> = (0..n).map(|i| format!("tag_{i}")).collect();
+        let mut body = String::new();
+        let mut rows: Vec<Row<'_>> = Vec::with_capacity(2 * n);
+        for (i, (id, tag)) in ids.iter().zip(tags.iter()).enumerate() {
+            let bit = if i % 2 == 0 { "0" } else { "1" };
+            let key = if i < n - 1 { "pid" } else { "pod" };
+            let _ = writeln!(
+                body,
+                "vllm:kv_cache_usage_perc{{a=\"{bit}\",b=\"{bit}\",c=\"{bit}\",d=\"{bit}\",e=\"{bit}\",engine=\"0\",{key}=\"{id}\",{tag}=\"1\"}} 0.875"
+            );
+            rows.push((
+                vec![
+                    ("a", bit),
+                    ("b", bit),
+                    ("c", bit),
+                    ("d", bit),
+                    ("e", bit),
+                    ("engine", "0"),
+                    (key, id.as_str()),
+                    (tag.as_str(), "1"),
+                ],
+                [((0.875, 1), 2 * i), ((0.0, 0), 0)],
+            ));
+            let _ = writeln!(
+                body,
+                "vllm:gpu_cache_usage_perc{{a=\"{bit}\",b=\"{bit}\",c=\"{bit}\",d=\"{bit}\",e=\"{bit}\",engine=\"0\",pid=\"{id}\",pod=\"{id}\",{tag}=\"1\"}} 0.125"
+            );
+            rows.push((
+                vec![
+                    ("a", bit),
+                    ("b", bit),
+                    ("c", bit),
+                    ("d", bit),
+                    ("e", bit),
+                    ("engine", "0"),
+                    ("pid", id.as_str()),
+                    ("pod", id.as_str()),
+                    (tag.as_str(), "1"),
+                ],
+                [((0.0, 0), 0), ((0.125, 1), 2 * i + 1)],
+            ));
+        }
+        let (_, visits) = pair_kv_rows(&mut rows);
+        assert!(
+            visits <= 8 * n,
+            "expected O(N) visits when binary labels accompany mixed pid/pod, got {visits}"
+        );
+        let snap = vllm(&body).expect("mixed pid/pod pairs cleanly despite five binary labels");
+        assert_eq!(snap.token_usage, 0.875);
+        assert_eq!(snap.active_token_usage, Some(0.875));
+        assert!(thresholds.is_overloaded(&single_rank(snap)));
+    }
+
+    #[test]
+    fn vllm_universal_shared_labels_do_not_drop_unique_pid_key() {
+        use std::fmt::Write;
+
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let n = 258usize;
+        let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let mut body = String::new();
+        let mut rows: Vec<Row<'_>> = Vec::with_capacity(2 * n);
+        for (i, id) in ids.iter().enumerate() {
+            let bit = if i % 2 == 0 { "0" } else { "1" };
+            let _ = writeln!(
+                body,
+                "vllm:kv_cache_usage_perc{{engine=\"0\",pid=\"{id}\",z0=\"{bit}\",z1=\"{bit}\",z2=\"{bit}\",z3=\"{bit}\",z4=\"{bit}\"}} 0.875"
+            );
+            rows.push((
+                vec![
+                    ("engine", "0"),
+                    ("pid", id.as_str()),
+                    ("z0", bit),
+                    ("z1", bit),
+                    ("z2", bit),
+                    ("z3", bit),
+                    ("z4", bit),
+                ],
+                [((0.875, 1), 2 * i), ((0.0, 0), 0)],
+            ));
+            let _ = writeln!(
+                body,
+                "vllm:gpu_cache_usage_perc{{dp_rank=\"{id}\",engine=\"0\",pid=\"{id}\",z0=\"{bit}\",z1=\"{bit}\",z2=\"{bit}\",z3=\"{bit}\",z4=\"{bit}\"}} 0.125"
+            );
+            rows.push((
+                vec![
+                    ("dp_rank", id.as_str()),
+                    ("engine", "0"),
+                    ("pid", id.as_str()),
+                    ("z0", bit),
+                    ("z1", bit),
+                    ("z2", bit),
+                    ("z3", bit),
+                    ("z4", bit),
+                ],
+                [((0.0, 0), 0), ((0.125, 1), 2 * i + 1)],
+            ));
+        }
+        let (_, visits) = pair_kv_rows(&mut rows);
+        assert!(
+            visits <= 8 * n,
+            "expected O(N) visits when universal z0..z4 accompany pid, got {visits}"
+        );
+        let snap = vllm(&body).expect("universal shared keys preserve unique pid pairing");
+        assert_eq!(snap.token_usage, 0.875);
+        assert_eq!(snap.active_token_usage, Some(0.875));
+        assert!(thresholds.is_overloaded(&single_rank(snap)));
+    }
+
+    #[test]
+    fn vllm_retry_after_engine_pair_wakes_outgoing_watches_on_tentative_matches() {
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        let body = "\
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"0\",rank=\"0\",model_name=\"m\"} 0.875
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"1\",model_name=\"m\"} 0.875
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"2\",model_name=\"m\"} 0.875
+vllm:kv_cache_usage_perc{engine=\"1\",dp_rank=\"0\",model_name=\"m\"} 0.875
+vllm:gpu_cache_usage_perc{dp_rank=\"0\",model_name=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{dp_rank=\"2\",model_name=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{engine=\"1\"} 0.125
+";
+        let reversed: String = body.lines().rev().map(|l| format!("{l}\n")).collect();
+        for text in [body, reversed.as_str()] {
+            for _ in 0..64 {
+                let snap = vllm(text).expect("ranked retry resolves uniquely after engine 1 pairs");
+                assert_eq!(snap.token_usage, 0.875);
+                assert_eq!(snap.active_token_usage, Some(0.875));
+                assert!(thresholds.is_overloaded(&single_rank(snap)));
+            }
+        }
+
+        let three_branch = "\
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"0\",rank=\"0\",model_name=\"m\"} 0.875
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"1\",model_name=\"m\"} 0.875
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"2\",model_name=\"m\"} 0.875
+vllm:kv_cache_usage_perc{rank=\"0\",dp=\"4\",model_name=\"m\"} 0.875
+vllm:kv_cache_usage_perc{rank=\"0\",dp=\"5\",model_name=\"m\"} 0.875
+vllm:kv_cache_usage_perc{engine=\"1\",dp_rank=\"0\",model_name=\"m\"} 0.875
+vllm:gpu_cache_usage_perc{dp_rank=\"0\",model_name=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{dp_rank=\"2\",model_name=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{rank=\"0\",model_name=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{dp=\"4\",model_name=\"m\"} 0.125
+vllm:gpu_cache_usage_perc{engine=\"1\"} 0.125
+";
+        for _ in 0..64 {
+            let snap = vllm(three_branch).expect("three-branch retry resolves uniquely");
+            assert_eq!(snap.token_usage, 0.875);
+            assert_eq!(snap.active_token_usage, Some(0.875));
+            assert!(thresholds.is_overloaded(&single_rank(snap)));
+        }
+    }
+
+    #[test]
+    fn vllm_unwatched_engine_rollback_propagates_without_quadratic_rescans() {
+        use std::fmt::Write;
+
+        let pairs = 1_000usize;
+        let chain_n = 2 * pairs;
+        let ids: Vec<String> = (0..=chain_n).map(|i| i.to_string()).collect();
+        let mut body = String::new();
+        let mut rows: Vec<Row<'_>> = Vec::with_capacity(4 * chain_n + 1);
+        let mut seq = 0usize;
+        for k in 0..pairs {
+            let (ks, ns) = (ids[k].as_str(), ids[k + 1].as_str());
+            let (d0, d1) = (ids[2 * k].as_str(), ids[2 * k + 1].as_str());
+            let _ = writeln!(
+                body,
+                "vllm:kv_cache_usage_perc{{dp=\"{d0}\",dp_rank=\"{ks}\",engine=\"{ks}\"}} 0.875\n\
+                 vllm:kv_cache_usage_perc{{dp=\"{d1}\",dp_rank=\"{ns}\",engine=\"{ks}\"}} 0.875\n\
+                 vllm:gpu_cache_usage_perc{{dp_rank=\"{ks}\"}} 0.125\n\
+                 vllm:gpu_cache_usage_perc{{engine=\"{ks}\"}} 0.125"
+            );
+            rows.push((
+                vec![("dp", d0), ("dp_rank", ks), ("engine", ks)],
+                [((0.875, 1), seq), ((0.0, 0), 0)],
+            ));
+            seq += 1;
+            rows.push((
+                vec![("dp", d1), ("dp_rank", ns), ("engine", ks)],
+                [((0.875, 1), seq), ((0.0, 0), 0)],
+            ));
+            seq += 1;
+            rows.push((vec![("dp_rank", ks)], [((0.0, 0), 0), ((0.125, 1), seq)]));
+            seq += 1;
+            rows.push((vec![("engine", ks)], [((0.0, 0), 0), ((0.125, 1), seq)]));
+            seq += 1;
+        }
+        for id in ids.iter().take(chain_n) {
+            let di = id.as_str();
+            let _ = writeln!(
+                body,
+                "vllm:kv_cache_usage_perc{{dp=\"{di}\",pid=\"1\"}} 0.875\n\
+                 vllm:gpu_cache_usage_perc{{dp=\"{di}\"}} 0.125"
+            );
+            rows.push((
+                vec![("dp", di), ("pid", "1")],
+                [((0.875, 1), seq), ((0.0, 0), 0)],
+            ));
+            seq += 1;
+            rows.push((vec![("dp", di)], [((0.0, 0), 0), ((0.125, 1), seq)]));
+            seq += 1;
+        }
+        let last = ids[pairs - 1].as_str();
+        let _ = writeln!(
+            body,
+            "vllm:kv_cache_usage_perc{{engine=\"{last}\",pid=\"1\"}} 0.875"
+        );
+        rows.push((
+            vec![("engine", last), ("pid", "1")],
+            [((0.875, 1), seq), ((0.0, 0), 0)],
+        ));
+        let (_, visits) = pair_kv_rows(&mut rows);
+        assert!(
+            visits <= 64 * chain_n,
+            "expected O(N) visits during rollback of unwatched engine chain, got {visits}"
+        );
+        let snap = vllm(&body).expect("unclosed chain rolls back cleanly");
+        let expected = (0.875 * (2 * chain_n + 1) as f64 + 0.125 * (2 * chain_n) as f64)
+            / (4 * chain_n + 1) as f64;
+        assert!((snap.token_usage - expected).abs() < 1e-12);
+        assert_eq!(snap.active_token_usage, None);
+
+        // Large clash-free bucket rollback stays O(N) when all rows share engine="0".
+        let m = 1_000usize;
+        let mids: Vec<String> = (0..=m).map(|i| i.to_string()).collect();
+        let mut big_rows: Vec<Row<'_>> = Vec::with_capacity(4 * m + 1);
+        for (i, id) in mids.iter().take(m).enumerate() {
+            big_rows.push((
+                vec![("dp_rank", id.as_str()), ("engine", "0")],
+                [((0.875, 1), 4 * i), ((0.0, 0), 0)],
+            ));
+            big_rows.push((
+                vec![("dp_rank", id.as_str())],
+                [((0.0, 0), 0), ((0.125, 1), 4 * i + 1)],
+            ));
+            big_rows.push((
+                vec![("dp", id.as_str()), ("engine", "0")],
+                [((0.0, 0), 0), ((0.125, 1), 4 * i + 2)],
+            ));
+            big_rows.push((
+                vec![("dp", id.as_str())],
+                [((0.875, 1), 4 * i + 3), ((0.0, 0), 0)],
+            ));
+        }
+        big_rows.push((
+            vec![("dp_rank", mids[m].as_str()), ("engine", "0")],
+            [((0.875, 1), 4 * m), ((0.0, 0), 0)],
+        ));
+        let (_, big_visits) = pair_kv_rows(&mut big_rows);
+        assert!(
+            big_visits <= 64 * m,
+            "expected O(N) visits during large clash-free bucket rollback, got {big_visits}"
+        );
     }
 }
 
