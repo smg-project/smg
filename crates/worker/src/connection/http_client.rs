@@ -1531,12 +1531,16 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         static BUILDS: AtomicUsize = AtomicUsize::new(0);
-        static RELEASED: AtomicBool = AtomicBool::new(false);
+        static RELEASED: (Mutex<bool>, std::sync::Condvar) =
+            (Mutex::new(false), std::sync::Condvar::new());
         fn held() -> Result<reqwest::Client, String> {
             BUILDS.fetch_add(1, Ordering::SeqCst);
-            while !RELEASED.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            let (released, wake) = &RELEASED;
+            let released = released.lock().expect("the release flag");
+            drop(
+                wake.wait_while(released, |released| !*released)
+                    .expect("the release flag"),
+            );
             fallback_client()
         }
 
@@ -1560,7 +1564,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             std::thread::sleep(Duration::from_millis(100));
-            RELEASED.store(true, Ordering::SeqCst);
+            *RELEASED.0.lock().expect("the release flag") = true;
+            RELEASED.1.notify_all();
             asks.map(|ask| ask.join().expect("an ask")).to_vec()
         });
         assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
@@ -1611,7 +1616,7 @@ mod tests {
             .route(
                 "/hang",
                 axum::routing::get(|| async {
-                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    std::future::pending::<()>().await;
                     "late"
                 }),
             );

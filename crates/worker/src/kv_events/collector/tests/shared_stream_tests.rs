@@ -1573,13 +1573,13 @@ async fn panicking_shared_stream_retires_every_joined_rank() {
     }
 
     panic_now.notify_one();
-    for _ in 0..200 {
-        if collector.task_ended(rank0.url()).await {
-            break;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !collector.task_ended(rank0.url()).await {
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(collector.task_ended(rank0.url()).await);
+    })
+    .await
+    .expect("the panicked stream's task ends");
     assert_eq!(rank0.stall_reason(), None);
     assert!(!rt0.engine_stalled());
     assert_eq!(rank1.stall_reason(), None);
@@ -1861,7 +1861,7 @@ async fn a_non_carrier_member_removal_wakes_waiting_worker_and_blocks_stop() {
             () = &mut stop => panic!("stop returned before non-carrier cleanup finished"),
             () = async {
                 while Arc::strong_count(&ranks[0]) > 1 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
                 }
             } => {}
         }
@@ -1950,7 +1950,7 @@ async fn an_ended_events_slot_retires_when_last_events_rank_leaves_beside_loads(
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while !collector.task_ended(ranks[0].url()).await {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -7243,7 +7243,7 @@ async fn restart_worker_stream_returning_skip_retires_refused_worker_pushed_load
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while !(solo_rt.pushes_load_records() && solo_rt.engine_stalled()) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -7259,7 +7259,7 @@ async fn restart_worker_stream_returning_skip_retires_refused_worker_pushed_load
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while !solo_collector.task_ended(solo.url()).await {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -7329,7 +7329,7 @@ async fn restart_worker_stream_returning_skip_retires_refused_worker_pushed_load
             && rt1.pushes_load_records()
             && rt1.engine_stalled())
         {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -7407,7 +7407,7 @@ async fn restart_worker_stream_returning_skip_retires_refused_worker_pushed_load
             && lo_rt.engine_stalled()
             && lo_monitor.has_receipt(lo.url(), 0))
         {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -7541,7 +7541,7 @@ async fn restart_worker_stream_restarts_an_ended_skipped_slot_with_live_delivery
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while !collector.task_ended(&url).await {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
