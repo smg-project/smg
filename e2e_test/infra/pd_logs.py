@@ -103,3 +103,41 @@ def unique_prompt() -> str:
         "Ignoring the session token above, explain in two sentences why the "
         "sky appears blue during the day."
     )
+
+
+def nixl_push_received(prefill: str, decode: str, request_id: str) -> bool:
+    """Match the pinned vLLM 0.35 TP1 receiver's successful completion to one attempt."""
+    producer = _ANSI.sub("", prefill)
+    consumer = _ANSI.sub("", decode)
+    rid = re.escape(request_id)
+    if not re.search(rf"calling _xfer_blocks .*for req \S*{rid}", producer):
+        return False
+    allocation = re.search(
+        rf"update_state_after_alloc: num_external_tokens=[1-9]\d*, kv_transfer_params=.*xfer-{rid}",
+        consumer,
+    )
+    if not allocation:
+        return False
+    # get_finished reports counts, so require a single in-flight receive on the isolated
+    # worker. With Push the receiver reports success only after the producer's WRITE notif.
+    window = consumer[allocation.end() :]
+    registrations = list(re.finditer(r"Sent PUSH_REG for (\S+)", window))
+    if len(registrations) != 1 or request_id not in registrations[0][1]:
+        return False
+    registration = registrations[0]
+    finish = re.search(rf"request_finished\({re.escape(registration[1])}\)", window)
+    if not finish:
+        return False
+    if re.search(
+        r"transfer_failed|transfer_exception|without a push completion|"
+        r"Skipping KV post-processing for failed request|recompute|recomputing|recomputation",
+        window + producer,
+        re.IGNORECASE,
+    ):
+        return False
+    completions = list(re.finditer(r"and (\d+) requests done recving \((\d+) failed\)", window))
+    return (
+        len(completions) == 1
+        and completions[0].groups() == ("1", "0")
+        and registration.end() < completions[0].start() < finish.start()
+    )

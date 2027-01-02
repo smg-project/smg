@@ -1,4 +1,4 @@
-"""NIXL KV-transfer verification for vLLM PD disaggregation (gRPC mode).
+"""NIXL KV-transfer verification for vLLM PD disaggregation (gRPC Pull and HTTP/gRPC Push).
 
 Output correctness alone cannot catch a broken KV transfer: the decode worker
 silently recomputes the prefill and still produces correct answers. This test
@@ -15,20 +15,25 @@ Requirements:
     - 2 GPUs (1 prefill + 1 decode)
 
 Usage:
+    The CUDA NIXL job runs both connectors. Set SHOW_WORKER_LOGS=0 to capture worker logs.
     E2E_RUNTIME=vllm E2E_ENGINE=vllm pytest e2e_test/router/test_pd_nixl.py -v
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
-from infra.constants import vllm_kv_backend
+from infra.constants import run_nixl_push_tests, vllm_kv_backend
 from infra.pd_logs import (
     assert_worker_logs_captured,
+    nixl_push_received,
     unique_prompt,
     wait_for_marker,
     worker_log_dir,
@@ -102,3 +107,68 @@ class TestPDNixlKvTransfer:
             f"pulled KV from prefill; checked {worker_dir}/worker-*.log for "
             f"{HANDSHAKE_MARKERS}"
         )
+
+
+@pytest.mark.skipif(
+    not run_nixl_push_tests(),
+    reason="NIXL Push needs the CUDA lane's vLLM 0.35 connector",
+)
+@pytest.mark.engine("vllm")
+@pytest.mark.gpu(2)
+@pytest.mark.model("meta-llama/Llama-3.1-8B-Instruct")
+@pytest.mark.e2e
+@pytest.mark.gateway(extra_args=["--disable-retries"], log_dir=str(_LOG_DIR))
+@pytest.mark.workers(extra_engine_args=["--disable-prefix-caching"])
+@pytest.mark.parametrize(
+    "setup_backend",
+    [
+        (mode, (1, 1, {"prefill_kv": ["nixl-push"], "decode_kv": ["nixl-push"]}))
+        for mode in ("pd_http", "pd_grpc")
+    ],
+    indirect=True,
+    ids=["pd_http", "pd_grpc"],
+)
+def test_nixl_push_matches_registration_and_write(setup_backend):
+    backend, model, client, gateway = setup_backend
+    prefill, decode = gateway.prefill_workers[0], gateway.decode_workers[0]
+    assert prefill.log_path and decode.log_path, "set SHOW_WORKER_LOGS=0"
+    paths = [Path(prefill.log_path), Path(decode.log_path)]
+    offsets = [path.stat().st_size for path in paths]
+    secret = uuid4().hex[:8]
+    prompt = (
+        f"The retrieval code is {secret}. "
+        + "This is an unrelated note. " * 32
+        + "What was the retrieval code at the start? Reply only with the code."
+    )
+    raw = client.with_options(max_retries=0).chat.completions.with_raw_response.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=32,
+        temperature=0,
+        timeout=120,
+        extra_headers={"x-smg-cache-trace": "1"},
+    )
+    response = raw.parse()
+    assert secret in (response.choices[0].message.content or "")
+    if backend == "pd_grpc":
+        trace = json.loads(raw.headers["x-smg-cache-trace"])
+        assert trace["engine_ids_complete"]
+        [request_id] = trace["engine_ids"]
+    else:
+        request_id = response.id.removeprefix("chatcmpl-")
+    request_id = str(UUID(request_id))
+
+    def read_since(path, offset):
+        with path.open("rb") as f:
+            f.seek(offset)
+            return f.read().decode(errors="replace")
+
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        sent, received = [
+            read_since(path, offset) for path, offset in zip(paths, offsets, strict=True)
+        ]
+        if nixl_push_received(sent, received, request_id):
+            return
+        time.sleep(0.25)
+    pytest.fail(f"No completed NIXL Push receive with external KV for {request_id} in {paths}")

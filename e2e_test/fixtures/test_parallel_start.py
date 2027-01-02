@@ -68,6 +68,21 @@ def fleet(monkeypatch):
     return events, clock, create
 
 
+def test_nixl_push_rejects_a_mixed_fleet_before_starting_workers(fleet, monkeypatch):
+    events, _, create = fleet
+    monkeypatch.setattr(setup, "vllm_kv_backend", lambda: "nixl-push")
+    with pytest.raises(ValueError, match="Push on both sides"):
+        next(create(decode_kv=["nixl-push", "nixl"]))
+    assert events == []
+
+
+def test_nixl_push_resolves_explicit_workers_and_the_lane_default(monkeypatch):
+    monkeypatch.setattr(setup, "vllm_kv_backend", lambda: "nixl-push")
+    assert setup._pd_kv_backends("vllm", ["nixl-push"], None) == {"nixl-push"}
+    assert setup._pd_kv_backends("vllm", ["nixl"], ["nixl"]) == {"nixl"}
+    assert setup._pd_kv_backends("sglang", None, None) == set()
+
+
 def test_pd_default_spawns_all_pools_before_waiting(fleet):
     events, _, create = fleet
     backend = create()

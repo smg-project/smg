@@ -128,6 +128,35 @@ def test_qwen35_9b_spec_present_and_multimodal():
     assert ts_args[idx + 1] == "0"
 
 
+@pytest.mark.parametrize(
+    ("backend", "vendor", "ci", "installed", "expected"),
+    [
+        ("nixl", "nvidia", False, "0.34.0", False),
+        ("nixl", "nvidia", False, None, False),
+        ("nixl", "nvidia", False, "0.35.0+cu130", True),
+        ("nixl", "nvidia", True, None, True),
+        ("nixl-push", "nvidia", False, "0.34.0", True),
+        ("mooncake", "nvidia", True, "0.35.0", False),
+        ("nixl", "amd", True, "0.35.0", False),
+    ],
+)
+def test_nixl_push_lane_selection(monkeypatch, backend, vendor, ci, installed, expected):
+    from importlib import metadata
+
+    from infra import constants
+
+    def installed_version(name):
+        if installed is None:
+            raise metadata.PackageNotFoundError(name)
+        return installed
+
+    monkeypatch.setattr(metadata, "version", installed_version)
+    monkeypatch.setenv(constants.ENV_KV_BACKEND, backend)
+    monkeypatch.setenv(constants.ENV_GPU_VENDOR, vendor)
+    monkeypatch.setenv("CI", str(ci).lower())
+    assert constants.run_nixl_push_tests() is expected
+
+
 def _vllm_pd_worker(worker_type, kv_backend):
     return Worker(
         model_id="meta-llama/Llama-3.1-8B-Instruct",
@@ -160,3 +189,27 @@ def test_vllm_nixl_pd_workers_forget_idle_peers_quickly(worker_type, role):
 def test_vllm_mooncake_pd_config_carries_no_nixl_knobs():
     config = _kv_transfer_config(_vllm_pd_worker(WorkerType.DECODE, "mooncake")._build_cmd())
     assert config == {"kv_connector": "MooncakeConnector", "kv_role": "kv_consumer"}
+
+
+@pytest.mark.parametrize("role", [WorkerType.PREFILL, WorkerType.DECODE])
+@pytest.mark.parametrize("override", [False, True])
+def test_vllm_nixl_push_registration_matches_engine_configuration(role, override, monkeypatch):
+    worker = _vllm_pd_worker(role, "nixl-push")
+    monkeypatch.setattr("infra.worker.get_engine_port", lambda: 25600)
+    monkeypatch.setattr("infra.worker._require_rust_servicer_hook", lambda: None)
+    if override:
+        worker.extra_env = {
+            "VLLM_NIXL_SIDE_CHANNEL_HOST": "peer.example.org",
+            "VLLM_NIXL_SIDE_CHANNEL_PORT": "26001",
+        }
+    config = _kv_transfer_config(worker._build_cmd())
+    assert config["kv_load_failure_policy"] == "fail"
+    env = worker._build_env()
+    registration = worker.nixl_push_registration()
+    assert registration["kv_connector"] == config["kv_connector"] == "NixlPushConnector"
+    assert registration["kv_engine_id"] == config["engine_id"]
+    assert registration["kv_role"] == config["kv_role"]
+    assert worker.nixl_port == 25600
+    assert registration["labels"]["nixl_side_channel_host"] == env["VLLM_NIXL_SIDE_CHANNEL_HOST"]
+    assert registration["labels"]["nixl_side_channel_port"] == env["VLLM_NIXL_SIDE_CHANNEL_PORT"]
+    assert registration["labels"]["nixl_tp_size"] == "1"
