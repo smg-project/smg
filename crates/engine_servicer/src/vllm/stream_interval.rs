@@ -35,7 +35,7 @@ fn released(
             response: Some(Response::Chunk(chunk)),
         })
     };
-    let ended = match item {
+    let rest: Vec<_> = match item {
         Ok(GenerateResponse {
             response: Some(Response::Chunk(chunk)),
         }) => {
@@ -53,13 +53,13 @@ fn released(
         }
         Ok(GenerateResponse {
             response: Some(Response::Complete(ref complete)),
-        }) => Some(complete.index),
+        }) => held.remove(&complete.index).into_iter().collect(),
         // An error ends every choice.
-        _ => None,
+        _ => std::mem::take(held).into_values().collect(),
     };
-    held.extract_if(.., |index, _| ended.is_none_or(|ended| ended == *index))
-        .filter(|(_, chunk)| !chunk.token_ids.is_empty())
-        .map(|(_, chunk)| piece(chunk))
+    rest.into_iter()
+        .filter(|chunk| !chunk.token_ids.is_empty())
+        .map(piece)
         .chain([item])
         .collect()
 }
