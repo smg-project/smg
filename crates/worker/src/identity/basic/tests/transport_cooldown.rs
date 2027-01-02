@@ -5,7 +5,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use parking_lot::Mutex;
@@ -22,8 +22,8 @@ use crate::{
     },
     model_card::ModelCard,
     runtime::{
-        PoolRoutingSummary, PublishedRouting, WorkerReadinessObserver, WorkerRuntime,
-        AVAILABLE_CODE, SUMMARY_HOOK,
+        tests::LIVENESS_LOCK_HOOK, PoolRoutingSummary, PublishedRouting, WorkerReadinessObserver,
+        WorkerRuntime, AVAILABLE_CODE, SUMMARY_HOOK,
     },
     test_support::{no_health_check, BasicWorkerBuilder, WorkerRegistry},
     worker::WorkerStatus,
@@ -435,17 +435,19 @@ async fn a_same_engine_replacement_waits_for_the_timer_and_cannot_strand_the_coo
             (Arc::clone(&rt), Arc::clone(&old_guard), rt.revision());
         // Arm after `fail` so replacement launches inside the real `CooldownTimer::end`.
         LIVENESS_GUARD_HOOK.set(Some(Box::new(move || {
+            let (at_lock_tx, at_lock_rx) = mpsc::channel();
             thread::spawn(move || {
+                LIVENESS_LOCK_HOOK.set(Some(Box::new(move || {
+                    let _ = at_lock_tx.send(());
+                })));
                 assert!(after.inherit_shared_state_from(before.as_ref()));
+                LIVENESS_LOCK_HOOK.set(None);
                 before.abort_background_tasks();
                 done_tx.send(())
             });
-            let began = Instant::now();
-            while rt_hook.revision() == old_rev {
-                assert!(began.elapsed() < STUCK, "{name}: replacement did not start");
-                thread::yield_now();
-            }
-            let waited = done_rx.recv_timeout(Duration::from_millis(50)).is_err();
+            at_lock_rx
+                .recv_timeout(STUCK)
+                .unwrap_or_else(|_| panic!("{name}: replacement did not reach liveness_lock"));
             let guard_swapped_early = rt_hook
                 .liveness_guard
                 .load_full()
@@ -454,6 +456,12 @@ async fn a_same_engine_replacement_waits_for_the_timer_and_cannot_strand_the_coo
                 !guard_swapped_early,
                 "{name}: new guard published while timer held liveness_lock"
             );
+            assert_eq!(
+                rt_hook.revision(),
+                old_rev,
+                "{name}: revision bumped before acquiring liveness_lock"
+            );
+            let waited = done_rx.recv_timeout(Duration::from_millis(50)).is_err();
             let retired_early = old_guard_hook.retired.load(Ordering::Acquire);
             let published_early = rt_hook.published_state() == AVAILABLE_CODE;
             let _ = hooked_tx.send((waited, retired_early, published_early, done_rx));
@@ -811,16 +819,20 @@ async fn a_failure_that_races_another_engines_replacement_still_ends_on_time() {
     // Between the check that the failure is of the current engine and its cooldown, the
     // replacement puts itself in place and finishes without deadlocking.
     let (rt, before, after) = (runtime(&old), Arc::clone(&old), Arc::clone(&new));
-    let old_rev = rt.revision();
     assert!(rt.liveness_guard.load().is_none());
     let race = move || {
-        thread::spawn(move || replaced.send(after.inherit_shared_state_from(before.as_ref())));
-        let began = Instant::now();
-        while rt.revision() == old_rev {
-            let waited = began.elapsed();
-            assert!(waited < STUCK, "the replacement did not start");
-            thread::yield_now();
-        }
+        let (at_lock_tx, at_lock_rx) = mpsc::channel();
+        thread::spawn(move || {
+            LIVENESS_LOCK_HOOK.set(Some(Box::new(move || {
+                let _ = at_lock_tx.send(());
+            })));
+            let ok = after.inherit_shared_state_from(before.as_ref());
+            LIVENESS_LOCK_HOOK.set(None);
+            replaced.send(ok)
+        });
+        at_lock_rx
+            .recv_timeout(STUCK)
+            .expect("the replacement did not reach liveness_lock");
     };
     // On a thread of its own: two sides that wait for each other's lock fail the test, not hang it.
     let tokio = Handle::current();

@@ -1594,6 +1594,13 @@ impl BasicWorker {
         self.signal_liveness();
     }
 
+    pub(crate) fn signal_connected_at(&self, revision: u64) {
+        if let Some(tx) = &self.connect_signal_tx {
+            let url = self.url().to_string();
+            let _ = tx.send(WorkerConnected { url, revision }.into());
+        }
+    }
+
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
         let shared_runtime = other.shared_runtime();
         let same_engine = self.same_engine_identity(
@@ -1601,7 +1608,6 @@ impl BasicWorker {
             other.metadata.spec.runtime_type,
             other.metadata.base_url(),
         );
-        shared_runtime.bump_revision();
         if same_engine {
             self.engine_activity
                 .store(other.engine_activity.load_full());
@@ -1619,6 +1625,7 @@ impl BasicWorker {
 
         self.adopt_backend_client_from(other);
         let _liveness = shared_runtime.liveness_lock();
+        shared_runtime.bump_revision();
         // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
         let old_slot = other.engine_connection.slot_weak();

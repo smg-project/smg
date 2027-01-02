@@ -1009,6 +1009,8 @@ pub struct WorkerRuntime {
     last_contact_ms: AtomicU64,
     last_sibling_contact_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
+    /// Leaf lock serializing slot guard moves, failure-seq bumps and guarded contact stamps. Taken
+    /// inside `liveness_lock` and `unreachable_since_ms`; no lock of this crate is taken under it.
     pub(crate) contact_lock: Mutex<()>,
     contact_state: AtomicU64,
     stream_refused_ms: AtomicU64,
@@ -1018,6 +1020,7 @@ pub struct WorkerRuntime {
     pub(crate) load_report_seq: AtomicU64,
     engine_stalled: AtomicBool,
     engine_stall_gen: AtomicU64,
+    stall_progress_ms: AtomicU64,
     deferred_wedged: AtomicU64,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
@@ -1304,8 +1307,7 @@ const PREFILL_WINDOW_MS: u64 = 1_000;
 const PREFILL_AVERAGE_SPAN_MS: u64 = 30_000;
 
 const TRANSPORT_FAILED_BIT: u64 = 1;
-const FAILURE_QUEUED_BITS: u32 = 10;
-const FAILURE_QUEUED_MASK: u64 = ((1u64 << FAILURE_QUEUED_BITS) - 1) << 1;
+const FAILURE_QUEUED_MASK: u64 = ((1u64 << 10) - 1) << 1;
 const FAILURE_BITS: u64 = TRANSPORT_FAILED_BIT | FAILURE_QUEUED_MASK;
 const FAILURE_SEQ_SHIFT: u32 = 11;
 const FAILURE_SEQ_BITS: u32 = 26;
@@ -1722,6 +1724,7 @@ impl WorkerRuntime {
             load_report_seq: AtomicU64::new(0),
             engine_stalled: AtomicBool::new(false),
             engine_stall_gen: AtomicU64::new(0),
+            stall_progress_ms: AtomicU64::new(0),
             deferred_wedged: AtomicU64::new(0),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -1944,10 +1947,12 @@ impl WorkerRuntime {
         ok && self.update_deferred(|c| (c & h == 0 && c & GEN_MASK > s).then_some(c & !GEN_MASK))
     }
 
-    pub(crate) fn defer_wedged(&self, stall_gen: Option<u64>, stall: Duration) -> bool {
-        let g = |g| self.engine_stall_gen.load(RMW.1) <= g;
-        let ok = stall_gen.map_or_else(|| self.tracked_load() == 0 && !self.engine_stalled(), g);
-        let (mut now, a) = (false, stall_gen.map(|g| g.saturating_add(1).min(GEN_MASK)));
+    pub(crate) fn defer_wedged(&self, token: Option<(u64, u64)>, stall: Duration) -> bool {
+        let g = |(g, ms)| {
+            self.engine_stall_gen.load(RMW.1) <= g && self.stall_progress_ms.load(RMW.1) < ms
+        };
+        let ok = token.map_or_else(|| self.tracked_load() == 0 && !self.engine_stalled(), g);
+        let (mut now, a) = (false, token.map(|(g, _)| g.saturating_add(1).min(GEN_MASK)));
         ok && self.update_deferred(|c| {
             let h = !self.contact_failure_active() || self.contact_age() < stall;
             #[cfg(test)]
@@ -2329,6 +2334,8 @@ impl WorkerRuntime {
     }
 
     pub(crate) fn liveness_lock(&self) -> LivenessGuard<'_> {
+        #[cfg(test)]
+        tests::fire_liveness_lock_hook();
         let _guard = self.liveness_lock.lock();
         let _defer = Self::defer_readiness_notifications();
         LivenessGuard { _guard, _defer }
@@ -2510,14 +2517,16 @@ impl WorkerRuntime {
     }
 
     pub fn note_engine_stall(&self, stalled: bool) {
-        self.commit_engine_stall(stalled, false, None);
+        self.commit_stall(stalled, false, (None, None));
     }
 
-    pub(crate) fn commit_engine_stall(&self, stalled: bool, wedged: bool, gen: Option<u64>) {
+    pub(crate) fn commit_stall(&self, stalled: bool, wedged: bool, at: (Option<u64>, Option<u64>)) {
         self.engine_stalled.store(stalled, Ordering::Relaxed);
         if stalled || wedged {
+            let (gen, ms) = at;
             let g = gen.unwrap_or_else(|| self.load_report_seq.fetch_add(1, Ordering::SeqCst) + 1);
             self.engine_stall_gen.fetch_max(g, Ordering::Release);
+            let _ = ms.map(|m| self.stall_progress_ms.fetch_max(m, Ordering::Release));
             let clear = |c| c & !(DRAINED_BIT | (u64::from(c & GEN_MASK <= g) * GEN_MASK));
             self.update_deferred(|c| Some(clear(c)));
         }
@@ -2530,7 +2539,7 @@ impl WorkerRuntime {
     /// Time without a token or completion, counted from the later of the last one and the start of
     /// the current run of in-flight requests.
     pub fn token_progress_age(&self) -> Duration {
-        Self::age_of(self.progress_reference_ms())
+        self.activity.load().token_progress_age()
     }
 
     /// The stamp [`Self::token_progress_age`] counts from.
@@ -2644,7 +2653,7 @@ impl WorkerRuntime {
             .swap(load, Ordering::Relaxed)
     }
 
-    fn age_of(stamp_ms: u64) -> Duration {
+    pub(crate) fn age_of(stamp_ms: u64) -> Duration {
         Duration::from_millis(super::health::liveness::now_ms().saturating_sub(stamp_ms))
     }
 
@@ -3408,10 +3417,18 @@ pub(crate) mod tests {
     std::thread_local! {
         pub(crate) static PROBE_EPOCH_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
             const { RefCell::new(None) };
+        pub(crate) static LIVENESS_LOCK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
         pub(crate) static PROVISIONAL_STALL_HOOK: RefCell<Option<ProvisionalStallHook>> =
             const { RefCell::new(None) };
         pub(crate) static DEFER_WEDGED_HOOK: RefCell<Option<DeferWedgedHook>> =
             const { RefCell::new(None) };
+    }
+
+    pub(super) fn fire_liveness_lock_hook() {
+        if let Some(hook) = LIVENESS_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 
     pub(super) fn fire_defer_wedged_hook(held: bool) {
@@ -5762,7 +5779,7 @@ pub(crate) mod tests {
         assert_eq!(shift_queued(base, false), base);
 
         let mut word = base;
-        let max_count = (1u64 << FAILURE_QUEUED_BITS) - 1;
+        let max_count = FAILURE_QUEUED_MASK >> 1;
         for _ in 0..max_count {
             word = shift_queued(word, true);
         }
