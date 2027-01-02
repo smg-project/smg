@@ -120,7 +120,7 @@ pub(super) async fn answer(
 
 /// A publisher's PUB and ROUTER endpoints: a live frame goes to every subscriber there is, and a
 /// request the publisher drops is never answered.
-pub(super) struct FrameHub {
+pub(in super::super) struct FrameHub {
     live: Mutex<Vec<(String, mpsc::UnboundedSender<FrameMessage>)>>,
     replay: Mutex<mpsc::UnboundedSender<ReplayRequest>>,
     asked: AtomicUsize,
@@ -129,7 +129,7 @@ pub(super) struct FrameHub {
 }
 
 impl FrameHub {
-    pub(super) fn new() -> Self {
+    pub(in super::super) fn new() -> Self {
         Self {
             live: Mutex::default(),
             replay: Mutex::new(mpsc::unbounded_channel().0),
@@ -140,7 +140,7 @@ impl FrameHub {
     }
 
     /// Puts `engine` behind the endpoints; dropping the set is the publisher's death.
-    pub(super) fn attach(
+    pub(in super::super) fn attach(
         self: &Arc<Self>,
         engine: &Engine,
         wire: Wire,
@@ -169,6 +169,28 @@ impl FrameHub {
             }
         });
         tasks
+    }
+
+    pub(in super::super) fn hold_replay(&self) {
+        self.asked.store(0, Ordering::Relaxed);
+        self.answers.send_replace(false);
+    }
+
+    pub(in super::super) async fn replay_asked(&self) {
+        let asked = || self.replays_asked() > 0;
+        wait_for(&self.moved, LIMIT, "a replay request", asked).await;
+    }
+
+    pub(in super::super) fn replays_asked(&self) -> usize {
+        self.asked.load(Ordering::Relaxed)
+    }
+
+    pub(in super::super) fn release_replay(&self) {
+        self.answers.send_replace(true);
+    }
+
+    pub(in super::super) async fn wait_moved(&self, what: &str, reached: impl FnMut() -> bool) {
+        wait_for(&self.moved, LIMIT, what, reached).await;
     }
 }
 
@@ -449,7 +471,9 @@ impl VllmEngine for RelayService {
 
 /// Where the relay's gRPC server listens; a dial while it is down is refused.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Address(Arc<Mutex<Option<mpsc::UnboundedSender<io::Result<DuplexStream>>>>>);
+pub(in super::super) struct Address(
+    Arc<Mutex<Option<mpsc::UnboundedSender<io::Result<DuplexStream>>>>>,
+);
 
 impl Address {
     pub(super) fn dial(&self) -> io::Result<DuplexStream> {
@@ -465,7 +489,7 @@ impl Address {
         }
     }
 
-    async fn client(&self) -> VllmEngineClient {
+    pub(in super::super) async fn client(&self) -> VllmEngineClient {
         let address = self.clone();
         let channel = Channel::connect_with_connector(move || ready(address.dial()))
             .await
@@ -493,7 +517,7 @@ impl EngineConnector for Address {
     }
 }
 
-pub(super) struct RelayServer {
+pub(in super::super) struct RelayServer {
     pub(super) relay: Arc<KvEventRelay>,
     /// How many snapshots from now on the server ends after their first chunk.
     pub(super) snapshot_cuts: Arc<AtomicUsize>,
@@ -503,7 +527,11 @@ pub(super) struct RelayServer {
 }
 
 impl RelayServer {
-    fn start(hub: &Arc<FrameHub>, address: &Address, history_batches: usize) -> Self {
+    pub(in super::super) fn start(
+        hub: &Arc<FrameHub>,
+        address: &Address,
+        history_batches: usize,
+    ) -> Self {
         let source = RankSource {
             rank: 0,
             endpoint: "inproc://live".to_owned(),
@@ -514,6 +542,10 @@ impl RelayServer {
         config.history_batches = history_batches;
         config.history_bytes = DEFAULT_HISTORY_BYTES;
         Self::serve(config, None, Arc::clone(hub) as _, address)
+    }
+
+    pub(in super::super) fn relay(&self) -> &KvEventRelay {
+        &self.relay
     }
 
     /// Serves a relay of `config` that reads its publishers through `transport`.
@@ -558,7 +590,7 @@ impl RelayServer {
         }
     }
 
-    async fn stop(mut self, address: &Address) {
+    pub(in super::super) async fn stop(mut self, address: &Address) {
         *address.0.lock() = None;
         self.closed.send_replace(true);
         drop(self.relay);
@@ -900,22 +932,20 @@ impl Bed {
 
     /// Holds the publisher's replay answers back until [`Self::release_replay`].
     pub(super) fn hold_replay(&self) {
-        self.hub.asked.store(0, Ordering::Relaxed);
-        self.hub.answers.send_replace(false);
+        self.hub.hold_replay();
     }
 
     pub(super) async fn replay_asked(&self) {
-        let asked = || self.replays_asked() > 0;
-        wait_for(&self.hub.moved, LIMIT, "a replay request", asked).await;
+        self.hub.replay_asked().await;
     }
 
     /// The replay requests since [`Self::hold_replay`].
     pub(super) fn replays_asked(&self) -> usize {
-        self.hub.asked.load(Ordering::Relaxed)
+        self.hub.replays_asked()
     }
 
     pub(super) fn release_replay(&self) {
-        self.hub.answers.send_replace(true);
+        self.hub.release_replay();
     }
 
     /// Waits until the relay's `count`, read each time it is ready for another live frame, is
@@ -927,7 +957,7 @@ impl Bed {
         want: u64,
     ) {
         let reached = || count(&self.relay().counts()) == want;
-        wait_for(&self.hub.moved, LIMIT, what, reached).await;
+        self.hub.wait_moved(what, reached).await;
     }
 
     pub(super) fn relay_counts(&self) -> RelayCounts {

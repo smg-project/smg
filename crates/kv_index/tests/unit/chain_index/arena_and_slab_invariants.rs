@@ -51,7 +51,7 @@ fn invert_child_key(index: &ChainIndex, offset: usize, target: u64) -> u64 {
     let unkeyed = mixed ^ index.child_key_xor;
     unkeyed
         ^ (offset as u64 + 1)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_mul(index.child_key_mul)
             .rotate_left(23)
 }
 

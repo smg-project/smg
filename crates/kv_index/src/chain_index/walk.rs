@@ -150,32 +150,29 @@ impl ChainIndex {
             }
             // `None` returns only from a first hop before any `holders` method runs, so
             // restarting at a wider width never double-reports.
-            words = self.slab.live_words.load(Ordering::Acquire);
         }
-        self.walk_from_wide(entry, words, content_hashes, &hash_of, early_exit, holders)
+        self.walk_from_wide(entry, content_hashes, &hash_of, early_exit, holders)
     }
 
     #[inline(never)]
     fn walk_from_wide<T, H: Holders>(
         &self,
         entry: (u32, u32),
-        words: usize,
         content_hashes: &[T],
         hash_of: impl Fn(&T) -> u64,
         early_exit: bool,
         holders: &mut H,
     ) -> usize {
-        let (ch, w, ee, hd) = (content_hashes, words.min(self.words), early_exit, holders);
-        if words & COLLISION_BIT == 0 {
-            if let Some(n) =
-                self.walk_from_sized::<MAX_WORDS, false, 0, _, _>(entry, w, ch, &hash_of, ee, hd)
-            {
-                return n;
-            }
-        }
-        let cw = self.coverage_words();
-        self.walk_from_sized::<MAX_WORDS, false, 1, _, _>(entry, cw, ch, hash_of, ee, hd)
-            .unwrap_or(0)
+        // Never `None`: `coverage_words()` is capped at `MAX_WORDS` (`max_workers` is clamped).
+        self.walk_from_sized::<MAX_WORDS, false, 1, _, _>(
+            entry,
+            self.coverage_words(),
+            content_hashes,
+            hash_of,
+            early_exit,
+            holders,
+        )
+        .unwrap_or(0)
     }
 
     fn walk_from_sized<const W: usize, const EXACT: bool, const COLLISIONS: u8, T, H: Holders>(
@@ -243,7 +240,7 @@ impl ChainIndex {
             };
             let Some(early_done) = confirmed else {
                 if position == 0 {
-                    if EXACT || COLLISIONS == 0 {
+                    if EXACT {
                         return None;
                     }
                     dyn_words = self.coverage_words();
@@ -327,7 +324,7 @@ impl ChainIndex {
                 }
             }
         }
-        if COLLISIONS == 1 && position == 0 {
+        if COLLISIONS == 1 && position == 0 && self.has_collisions() {
             return Some(self.walk_colliding_root(rest, hash_of, early_exit, holders));
         }
         let words = if EXACT { W } else { dyn_words };

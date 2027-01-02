@@ -15,13 +15,11 @@
 //! compressor alignment, so the budget is the full `max_image_tokens`
 //! and no token is reserved.
 
-use std::borrow::Cow;
-
 use image::{DynamicImage, Rgb, RgbImage};
 use ndarray::Array4;
 
 use crate::{
-    buffer_pool::{self, PooledFrame},
+    buffer_pool::{self, FrameBytes, PooledFrame},
     encoder_inputs::{
         EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
     },
@@ -37,22 +35,8 @@ use crate::{
     },
 };
 
-enum PlacedBytes<'a> {
-    Unpooled(Cow<'a, [u8]>),
-    Pooled(PooledFrame),
-}
-
-impl PlacedBytes<'_> {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Unpooled(bytes) => bytes,
-            Self::Pooled(frame) => &frame.0,
-        }
-    }
-}
-
 struct PlacedRgb<'a> {
-    rgb: PlacedBytes<'a>,
+    rgb: FrameBytes<'a>,
     width: usize,
     height: usize,
     pad_x: usize,
@@ -314,7 +298,7 @@ impl DeepseekV41Processor {
                 )));
             }
             return Ok(PlacedRgb {
-                rgb: PlacedBytes::Unpooled(rgb),
+                rgb: FrameBytes::Unpooled(rgb),
                 width: target_w as usize,
                 height: target_h as usize,
                 pad_x: pad_x as usize,
@@ -323,7 +307,7 @@ impl DeepseekV41Processor {
         }
         let resized = resize_bicubic_pil_rgb_pooled(&rgb, width, height, target_w, target_h)?;
         Ok(PlacedRgb {
-            rgb: PlacedBytes::Pooled(PooledFrame(resized)),
+            rgb: FrameBytes::Pooled(PooledFrame(resized)),
             width: target_w as usize,
             height: target_h as usize,
             pad_x: pad_x as usize,
@@ -431,7 +415,7 @@ impl DeepseekV41Processor {
         band: &mut [u8],
     ) {
         let p = self.patch_size;
-        let src = placed.rgb.as_slice();
+        let src: &[u8] = &placed.rgb;
         let row_band_bytes = plan.n_vit_w * 3 * p * p * writer.element_size();
         let dst_stride = plan.best_width * 3;
         let src_stride = placed.width * 3;
@@ -1558,7 +1542,7 @@ mod tests {
             asym_writer.write_channel(slot, &[pad_rgb], c);
         }
         let placed = PlacedRgb {
-            rgb: PlacedBytes::Unpooled(Cow::Owned(vec![200u8; 23 * 23 * 3])),
+            rgb: FrameBytes::Unpooled(std::borrow::Cow::Owned(vec![200u8; 23 * 23 * 3])),
             width: 23,
             height: 23,
             pad_x: 2,
@@ -1646,12 +1630,12 @@ mod tests {
             drain();
             let exact_plan = processor.plan_image_grid(546, 546);
             let borrowed = processor.prepare_placed(&exact, &exact_plan).unwrap();
-            assert!(matches!(borrowed.rgb, PlacedBytes::Unpooled(_)));
+            assert!(matches!(borrowed.rgb, FrameBytes::Unpooled(_)));
             drop(borrowed);
             assert_eq!(GUARD_POOL.held(), 0);
 
             let resized = processor.prepare_placed(&good, &single_plan).unwrap();
-            assert!(matches!(resized.rgb, PlacedBytes::Pooled(_)));
+            assert!(matches!(resized.rgb, FrameBytes::Pooled(_)));
             let resize_cap = buffer_pool::allocation_capacity(resized.width * resized.height * 3);
             drop(resized);
             assert!(GUARD_POOL.held() >= resize_cap);

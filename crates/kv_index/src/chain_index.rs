@@ -155,6 +155,7 @@ const MAX_WORDS: usize = 16;
 pub(crate) const DEFAULT_MAX_WORKERS: usize = 256;
 const MAX_PARTIAL: usize = MAX_WORDS * 64;
 const PARTIAL_CAP: usize = 16;
+/// One-way latch set on `RunSlab::live_words` once any real `child_key` collision occurs.
 const COLLISION_BIT: usize = 1 << (usize::BITS - 1);
 
 enum Hop {
@@ -224,6 +225,7 @@ pub struct ChainIndex {
     roots: Box<[CachePadded<RootSlot>; ROOT_SHARDS as usize]>,
     /// Drawn per index so that content hashes, which requests control, pick no slot or root shard.
     child_key_xor: u64,
+    child_key_mul: u64,
     words: usize,
     worker_counters: Box<[CachePadded<WorkerCounters>]>,
     max_workers: usize,
@@ -584,6 +586,7 @@ impl ChainIndex {
             slab,
             roots,
             child_key_xor: child_keys.hash_one(0u64),
+            child_key_mul: child_keys.hash_one(1u64) | 1,
             words,
             worker_counters: (0..max_workers)
                 .map(|_| CachePadded::new(WorkerCounters::default()))
@@ -639,7 +642,7 @@ impl ChainIndex {
                         let id = (registry.names.len() - 1) as u32;
                         // Published before the id can hold anything: the worker's first store
                         // comes after this returns.
-                        let n = id as usize / 64 + 1;
+                        let n = (id as usize / 64 + 1).min(self.words);
                         let _ = self.slab.live_words.try_update(
                             Ordering::Release,
                             Ordering::Relaxed,
@@ -817,7 +820,7 @@ impl ChainIndex {
     fn child_key(&self, offset: usize, head: u64) -> u64 {
         let unkeyed = head
             ^ (offset as u64 + 1)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_mul(self.child_key_mul)
                 .rotate_left(23);
         let mut mixed = unkeyed ^ self.child_key_xor;
         mixed ^= mixed >> 33;
@@ -1247,7 +1250,7 @@ impl ChainIndex {
 
     #[inline]
     fn coverage_words(&self) -> usize {
-        (self.slab.live_words.load(Ordering::Acquire) & !COLLISION_BIT).min(self.words)
+        self.slab.live_words.load(Ordering::Acquire) & !COLLISION_BIT
     }
 
     #[inline]
@@ -2119,7 +2122,8 @@ impl ChainIndex {
                             )
                         }
                         InRun::ContinueAt(rest, at, mismatch) => {
-                            if rest.len() < remaining.len() {
+                            let grew = rest.len() < remaining.len();
+                            if grew {
                                 mismatches.accept();
                             }
                             mismatches.defer(mismatch);
@@ -2134,12 +2138,14 @@ impl ChainIndex {
                                 None,
                                 pending,
                             );
-                            self.cap_prefix_holders(
-                                run_id,
-                                run,
-                                &mut meta,
-                                run.partials.load(Ordering::Relaxed),
-                            );
+                            if grew {
+                                self.cap_prefix_holders(
+                                    run_id,
+                                    run,
+                                    &mut meta,
+                                    run.partials.load(Ordering::Relaxed),
+                                );
+                            }
                             next
                         }
                         InRun::MoveTo(child, generation) => Ok(Some((child, generation))),
@@ -2294,13 +2300,13 @@ impl ChainIndex {
                 return InRun::AtCap;
             };
             self.count_split(SplitCause::MidRunStore);
+            if !same_content {
+                return InRun::ContinueAt(remaining, offset, same_engine);
+            }
             if suffix == GONE {
                 return InRun::Continue(remaining);
             }
-            if same_content {
-                return InRun::MoveTo(suffix, self.slab.run(suffix).generation());
-            }
-            return InRun::ContinueAt(remaining, offset, same_engine);
+            return InRun::MoveTo(suffix, self.slab.run(suffix).generation());
         }
         let block = run.block.load(Ordering::Relaxed);
         let window = || run.snapshot_full(self.slab.writer(run_id)).0;
