@@ -1,7 +1,8 @@
 //! Prefill and decode on separate workers: prepared-input capability, the encode handoff, and, with
 //! `runtime`, a worker's side of a pair.
 
-pub mod encode;
+#[doc(inline)]
+pub use smg_worker_core::pd::encode;
 #[cfg(feature = "runtime")]
 pub mod pairing;
 pub mod prepared_input;

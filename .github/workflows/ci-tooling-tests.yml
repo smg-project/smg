@@ -5,6 +5,14 @@ on:
     paths:
       - .github/workflows/ci-tooling-tests.yml
       - .github/workflows/cancel-pr-workflows.yml
+      - .github/workflows/benchmark-gateway-pr.yml
+      - .github/workflows/benchmark-manual-policy.yml
+      - .github/workflows/benchmark-request-processing.yml
+      - .github/workflows/benchmark-policy-selection.yml
+      - .github/workflows/benchmark-stream-state-machines.yml
+      - .github/workflows/_gateway-benches.yml
+      - .github/workflows/_comment-only.yml
+      - .github/actions/build-gateway-benches/action.yml
       - .github/workflows/e2e-discovery.yml
       - .github/workflows/pr-grand-central-image.yml
       - .github/workflows/codex-code-review.yml

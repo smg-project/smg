@@ -1020,7 +1020,6 @@ def test_the_default_values_render_the_arguments_in_order():
         --mm-turbojpeg require
         --shutdown-grace-period-secs 180
         --max-concurrent-requests -1
-        --queue-size 100
         --queue-timeout-secs 60
         --retry-max-retries 5
         --retry-initial-backoff-ms 50
@@ -1189,6 +1188,22 @@ def test_the_schema_says_what_the_concurrency_sentinels_do():
     description = router["maxConcurrentRequests"]["description"]
     assert "-1 automatically bounds" in description, description
     assert "0 lifts the bound" in description, description
+
+
+@needs_helm
+def test_queue_size_is_omitted_by_default_and_reaches_the_launcher_when_set():
+    """``router.queueSize`` defaults to null so the gateway picks 10 when
+    ``maxConcurrentRequests`` is -1 and neither ``grandCentralAddress`` nor
+    the priority scheduler is set (100 otherwise); explicit integers,
+    including 0 and 100, are forwarded verbatim."""
+    _, default_docs = render()
+    default_args = router_container(default_docs)["args"]
+    assert "--queue-size" not in default_args
+    assert launcher_args(default_args).queue_size is None
+
+    for value in (0, 10, 100):
+        _, docs = render(f"router.queueSize={value}")
+        assert launcher_args(router_container(docs)["args"]).queue_size == value
 
 
 @needs_helm
@@ -2190,7 +2205,7 @@ HELD_SINCE_1_14 = frozenset(
     router.serviceDiscovery router.discovery router.cacheThreshold
     router.balanceAbsThreshold router.balanceRelThreshold router.evictionIntervalSecs
     router.maxTreeSize router.blockSize router.maxPayloadSize router.requestTimeoutSecs
-    router.maxConcurrentRequests router.queueSize router.queueTimeoutSecs router.retry
+    router.maxConcurrentRequests router.queueTimeoutSecs router.retry
     router.retry.enabled router.retry.maxRetries router.retry.initialBackoffMs
     router.retry.maxBackoffMs router.retry.backoffMultiplier router.retry.jitterFactor
     router.circuitBreaker router.circuitBreaker.enabled
