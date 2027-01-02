@@ -1842,3 +1842,227 @@ async fn round_trips_inference_pool_label_and_isolates_pools() {
     assert_ne!(tree_keys[1], tree_keys[2]);
     assert_eq!(tree_keys[2], model_id);
 }
+
+#[test]
+fn mesh_sync_preserves_grouped_dp_running_window_scale_and_operator_overrides() {
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+    use smg_worker::{
+        identity::basic::{ConnectionMode, RuntimeType, WorkerType},
+        load::capacity::effective_running_window,
+    };
+
+    let build = |url, runtime, labels: &[(&str, &str)], discovered: &[(&str, &str)]| {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(runtime)
+                .labels(
+                    labels
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                        .collect(),
+                )
+                .discovered_labels(
+                    discovered
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                        .collect(),
+                )
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+    let sync = |peer: &WorkerRegistry, id: &str, worker: &Arc<dyn Worker>, version: u64| {
+        let mut state = worker_state_of(&WorkerId::from_string(id.to_string()), worker, "node-a");
+        state.version = version;
+        let wire = bincode::serialize(&state).expect("encode");
+        peer.on_remote_worker_state(&remote_worker_state(
+            decode_worker_state(&wire).expect("decode"),
+        ));
+    };
+    let full_dp4_load = || WorkerLoadResponse {
+        dp_rank_count: 4,
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    let peer = WorkerRegistry::new();
+    let sglang_dp4 = build(
+        "grpc://sglang-dp4:50051",
+        RuntimeType::Sglang,
+        &[("dp_size", "4"), ("max_running_requests", "64")],
+        &[("dp_size", "4"), ("max_running_requests", "64")],
+    );
+    sync(&peer, "w-sglang", &sglang_dp4, 1);
+    let imported_sglang = peer
+        .get_by_url("grpc://sglang-dp4:50051")
+        .expect("imported sglang dp4");
+    assert_eq!(
+        effective_running_window(imported_sglang.as_ref()),
+        Some(256)
+    );
+    let carried: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&imported_sglang).build());
+    assert_eq!(effective_running_window(carried.as_ref()), Some(256));
+
+    let dp4 = build(
+        "grpc://dp4:50051",
+        RuntimeType::Vllm,
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    sync(&peer, "w-dp4", &dp4, 1);
+    let imported_dp4 = peer.get_by_url("grpc://dp4:50051").expect("imported dp4");
+    assert_eq!(effective_running_window(imported_dp4.as_ref()), Some(64));
+    imported_dp4.record_running_window(&full_dp4_load());
+    assert_eq!(effective_running_window(imported_dp4.as_ref()), Some(256));
+
+    let dp4_override = build(
+        "grpc://dp4:50051",
+        RuntimeType::Vllm,
+        &[("dp_size", "4"), ("max_running_requests", "80")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    sync(&peer, "w-dp4", &dp4_override, 2);
+    let updated_dp4 = peer.get_by_url("grpc://dp4:50051").expect("updated dp4");
+    assert_eq!(effective_running_window(updated_dp4.as_ref()), Some(80));
+
+    let multi_fe = build(
+        "grpc://fe:50051",
+        RuntimeType::Vllm,
+        &[
+            ("dp_size", "4"),
+            ("dp_size_local", "2"),
+            ("max_num_seqs", "64"),
+        ],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    sync(&peer, "w-fe", &multi_fe, 1);
+    let imported_fe = peer.get_by_url("grpc://fe:50051").expect("imported fe");
+    assert_eq!(effective_running_window(imported_fe.as_ref()), Some(128));
+    let carried_fe: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&imported_fe).build());
+    assert_eq!(effective_running_window(carried_fe.as_ref()), Some(128));
+
+    let mut legacy = worker_state_of(
+        &WorkerId::from_string("w-legacy".to_string()),
+        &dp4,
+        "node-a",
+    );
+    legacy.url = "grpc://legacy:50051".to_string();
+    let mut raw_spec = (*dp4.metadata().spec).clone();
+    raw_spec.url = "grpc://legacy:50051".to_string();
+    legacy.spec = serde_json::to_vec(&raw_spec).expect("legacy spec");
+    peer.on_remote_worker_state(&remote_worker_state(legacy));
+    let imported_legacy = peer
+        .get_by_url("grpc://legacy:50051")
+        .expect("imported legacy");
+    imported_legacy.record_running_window(&full_dp4_load());
+    assert_eq!(effective_running_window(imported_legacy.as_ref()), Some(64));
+}
+
+#[test]
+fn mesh_sync_preserves_classifier_id2label_for_unscaled_and_grouped_dp_workers() {
+    use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+    use smg_worker::{
+        identity::basic::{ConnectionMode, RuntimeType, WorkerType},
+        load::capacity::effective_running_window,
+    };
+
+    let id2label = HashMap::from([
+        (0u32, "NEGATIVE".to_string()),
+        (1u32, "POSITIVE".to_string()),
+    ]);
+    let mut card = ModelCard::new("cls-model");
+    card.id2label = id2label.clone();
+    card.num_labels = 2;
+
+    let build = |url, labels: &[(&str, &str)], discovered: &[(&str, &str)]| {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(card.clone())
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .labels(
+                    labels
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                        .collect(),
+                )
+                .discovered_labels(
+                    discovered
+                        .iter()
+                        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                        .collect(),
+                )
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+    let sync = |peer: &WorkerRegistry, id: &str, worker: &Arc<dyn Worker>| {
+        let state = worker_state_of(&WorkerId::from_string(id.to_string()), worker, "node-a");
+        let wire = bincode::serialize(&state).expect("encode");
+        peer.on_remote_worker_state(&remote_worker_state(
+            decode_worker_state(&wire).expect("decode"),
+        ));
+    };
+
+    let peer = WorkerRegistry::new();
+    let plain_cls = build(
+        "grpc://cls-plain:50051",
+        &[("custom", "yes"), ("max_num_seqs", "64")],
+        &[("max_num_seqs", "64")],
+    );
+    sync(&peer, "w-cls-plain", &plain_cls);
+    let imported_plain = peer
+        .get_by_url("grpc://cls-plain:50051")
+        .expect("imported plain classifier");
+    assert_eq!(imported_plain.connection_mode(), &ConnectionMode::Grpc);
+    assert_eq!(
+        imported_plain.metadata().spec.runtime_type,
+        RuntimeType::Vllm
+    );
+    assert_eq!(imported_plain.worker_type(), &WorkerType::Decode);
+    assert_eq!(
+        imported_plain
+            .metadata()
+            .spec
+            .labels
+            .get("custom")
+            .map(String::as_str),
+        Some("yes")
+    );
+    assert_eq!(imported_plain.models()[0].id2label, id2label);
+    assert_eq!(effective_running_window(imported_plain.as_ref()), Some(64));
+
+    let dp4_cls = build(
+        "grpc://cls-dp4:50051",
+        &[("custom", "dp4"), ("dp_size", "4"), ("max_num_seqs", "64")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    sync(&peer, "w-cls-dp4", &dp4_cls);
+    let imported_dp4 = peer
+        .get_by_url("grpc://cls-dp4:50051")
+        .expect("imported dp4 classifier");
+    assert_eq!(imported_dp4.connection_mode(), &ConnectionMode::Grpc);
+    assert_eq!(imported_dp4.metadata().spec.runtime_type, RuntimeType::Vllm);
+    assert_eq!(imported_dp4.models()[0].id2label, id2label);
+    assert_eq!(effective_running_window(imported_dp4.as_ref()), Some(64));
+    imported_dp4.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 4,
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(effective_running_window(imported_dp4.as_ref()), Some(256));
+}

@@ -1,10 +1,9 @@
 use std::{
     collections::{btree_map::Entry, BTreeMap, HashMap},
     fmt,
-    num::NonZeroU16,
     str::FromStr,
     sync::{
-        atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
+        atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Weak,
     },
 };
@@ -13,7 +12,10 @@ use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-use crate::{sync_barrier::SyncBox, worker::WorkerLoadResponse};
+use crate::{
+    sync_barrier::SyncBox,
+    worker::{RuntimeType, WorkerLoadResponse, WorkerSpec},
+};
 
 /// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
@@ -23,6 +25,59 @@ pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 /// it here once, into `WorkerMetadata::running_window`.
 pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<u16> {
     first_count(labels, &WINDOW_LABELS, Some(worker)).map(saturated)
+}
+
+/// Scaling and expected rank count for a discovered per-rank window on a grouped-DP worker.
+/// Unpinned vLLM without `dp_size_local` starts at `scale = 1` with `ranks = dp_size` until a
+/// verified or full-width load report states the managed window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GroupedWindow {
+    pub(crate) scale: u64,
+    pub(crate) ranks: u64,
+}
+
+impl GroupedWindow {
+    pub(crate) const SINGLE: Self = Self { scale: 1, ranks: 1 };
+
+    pub(crate) fn is_grouped(self) -> bool {
+        self.ranks > 1
+    }
+}
+
+pub(crate) fn grouped_window(
+    spec: &WorkerSpec,
+    discovered: &HashMap<String, String>,
+) -> GroupedWindow {
+    let labels = &spec.labels;
+    let parse_pos = |key| labels.get(key)?.parse::<u64>().ok().filter(|&n| n > 0);
+    let window_key = WINDOW_LABELS
+        .into_iter()
+        .find(|&key| parse_pos(key).is_some());
+    if spec.dp_rank.is_some()
+        || spec.runtime_type == RuntimeType::TokenSpeed
+        || labels
+            .get("enable_dp_attention")
+            .is_some_and(|v| v == "true")
+        || window_key.is_none_or(|key| discovered.get(key) != labels.get(key))
+    {
+        return GroupedWindow::SINGLE;
+    }
+    let grouped = match (parse_pos("attn_dp_size"), spec.dp_size) {
+        (Some(attn), _) if attn > 1 => parse_pos("dp_size").map(|n| (n, n)),
+        (_, Some(size)) => Some((size as u64, size as u64)),
+        _ => parse_pos("dp_size").map(|cluster| match parse_pos("dp_size_local") {
+            Some(local) => {
+                let width = local.min(cluster);
+                (width, width)
+            }
+            None if spec.runtime_type == RuntimeType::Vllm => (1, cluster),
+            None => (cluster, cluster),
+        }),
+    };
+    match grouped.filter(|&(_, ranks)| ranks > 1) {
+        Some((scale, ranks)) => GroupedWindow { scale, ranks },
+        None => GroupedWindow::SINGLE,
+    }
 }
 
 /// The first count above zero among `family`'s labels; with a `worker` to name, warns of each skip.
@@ -286,7 +341,7 @@ impl DecodeWindowBucket {
 pub struct WindowSource<'a>(&'a ReportedWindow);
 
 impl<'a> WindowSource<'a> {
-    /// Current reported running window, or `None` while unreported.
+    /// Current running window (or grouped-DP seed before a report), clamped to `u16`, or `None` if unset.
     pub fn get(self) -> Option<u16> {
         self.0.get()
     }
@@ -300,19 +355,23 @@ impl<'a> WindowSource<'a> {
         self.0.record(load);
     }
 
+    pub(crate) fn get_wide(self) -> Option<u64> {
+        Some(self.0.window.load(Ordering::Acquire)).filter(|&n| n > 0)
+    }
+
     pub(crate) fn attach(self, bucket: &Arc<DecodeWindowBucket>) {
         self.0.attach(bucket);
     }
 }
 
-/// The running window a worker's newest complete load record states. Each
-/// worker holds its own: a replacement at the same URL starts with none.
+/// The running window a worker's newest complete load record states (or label × scale seed for
+/// grouped-DP). Each worker holds its own: a replacement starts fresh (none, or at its seed).
 ///
 /// A record moves the window with no registry event, so each move is also
 /// sent on a watch for whoever derived a value from the window before it.
 /// Requests read the atomic, which takes no lock.
 pub struct ReportedWindow {
-    window: AtomicU16,
+    window: AtomicU64,
     moves: watch::Sender<u16>,
     // Lock order: `observers` before any `DecodeWindowBucket::state`.
     observers: Mutex<Vec<Weak<DecodeWindowBucket>>>,
@@ -328,10 +387,10 @@ impl fmt::Debug for ReportedWindow {
 }
 
 impl ReportedWindow {
-    fn new(window: u16) -> Self {
+    pub(crate) fn new(window: u64) -> Self {
         Self {
-            window: AtomicU16::new(window),
-            moves: watch::Sender::new(window),
+            window: AtomicU64::new(window),
+            moves: watch::Sender::new(saturated(window)),
             observers: Mutex::new(Vec::new()),
             pending_observers: PendingStack::default(),
         }
@@ -342,9 +401,9 @@ impl ReportedWindow {
         WindowSource(self)
     }
 
-    /// Current reported running window, or `None` while unreported.
+    /// Current running window (or grouped-DP seed before a report), clamped to `u16`, or `None` if unset.
     pub fn get(&self) -> Option<u16> {
-        NonZeroU16::new(self.window.load(Ordering::Relaxed)).map(NonZeroU16::get)
+        self.source().get_wide().map(saturated)
     }
 
     fn unlock_and_drain<'a>(&'a self, guard: MutexGuard<'a, Vec<Weak<DecodeWindowBucket>>>) {
@@ -354,7 +413,7 @@ impl ReportedWindow {
             |observers, weak| {
                 if let Some(bucket) = weak.upgrade() {
                     observers.push(weak.clone());
-                    let current = self.window.load(Ordering::Relaxed);
+                    let current = saturated(self.window.load(Ordering::Relaxed));
                     bucket.apply_delta_nonblocking(None, current, true);
                 }
                 0
@@ -366,7 +425,7 @@ impl ReportedWindow {
     pub(crate) fn attach(&self, bucket: &Arc<DecodeWindowBucket>) {
         bucket.seq.fetch_add(EPOCH_STEP + 1, Ordering::AcqRel);
         if let Some(mut guard) = self.observers.try_lock() {
-            let current = self.window.load(Ordering::Relaxed);
+            let current = saturated(self.window.load(Ordering::Relaxed));
             guard.retain(|weak| weak.strong_count() > 0);
             guard.push(Arc::downgrade(bucket));
             self.unlock_and_drain(guard);
@@ -381,6 +440,10 @@ impl ReportedWindow {
 
     /// Set the reported running window (`0` marks it unreported) and notify observers.
     pub fn set(&self, window: u16) {
+        self.set_wide(u64::from(window));
+    }
+
+    fn set_wide(&self, window: u64) {
         if self.window.load(Ordering::Acquire) == window {
             return;
         }
@@ -401,10 +464,10 @@ impl ReportedWindow {
         });
         self.window.store(window, Ordering::SeqCst);
         for bucket in &live {
-            bucket.record_move(prev, window);
+            bucket.record_move(saturated(prev), saturated(window));
             bucket.seq.fetch_sub(1, Ordering::Release);
         }
-        self.moves.send_replace(window);
+        self.moves.send_replace(saturated(window));
         self.unlock_and_drain(observers);
     }
 
@@ -412,7 +475,7 @@ impl ReportedWindow {
     /// window kept before.
     pub fn record(&self, load: &WorkerLoadResponse) {
         if let Some(window) = stated_window(load) {
-            self.set(window);
+            self.set_wide(window);
         }
     }
 
@@ -488,9 +551,9 @@ pub fn stated_running_window(load: &WorkerLoadResponse) -> StatedWindow {
 
 /// The sum of the ranks' windows, when `load` lists every rank and each rank
 /// is current and states one: a zero or excluded rank means no sum is whole.
-fn stated_window(load: &WorkerLoadResponse) -> Option<u16> {
+fn stated_window(load: &WorkerLoadResponse) -> Option<u64> {
     match stated_running_window(load) {
-        StatedWindow::Known(window) => Some(saturated(u64::from(window))),
+        StatedWindow::Known(window) => Some(u64::from(window)),
         StatedWindow::None | StatedWindow::Incomplete => None,
     }
 }
@@ -536,7 +599,7 @@ mod tests {
             (&[4, 0], 2, None),
             (&[0, 0], 2, None),
             (&[4, -1], 2, None),
-            (&[70_000], 1, Some(u16::MAX)),
+            (&[70_000], 1, Some(70_000)),
         ] {
             assert_eq!(
                 stated_window(&record(windows, ranks)),
@@ -544,6 +607,10 @@ mod tests {
                 "{windows:?} of {ranks} ranks"
             );
         }
+        let wide = ReportedWindow::default();
+        wide.record(&record(&[70_000], 1));
+        assert_eq!(wide.get(), Some(u16::MAX));
+        assert_eq!(wide.source().get_wide(), Some(70_000));
         let mut excluded = record(&[4, 4], 2);
         excluded.loads[1].verdict_excluded = true;
         assert_eq!(stated_window(&excluded), None);

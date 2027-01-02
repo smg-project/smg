@@ -37,6 +37,7 @@ use crate::{
     identity::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
         endpoint::Endpoint,
+        running_window::WINDOW_LABELS,
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
     labels::shadow_set,
@@ -4715,6 +4716,14 @@ struct ImportRecord {
     from_spec: bool,
 }
 
+pub fn encode_mesh_worker_spec(w: &dyn Worker) -> Result<Vec<u8>, serde_json::Error> {
+    let mut b = serde_json::to_vec(&*w.metadata().spec)?;
+    if w.metadata().grouped_window.is_grouped() && b.last() == Some(&b'}') {
+        b.splice(b.len() - 1.., *br#","discovered_window":true}"#);
+    }
+    Ok(b)
+}
+
 enum PublishedSpec {
     HostLocal,
     Absent,
@@ -4988,7 +4997,13 @@ impl<G: Generation> WorkerRegistry<G> {
         use crate::model_card::ModelCard;
 
         let builder: super::identity::builder::BasicWorkerBuilder = match spec {
-            Some(spec) => super::identity::builder::BasicWorkerBuilder::from_spec(spec),
+            Some(spec) => {
+                let disc = serde_json::from_slice::<serde_json::Value>(&state.spec)
+                    .is_ok_and(|v| v["discovered_window"].as_bool() == Some(true));
+                let mut d = spec.labels.clone();
+                d.retain(|k, _| disc && WINDOW_LABELS.contains(&k.as_str()));
+                super::identity::builder::BasicWorkerBuilder::from_spec(spec).discovered_labels(d)
+            }
             None => super::identity::builder::BasicWorkerBuilder::new(&state.url)
                 .model(ModelCard::new(&state.model_id)),
         };

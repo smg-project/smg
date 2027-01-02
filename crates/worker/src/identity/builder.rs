@@ -12,7 +12,7 @@ use super::{
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
-    running_window::running_window,
+    running_window::{grouped_window, running_window, ReportedWindow},
 };
 use crate::{
     connection::{
@@ -497,6 +497,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
             running_window: running_window(&self.spec.labels, &redacted_url),
+            grouped_window: grouped_window(&self.spec, &self.discovered_labels),
             peer_prefix: PeerPrefix::of(&self.spec),
             media_ref_schemes: MediaRefSchemes::of(&self.spec),
             bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),
@@ -586,6 +587,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             None
         };
 
+        let grouped = metadata.grouped_window;
+        let base_window = u64::from(metadata.running_window.unwrap_or(0));
         BasicWorker {
             grpc_dial: Default::default(),
             key_check: self.key_check,
@@ -610,7 +613,11 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
             liveness_retired: Arc::new(AtomicBool::new(false)),
-            reported_window: Default::default(),
+            reported_window: ReportedWindow::new(if grouped.is_grouped() {
+                base_window.saturating_mul(grouped.scale)
+            } else {
+                0
+            }),
             connect_signal_tx: self.connect_signal_tx,
             card_index,
             http_client,

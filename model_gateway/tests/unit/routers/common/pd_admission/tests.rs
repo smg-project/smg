@@ -14,7 +14,7 @@ use openai_protocol::{
     worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 use smg_worker::{
-    identity::basic::{ConnectionMode, WorkerType},
+    identity::basic::{ConnectionMode, RuntimeType, WorkerType},
     test_support::no_health_check,
 };
 
@@ -1433,4 +1433,259 @@ fn followed_decode_windows_drain_recovers_after_broadcast_lag() {
             ))
         }
     });
+}
+
+fn grouped_decode_worker(
+    url: &str,
+    labels: &[(&str, &str)],
+    discovered: &[(&str, &str)],
+    dp_config: Option<(usize, usize)>,
+) -> Arc<dyn Worker> {
+    let mut builder = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .labels(
+            labels
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+        .discovered_labels(
+            discovered
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+        .health_config(no_health_check());
+    if let Some((rank, size)) = dp_config {
+        builder = builder.dp_config(rank, size);
+    }
+    Arc::new(builder.build())
+}
+
+#[tokio::test]
+async fn grouped_dp_admission_window_scales_discovered_per_rank_window() {
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let dp1 = grouped_decode_worker(
+        "grpc://127.0.0.1:9931",
+        &[("dp_size", "1"), ("max_num_seqs", "64")],
+        &[("dp_size", "1"), ("max_num_seqs", "64")],
+        None,
+    );
+    assert_eq!(admission_window(dp1.as_ref()), Some(64));
+
+    let dp4 = grouped_decode_worker(
+        "grpc://127.0.0.1:9932",
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        None,
+    );
+    assert_eq!(admission_window(dp4.as_ref()), Some(256));
+
+    let dp8 = grouped_decode_worker(
+        "grpc://127.0.0.1:9933",
+        &[("dp_size", "8"), ("max_num_seqs", "64")],
+        &[("dp_size", "8"), ("max_num_seqs", "64")],
+        None,
+    );
+    assert_eq!(admission_window(dp8.as_ref()), Some(512));
+
+    let explicit_mrr = grouped_decode_worker(
+        "grpc://127.0.0.1:9934",
+        &[("dp_size", "4"), ("max_running_requests", "80")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        None,
+    );
+    assert_eq!(admission_window(explicit_mrr.as_ref()), Some(80));
+
+    let explicit_mns = grouped_decode_worker(
+        "grpc://127.0.0.1:9935",
+        &[("dp_size", "4"), ("max_num_seqs", "80")],
+        &[("dp_size", "4")],
+        None,
+    );
+    assert_eq!(admission_window(explicit_mns.as_ref()), Some(80));
+
+    let missing_dp = grouped_decode_worker(
+        "grpc://127.0.0.1:9936",
+        &[("max_num_seqs", "64")],
+        &[("max_num_seqs", "64")],
+        None,
+    );
+    assert_eq!(admission_window(missing_dp.as_ref()), Some(64));
+
+    let pinned_rank = grouped_decode_worker(
+        "grpc://127.0.0.1:9937@0",
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        Some((0, 4)),
+    );
+    assert_eq!(admission_window(pinned_rank.as_ref()), Some(64));
+
+    let attn_dp = grouped_decode_worker(
+        "grpc://127.0.0.1:9938",
+        &[
+            ("dp_size", "8"),
+            ("enable_dp_attention", "true"),
+            ("max_running_requests", "16384"),
+        ],
+        &[
+            ("dp_size", "8"),
+            ("enable_dp_attention", "true"),
+            ("max_running_requests", "16384"),
+        ],
+        None,
+    );
+    assert_eq!(admission_window(attn_dp.as_ref()), Some(16384));
+
+    let overflow_u16 = grouped_decode_worker(
+        "grpc://127.0.0.1:9939",
+        &[("dp_size", "4"), ("max_num_seqs", "30000")],
+        &[("dp_size", "4"), ("max_num_seqs", "30000")],
+        None,
+    );
+    assert_eq!(admission_window(overflow_u16.as_ref()), Some(u16::MAX));
+
+    let max_u64 = u64::MAX.to_string();
+    let overflow_u64 = grouped_decode_worker(
+        "grpc://127.0.0.1:9940",
+        &[("dp_size", &max_u64), ("max_num_seqs", "64")],
+        &[("dp_size", &max_u64), ("max_num_seqs", "64")],
+        None,
+    );
+    assert_eq!(admission_window(overflow_u64.as_ref()), Some(u16::MAX));
+
+    let grouped_small = grouped_decode_worker(
+        "grpc://127.0.0.1:9941",
+        &[("dp_size", "4"), ("max_num_seqs", "2")],
+        &[("dp_size", "4"), ("max_num_seqs", "2")],
+        None,
+    );
+    let mut guards = Vec::new();
+    for _ in 0..8 {
+        assert!(has_free_room(grouped_small.as_ref()));
+        let Tried::Claimed(guard) = try_admit_decode(&grouped_small, 1) else {
+            panic!("expected room within 2 * 4 = 8 grouped-DP window");
+        };
+        guards.push(guard);
+    }
+    assert!(!has_free_room(grouped_small.as_ref()));
+    assert!(matches!(try_admit_decode(&grouped_small, 1), Tried::Full));
+    drop(guards);
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&dp4));
+    let rendered = render_with_recorder(|| {
+        announce_decode_window(&registry, &dp4);
+    });
+    let line = rendered
+        .lines()
+        .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(":9932\""))
+        .unwrap_or_else(|| panic!("no window gauge for grouped-DP decode:\n{rendered}"));
+    assert!(line.ends_with(" 256"), "{line}");
+}
+
+#[test]
+fn grouped_dp_admission_window_handles_multi_frontend_and_provisional_sglang_loads() {
+    let local_two = grouped_decode_worker(
+        "grpc://127.0.0.1:9942",
+        &[
+            ("dp_size", "4"),
+            ("dp_size_local", "2"),
+            ("max_num_seqs", "64"),
+        ],
+        &[
+            ("dp_size", "4"),
+            ("dp_size_local", "2"),
+            ("max_num_seqs", "64"),
+        ],
+        None,
+    );
+    assert_eq!(admission_window(local_two.as_ref()), Some(128));
+
+    let multi_fe_from_load = grouped_decode_worker(
+        "grpc://127.0.0.1:9943",
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+        None,
+    );
+    assert_eq!(admission_window(multi_fe_from_load.as_ref()), Some(256));
+    multi_fe_from_load.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 3,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(admission_window(multi_fe_from_load.as_ref()), Some(128));
+
+    let sglang_provisional = grouped_decode_worker(
+        "grpc://127.0.0.1:9944",
+        &[("dp_size", "2"), ("max_running_requests", "2048")],
+        &[("dp_size", "2"), ("max_running_requests", "2048")],
+        None,
+    );
+    assert_eq!(admission_window(sglang_provisional.as_ref()), Some(4096));
+    sglang_provisional.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_running_requests: 2048,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_running_requests: 1024,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(admission_window(sglang_provisional.as_ref()), Some(3072));
+
+    let vllm_unknown_local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9945")
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("dp_size", "4")
+            .label("max_num_seqs", "64")
+            .discovered_labels(HashMap::from([
+                ("dp_size".to_string(), "4".to_string()),
+                ("max_num_seqs".to_string(), "64".to_string()),
+            ]))
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert_eq!(admission_window(vllm_unknown_local.as_ref()), Some(64));
+    vllm_unknown_local.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 3,
+                max_running_requests: 64,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(admission_window(vllm_unknown_local.as_ref()), Some(128));
 }

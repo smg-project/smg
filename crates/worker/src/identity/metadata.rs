@@ -6,6 +6,7 @@ use crate::{
         basic::{card_by_name, index_card_names, shared_card_provider},
         endpoint::Scheme,
         error::{WorkerError, WorkerResult},
+        running_window::GroupedWindow,
     },
     labels::{MediaRefSchemes, PeerPrefix, DECLARED_PROVIDER_LABEL},
     model_card::ModelCard,
@@ -92,6 +93,8 @@ pub struct WorkerMetadata {
     /// pair placement asks the decode workers of the model for it on every
     /// request, so nothing on a request path looks a label up.
     pub running_window: Option<u16>,
+    /// Grouped-DP window scaling and expected rank count for a discovered per-rank label.
+    pub(crate) grouped_window: GroupedWindow,
     /// The peer the labels name, parsed once at construction: a request's path reads it.
     pub peer_prefix: Option<PeerPrefix>,
     /// Parsed once at construction: a request with media references reads it.

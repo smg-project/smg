@@ -121,8 +121,12 @@ fn build_grpc_decode_windows(
     let facts: Vec<(Wire, &PdPairing, DecodeWindow<'_>)> = decodes
         .iter()
         .map(|d| {
+            let grouped = d.metadata().grouped_window.is_grouped();
             let window = match (d.metadata().running_window, d.reported_window()) {
                 (None, Some(source)) => DecodeWindow::Reported(source),
+                (Some(w), Some(s)) if grouped && d.max_running_requests() == Some(w) => {
+                    DecodeWindow::Reported(s)
+                }
                 (None, None) => DecodeWindow::Untracked,
                 (Some(_), _) if d.running_window_moves().is_some() => DecodeWindow::Untracked,
                 (Some(w), _) if d.max_running_requests() == Some(w) => DecodeWindow::Fixed(w),
@@ -2094,7 +2098,10 @@ mod tests {
 
     #[test]
     fn worker_implementing_only_reported_window_delegates_defaults() {
-        use crate::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+        use crate::{
+            load::capacity::effective_running_window,
+            worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+        };
 
         let prefill: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://p1:8000")
@@ -2124,6 +2131,7 @@ mod tests {
         };
         decode.record_running_window(&load);
         assert_eq!(decode.max_running_requests(), Some(4));
+        assert_eq!(effective_running_window(decode.as_ref()), Some(4));
         assert_eq!(
             snap.grpc_decode_window_on(
                 PdPairingMode::Lenient,
@@ -2149,6 +2157,7 @@ mod tests {
         assert!(labelled.running_window_moves().is_none());
 
         labelled.window.set(4);
+        assert_eq!(effective_running_window(labelled.as_ref()), Some(16));
         let narrow: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://d3:8000")
                 .model(ModelCard::new("m"))

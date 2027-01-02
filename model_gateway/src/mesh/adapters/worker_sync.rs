@@ -688,7 +688,7 @@ fn remote_worker_state(state: WorkerState) -> RemoteWorkerState {
 /// Use JSON because positional bincode cannot round-trip skipped fields. `version` is the registry
 /// revision; Lamport clocks order CRDT writes.
 fn worker_state_of(worker_id: &WorkerId, worker: &Arc<dyn Worker>, owner: &str) -> WorkerState {
-    let spec = serde_json::to_vec(&worker.metadata().spec).unwrap_or_else(|err| {
+    let spec = smg_worker::registry::encode_mesh_worker_spec(worker.as_ref()).unwrap_or_else(|err| {
         warn!(url = %worker.redacted_url(), %err, "failed to encode WorkerSpec; publishing without spec");
         Vec::new()
     });

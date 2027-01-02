@@ -9,7 +9,7 @@ use futures::FutureExt as _;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
-    identity::{basic::Worker, running_window::WINDOW_LABELS},
+    identity::{basic::Worker, running_window::WindowSource},
     labels::shadow_set,
     registry::{event::WorkerEvent, snapshot::any_model_shown, Generation, WorkerRegistry},
     worker::WorkerType,
@@ -245,27 +245,23 @@ async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
     let _ = futures::future::select_all(told).await;
 }
 
-fn worker_window(w: &dyn Worker) -> Option<u64> {
-    let window = u64::from(w.max_running_requests().filter(|&n| n > 0)?);
+/// Whole-worker running window, scaled for unpinned grouped-DP until a complete load reports it.
+pub fn effective_running_window(w: &dyn Worker) -> Option<u64> {
     let meta = w.metadata();
-    let labels = &meta.spec.labels;
-    let parse = |k| labels.get(k).and_then(|v| v.parse::<usize>().ok());
-    let discovered = WINDOW_LABELS
-        .iter()
-        .find(|&&k| parse(k).is_some_and(|n| n > 0))
-        .is_some_and(|k| meta.discovered_labels.get(*k) == labels.get(*k));
-    let attn_all = labels
-        .get("enable_dp_attention")
-        .is_some_and(|v| v == "true");
-    if w.dp_rank().is_some() || !discovered || attn_all {
-        return Some(window);
+    if meta.running_window.is_none() {
+        if let Some(reported) = w.reported_window().and_then(WindowSource::get_wide) {
+            return Some(reported);
+        }
+        return w.max_running_requests().filter(|&n| n > 0).map(u64::from);
     }
-    let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
-        parse("dp_size")
-    } else {
-        w.dp_size().or_else(|| parse("dp_size"))
-    };
-    Some(window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1) as u64))
+    let window = w.max_running_requests().filter(|&n| n > 0)?;
+    if meta.grouped_window.is_grouped() && Some(window) == meta.running_window {
+        if let Some(reported) = w.reported_window().and_then(WindowSource::get_wide) {
+            return Some(reported);
+        }
+        return Some(u64::from(window).saturating_mul(meta.grouped_window.scale.max(1)));
+    }
+    Some(u64::from(window))
 }
 
 pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
@@ -280,7 +276,7 @@ pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
             return None;
         }
         if w.is_healthy() {
-            match worker_window(w.as_ref()) {
+            match effective_running_window(w.as_ref()) {
                 Some(window) => (sum, reported) = (sum.saturating_add(window), reported + 1),
                 None => unreported += 1,
             }
@@ -966,6 +962,456 @@ mod tests {
                 .build(),
         );
         assert_eq!(reported_window_sum(&[rank0, rank1]), Some(128));
+    }
+
+    #[test]
+    fn effective_running_window_handles_dp_sizes_overrides_and_overflow() {
+        let make = |url, labels: &[(&str, &str)], discovered: &[(&str, &str)]| {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .status(WorkerStatus::Ready)
+                    .worker_type(WorkerType::Decode)
+                    .labels(
+                        labels
+                            .iter()
+                            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                            .collect(),
+                    )
+                    .discovered_labels(
+                        discovered
+                            .iter()
+                            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                            .collect(),
+                    )
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+
+        let dp1 = make(
+            "http://dp1",
+            &[("dp_size", "1"), ("max_num_seqs", "64")],
+            &[("dp_size", "1"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(dp1.as_ref()), Some(64));
+
+        let dp4 = make(
+            "http://dp4",
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(dp4.as_ref()), Some(256));
+
+        let dp8 = make(
+            "http://dp8",
+            &[("dp_size", "8"), ("max_num_seqs", "64")],
+            &[("dp_size", "8"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(dp8.as_ref()), Some(512));
+
+        let explicit_mrr = make(
+            "http://explicit",
+            &[("dp_size", "4"), ("max_running_requests", "80")],
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(explicit_mrr.as_ref()), Some(80));
+
+        let missing_dp = make(
+            "http://missing-dp",
+            &[("max_num_seqs", "64")],
+            &[("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(missing_dp.as_ref()), Some(64));
+
+        let bad_dp = make(
+            "http://bad-dp",
+            &[("dp_size", "0"), ("max_num_seqs", "64")],
+            &[("dp_size", "0"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(bad_dp.as_ref()), Some(64));
+
+        let wide_u64 = make(
+            "http://wide-u64",
+            &[("dp_size", "4"), ("max_num_seqs", "30000")],
+            &[("dp_size", "4"), ("max_num_seqs", "30000")],
+        );
+        assert_eq!(effective_running_window(wide_u64.as_ref()), Some(120_000));
+
+        let max_u64 = u64::MAX.to_string();
+        let saturating = make(
+            "http://saturating",
+            &[("dp_size", &max_u64), ("max_num_seqs", "64")],
+            &[("dp_size", &max_u64), ("max_num_seqs", "64")],
+        );
+        assert_eq!(
+            effective_running_window(saturating.as_ref()),
+            Some(u64::MAX)
+        );
+
+        let reported = make("http://reported", &[("dp_size", "4")], &[("dp_size", "4")]);
+        assert_eq!(effective_running_window(reported.as_ref()), None);
+        reported.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: (0..4)
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_running_requests: 64,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(effective_running_window(reported.as_ref()), Some(256));
+    }
+
+    #[test]
+    fn effective_running_window_refines_grouped_dp_from_complete_loads_and_respects_overrides() {
+        use crate::worker::RuntimeType;
+
+        let make =
+            |url, runtime: RuntimeType, labels: &[(&str, &str)], discovered: &[(&str, &str)]| {
+                Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .status(WorkerStatus::Ready)
+                        .worker_type(WorkerType::Decode)
+                        .runtime_type(runtime)
+                        .labels(
+                            labels
+                                .iter()
+                                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                                .collect(),
+                        )
+                        .discovered_labels(
+                            discovered
+                                .iter()
+                                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                                .collect(),
+                        )
+                        .build(),
+                ) as Arc<dyn Worker>
+            };
+
+        let sglang_provisional = make(
+            "grpc://sglang-dp2",
+            RuntimeType::Sglang,
+            &[("dp_size", "2"), ("max_running_requests", "2048")],
+            &[("dp_size", "2"), ("max_running_requests", "2048")],
+        );
+        assert_eq!(
+            effective_running_window(sglang_provisional.as_ref()),
+            Some(4096)
+        );
+        sglang_provisional.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_running_requests: 2048,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            effective_running_window(sglang_provisional.as_ref()),
+            Some(4096)
+        );
+        sglang_provisional.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    max_running_requests: 2048,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    max_running_requests: 1024,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            effective_running_window(sglang_provisional.as_ref()),
+            Some(3072)
+        );
+
+        let multi_frontend = make(
+            "grpc://vllm-fe-b",
+            RuntimeType::Vllm,
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(multi_frontend.as_ref()), Some(64));
+        multi_frontend.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 2,
+                    max_running_requests: 64,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 3,
+                    max_running_requests: 64,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(effective_running_window(multi_frontend.as_ref()), Some(128));
+
+        let single_local = make(
+            "grpc://vllm-fe-one",
+            RuntimeType::Vllm,
+            &[
+                ("dp_size", "4"),
+                ("dp_size_local", "1"),
+                ("max_num_seqs", "64"),
+            ],
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(single_local.as_ref()), Some(64));
+
+        let explicit_override = make(
+            "grpc://sglang-override",
+            RuntimeType::Sglang,
+            &[("dp_size", "2"), ("max_running_requests", "80")],
+            &[("dp_size", "2"), ("max_running_requests", "2048")],
+        );
+        explicit_override.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    max_running_requests: 2048,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    max_running_requests: 1024,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            effective_running_window(explicit_override.as_ref()),
+            Some(80)
+        );
+
+        let tokenspeed = make(
+            "ipc:///tmp/ts-decode",
+            RuntimeType::TokenSpeed,
+            &[
+                ("dp_size", "4"),
+                ("attn_dp_size", "4"),
+                ("max_num_seqs", "256"),
+            ],
+            &[("attn_dp_size", "4"), ("max_num_seqs", "256")],
+        );
+        assert_eq!(effective_running_window(tokenspeed.as_ref()), Some(256));
+    }
+
+    #[test]
+    fn legacy_unverified_vllm_push_preserves_grouped_dp_window() {
+        use crate::worker::RuntimeType;
+
+        let dp4: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-legacy-dp4")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Vllm)
+                .label("dp_size", "4")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "4".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(effective_running_window(dp4.as_ref()), Some(64));
+
+        dp4.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 4,
+            dp_rank_count_unverified: true,
+            loads: (0..4)
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_running_requests: 64,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(effective_running_window(dp4.as_ref()), Some(256));
+
+        dp4.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: true,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_running_requests: 64,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(effective_running_window(dp4.as_ref()), Some(256));
+
+        dp4.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            dp_rank_count_unverified: true,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    max_running_requests: 64,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    max_running_requests: 64,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(effective_running_window(dp4.as_ref()), Some(256));
+
+        dp4.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            dp_rank_count_unverified: false,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 2,
+                    max_running_requests: 64,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 3,
+                    max_running_requests: 64,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(effective_running_window(dp4.as_ref()), Some(128));
+
+        let dp4_local: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-local-dp4")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Vllm)
+                .label("dp_size", "4")
+                .label("dp_size_local", "4")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "4".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(effective_running_window(dp4_local.as_ref()), Some(256));
+        dp4_local.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: true,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_running_requests: 64,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(effective_running_window(dp4_local.as_ref()), Some(256));
+    }
+
+    #[tokio::test]
+    async fn wide_grouped_dp_window_survives_complete_load_and_notifies_on_wide_change() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let wide: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://wide-dp4")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", "4")
+                .label("max_num_seqs", "30000")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "4".to_string()),
+                    ("max_num_seqs".to_string(), "30000".to_string()),
+                ]))
+                .build(),
+        );
+        registry.register(Arc::clone(&wide)).expect("register wide");
+
+        let moves = wide.running_window_moves().expect("moves rx");
+        let (tx, mut rx) = watch::channel(None);
+        let cap = WorkerCapacity::spawn_windows(Arc::clone(&registry), move |sum| {
+            let _ = tx.send(sum);
+        });
+        cap.event_loop_ready.notified().await;
+        assert_eq!(*rx.borrow_and_update(), Some(120_000));
+
+        let report_all = |per_rank| WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: (0..4)
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_running_requests: per_rank,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        wide.record_running_window(&report_all(30_000));
+        assert_eq!(effective_running_window(wide.as_ref()), Some(120_000));
+        assert!(!moves.has_changed().expect("watch alive"));
+
+        wide.record_running_window(&report_all(20_000));
+        assert_eq!(effective_running_window(wide.as_ref()), Some(80_000));
+        assert!(moves.has_changed().expect("wide change notifies"));
+        timeout(Duration::from_secs(2), rx.wait_for(|v| *v == Some(80_000)))
+            .await
+            .expect("capacity observer receives wide update")
+            .expect("watch open");
+
+        let provisional: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://sglang-provisional-dp2")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", "2")
+                .label("max_running_requests", "2048")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "2".to_string()),
+                    ("max_running_requests".to_string(), "2048".to_string()),
+                ]))
+                .build(),
+        );
+        let reg2 = Arc::new(WorkerRegistry::new());
+        reg2.register(Arc::clone(&provisional))
+            .expect("register provisional");
+        let (tx2, mut rx2) = watch::channel(None);
+        let cap2 = WorkerCapacity::spawn_windows(Arc::clone(&reg2), move |sum| {
+            let _ = tx2.send(sum);
+        });
+        cap2.event_loop_ready.notified().await;
+        assert_eq!(*rx2.borrow_and_update(), Some(4096));
+        provisional.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    max_running_requests: 2048,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    max_running_requests: 1024,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        timeout(Duration::from_secs(2), rx2.wait_for(|v| *v == Some(3072)))
+            .await
+            .expect("capacity observer receives first provisional correction")
+            .expect("watch open");
     }
 
     #[test]

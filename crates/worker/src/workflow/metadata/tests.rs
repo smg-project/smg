@@ -1036,3 +1036,167 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
         .expect_err("strict fails on timeout");
     assert!(err.contains("timed out"), "{err}");
 }
+
+#[tokio::test]
+async fn vllm_metadata_reads_are_deterministic_and_decoupled_from_slow_or_changing_get_loads() {
+    use std::{
+        collections::VecDeque,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+    };
+
+    use async_trait::async_trait;
+
+    use crate::{
+        connection::engine::{
+            AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+        },
+        worker::{EngineConnectError, ProfileOptions, WorkerLoadResponse},
+    };
+
+    enum LoadStep {
+        Answer(Result<WorkerLoadResponse, tonic::Code>),
+        Delay(Duration, WorkerLoadResponse),
+        Stall,
+    }
+
+    struct ScriptedLoadsConn {
+        inner: ScriptedAnswers,
+        calls: Arc<AtomicUsize>,
+        steps: Mutex<VecDeque<LoadStep>>,
+    }
+
+    #[async_trait]
+    impl EngineConnection for ScriptedLoadsConn {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            self.inner.health_answer().await
+        }
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let step = self.steps.lock().unwrap().pop_front();
+            match step {
+                Some(LoadStep::Answer(res)) => {
+                    res.map_err(|code| tonic::Status::new(code, "scripted"))
+                }
+                Some(LoadStep::Delay(delay, resp)) => {
+                    tokio::time::sleep(delay).await;
+                    Ok(resp)
+                }
+                Some(LoadStep::Stall) | None => std::future::pending().await,
+            }
+        }
+        async fn flush_cache(&self, t: f32) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.flush_cache(t).await
+        }
+        async fn start_profile(&self, o: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.start_profile(o).await
+        }
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.stop_profile().await
+        }
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            self.inner.model_labels().await
+        }
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            self.inner.server_labels().await
+        }
+        async fn subscribe_kv_events(
+            &self,
+            s: u64,
+        ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+            self.inner.subscribe_kv_events(s).await
+        }
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+            self.inner.subscribe_load_records().await
+        }
+    }
+
+    struct SingleConnConnector(Arc<dyn EngineConnection>);
+
+    impl std::fmt::Debug for SingleConnConnector {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SingleConnConnector")
+        }
+    }
+
+    #[async_trait]
+    impl EngineConnector for SingleConnConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Ok(Arc::clone(&self.0))
+        }
+        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let make = |steps: Vec<LoadStep>| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let conn = Arc::new(ScriptedLoadsConn {
+            inner: ScriptedAnswers::describing(
+                Ok(&[("model_path", "org/model-a")]),
+                Ok(&[("data_parallel_size", "4"), ("max_num_seqs", "64")]),
+            ),
+            calls: Arc::clone(&calls),
+            steps: Mutex::new(VecDeque::from(steps)),
+        });
+        (SingleConnConnector(conn), calls)
+    };
+
+    let (flip, flip_calls) = make(vec![
+        LoadStep::Answer(Err(tonic::Code::Unavailable)),
+        LoadStep::Answer(Ok(WorkerLoadResponse {
+            dp_rank_count: 4,
+            ..Default::default()
+        })),
+    ]);
+    let (lenient, _) = fetch_grpc_metadata(&flip, GRPC_URL, "vllm", false)
+        .await
+        .expect("lenient metadata read succeeds");
+    let (strict, _) = fetch_grpc_metadata(&flip, GRPC_URL, "vllm", true)
+        .await
+        .expect("strict metadata read succeeds");
+    assert_eq!(lenient, strict);
+    assert_eq!(label(&lenient, "dp_size_local"), None);
+    assert_eq!(flip_calls.load(Ordering::SeqCst), 0);
+
+    tokio::time::pause();
+    let (slow, slow_calls) = make(vec![
+        LoadStep::Delay(
+            Duration::from_secs(3),
+            WorkerLoadResponse {
+                dp_rank_count: 4,
+                ..Default::default()
+            },
+        ),
+        LoadStep::Stall,
+    ]);
+    for case in ["3s delayed GetLoads", "stalled GetLoads"] {
+        let (labels, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            fetch_grpc_metadata(&slow, GRPC_URL, "vllm", true),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("strict refresh must not wait on {case}"))
+        .unwrap_or_else(|e| panic!("strict refresh must succeed with {case}: {e}"));
+        assert_eq!(label(&labels, "model_path"), Some("org/model-a"));
+        assert_eq!(label(&labels, "dp_size"), Some("4"));
+        assert_eq!(label(&labels, "max_num_seqs"), Some("64"));
+        assert_eq!(label(&labels, "dp_size_local"), None);
+    }
+    assert_eq!(slow_calls.load(Ordering::SeqCst), 0);
+}

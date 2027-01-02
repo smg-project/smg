@@ -1509,7 +1509,7 @@ async fn test_mixed_worker_types() {
 
 #[test]
 fn test_worker_metadata_empty_models_accepts_all() {
-    use crate::identity::metadata::SpecCardIndex;
+    use crate::identity::{metadata::SpecCardIndex, running_window::GroupedWindow};
 
     let spec = Arc::new(WorkerSpec::new("http://test:8080"));
     let metadata = WorkerMetadata {
@@ -1519,6 +1519,7 @@ fn test_worker_metadata_empty_models_accepts_all() {
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
         running_window: None,
+        grouped_window: GroupedWindow::SINGLE,
         peer_prefix: None,
         media_ref_schemes: MediaRefSchemes::default(),
         bootstrap_port: None,
@@ -1539,7 +1540,7 @@ fn test_worker_metadata_empty_models_accepts_all() {
 #[test]
 fn test_worker_metadata_find_model() {
     use super::ModelCard;
-    use crate::identity::metadata::SpecCardIndex;
+    use crate::identity::{metadata::SpecCardIndex, running_window::GroupedWindow};
 
     let model1 = ModelCard::new("meta-llama/Llama-3.1-8B")
         .with_alias("llama-3.1-8b")
@@ -1556,6 +1557,7 @@ fn test_worker_metadata_find_model() {
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
         running_window: None,
+        grouped_window: GroupedWindow::SINGLE,
         peer_prefix: None,
         media_ref_schemes: MediaRefSchemes::default(),
         bootstrap_port: None,
