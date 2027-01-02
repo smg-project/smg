@@ -706,6 +706,38 @@ fn tenant_usage_target_renders_prometheus_series_cleanly() {
     );
 }
 
+#[test]
+fn tenant_usage_target_keeps_its_model_label_when_global_model_labels_are_full() {
+    use smg_worker::metrics::labels_full;
+
+    let _full = labels_full::hold_on_this_thread();
+    let rendered = render_with_recorder(|| {
+        let reported_target = TenantUsageTarget::new(
+            Arc::from("team-a"),
+            "qwen-32b-while-full",
+            MESSAGES_ROUTE,
+            "messages",
+        );
+        reported_target.record(UsageOutcome::Reported(ReportedUsage {
+            input_tokens: 100,
+            output_tokens: 25,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        }));
+    });
+
+    for expected in [
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"qwen-32b-while-full\",endpoint=\"messages\",token_type=\"input\"} 100",
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"qwen-32b-while-full\",endpoint=\"messages\",token_type=\"output\"} 25",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"team-a\",model=\"qwen-32b-while-full\",endpoint=\"messages\",outcome=\"reported\"} 1",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+}
+
 fn last_heard(heard: &Heard) -> String {
     let heard = heard.lock().expect("the stage heard");
     heard.last().cloned().unwrap_or_default()

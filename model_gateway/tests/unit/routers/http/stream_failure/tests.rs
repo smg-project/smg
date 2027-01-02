@@ -1,9 +1,8 @@
-use metrics_exporter_prometheus::PrometheusBuilder;
 use openai_protocol::messages::MessageStreamEvent;
 use serde_json::Value;
 use smg_worker::{
     health::circuit_breaker::CircuitBreakerConfig,
-    test_support::{no_health_check, RefusedAddress},
+    test_support::{no_health_check, render_with_recorder, RefusedAddress},
 };
 
 use super::*;
@@ -54,12 +53,15 @@ fn source(route: &'static str) -> (RelaySource, Arc<dyn Worker>) {
     )
 }
 
+fn account_model(model: &str, cut: &UpstreamCut) -> (Arc<dyn Worker>, String) {
+    let worker = worker();
+    let source = RelaySource::new(model, "/v1/chat/completions", Arc::clone(&worker));
+    let rendered = render_with_recorder(|| source.account(cut, 839));
+    (worker, rendered)
+}
+
 fn account(cut: &UpstreamCut) -> (Arc<dyn Worker>, String) {
-    let recorder = PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let (source, worker) = source("/v1/chat/completions");
-    metrics::with_local_recorder(&recorder, || source.account(cut, 839));
-    (worker, handle.render())
+    account_model("relay-test", cut)
 }
 
 async fn refused_call() -> (std::net::SocketAddr, reqwest::Error) {
@@ -192,17 +194,14 @@ fn a_timeout_mid_body_counts_as_a_timeout() {
 
 #[test]
 fn a_cut_on_the_decode_side_is_counted_under_the_disaggregated_router_s_labels() {
-    let recorder = PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
     let worker = worker();
     let source =
         RelaySource::decode_side("relay-test", "/v1/chat/completions", Arc::clone(&worker));
 
-    metrics::with_local_recorder(&recorder, || {
+    let rendered = render_with_recorder(|| {
         source.account(&cut(StatusCode::BAD_GATEWAY), 839);
     });
 
-    let rendered = handle.render();
     assert!(
         !worker.circuit_breaker_can_execute(),
         "the decode worker's threshold-1 breaker samples the cut"
@@ -241,6 +240,57 @@ fn a_cut_on_the_decode_side_is_counted_under_the_disaggregated_router_s_labels()
         .is_none(),
         "nothing is charged to a regular worker:\n{rendered}"
     );
+}
+
+#[test]
+fn a_cut_keeps_its_model_label_when_global_model_labels_are_full() {
+    use smg_worker::metrics::labels_full;
+
+    let _full = labels_full::hold_on_this_thread();
+    let (_worker, rendered) = account_model("relay-test-while-full", &cut(StatusCode::BAD_GATEWAY));
+    let router_errors = sample(
+        &rendered,
+        "smg_router_request_errors_total",
+        &[
+            "router_type=\"http\"",
+            "backend_type=\"regular\"",
+            "model=\"relay-test-while-full\"",
+            "endpoint=\"chat\"",
+        ],
+    )
+    .unwrap_or_else(|| {
+        panic!(
+            "expected model=\"relay-test-while-full\" under saturated global labels:\n{rendered}"
+        )
+    });
+    assert!(router_errors.ends_with(" 1"), "{router_errors}");
+
+    let decode_worker = worker();
+    let decode_source = RelaySource::decode_side(
+        "relay-decode-while-full",
+        "/v1/chat/completions",
+        Arc::clone(&decode_worker),
+    );
+    let decode_rendered = render_with_recorder(|| {
+        decode_source.account(&cut(StatusCode::BAD_GATEWAY), 839);
+    });
+    let decode_errors = sample(
+        &decode_rendered,
+        "smg_router_request_errors_total",
+        &[
+            "router_type=\"http\"",
+            "backend_type=\"pd\"",
+            "model=\"relay-decode-while-full\"",
+            "endpoint=\"chat\"",
+        ],
+    )
+    .unwrap_or_else(|| {
+        panic!(
+            "expected model=\"relay-decode-while-full\" under saturated global labels:\n\
+             {decode_rendered}"
+        )
+    });
+    assert!(decode_errors.ends_with(" 1"), "{decode_errors}");
 }
 
 #[test]
