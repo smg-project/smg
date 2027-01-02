@@ -1960,7 +1960,6 @@ fn admission_queue_log_skips_when_scheduler_fully_bypasses_outer_gate() {
             "a fully bypassed gate must pass the request through, not park it in the retained queue",
         )
         .expect("bypassed response");
-        assert_chat_validation_rejection(passthrough).await;
         assert_eq!(queue.slots.available_permits(), 10);
         drop(drained_permit);
 
@@ -1978,8 +1977,9 @@ fn admission_queue_log_skips_when_scheduler_fully_bypasses_outer_gate() {
             .await
             .expect("parked request must wake after permit drop")
             .expect("resumed response");
-        assert_chat_validation_rejection(resumed).await;
         assert_eq!(queue.slots.available_permits(), 10);
+        assert_chat_validation_rejection(passthrough).await;
+        assert_chat_validation_rejection(resumed).await;
 
         let (bypassed_zero_state, bypassed_zero_app, bypassed_zero_log) = start_logged(
             RouterConfig {
