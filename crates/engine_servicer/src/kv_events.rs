@@ -2667,6 +2667,11 @@ enum Serve {
     Live,
 }
 
+enum SnapshotDrain {
+    Through(BTreeMap<Option<i32>, u64>),
+    Restarted,
+}
+
 enum SnapshotPhase {
     None,
     Building(Arc<SnapshotBuild>),
@@ -2675,6 +2680,12 @@ enum SnapshotPhase {
         chunks: Arc<SnapshotChunks>,
         next: u32,
     },
+    /// Last chunk served; keeps `build` alive until the next poll while holding the drain cursor.
+    Served {
+        build: Arc<SnapshotBuild>,
+        drain: Option<SnapshotDrain>,
+    },
+    Draining(SnapshotDrain),
 }
 
 pub(crate) fn unix_seconds() -> f64 {
@@ -2984,16 +2995,63 @@ impl Subscriber {
         Ok(item)
     }
 
+    /// Captures each rank's cursor under the relay locks when the last snapshot chunk is served so
+    /// batches queued during the build and chunk drain leave marked `replayed`.
+    fn record_snapshot_drain(
+        &self,
+        cuts: &BTreeMap<Option<i32>, RankCut>,
+    ) -> Option<SnapshotDrain> {
+        let shared = self.shared.lock_all();
+        if shared.generation != self.generation {
+            return Some(SnapshotDrain::Restarted);
+        }
+        let mut through = BTreeMap::new();
+        for (&rank, record) in self.ranks.iter().zip(&shared.ranks) {
+            let Some(cursor) = record.cursor else {
+                continue;
+            };
+            let key = Some(rank);
+            if cuts.get(&key).is_none_or(|cut| cursor > cut.through) {
+                through.insert(key, cursor);
+            }
+        }
+        (!through.is_empty()).then_some(SnapshotDrain::Through(through))
+    }
+
+    fn snapshot_drain_covers(&mut self, dp_rank: Option<i32>, sequence: u64) -> bool {
+        match &mut self.snapshot {
+            SnapshotPhase::Draining(SnapshotDrain::Restarted) => true,
+            SnapshotPhase::Draining(SnapshotDrain::Through(through)) => {
+                let Some(&limit) = through.get(&dp_rank) else {
+                    return false;
+                };
+                if sequence < limit {
+                    return true;
+                }
+                through.remove(&dp_rank);
+                if through.is_empty() {
+                    self.snapshot = SnapshotPhase::None;
+                }
+                sequence == limit
+            }
+            SnapshotPhase::None
+            | SnapshotPhase::Building(_)
+            | SnapshotPhase::Serving { .. }
+            | SnapshotPhase::Served { .. } => false,
+        }
+    }
+
     fn emit_wire(
         &mut self,
         enc: EncodedBatch,
         load: Option<common::EngineLoad>,
         rep: bool,
     ) -> Item {
+        let drained = self.snapshot_drain_covers(enc.dp_rank, enc.sequence);
         self.sent.insert(enc.dp_rank, enc.sequence);
         self.prefer_live = false;
         self.emit(WireKvEventBatch::PreEncoded {
-            replayed: enc.replayed || rep,
+            replayed: enc.replayed || rep || drained,
             prefix: enc.wire_bytes(),
             load,
             publisher_incarnation: self.incarnation,
@@ -3063,30 +3121,45 @@ impl Subscriber {
                     continue;
                 }
                 SnapshotPhase::Serving { chunks, next, .. } => {
-                    if let Some(mut chunk) = chunks.chunk(*next) {
-                        if self.queue_overdue_refreshes(chunk.dp_rank).await {
-                            continue;
-                        }
-                        let Stamped::Ready(load) = self.stamp_rank(chunk.dp_rank).await else {
-                            continue;
-                        };
-                        chunk.publisher_incarnation = self.incarnation;
-                        chunk.load = load;
-                        if let SnapshotPhase::Serving { next, .. } = &mut self.snapshot {
-                            *next += 1;
-                        }
-                        self.prefer_live = false;
-                        self.sent.insert(chunk.dp_rank, chunk.sequence_number);
-                        return Some(self.emit(WireKvEventBatch::Batch(chunk)));
+                    let Some(mut chunk) = chunks.chunk(*next) else {
+                        self.snapshot = SnapshotPhase::None;
+                        continue;
+                    };
+                    let last = *next + 1 >= chunks.chunk_count();
+                    if self.queue_overdue_refreshes(chunk.dp_rank).await {
+                        continue;
                     }
-                    if let SnapshotPhase::Serving { build, .. } =
+                    let Stamped::Ready(load) = self.stamp_rank(chunk.dp_rank).await else {
+                        continue;
+                    };
+                    chunk.publisher_incarnation = self.incarnation;
+                    chunk.load = load;
+                    self.prefer_live = false;
+                    self.sent.insert(chunk.dp_rank, chunk.sequence_number);
+                    if last {
+                        if let SnapshotPhase::Serving { build, .. } =
+                            std::mem::replace(&mut self.snapshot, SnapshotPhase::None)
+                        {
+                            let drain = self.record_snapshot_drain(&build.cuts);
+                            self.snapshot = SnapshotPhase::Served { build, drain };
+                        }
+                    } else if let SnapshotPhase::Serving { next, .. } = &mut self.snapshot {
+                        *next += 1;
+                    }
+                    return Some(self.emit(WireKvEventBatch::Batch(chunk)));
+                }
+                SnapshotPhase::Served { .. } => {
+                    if let SnapshotPhase::Served { build, drain } =
                         std::mem::replace(&mut self.snapshot, SnapshotPhase::None)
                     {
                         self.sent
                             .extend(build.cuts.iter().map(|(rank, cut)| (*rank, cut.through)));
+                        if let Some(drain) = drain {
+                            self.snapshot = SnapshotPhase::Draining(drain);
+                        }
                     }
                 }
-                SnapshotPhase::None => {}
+                SnapshotPhase::None | SnapshotPhase::Draining(_) => {}
             }
             if let Some(encoded) = self.replay.pop_front() {
                 if self.queue_overdue_refreshes(encoded.dp_rank).await {
