@@ -1516,4 +1516,34 @@ mod tests {
         max_req.validate().unwrap();
         assert_eq!(max_req.routing_text(), key_32);
     }
+
+    #[test]
+    fn routing_text_marks_validated_inline_images_and_rejects_external_urls() {
+        let validated_key = |url: &str| {
+            let req = make(json!([{"role": "user", "content": [image_part(url)]}]));
+            req.validate().unwrap();
+            req.routing_text()
+        };
+
+        assert_ne!(
+            validated_key("data:image/png;base64,AAA?X-Amz-Signature=1"),
+            validated_key("data:image/png;base64,AAA?X-Amz-Signature=2")
+        );
+        assert_eq!(
+            validated_key("data:image/png;base64,AAAA"),
+            validated_key("data:image/png;base64,AAAA")
+        );
+
+        for external in [
+            "https://b.s3.amazonaws.com/a.jpg?X-Amz-Expires=3600&X-Amz-Signature=aaa",
+            "https://storage.googleapis.com/b/a.jpg?X-Goog-Expires=3600&X-Goog-Signature=111",
+            "https://acct.blob.core.windows.net/c/a.jpg?sv=2022-11-02&sp=r&se=2026-01-02&sig=aaa",
+        ] {
+            let req = make(json!([{"role": "user", "content": [image_part(external)]}]));
+            assert!(
+                req.validate().is_err(),
+                "Decisions must reject external URL {external}"
+            );
+        }
+    }
 }

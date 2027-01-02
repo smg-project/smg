@@ -21,7 +21,7 @@ An admission can also set rate limits: [Rate limit tenants](rate-limit-tenants.m
    A request can pass when each required pool has a worker under those limits and no request for its model waits ahead.
 6. Otherwise the gateway holds the request, and sends its client nothing yet.
 7. The queue with the higher priority goes first, then the earlier arrival under `fifo`, the default.
-   Once the first held request of a queue has waited the queue's `starvation_threshold_ms`, it goes ahead of that order.
+   Once a queue's first held request has waited `starvation_threshold_ms`, at most one aged turn per interval goes ahead of that order.
 8. When a worker has capacity again, the first held request is placed like any other.
    Under `order: first-fit`, if the first request does not fit that worker, the earliest requests in its queue that fit go ahead.
    Under `order: smallest-first`, that queue's smallest requests go first.
@@ -262,7 +262,7 @@ The scheduler's own `size` bounds every queue together.
 Left out, that cap is the sum of the queues' sizes.
 
 A queue can also state `starvation_threshold_ms`: the age at which its first waiting request is starved.
-Where a worker has capacity again, a starved request goes ahead of every higher band, and ahead of a request that arrives.
+Where a worker has capacity, at most one starved request per queue per `starvation_threshold_ms` goes ahead of higher bands and arrivals.
 A queue that states no threshold does not age.
 
 A queue's `order` says which of its waiting requests goes next: `fifo`, the default, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`.
@@ -334,7 +334,7 @@ A queue may also state `limit_percent`: the percent of each worker's ceiling und
 With a ceiling of 10 and `limit_percent: 80`, a request of that queue waits once every worker carries 8.
 A queue above it that leaves the word out passes its requests up to 10.
 No queue states more than the queue above it, so what a queue leaves over its part stays free for the bands above.
-A starved request is the exception: it is judged by each worker's whole ceiling.
+A starved bypass is the exception: when blocked by its mark or a higher band, it uses each worker's whole ceiling once per interval.
 
 A queue may also say `can_preempt: true`.
 A request of its bands that would wait then puts out one placed request of a lower queue, as far as that queue's `preemptible` reaches.
@@ -344,7 +344,7 @@ Under `before_first_byte` a request is put out while it has sent no data frame o
 The engine puts a request back where it is put out before its first data frame.
 Its host's wait ends with a ticket, first among the waiting requests of its queue.
 A program that links the library takes that ticket, and places the request again at its turn.
-An SMG gateway takes no such ticket yet: [What the client sees](#what-the-client-sees) has its answer.
+On a `single` binding, over gRPC, a standalone gateway re-queues unless the request names its own `rid`; other paths answer 503: [What the client sees](#what-the-client-sees) lists each answer.
 
 Only a request whose host waits for that word can be put out.
 An SMG gateway waits for it, alone and under a controller, until the first data frame of a request's answer: [What the client sees](#what-the-client-sees) has its answer.
@@ -418,7 +418,7 @@ The cap of 100 keeps callers at or below band 100, so higher bands such as `syst
 | Field | Here | What it does |
 |---|---|---|
 | a queue's `limit_percent` | 80 | A request of the lower queue passes while a worker's load is under four fifths of its ceiling. A fifth stays free for the bands above. |
-| a queue's `starvation_threshold_ms` | 10000 | A request that has waited ten seconds is starved: it is tried ahead of every higher band. |
+| a queue's `starvation_threshold_ms` | 10000 | After ten seconds, at most one starved request per ten seconds is tried ahead of higher bands. |
 | a queue's `order` | `first-fit` | Where the first waiting request does not fit one worker's remaining capacity, the earliest of the queue's first 32 that fits goes. |
 | a queue's `can_preempt` | `true` | A request of bands 0 to 100 that would wait puts out one placed request of a band below 0. |
 | a queue's `preemptible` | `before_first_byte` | A placed request of a band below 0 can be put out until its first byte. |
@@ -539,7 +539,7 @@ A failed HTTP poll preserves the previous report.
 A successful response omitting a virtual worker's rank withdraws its report.
 Until the rank reports again, it adds no measured capacity, treats absent report metrics as zero, and still enforces local sends.
 Only a limit that also counts sends can hold a request.
-No request of another band is held, but each held request uses one of the `--max-concurrent-requests` places: a hold that fills leaves fewer places for every other request.
+No request of another band is held, and default `--max-concurrent-requests -1` disables that outer bound beside a `scheduler` (an explicit positive bound still counts each held request).
 
 ## A prefill-decode pair
 
@@ -616,7 +616,7 @@ So as many held requests as the scheduler's cap allows are placed together, and 
 |---|---|
 | The hold is full, or the request's queue is at its `size`. | 429, code `policy_hold_full`, with `Retry-After`. |
 | The request waited past its queue's `timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
-| A request of a queue with `can_preempt` put this placed request out, before its first data frame (including on a stream). | 503, code `policy_preempted`, with `X-SMG-Preempted: true` and a `Retry-After` of 1 second. |
+| A request of a queue with `can_preempt` put this placed request out, before its first data frame (including on a stream). | Re-queued on a `single` binding, over gRPC, when put-back succeeds without a client `rid` (429 `policy_hold_timeout` at `timeout_ms`); 503 `policy_preempted` (`X-SMG-Preempted: true`, `Retry-After: 1`) otherwise. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
 | Under a controller, over gRPC: the request gets no worker within `--queue-timeout-secs` of the request queue's permit. The wait for its turn between two asks does not count. | 503, code `selection_queue_timeout`, with a `Retry-After` of 2 seconds: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 
@@ -638,16 +638,15 @@ They work with a hold like this:
 | The gateway's mechanism | With a hold |
 |---|---|
 | The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
-| The request queue, `--queue-size` and `--queue-timeout-secs` | It stays, ahead of the hold; the time a request is held does not count toward its timeout. |
+| The request queue, `--queue-size` and `--queue-timeout-secs` | Bypassed under default `--max-concurrent-requests -1` unless `--rate-limit-tokens-per-second` is set; otherwise stays ahead of the hold, excluding ticket wait time from its timeout. |
 | The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
 | The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | Beside `--policy-spec` the gateway refuses it, with its two queue flags. Under a controller with no `--policy-spec` it stays, after the hold. |
 | The decode admission, `--pd-admission-wait-secs` and `--disable-pd-admission` | It stays, after the hold: over gRPC or ZMQ a pair can wait a second time, for a free place on its decode worker. |
 
-A gateway alone refuses a spec whose schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
-That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
-Under a controller a scheduler's cap counts for all the gateways, so no gateway refuses a spec by it.
-Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
-It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
+Under default `--max-concurrent-requests -1`, the gateway disables its outer concurrency bound process-wide while any bound `scheduler` holds requests.
+With an explicit positive `--max-concurrent-requests`, a gateway alone refuses a spec whose schedulers' caps reach that bound.
+Under a controller a scheduler's cap is fleet-wide, so no gateway refuses a spec by it.
+With an explicit positive bound there, each gateway keeps fewer held requests than that limit, refusing the next with 429 `policy_hold_full` and `Retry-After: 1`.
 
 Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
 It refuses them under a controller too, where the gateway states `--policy-spec`.
@@ -754,7 +753,7 @@ It writes one warning for each worker that states no running window under `limit
 | A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag. |
 | `sent_report_delay_ms` is longer than that lag. | The load limit counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests wait needlessly. |
 | One worker fills while others have capacity. | A load limit says whether a request waits, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
-| Requests for higher queues keep arriving, and the lowest band never gets its turn. | The queue's `timeout_ms` bounds the wait; the counts by band show it. A `starvation_threshold_ms` in the band's queue lets the queue's first request go ahead. |
+| Requests for higher queues keep arriving, and the lowest band never gets its turn. | The queue's `timeout_ms` bounds the wait; the counts by band show it. A `starvation_threshold_ms` in the band's queue lets one starved request per interval go ahead. |
 | The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near its cap: the controller's series, where there is one. |
 | A queue reaches its `size`. | Its next request is refused the same way and counted as `band-full` under its band, while the other queues still take tickets. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep each queue's `timeout_ms` under that proxy's idle time. |

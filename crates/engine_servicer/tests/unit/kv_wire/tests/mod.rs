@@ -1,4 +1,5 @@
 mod bounds;
+mod differential_fuzz;
 mod shapes;
 mod zero_copy_hashes;
 

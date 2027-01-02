@@ -1538,6 +1538,119 @@ fn reopened_eviction_wakes_next_waiter_even_when_seeker_leaves_and_promotes_behi
 }
 
 #[test]
+fn higher_band_can_preempt_during_lower_queues_aged_cooldown() {
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -10),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 0,
+            queue_size: 16,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -100),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 500,
+            queue_size: 16,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 50,
+        },
+    ])
+    .over([-10, -100])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let pool = Pool {
+        entries,
+        terms: Terms {
+            queue_size: 16,
+            ..TERMS
+        },
+        ..Pool::with_room(4)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    spec.pool().booked.set(2);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let l1 = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let l2 = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+
+    let at_age = now + Duration::from_millis(500);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), at_age);
+    assert_eq!(stands(&tickets, l1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, l2), None);
+    spec.pool().booked.set(4);
+
+    let in_cooldown = at_age + Duration::from_millis(10);
+    let h1 = sought(&tickets, &asked(-10, 3), &spec, in_cooldown);
+    assert_eq!(
+        seekers(&spec),
+        [-10],
+        "high priority may preempt while aged lower queue is in cooldown"
+    );
+    assert!(tickets.give_up(h1, &spec, in_cooldown));
+
+    let next_window = at_age + Duration::from_millis(500);
+    sought(&tickets, &asked(-10, 4), &spec, next_window);
+    assert_eq!(
+        seekers(&spec),
+        [-10],
+        "once lower queue's aged cooldown ends, lower ticket would take the freed room"
+    );
+}
+
+#[test]
+fn aged_head_in_cooldown_seeks_under_own_limit_percent_until_next_interval() {
+    let entries = BandEntries::of([BandTerms {
+        bands: (-10, -10),
+        queue_timeout_ms: 30_000,
+        starvation_threshold_ms: 500,
+        queue_size: 16,
+        queue_order: QueueOrder::Fifo,
+        limit_percent: 50,
+    }])
+    .over([-10])
+    .putting_out([(true, QueuePreemptible::Never)]);
+    let pool = Pool {
+        entries,
+        terms: Terms {
+            queue_size: 16,
+            ..TERMS
+        },
+        ..Pool::with_room(4)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    spec.pool().booked.set(2);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&asked(-10, 1), spec.pool(), &spec, now));
+    let second = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+    spec.pool().aged.borrow_mut().clear();
+
+    let at_age = now + Duration::from_millis(500);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), at_age);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+    assert_eq!(stands(&tickets, second), None);
+
+    let in_cooldown = at_age + Duration::from_millis(10);
+    tickets.sought(second, spec.pool(), -10, in_cooldown);
+    assert_eq!(
+        *spec.pool().aged.borrow(),
+        [false],
+        "head ticket in aged cooldown must seek under its own limit_percent"
+    );
+
+    let third = held(tickets.admit(&asked(-10, 3), spec.pool(), &spec, now));
+    assert!(tickets.give_up(second, &spec, in_cooldown));
+    tickets.sought(third, spec.pool(), -10, at_age + Duration::from_millis(500));
+    assert_eq!(
+        *spec.pool().aged.borrow(),
+        [false, true],
+        "head ticket seeks as aged once the next starvation interval starts"
+    );
+}
+
+#[test]
 fn stale_all_overflow_enqueues_observable_deferred_seek_only_once() {
     use std::collections::HashMap;
 

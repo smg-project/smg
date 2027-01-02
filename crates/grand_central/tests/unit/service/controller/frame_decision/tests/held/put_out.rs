@@ -1132,3 +1132,44 @@ fn controller_single_victim_preemption_reopens_below_ceiling_at_default_reopen()
         "controller must reopen 59/60 worker without eviction and turn hyst_ticket"
     );
 }
+
+#[test]
+fn a_late_single_dispatch_restores_a_repeat_ended_singles_preemption_offer() {
+    let bed = bed_of(crossed_at_two(true));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let lease = leased(&bed, 1);
+    assert_eq!(kept_outs(store), 1, "offer kept after filing");
+    let filler = leased_in(&bed, 2, -5);
+    send(&bed, &hand, &filler);
+    assert_eq!(
+        kept_outs(store),
+        1,
+        "high-priority filler is not preemptible"
+    );
+
+    let sides = store.sides(GATEWAY, lease.id).expect("single on file");
+    let at = sides.record.issued_at + Duration::from_secs(1);
+    assert!(store.asked_again(GATEWAY, sides.record.request, at));
+    assert_eq!(kept_outs(store), 0, "repeat drops offer");
+
+    let late = a_dispatched(lease.id.0);
+    lifecycle::dispatched(store, &hand, &late, at + Duration::from_secs(1))
+        .expect("late single dispatch reads");
+    pass(store);
+    assert_eq!(kept_outs(store), 1, "revived single is listed");
+
+    assert_eq!(
+        store.remember(sides, [true, false], at + Duration::from_secs(1)),
+        crate::store::Listed::OnFile
+    );
+    assert_eq!(kept_outs(store), 1, "Hello keeps live single listing");
+
+    let ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    assert_eq!(session.take_named(), [lease.id.0]);
+    completed(store, &hand, &ended_with_no_byte(&lease)).expect("cancellation reads");
+    assert_eq!(counted_out(store), Some(1));
+    assert_eq!(turned(store, OTHER), [ticket]);
+    assert_eq!(kept_outs(store), 0);
+}

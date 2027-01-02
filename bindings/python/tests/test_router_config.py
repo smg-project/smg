@@ -866,9 +866,9 @@ class TestKeywordOnlyParametersOfTheCliFlags:
             "retry_initial_backoff_ms": 0,
         }
         with pytest.raises(ValueError, match=r"policy_spec.*" + re.escape(str(path))):
-            _Router(**options).start()
+            _Router(**options, grand_central="off").start()
         with pytest.raises(ValueError, match=r"retry\.initial_backoff_ms"):
-            _Router(**options, grand_central="on").start()
+            _Router(**options).start()
 
     def test_zero_runtime_threads_is_refused(self):
         with pytest.raises(ValueError, match="runtime_worker_threads"):
@@ -1058,6 +1058,10 @@ class TestGrandCentralAddressZmqRefusal:
         assert "ZMQ" not in str(info.value)
 
 
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"},
+    reason="controller address is supported only on Linux and macOS",
+)
 @pytest.mark.parametrize(
     "inactive_urls",
     [

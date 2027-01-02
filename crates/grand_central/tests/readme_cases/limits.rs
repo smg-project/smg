@@ -206,8 +206,8 @@ const LIMITS: [Limit; 25] = [
         )],
     ),
     (
-        "The leases one file remembers behind their dispatch deadline",
-        "4,096, in under 2 MiB",
+        "The leases one file remembers behind their dispatch deadline or a repeat",
+        "4,096, in under 2 MiB without their preemption offers",
         &[(
             "tracking/lease.rs",
             "pub(crate) const REMEMBERED: usize = 4_096;",
@@ -215,7 +215,7 @@ const LIMITS: [Limit; 25] = [
     ),
     (
         "How long a file remembers such a lease",
-        "120 seconds from the deadline's end",
+        "120 seconds from that end",
         &[(
             "tracking/lease.rs",
             "pub(crate) const REMEMBERED_FOR: std::time::Duration = std::time::Duration::from_secs(120);",
