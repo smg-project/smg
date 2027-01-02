@@ -13,7 +13,7 @@ use crate::{
     health_probe::{self, Verdict},
     load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
     proto_json::{insert_capacity, struct_from_json, value_from_json},
-    servicer::{proto_token_ids, RequestOrigin},
+    servicer::{proto_token_ids, RequestOrigin, Shared},
 };
 
 /// What `HealthCheck` says of a scheduler that answered the probe, or pushed anything
@@ -212,10 +212,15 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         dp_rank,
         |load, figures| {
             let waiting = waiting.get(&load.dp_rank).copied();
-            reported_entry(state, load, figures, max_running_requests, waiting)
+            reported_entry_for_shared(&state.shared, load, figures, max_running_requests, waiting)
         },
         |dp_rank, max_total_num_tokens| {
-            unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
+            unreported_entry(
+                &state.shared,
+                dp_rank,
+                max_running_requests,
+                max_total_num_tokens,
+            )
         },
     );
     if !client.is_alive() {
@@ -239,8 +244,32 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     })
 }
 
-/// `None` names the lowest managed rank; an unmanaged rank has no entry, and an encode worker has
-/// none at all.
+/// `None` selects the first rank in `ranks` (`0` if empty); an unreported rank outside `ranks`
+/// (or a negative rank) has no entry. Callers filter disconnected engines and encode workers.
+pub(super) fn rank_load_for_shared(
+    shared: &Shared,
+    client: &ZmqEngineClient,
+    max_running_requests: i32,
+    ranks: &[i32],
+    dp_rank: Option<i32>,
+) -> Option<(ts::SchedulerLoad, Sample)> {
+    let max_running_requests = shared.running_window(max_running_requests);
+    rank_entry_with_status(
+        |rank| crate::load_report::client_sample(client, rank),
+        |rank| shared.kv_capacity_tokens_for_rank(rank),
+        ranks,
+        dp_rank,
+        |sample, figures| {
+            let (load, waiting) = (&sample.snapshot, sample.waiting_uncached_tokens);
+            reported_entry_for_shared(shared, load, figures, max_running_requests, waiting)
+        },
+        |rank, max_total_num_tokens| {
+            unreported_entry(shared, rank, max_running_requests, max_total_num_tokens)
+        },
+    )
+}
+
+#[cfg(test)]
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
@@ -249,38 +278,26 @@ pub(super) fn rank_load_with_status(
     if state.encode_role.is_some() {
         return None;
     }
-    let max_running_requests = state
-        .shared
-        .running_window(state.model.max_running_requests);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
-    rank_entry_with_status(
-        |rank| crate::load_report::client_sample(client, rank),
-        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
+    rank_load_for_shared(
+        &state.shared,
+        client,
+        state.model.max_running_requests,
         &ranks,
         dp_rank,
-        |sample, figures| {
-            let (load, waiting) = (&sample.snapshot, sample.waiting_uncached_tokens);
-            reported_entry(state, load, figures, max_running_requests, waiting)
-        },
-        |rank, max_total_num_tokens| {
-            unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
-        },
     )
 }
 
 /// Engine-reported queued work takes precedence over the servicer's
 /// estimate, including a reported zero.
-pub(super) fn reported_entry(
-    state: &State,
+fn reported_entry_for_shared(
+    shared: &Shared,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
     max_running_requests: i32,
     waiting_uncached_tokens: Option<u64>,
 ) -> ts::SchedulerLoad {
-    let estimate = state
-        .shared
-        .loads
-        .estimate(load.dp_rank, load.num_waiting_reqs);
+    let estimate = shared.loads.estimate(load.dp_rank, load.num_waiting_reqs);
     ts::SchedulerLoad {
         dp_rank: figures.dp_rank,
         is_placeholder: false,
@@ -309,6 +326,23 @@ pub(super) fn reported_entry(
     }
 }
 
+#[cfg(test)]
+pub(super) fn reported_entry(
+    state: &State,
+    load: &SchedulerLoadSnapshot,
+    figures: &RankFigures,
+    max_running_requests: i32,
+    waiting_uncached_tokens: Option<u64>,
+) -> ts::SchedulerLoad {
+    reported_entry_for_shared(
+        &state.shared,
+        load,
+        figures,
+        max_running_requests,
+        waiting_uncached_tokens,
+    )
+}
+
 fn waiting_by_rank(rows: impl IntoIterator<Item = (i32, Option<u64>)>) -> FxHashMap<i32, u64> {
     let mut waiting = FxHashMap::default();
     for (rank, tokens) in rows {
@@ -328,12 +362,12 @@ fn waiting_by_rank(rows: impl IntoIterator<Item = (i32, Option<u64>)>) -> FxHash
 }
 
 fn unreported_entry(
-    state: &State,
+    shared: &Shared,
     dp_rank: i32,
     max_running_requests: i32,
     max_total_num_tokens: i32,
 ) -> ts::SchedulerLoad {
-    let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
+    let estimate = shared.loads.estimate(dp_rank, i32::MAX);
     ts::SchedulerLoad {
         is_placeholder: true,
         dp_rank,
