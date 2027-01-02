@@ -102,8 +102,8 @@ pub use in_process::unplaced::{Declined, GivenUp, Refusal, Turn, Unplaced};
 pub use in_process::{ByHost, WithoutController};
 #[cfg(feature = "in-process")]
 pub use in_process::{
-    InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
-    POLICY_FAULT_KINDS,
+    FanOutGuard, InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP,
+    POLICY_FAULTS_TOTAL, POLICY_FAULT_KINDS,
 };
 pub use prompt_hashes::{HashSeeds, PromptHashes};
 #[cfg(feature = "in-process")]

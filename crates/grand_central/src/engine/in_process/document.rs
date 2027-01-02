@@ -262,11 +262,18 @@ impl InForce {
     }
 
     fn say_of_one_host_alone(spec: &AppliedSpec) {
-        let admitted = spec.engine().admitted();
-        if admitted.is_some_and(|admitted| admitted.alone()) {
+        let Some(admitted) = spec.engine().admitted() else {
+            return;
+        };
+        if admitted.alone() {
             info!(
                 generation = spec.generation(),
                 "an admission's `share` is `auto` and this host states no count of hosts: it is one host alone, and takes the whole of each load limit and each rate limit"
+            );
+        } else if admitted.finds {
+            info!(
+                generation = spec.generation(),
+                "an admission's `share` is `auto` and this host states no count of hosts: it finds its share from its workers' reported load once workers average 16 in flight"
             );
         }
     }

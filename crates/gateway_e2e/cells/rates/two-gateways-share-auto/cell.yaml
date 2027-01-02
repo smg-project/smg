@@ -52,7 +52,7 @@ expect:
       status: 429
       headers:
         retry-after: { min: 1 }
-  # Twice the budget: neither gateway counts the other.
+  # Below 16 in flight, found share stays at 1.0 on each standalone gateway.
   - received: { a: 16 }
   # Neither states a count of hosts.
   - metric: { of: each, name: smg_policy_hosts, is: 0 }

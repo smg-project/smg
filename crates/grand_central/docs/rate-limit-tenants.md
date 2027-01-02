@@ -348,8 +348,10 @@ The gateway's access log names each request's tenant where `--access-log-fields`
 Several gateways can ask one standalone Grand Central service, the *controller*: [Run the service](service.md) covers it.
 With no controller, each gateway counts alone.
 `share` is the part of each budget that one gateway may hand out: a number, or `auto`, the default.
-Under `auto` a gateway under a controller divides by the controller's count, and a gateway alone divides where a mesh or `--router-selector` gives a count.
-Any other gateway hands out the whole: set its admission's `share` to one over the number of gateways, or together they hand out that many budgets.
+
+Under `auto` a gateway under a controller divides by the controller's count; a gateway alone divides by its mesh's or `--router-selector`'s count, else uses the share it finds.
+A gateway that finds its share hands out the whole until its workers report 16 running and waiting.
+To hold the budget from the start, set its admission's `share` to one over the number of gateways, or together they hand out that many budgets.
 
 A request can ask more than one gateway's part of a budget.
 Where it asks no more than the limit's amount, it passes on a full counter.

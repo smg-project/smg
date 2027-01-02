@@ -211,6 +211,10 @@ impl WorkerSelectionStage {
         }
     }
 
+    pub(crate) fn policy_engine(&self) -> Option<&'static InProcess> {
+        self.policy_registry.engine()
+    }
+
     pub(crate) fn reference_candidates<'a>(
         snapshot: &'a ModelWorkerSnapshot,
         pairs: &'a PdPairIndex,

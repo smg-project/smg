@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     num::NonZeroU32,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -6,11 +7,19 @@ use std::{
 
 use smg_grand_central::{
     document::AppliedSpec,
-    engine::{DecisionEngine, InProcess},
+    engine::{DecisionEngine, InProcess, PlaceRequest, PublishedList, WorkerData, WorkerLists},
 };
 use smg_mesh::{
     gossip::{NodeState, NodeStatus},
     MemberTable,
+};
+use smg_worker::{
+    identity::basic::Worker,
+    load::{
+        monitor::WorkerMonitor,
+        state::{one_rank_load, TestFeed},
+    },
+    model_card::ModelCard,
 };
 use tokio::sync::watch;
 use tracing_test::traced_test;
@@ -189,6 +198,220 @@ fn a_gateway_with_a_mesh_or_a_selecting_watch_promises_its_engine_a_count() {
         let spec = config.hosted_policy(&document, &stages).expect("a spec");
         assert_eq!(InProcess::new(spec).awaits_hosts(), waits);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gateway_with_no_count_finds_its_share_from_its_workers_reports() {
+    let config = regular_config();
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut reports = HashMap::new();
+    let mut workers = Vec::new();
+    for url in ["http://w1:8080", "http://w2:8080"] {
+        let worker = http_worker(url, WorkerStatus::Ready);
+        (0..8).for_each(|_| worker.increment_load());
+        workers.push(Arc::clone(&worker));
+        registry.register(worker).expect("register a ready worker");
+        let mut report = one_rank_load(0, 0.0, 0.0);
+        report.loads[0].num_running_reqs = 16;
+        reports.insert(url.to_owned(), report);
+    }
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"batch":{"rate_limits":
+                [{"requests_per_minute":16,"mode":"enforce"}]}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#,
+    )
+    .expect("a policy spec");
+    let server = ServerConfig::minimal(config.clone());
+    let stages = config.stage_table(stages_of_the_count(&server, None));
+    let spec = config.hosted_policy(&document, &stages).expect("a spec");
+    let mut loads = None;
+    let feed = TestFeed::attached_to(|attached| loads = attached);
+    let data = WorkerData::of(registry, loads, None);
+    let (engine, task) = InProcess::start(spec, data);
+    assert!(!engine.awaits_hosts());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case's runtime ends the engine's task"
+    )]
+    let _task = tokio::spawn(task);
+    for _ in 0..8 {
+        feed.publish(&reports);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    let list = PublishedList::new(Arc::from(workers));
+    let asks = PlaceRequest::of("llama-3", WorkerLists::Single(list.lent()));
+    let passed = (0..16).filter(|_| engine.place(&asks).is_ok()).count();
+    assert_eq!(passed, 8, "half of 16 requests/min");
+    assert_eq!(
+        hosts_shown(engine),
+        "smg_policy_hosts 0",
+        "no host count stated"
+    );
+}
+
+#[test]
+fn a_standalone_rate_limit_under_auto_polls_backend_loads() {
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"batch":{"rate_limits":
+                [{"requests_per_minute":16,"mode":"enforce"}]}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#,
+    )
+    .expect("rate-limit-only auto spec");
+    let config = RouterConfig {
+        grand_central: true,
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let server = ServerConfig::minimal(config.clone());
+    let stages = config.stage_table(stages_of_the_count(&server, None));
+    let spec = config
+        .hosted_policy(&document, &stages)
+        .expect("valid spec");
+    assert!(
+        spec.needs().loads,
+        "standalone host declares load-feed demand"
+    );
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let policies = Arc::new(PolicyRegistry::of_config(&config));
+    policies.set_engine(engine);
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:9100")
+            .model(ModelCard::new("llama-3"))
+            .build(),
+    );
+    let _ = registry.register(Arc::clone(&worker));
+    let monitor = WorkerMonitor::new(registry, Arc::clone(&policies), 10, false, true);
+    assert!(policies.needs_backend_loads());
+    assert!(monitor.loads_wanted(std::slice::from_ref(&worker)));
+}
+
+#[test]
+fn a_standalone_round_robin_spec_without_admissions_does_not_poll_backend_loads() {
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let config = RouterConfig {
+        grand_central: true,
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let server = ServerConfig::minimal(config.clone());
+    let stages = config.stage_table(stages_of_the_count(&server, None));
+    for spec_json in [
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"batch":{"share":0.5,"rate_limits":
+                [{"requests_per_minute":16,"mode":"enforce"}]}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#,
+    ] {
+        let document: PolicySpec = serde_json::from_str(spec_json).expect("valid spec");
+        let spec = config
+            .hosted_policy(&document, &stages)
+            .expect("valid hosted spec");
+        assert!(
+            !spec.needs().loads,
+            "standalone spec with no share: auto admission must not demand load polling"
+        );
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        let policies = Arc::new(PolicyRegistry::of_config(&config));
+        policies.set_engine(engine);
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:9100")
+                .model(ModelCard::new("llama-3"))
+                .build(),
+        );
+        let _ = registry.register(Arc::clone(&worker));
+        let monitor = WorkerMonitor::new(registry, Arc::clone(&policies), 10, false, true);
+        assert!(!policies.needs_backend_loads());
+        assert!(!monitor.loads_wanted(std::slice::from_ref(&worker)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_standalone_gateway_under_fan_out_keeps_full_rate_limit_and_resumes_after() {
+    use smg_grand_central::engine::fingerprint;
+    use smg_worker::load::inflight::WorkerLoadGuard;
+
+    let config = regular_config();
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut reports = HashMap::new();
+    let mut workers = Vec::new();
+    for url in ["http://w1:8080", "http://w2:8080"] {
+        let worker = http_worker(url, WorkerStatus::Ready);
+        (0..2).for_each(|_| worker.increment_load());
+        workers.push(Arc::clone(&worker));
+        registry.register(worker).expect("register a ready worker");
+        let mut report = one_rank_load(0, 0.0, 0.0);
+        report.loads[0].num_running_reqs = 16;
+        reports.insert(url.to_owned(), report);
+    }
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"batch":{"rate_limits":
+                [{"by":"tenant","requests_per_minute":16,"mode":"enforce"}]}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#,
+    )
+    .expect("a policy spec");
+    let server = ServerConfig::minimal(config.clone());
+    let stages = config.stage_table(stages_of_the_count(&server, None));
+    let spec = config.hosted_policy(&document, &stages).expect("a spec");
+    let mut loads = None;
+    let feed = TestFeed::attached_to(|attached| loads = attached);
+    let data = WorkerData::of(registry, loads, None);
+    let (engine, task) = InProcess::start(spec, data);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case's runtime ends the engine's task"
+    )]
+    let _task = tokio::spawn(task);
+
+    let fan_out_guard = WorkerLoadGuard::with_key(Arc::clone(&workers[0]), None)
+        .keeping_with_release(Box::new(engine.hold_fan_out()));
+    for _ in 0..8 {
+        feed.publish(&reports);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    let list = PublishedList::new(Arc::from(workers.clone()));
+    let mut during = PlaceRequest::of("llama-3", WorkerLists::Single(list.lent()));
+    during.tenant = Some("during");
+    during.tenant_hash = fingerprint(b"during");
+    let passed = (0..16).filter(|_| engine.place(&during).is_ok()).count();
+    assert_eq!(passed, 16, "fanned-out lone gateway keeps full 16/min");
+
+    drop(fan_out_guard);
+    for worker in &workers {
+        (0..6).for_each(|_| worker.increment_load());
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for _ in 0..14 {
+        feed.publish(&reports);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    let mut after = PlaceRequest::of("llama-3", WorkerLists::Single(list.lent()));
+    after.tenant = Some("after");
+    after.tenant_hash = fingerprint(b"after");
+    let passed = (0..16).filter(|_| engine.place(&after).is_ok()).count();
+    assert_eq!(
+        passed, 8,
+        "after fan-out ends, 2-gateway 0.5 share enforces 8/min"
+    );
 }
 
 fn hosts_shown(engine: &InProcess) -> String {

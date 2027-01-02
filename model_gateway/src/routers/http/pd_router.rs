@@ -35,6 +35,7 @@ use serde_json::{
     value::{to_raw_value, RawValue},
     Value,
 };
+use smg_grand_central::engine::FanOutGuard;
 use smg_worker::{
     identity::{
         basic::{RuntimeType, Worker, WorkerLoadGuard, WorkerType},
@@ -328,6 +329,7 @@ struct PDRequestContext<'a> {
     /// Whether the attempt asked the decode's stream for its usage frame: the relay then keeps that
     /// frame from the client.
     keeps_frame: bool,
+    fans_out: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -786,6 +788,7 @@ impl PDRouter {
             paid_admission: None,
             samples: body.samples_per_prompt(),
             keeps_frame: false,
+            fans_out: body.fans_out(),
         };
         self.execute_dual_dispatch(headers, tenant_meta, body, routing, context)
             .await
@@ -1672,6 +1675,19 @@ impl PDRouter {
         refusal
     }
 
+    fn fan_out_guard(&self, fans_out: bool) -> Option<FanOutGuard> {
+        fans_out
+            .then(|| self.policy_registry.engine().map(|e| e.hold_fan_out()))
+            .flatten()
+    }
+
+    fn attach_fan_out(&self, fans_out: bool, guard: WorkerLoadGuard) -> WorkerLoadGuard {
+        match self.fan_out_guard(fans_out) {
+            Some(fan_out) => guard.keeping_with_release(Box::new(fan_out)),
+            None => guard,
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "one attempt carries both sides, their guards and who records the prefill"
@@ -1729,6 +1745,7 @@ impl PDRouter {
             Draining(tokio_util::task::AbortOnDropHandle<()>),
         }
         let dispatch_start = Instant::now();
+        let prefill_fan_out = self.fan_out_guard(context.fans_out);
         let (prefill_guard, count) = prefill_ahead.sent();
         let prefill_fut = async {
             let resp = send_with_stale_conn_retry(prefill_request)
@@ -1783,6 +1800,7 @@ impl PDRouter {
                         runtime,
                         dispatch_start.elapsed(),
                     );
+                    drop((prefill_guard, prefill_fan_out));
                 });
                 // A Decode error or cancellation before both heads arrive
                 // cancels the drain too, releasing its admission permit.
@@ -1815,6 +1833,7 @@ impl PDRouter {
                     .report(refusal.status().as_u16(), || worker_answered(refusal)),
             }
             drop(prefill_guard);
+            drop(prefill_fan_out);
             let (_, body) = result.map_err(DispatchError::Prefill)?;
             Metrics::record_pd_prefill_duration(
                 metrics_labels::BACKEND_PD,
@@ -1834,6 +1853,7 @@ impl PDRouter {
             Ok((dispatch_start.elapsed(), resp))
         };
         let (decode, decode_guard) = decode.sent();
+        let decode_guard = self.attach_fan_out(context.fans_out, decode_guard);
         count.count();
         let pd_result = tokio::try_join!(prefill_fut, decode_fut);
 
@@ -2125,6 +2145,7 @@ impl PDRouter {
                 headers,
                 dp_rank.or_else(|| prefill.dp_rank()),
             );
+            let prefill_fan_out = self.fan_out_guard(context.fans_out);
             let (prefill_guard, count) = prefill_ahead.sent();
             let prefill_bytes = match Self::prefill_side_bytes(
                 ledger,
@@ -2156,6 +2177,7 @@ impl PDRouter {
             // worker's 200.
             prefill_guard.end().report(StatusCode::OK.as_u16(), || true);
             drop(prefill_guard);
+            drop(prefill_fan_out);
             harvested
         } else {
             debug!(
@@ -2260,6 +2282,7 @@ impl PDRouter {
             dp_rank.or_else(|| decode.worker().dp_rank()),
         );
         let (decode, decode_guard) = decode.sent();
+        let decode_guard = self.attach_fan_out(context.fans_out, decode_guard);
         decode_count.count();
         let mut stale_on_retry = false;
         let decode_response = match send_with_stale_conn_retry_if(decode_request, || {
@@ -2361,6 +2384,7 @@ impl PDRouter {
             false,
         );
         let (decode, decode_guard) = decode.sent();
+        let decode_guard = self.attach_fan_out(context.fans_out, decode_guard);
         let decode_side = async move {
             decode_count.count();
             send_with_stale_conn_retry(decode_request).await
@@ -7201,6 +7225,263 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn locally_rejected_pd_fan_out_request_does_not_taint_found_share() {
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                DecisionEngine, InProcess, Members, PlaceRequest, PublishedList, WorkerData,
+                WorkerLists,
+            },
+            stages::StageRegistry,
+        };
+        use smg_worker::load::state::{one_rank_load, TestFeed};
+
+        let doc: PolicySpec = serde_json::from_str(
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"a":{"rate_limits":[{"by":"admission","requests_per_minute":16,"mode":"enforce"}]}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p","admission":"a"}
+                ]}"#,
+        )
+        .expect("valid spec");
+        let stages = StageRegistry::builtin().finding_share();
+        let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+        let router = pd_router_without_engine();
+        let mut loads = None;
+        let feed = TestFeed::attached_to(|attached| loads = attached);
+        let members = Arc::clone(&router.worker_registry) as Arc<dyn Members>;
+        let (engine, task) = InProcess::start(spec, WorkerData::of(members, loads, None));
+        router.policy_registry.set_engine(engine);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "drives load feed receipt for the test's InProcess engine"
+        )]
+        let task = tokio::spawn(task);
+        tokio::task::yield_now().await;
+
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:19101")
+                .worker_type(WorkerType::Prefill)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("MoRIIOConnector")
+                .label("moriio_mode", "read")
+                .build(),
+        );
+        let decode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:19102")
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("MoRIIOConnector")
+                .label("moriio_mode", "read")
+                .build(),
+        );
+        prefill.set_status(openai_protocol::worker::WorkerStatus::Ready);
+        decode.set_status(openai_protocol::worker::WorkerStatus::Ready);
+        router
+            .worker_registry
+            .register_or_replace(Arc::clone(&prefill));
+        router
+            .worker_registry
+            .register_or_replace(Arc::clone(&decode));
+
+        // Locally rejected MoRI-IO n>1 request (400) must not advance fan_out_seq.
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let mut fan_out_chat = streaming_chat();
+        fan_out_chat.n = Some(4);
+        let rejected = router
+            .route_chat(None, &tenant, Arc::new(fan_out_chat), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+        // One clean 2-gateway window (own=16, reported=32 -> 0.5) must immediately take effect.
+        (0..8).for_each(|_| prefill.increment_load());
+        (0..8).for_each(|_| decode.increment_load());
+        let base = tokio::time::Instant::now().into_std() + std::time::Duration::from_secs(1);
+        for second in 0..=6 {
+            let at = base + std::time::Duration::from_secs(second);
+            let mut reports = std::collections::HashMap::new();
+            for url in [prefill.url(), decode.url()] {
+                let mut report = one_rank_load(0, 0.0, 0.0);
+                report.loads[0].num_running_reqs = 16;
+                report.loads[0].sampled_at = Some(at);
+                report.sampled_at = Some(at);
+                reports.insert(url.to_owned(), report);
+            }
+            feed.publish(&reports);
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            engine.sweep(at);
+        }
+        task.abort();
+
+        let list = PublishedList::new(Arc::from([Arc::clone(&prefill), Arc::clone(&decode)]));
+        let asks = PlaceRequest::of("llama-3", WorkerLists::Single(list.lent()));
+        let passed = (0..16).filter(|_| engine.place(&asks).is_ok()).count();
+        assert_eq!(
+            passed, 8,
+            "locally rejected PD request must not suppress the first clean 0.5 window"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_pd_keeps_fan_out_marker_while_detached_prefill_drains() {
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                DecisionEngine, InProcess, Members, PlaceRequest, PublishedList, WorkerData,
+                WorkerLists,
+            },
+            stages::StageRegistry,
+        };
+        use smg_worker::load::state::{one_rank_load, TestFeed};
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let prefill_release = Arc::clone(&release);
+        let prefill_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let release = Arc::clone(&prefill_release);
+                async move {
+                    let body = futures_util::stream::unfold(
+                        (0u8, release),
+                        move |(step, release)| async move {
+                            match step {
+                                0 => Some((
+                                    Ok::<_, std::io::Error>(Bytes::from_static(b": keepalive\n\n")),
+                                    (1, release),
+                                )),
+                                1 => {
+                                    release.notified().await;
+                                    Some((
+                                        Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                                        (2, release),
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        },
+                    );
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(body),
+                    )
+                }
+            }),
+        );
+        let decode_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async { ([(CONTENT_TYPE, "text/event-stream")], DECODE_SSE) }),
+        );
+
+        let doc: PolicySpec = serde_json::from_str(
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"a":{"rate_limits":[{"by":"admission","requests_per_minute":16,"mode":"enforce"}]}},
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p","admission":"a"}
+                ]}"#,
+        )
+        .expect("valid spec");
+        let stages = StageRegistry::builtin().finding_share();
+        let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+        let router = pd_router_without_engine();
+        let mut loads = None;
+        let feed = TestFeed::attached_to(|attached| loads = attached);
+        let members = Arc::clone(&router.worker_registry) as Arc<dyn Members>;
+        let (engine, task) = InProcess::start(spec, WorkerData::of(members, loads, None));
+        router.policy_registry.set_engine(engine);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "drives load feed receipt for the test's InProcess engine"
+        )]
+        let task = tokio::spawn(task);
+        tokio::task::yield_now().await;
+
+        let prefill: Arc<dyn Worker> = Arc::from(create_test_worker(
+            spawn_stub(prefill_app).await,
+            WorkerType::Prefill,
+            true,
+        ));
+        let decode: Arc<dyn Worker> = Arc::from(create_test_worker(
+            spawn_stub(decode_app).await,
+            WorkerType::Decode,
+            true,
+        ));
+        router
+            .worker_registry
+            .register_or_replace(Arc::clone(&prefill));
+        router
+            .worker_registry
+            .register_or_replace(Arc::clone(&decode));
+
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let mut fan_out_chat = streaming_chat();
+        fan_out_chat.n = Some(4);
+        let response = tokio::time::timeout(
+            ROUND_TRIP_GUARD,
+            router.route_chat(None, &tenant, Arc::new(fan_out_chat), UNKNOWN_MODEL_ID),
+        )
+        .await
+        .expect("client stream must not wait for prefill drain");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _body = tokio::time::timeout(
+            ROUND_TRIP_GUARD,
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("decode stream completes while prefill is still draining")
+        .expect("response body");
+        assert_eq!(prefill.load(), 1);
+        assert_eq!(decode.load(), 0);
+
+        // Two full 5 s windows stamped after decode dropped must still be skipped while prefill drains.
+        let base = tokio::time::Instant::now().into_std() + std::time::Duration::from_secs(2);
+        for second in 0..=12 {
+            let at = base + std::time::Duration::from_secs(second);
+            let mut reports = std::collections::HashMap::new();
+            let mut p_report = one_rank_load(0, 0.0, 0.0);
+            p_report.loads[0].num_running_reqs = 16;
+            p_report.loads[0].sampled_at = Some(at);
+            p_report.sampled_at = Some(at);
+            reports.insert(prefill.url().to_owned(), p_report);
+
+            let mut d_report = one_rank_load(0, 0.0, 0.0);
+            d_report.loads[0].num_running_reqs = 0;
+            d_report.loads[0].sampled_at = Some(at);
+            d_report.sampled_at = Some(at);
+            reports.insert(decode.url().to_owned(), d_report);
+
+            feed.publish(&reports);
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            engine.sweep(at);
+        }
+        task.abort();
+
+        let list = PublishedList::new(Arc::from([Arc::clone(&prefill), Arc::clone(&decode)]));
+        let asks = PlaceRequest::of("llama-3", WorkerLists::Single(list.lent()));
+        let passed = (0..16).filter(|_| engine.place(&asks).is_ok()).count();
+        assert_eq!(
+            passed, 16,
+            "detached prefill drain must keep fan-out marker alive until prefill finishes"
+        );
+
+        release.notify_one();
+        tokio::time::timeout(ROUND_TRIP_GUARD, async {
+            while prefill.load() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prefill load must release after draining");
+    }
+
+    #[tokio::test]
     async fn stream_prefill_error_head_is_not_committed() {
         let prefill = axum::Router::new().route(
             "/v1/chat/completions",
@@ -9019,6 +9300,7 @@ mod tests {
             paid_admission: None,
             samples: 1,
             keeps_frame: false,
+            fans_out: false,
         };
         let request = DropProbeRequest {
             text: "hello".to_string(),
@@ -9100,6 +9382,7 @@ mod tests {
                     paid_admission: None,
                     samples: 1,
                     keeps_frame: false,
+                    fans_out: false,
                 };
                 let mut outcome = PrefillOutcome::FromStatus;
                 let ledger = AttemptLedger::default();
@@ -9205,6 +9488,7 @@ mod tests {
                             paid_admission: None,
                             samples: 1,
                             keeps_frame: false,
+                            fans_out: false,
                         },
                         prefill,
                         guards,
@@ -9284,6 +9568,7 @@ mod tests {
                     paid_admission: None,
                     samples: 1,
                     keeps_frame: false,
+                    fans_out: false,
                 };
                 {
                     let mut outcome = PrefillOutcome::FromStatus;
@@ -10393,6 +10678,7 @@ mod tests {
             paid_admission: None,
             samples: 1,
             keeps_frame: false,
+            fans_out: false,
         };
         let (request, walks) = WalkedRequest::of("one two three");
         let routing = RoutingDerivatives::default();

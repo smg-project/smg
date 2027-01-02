@@ -10,7 +10,7 @@ What the table still lists is not built.
 |---|---|
 | [What a load limit is not](#what-a-load-limit-is-not) | When role limits take precedence over a worker's overload flag. |
 | [A scheduler by band](#a-scheduler-by-band), on preemption | The engine puts an evicted victim back in its queue; on a `single` binding, over gRPC (without a client `rid`), a standalone gateway re-queues, while other paths answer 503. |
-| [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec, and under its own spec only with `--router-selector` or a mesh. |
+| [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec, and under its own spec with `--router-selector`, a mesh, or the share it finds. |
 | [The SMG gateway](#the-smg-gateway) | Under any spec the gateway's own prefill admission and decode admission do not apply. Main refuses the prefill admission beside `--policy-spec` alone. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. Main refuses the three of row 42 beside `--policy-spec`. |
 | The same section, row 44 | The block `overload` leaves a binding, and `refuse_when_all_overloaded` stands on the filter `has-capacity`. |
@@ -1687,9 +1687,9 @@ A number keeps its meaning.
   Until every host has heard of a new one the parts sum to the whole and one new part, and behind one that left to one part less.
 
 - **A host that states no count is one host alone.**
-  Its catalog does not say `stating_hosts`: `auto` reads the whole there, and the host says so in one line at a document's start.
+  Its catalog says neither `stating_hosts` nor `finding_share`: `auto` reads the whole there, and the host says so in one line at a document's start.
   Several such hosts each take the whole, so their operator writes a number.
-  Two gateway cases measure that for a rate limit: [`rates/two-gateways-share-auto`](../../gateway_e2e/cells/rates/two-gateways-share-auto) and [`rates/two-gateways-share-half`](../../gateway_e2e/cells/rates/two-gateways-share-half).
+  Two gateway cases measure a rate limit across two standalone gateways below 16 in flight and with a numbered half: [`rates/two-gateways-share-auto`](../../gateway_e2e/cells/rates/two-gateways-share-auto) and [`rates/two-gateways-share-half`](../../gateway_e2e/cells/rates/two-gateways-share-half).
 
 - **A controller takes `auto` as it takes a number**: it judges at the whole, as ever, and says no such line.
 
@@ -1699,7 +1699,16 @@ A number keeps its meaning.
   Without a selector, `--enable-mesh` counts the mesh's live members once per address, itself among them; beside a selector the mesh is not read.
   [Run several gateways](run-in-the-gateway.md#run-several-gateways) says how fast each notices a gateway that died.
   Where an admission that a binding names follows the count, the gateway's `/readiness` answers 503 until a first count is in force.
-  Any other gateway states no count of its own, so it is one host alone under its own spec: one with neither, and one under a controller's address.
+  A gateway with neither finds its share from own in-flight over reported running and waiting once a 5 s window averages 16 or more.
+  One under a controller's address is one host alone under its own spec.
+
+- **Scale-out under a found share stays skewed under full saturation.**
+  A gateway joining saturated peers starts with a low ratio, and that lower share lasts until a busier peer has slack.
+  Use a controller, `--router-selector`, or mesh for frequent scale-out under overload.
+
+- **Fan-out and unbuffered streamed HTTP requests skip share lowering.**
+  While `n > 1`, `best_of > 1`, batched, or unread streamed requests run, the share can rise but never drops.
+  Multi-gateway fleets serving them should write a numeric `share` or state a count.
 
 - **Beneath a controller the count is the controller's**, for a spec that the controller pushes.
   Each frame of a session states how many gateways are present at the leader, the reader among them.

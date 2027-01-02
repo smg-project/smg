@@ -10,7 +10,7 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 
 | Here, as main has it | In the target design |
 |---|---|
-| Under `share: auto`, a gateway running its own spec counts Ready, non-terminating pods under `--router-selector`, otherwise live mesh members once per address. With neither, it takes the whole. | A gateway takes one part in as many as there are gateways. A number still states the part. |
+| Under `share: auto`, a gateway running its own spec counts Ready, non-terminating pods under `--router-selector`, otherwise live mesh members once per address. With neither, it finds its share from workers' load. | A gateway takes one part in as many as there are gateways. A number still states the part. |
 | [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states; no-tenant requests and tenants past 65,536 each share one default-sized fallback budget. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
 | The two example specs | Their filter `not-overloaded` is main's. |
 
@@ -37,7 +37,7 @@ An admission's fields:
 | `scheduler.size` | The most tickets the scheduler holds in one host, over all its queues. | 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
 | `scheduler.queues` | A request's priority picks a queue with its own size and longest wait. [A scheduler by band](admission.md#a-scheduler-by-band) lists a queue's words. | 1 to 8. | Required |
 | `scheduler.refusal` | Custom status and headers for requests refused by a full queue or queue timeout, locally and under a controller. | `status` 400 to 599; up to 64 lowercase non-reserved `headers`, 8192 bytes total; see [`refusal`](spec-field-reference.md#refusal). | Status 429 and no header |
-| `share` | The part of each worker's ceiling one host may use, where several hosts decide alone. | Above 0, at most 1, or `auto`: one part of as many as the host counts, and the whole in a host that states no count. | `auto` |
+| `share` | The part of each worker's ceiling one host may use, where several hosts decide alone. | Above 0, at most 1, or `auto`: follows the host's count, else the share it finds, or the whole without either. | `auto` |
 | `rate_limits` | Each [limit](rate-limit.md#the-spec) gives each tenant a budget per minute. Set `shared: true` for one budget across the admission. | At most 4. | None |
 
 **An admission states `load_limits`, `rate_limits` or both.**

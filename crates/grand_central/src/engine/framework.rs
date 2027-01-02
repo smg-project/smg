@@ -7946,7 +7946,7 @@ impl Engine {
     pub fn needs(&self) -> Needs {
         #[cfg(feature = "in-process")]
         return Needs {
-            loads: self.needs.loads || self.finds_share,
+            loads: self.needs.loads || self.admitted.as_deref().is_some_and(|a| a.finds),
             ..self.needs
         };
         #[cfg(not(feature = "in-process"))]

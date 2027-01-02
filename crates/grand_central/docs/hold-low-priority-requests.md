@@ -668,8 +668,8 @@ Under `auto` a gateway with a mesh or a router selector under Kubernetes discove
 It counts the Ready pods under its selector, or without one its mesh's members once per address.
 Gateways outside the selector that share the workers are not counted: there, write `share` as a number.
 
-Any other gateway with no controller takes the whole.
-Set its `share` to one over the number of gateways, or together they can take a worker to that many times its ceiling.
+Any other gateway with no controller finds its share from own in-flight over reported running and waiting once a window averages 16 or more.
+To hold a fixed part from the start, or when fleets scale out often under heavy overload, write `share` as a number or run a controller.
 
 With no controller, the scheduler's cap bounds each gateway, not all of them together: `share` parts each worker's ceiling, never the cap.
 

@@ -17,6 +17,7 @@ use openai_protocol::{
     profile::ProviderProfile,
     transcription::{AudioFile, TranscriptionRequest},
 };
+use smg_grand_central::engine::FanOutGuard;
 use smg_grpc_client::{vllm_proto as vllm, RequestDeadline};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 use tracing::{debug, error};
@@ -860,6 +861,10 @@ pub(crate) enum LoadGuards {
         _span: StreamSpan,
         _guards: Box<LoadGuards>,
     },
+    FanOut {
+        _fan_out: FanOutGuard,
+        _guards: Box<LoadGuards>,
+    },
 }
 
 /// The OpenTelemetry layer stamps a span's end at its last exit, not its close, so the span is
@@ -929,9 +934,9 @@ impl LoadGuards {
         match self {
             Self::Disaggregated { .. } => Some(self),
             Self::Batch { _guards } => _guards.iter_mut().find_map(Self::decode_guards),
-            Self::Admitted { _guards, .. } | Self::Traced { _guards, .. } => {
-                _guards.decode_guards()
-            }
+            Self::Admitted { _guards, .. }
+            | Self::Traced { _guards, .. }
+            | Self::FanOut { _guards, .. } => _guards.decode_guards(),
             Self::Single { .. } => None,
         }
     }
@@ -939,7 +944,7 @@ impl LoadGuards {
     pub(crate) fn claimed(&self) -> bool {
         match self {
             Self::Admitted { .. } => true,
-            Self::Traced { _guards, .. } => _guards.claimed(),
+            Self::Traced { _guards, .. } | Self::FanOut { _guards, .. } => _guards.claimed(),
             Self::Single { .. } | Self::Disaggregated { .. } | Self::Batch { .. } => false,
         }
     }
@@ -979,6 +984,17 @@ impl LoadGuards {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn fan_out(guard: Option<FanOutGuard>, guards: Self) -> Self {
+        match guard {
+            Some(guard) => Self::FanOut {
+                _fan_out: guard,
+                _guards: Box::new(guards),
+            },
+            None => guards,
+        }
+    }
+
     /// The guards of `count` concurrent sub-requests: one [`Self::new`] set for each.
     pub fn scaled(selection: &WorkerSelection, routing_key: Option<&str>, count: usize) -> Self {
         if count <= 1 {
@@ -996,7 +1012,9 @@ impl LoadGuards {
         match self {
             Self::Single { _guard } => RequestEnd::of(_guard),
             Self::Batch { _guards } => _guards.first().map_or_else(RequestEnd::default, Self::end),
-            Self::Admitted { _guards, .. } | Self::Traced { _guards, .. } => _guards.end(),
+            Self::Admitted { _guards, .. }
+            | Self::Traced { _guards, .. }
+            | Self::FanOut { _guards, .. } => _guards.end(),
             Self::Disaggregated { .. } => RequestEnd::default(),
         }
     }
@@ -1007,7 +1025,9 @@ impl LoadGuards {
             Self::Batch { _guards } => _guards
                 .first()
                 .map_or_else(RequestEnd::default, Self::decode_end),
-            Self::Admitted { _guards, .. } | Self::Traced { _guards, .. } => _guards.decode_end(),
+            Self::Admitted { _guards, .. }
+            | Self::Traced { _guards, .. }
+            | Self::FanOut { _guards, .. } => _guards.decode_end(),
             Self::Single { .. } => RequestEnd::default(),
         }
     }

@@ -68,14 +68,16 @@ pub(super) enum HostShare {
     Unread,
     Alone,
     Counted,
+    Found,
 }
 
 impl HostShare {
-    pub(super) const fn of(reads: bool, states: bool) -> Self {
-        match (reads, states) {
-            (false, _) => Self::Unread,
-            (true, false) => Self::Alone,
-            (true, true) => Self::Counted,
+    pub(super) const fn of(reads: bool, states: bool, finds: bool) -> Self {
+        match (reads, states, finds) {
+            (false, ..) => Self::Unread,
+            (true, false, false) => Self::Alone,
+            (true, true, _) => Self::Counted,
+            (true, false, true) => Self::Found,
         }
     }
 }
@@ -225,20 +227,22 @@ pub(super) fn admitted_of(
         }
         let places = || named.iter().map(|(place, _)| *place);
         let reads_sends = rules.iter().any(LoadLimitRule::reads_sends);
-        // Under `auto`, a host that states its count of hosts follows it; a host that states no
-        // count is one host alone.
+        // Under `auto`, a host follows its stated count or found share; with neither it stands alone.
         let stated = if !reads_sends && admission.rate_limits.is_empty() {
             Some(1.0)
         } else {
             admission.share_stated()
         };
-        let follows = stated.is_none() && host == HostShare::Counted;
+        let follows = stated.is_none() && matches!(host, HostShare::Counted | HostShare::Found);
         if stated.is_none() && host == HostShare::Alone {
             admitted.stand_alone();
         }
+        if follows && host == HostShare::Found {
+            admitted.finds = true;
+        }
         let share = match host {
             HostShare::Unread => 1.0,
-            HostShare::Alone | HostShare::Counted => stated.unwrap_or(1.0),
+            HostShare::Alone | HostShare::Counted | HostShare::Found => stated.unwrap_or(1.0),
         };
         if !admission.rate_limits.is_empty() {
             let built = |limit: &AdmissionRateLimit| {

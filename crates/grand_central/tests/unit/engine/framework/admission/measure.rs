@@ -678,12 +678,12 @@ fn sizing_share_round_trip_keeps_live_room_and_fit() {
     );
     room.load_limits.waits(true);
     let now = Instant::now();
-    room.admitted.turn(|| 2, &room.clock, now);
+    room.admitted.turn(|| 2.0, &room.clock, now);
     restated(&room);
     assert_eq!(room.load_limits.measure(0).room, 100.0);
 
     let send_at = Instant::now();
-    room.admitted.turn(|| 1, &room.clock, send_at);
+    room.admitted.turn(|| 1.0, &room.clock, send_at);
     let lease = Lease {
         issued_micros: room.clock.micros(send_at),
         tokens: 30,
@@ -700,7 +700,7 @@ fn sizing_share_round_trip_keeps_live_room_and_fit() {
         .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (of(30), None)));
     room.admitted.swept(&room.clock, send_at);
 
-    room.admitted.turn(|| 2, &room.clock, send_at);
+    room.admitted.turn(|| 2.0, &room.clock, send_at);
     assert!(
         !room.load_limits.fits(of(101), FIRST),
         "101 tokens must not fit after 2->1->2 share round trip with 30 tokens sent"
@@ -720,7 +720,7 @@ fn sizing_share_change_does_not_traverse_clean_slots_on_ticket_lookup() {
         2,
     );
     let now = Instant::now();
-    room.admitted.turn(|| 2, &room.clock, now);
+    room.admitted.turn(|| 2.0, &room.clock, now);
     restated(&room);
     assert_eq!(room.load_limits.measure(0).room, 100.0);
     assert!(sizing_tests::dirty_slots(&room.load_limits, 0).is_empty());
@@ -732,7 +732,7 @@ fn sizing_share_change_does_not_traverse_clean_slots_on_ticket_lookup() {
     member1.load.restating.store(1, SeqCst);
     member1.load.rejudge.store(false, SeqCst);
 
-    room.admitted.turn(|| 1, &room.clock, now);
+    room.admitted.turn(|| 1.0, &room.clock, now);
     assert!(
         room.load_limits.fits(of(10), FIRST),
         "first worker fits without scanning clean slot 1"

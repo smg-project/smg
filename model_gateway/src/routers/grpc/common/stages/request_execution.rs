@@ -137,6 +137,37 @@ fn pd_fanout_width(request: &ProtoGenerateRequest, protocol: PdProtocol) -> Opti
     (n > 1).then_some(n)
 }
 
+fn request_fans_out(req: &ProtoGenerateRequest) -> bool {
+    match req {
+        ProtoGenerateRequest::Trtllm(r) => r
+            .sampling_config
+            .as_ref()
+            .is_some_and(|c| c.num_return_sequences > 1),
+        _ => req.sampling_n() > 1,
+    }
+}
+
+fn plan_fans_out(plan: &ExecutionPlan, runtime: Option<RuntimeType>) -> bool {
+    let pd = match plan {
+        ExecutionPlan::Single(_)
+        | ExecutionPlan::Batch {
+            kind: ExecutionPlanKind::Single,
+            ..
+        } => None,
+        _ => runtime.and_then(PdProtocol::for_runtime),
+    };
+    let unsplit = |r: &ProtoGenerateRequest| {
+        request_fans_out(r) && pd.and_then(|p| pd_fanout_width(r, p)).is_none()
+    };
+    match plan {
+        ExecutionPlan::Single(ProtoRequest::Generate(r))
+        | ExecutionPlan::PrefillDecode(r)
+        | ExecutionPlan::EncodePrefillDecode { request: r } => unsplit(r),
+        ExecutionPlan::Batch { requests, .. } => requests.iter().any(unsplit),
+        ExecutionPlan::Single(ProtoRequest::Embed(_)) | ExecutionPlan::EmbedBatch { .. } => false,
+    }
+}
+
 fn pd_sub_request_id(base_id: &str, index: u32) -> String {
     format!("{base_id}-{index}")
 }
@@ -314,9 +345,16 @@ pub(crate) fn execute_plan<'a>(
         } else {
             LoadGuards::scaled(workers, sticky_key, sub_requests)
         };
-        let guards = ctx
-            .load_guards
-            .insert(LoadGuards::admitted(admission, guards));
+        let fan_out = plan_fans_out(
+            &execution_plan,
+            workers.disaggregated_runtime_type().copied(),
+        )
+        .then(|| selection.policy_engine().map(|e| e.hold_fan_out()))
+        .flatten();
+        let guards = ctx.load_guards.insert(LoadGuards::admitted(
+            admission,
+            LoadGuards::fan_out(fan_out, guards),
+        ));
         let mut moved = None;
         let mut behind = ahead.then(|| DecodeBehindPrefill {
             stage: selection,
@@ -7551,6 +7589,94 @@ pub(crate) mod tests {
             ..Default::default()
         }));
         assert_eq!(four.sampling_n(), 4);
+    }
+
+    #[test]
+    fn plan_fans_out_matches_unsplit_multi_sample_grpc_plans() {
+        let req = |n: u32| {
+            ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+                sampling_params: Some(vllm::SamplingParams {
+                    n,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        assert!(!plan_fans_out(
+            &ExecutionPlan::Single(ProtoRequest::Generate(req(1))),
+            None,
+        ));
+        assert!(plan_fans_out(
+            &ExecutionPlan::Single(ProtoRequest::Generate(req(8))),
+            None,
+        ));
+        assert!(!plan_fans_out(
+            &ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::Single,
+                shared_request_id: "b".to_owned(),
+                requests: vec![req(1), req(1)],
+            },
+            None,
+        ));
+        assert!(plan_fans_out(
+            &ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::Single,
+                shared_request_id: "b".to_owned(),
+                requests: vec![req(1), req(4)],
+            },
+            None,
+        ));
+        // SGLang PD splits n>1 into n load guards via plan_sub_requests_on; vLLM PD does not.
+        assert!(!plan_fans_out(
+            &ExecutionPlan::PrefillDecode(req(4)),
+            Some(RuntimeType::Sglang),
+        ));
+        assert!(plan_fans_out(
+            &ExecutionPlan::PrefillDecode(req(4)),
+            Some(RuntimeType::Vllm),
+        ));
+        assert!(!plan_fans_out(
+            &ExecutionPlan::EmbedBatch {
+                shared_request_id: "e".to_owned(),
+                requests: Vec::new(),
+            },
+            None,
+        ));
+
+        use smg_grpc_client::trtllm_proto as trtllm;
+        let trt = |n: u32| {
+            ProtoGenerateRequest::Trtllm(Box::new(trtllm::GenerateRequest {
+                sampling_config: Some(trtllm::SamplingConfig {
+                    num_return_sequences: n,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        assert!(!plan_fans_out(
+            &ExecutionPlan::Single(ProtoRequest::Generate(trt(1))),
+            None,
+        ));
+        assert!(plan_fans_out(
+            &ExecutionPlan::Single(ProtoRequest::Generate(trt(4))),
+            None,
+        ));
+        assert!(!plan_fans_out(
+            &ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::Single,
+                shared_request_id: "tb".to_owned(),
+                requests: vec![trt(1), trt(1)],
+            },
+            None,
+        ));
+        assert!(plan_fans_out(
+            &ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::Single,
+                shared_request_id: "tb".to_owned(),
+                requests: vec![trt(1), trt(4)],
+            },
+            None,
+        ));
     }
 
     #[test]

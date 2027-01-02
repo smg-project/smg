@@ -72,7 +72,7 @@ No flag is new.
 | 38 | A count-only limit that had no room names its amount to the request's host: a cell lent on the request, and a field of the wire's decision. | Yes. |
 | 39 | One word in a limit: `burst_s`, the seconds of each amount that its counter holds. | Yes: 1 to 60, and 60 where left out. Seconds serve every amount and follow `share`; a burst stated as a count would suit one amount alone. |
 | 40 | A request that asks more than its counter's bucket and no more than the amount that the limit states: room on a full counter, and a debt for the rest. | Yes. One that asks more than the stated amount is still refused, with the hint zero. |
-| 41 | `share: auto`, the default: a host's budget is one part of the amount, of as many as the hosts that it counts, or the whole where it states no count. | Yes. Until a first count a limit has room for no request: where it refuses one, the hint is one second. |
+| 41 | `share: auto`, the default: a host's budget follows the count it states, else the share it finds, or the whole without either. | Yes. Until a first count a limit has room for no request: where it refuses one, the hint is one second. |
 | 42 | One word in a limit: `input_tokens_per_minute`, the whole input, cached or not. Its amount on the wire, `LIMIT_AMOUNT_INPUT_TOKENS`, and the label `input_tokens`. | Yes. A budget of its own, beside the two parts' budgets: no part's estimate moves it. |
 
 ## Room and budget
@@ -633,8 +633,9 @@ A larger part gives room at once; under a smaller one a counter over its bucket 
 Until a first count, a limit has room for no request under its first amount: where it refuses one, the hint is one second.
 A request that asks more than the limit states keeps the hint zero.
 
-A host that states no count is one host alone, and its budget is the whole amount.
-An SMG gateway states its count where its Kubernetes discovery names a router selector (`--router-selector`) or its mesh is on, and is such a host anywhere else under its own spec.
+A host that says neither `stating_hosts` nor `finding_share` is one host alone, and its budget is the whole amount.
+An SMG gateway states its count under `--router-selector` or a mesh, else finds its share from workers' load once averaging 16 in flight.
+One under a controller's address is one host alone under its own spec.
 
 **Under a controller, the controller keeps one counter for every gateway.**
 It charges a request at the ask that it decides, and a limit in `enforce` refuses the request there.

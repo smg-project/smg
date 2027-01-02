@@ -964,27 +964,156 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
 
 #[test]
 fn finding_share_declares_host_load_feed_need_without_request_path_reads_loads() {
-    let spec: PolicySpec = serde_json::from_value(json!({
+    let finding = StageRegistry::builtin().finding_share();
+
+    let plain_rr: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
         "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
     }))
     .expect("valid round-robin spec");
-    let finding = StageRegistry::builtin().finding_share();
-    let applied = AppliedSpec::validate_in(&spec, &finding, &[]).expect("valid");
+    let plain_applied = AppliedSpec::validate_in(&plain_rr, &finding, &[]).expect("valid");
+    assert!(
+        !plain_applied.needs().loads,
+        "admission-free round-robin spec must not force host load polling"
+    );
+    assert!(
+        plain_applied.engine().finds_share,
+        "estimator still runs for shared-worker warnings whenever loads are polled"
+    );
+    assert!(
+        !InProcess::new(plain_applied).enforces_found_share(),
+        "admission-free spec does not enforce found share"
+    );
+
+    let numbered: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": { "a": { "share": 0.5, "rate_limits": [{ "by": "admission", "requests_per_minute": 16, "mode": "enforce" }] } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "a" }]
+    }))
+    .expect("valid numbered spec");
+    let numbered_applied = AppliedSpec::validate_in(&numbered, &finding, &[]).expect("valid");
+    assert!(
+        !numbered_applied.needs().loads,
+        "explicit numeric share must not force host load polling"
+    );
+    assert!(numbered_applied.engine().finds_share);
+    assert!(
+        !InProcess::new(numbered_applied).enforces_found_share(),
+        "numeric share does not enforce found share even while host runs estimator"
+    );
+
+    let auto_rl: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": { "a": { "rate_limits": [{ "by": "admission", "requests_per_minute": 16, "mode": "enforce" }] } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "a" }]
+    }))
+    .expect("valid auto rate-limit spec");
+    let applied = AppliedSpec::validate_in(&auto_rl, &finding, &[]).expect("valid");
     assert!(
         applied.needs().loads,
-        "finding_share() must declare host load-feed demand even on round-robin"
+        "bound share: auto admission under finding_share() must declare host load-feed demand"
     );
     let engine = InProcess::new(applied);
+    assert!(engine.enforces_found_share());
     assert!(
         !engine.in_force().reads_loads,
         "round-robin with finding_share() must not turn on per-request reads_loads"
     );
 
     let plain = StageRegistry::builtin();
-    let plain_applied = AppliedSpec::validate_in(&spec, &plain, &[]).expect("valid");
-    assert!(!plain_applied.needs().loads);
+    let without_finding = AppliedSpec::validate_in(&auto_rl, &plain, &[]).expect("valid");
+    assert!(!without_finding.needs().loads);
+}
+
+#[expect(
+    clippy::await_holding_lock,
+    reason = "holds FanOutState mutex across paused-clock advance to force drop A to stall before locking"
+)]
+#[tokio::test(start_paused = true)]
+async fn concurrent_fan_out_guard_drop_reads_closing_instant_under_mutex() {
+    use std::{collections::HashMap, sync::mpsc};
+
+    use tokio::runtime::Handle;
+
+    use crate::engine::in_process::{
+        membership::tests::{handed, registry},
+        task::tests::{publish_reports, url},
+    };
+
+    let finding = StageRegistry::builtin().finding_share();
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": { "a": { "load_limits": { "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] } } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "a" }]
+    }))
+    .expect("valid spec");
+    let applied = AppliedSpec::validate_in(&spec, &finding, &[]).expect("valid");
+    let engine = InProcess::new(applied);
+    let reg = registry(2);
+    let workers = reg.get_all();
+    (0..4).for_each(|_| workers[0].increment_load());
+    engine.set_registry(handed(&reg));
+
+    let guard_a = engine.hold_fan_out();
+    let guard_b = engine.hold_fan_out();
+    tokio::time::advance(Duration::from_secs(1)).await;
+
+    let state = Arc::clone(engine.found_fan_out.get().expect("fan out state"));
+    let mut lock = state.0.lock();
+    let handle = Handle::current();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let drop_a = std::thread::spawn(move || {
+        let _rt = handle.enter();
+        entered_tx.send(()).unwrap();
+        drop(guard_a);
+    });
+    entered_rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let during_b = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let b_ended = tokio::time::Instant::now().into_std();
+
+    lock.active = lock.active.saturating_sub(1);
+    lock.seq = lock.seq.wrapping_add(1);
+    std::mem::forget(guard_b);
+    drop(lock);
+    drop_a.join().unwrap();
+
+    assert!(
+        state.0.lock().closed.last().expect("closed interval").1 >= b_ended,
+        "closing timestamp must be captured under the mutex after B finishes"
+    );
+
+    for _ in 0..=12 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let fresh = tokio::time::Instant::now().into_std();
+        let mut reports = HashMap::new();
+        let mut w0 = one_rank_load(0, 0.0, 0.0);
+        w0.loads[0].num_running_reqs = 16;
+        w0.loads[0].sampled_at = Some(during_b);
+        w0.sampled_at = Some(during_b);
+        reports.insert(url(0), w0);
+
+        let mut w1 = one_rank_load(0, 0.0, 0.0);
+        w1.loads[0].num_running_reqs = 0;
+        w1.loads[0].sampled_at = Some(fresh);
+        w1.sampled_at = Some(fresh);
+        reports.insert(url(1), w1);
+
+        publish_reports(&engine, &reports);
+        engine.sweep(fresh);
+    }
+    assert!(
+        (engine.found_share_for_test() - 1.0).abs() < f64::EPSILON,
+        "sample taken while guard B was still active must not lower share; got {}",
+        engine.found_share_for_test()
+    );
 }
 
 #[test]

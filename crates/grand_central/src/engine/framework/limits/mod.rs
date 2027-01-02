@@ -177,8 +177,9 @@ impl Budget {
         }))
     }
 
-    fn among(&self, hosts: u32, seconds: u32) -> Self {
-        let (hosts, seconds) = (f64::from(hosts), f64::from(seconds));
+    fn among(&self, hosts: f64, seconds: u32) -> Self {
+        let hosts = if hosts > 1.0 { hosts } else { 1.0 / hosts };
+        let seconds = f64::from(seconds);
         Self(self.0.each_ref().map(|amount| {
             let whole = amount.stated / hosts * SLACK;
             let bucket = if seconds >= MINUTE_SECS {
@@ -784,8 +785,9 @@ impl Limit {
 
     /// Called under the document's lock of the turns, never by a request: one call at a time.
     /// Counters are settled by the standing budget first.
-    pub(crate) fn turn(&self, hosts: u32, now: u64) {
-        if !self.follows {
+    pub(crate) fn turn(&self, hosts: impl Into<f64>, now: u64) {
+        let hosts = hosts.into();
+        if !self.follows || !hosts.is_finite() || hosts <= 0.0 {
             return;
         }
         self.settle(now);
