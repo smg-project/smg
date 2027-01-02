@@ -418,7 +418,9 @@ impl LoadLimits {
                 settled[p][s] = g.wide_gen[s];
             }
             g.publishing = false;
-            keys.extend(g.settling.drain(..).map(|k| (p, k)));
+            if workers.is_some() {
+                keys.extend(g.settling.drain(..).map(|k| (p, k)));
+            }
         }
         let Some(w) = workers else { return false };
         #[cfg(test)]
@@ -641,8 +643,8 @@ impl LoadLimits {
 
 /// Defers `+free` deltas produced by clearing CAS transitions in [`Since::stabilize`]
 /// until the follow-up re-cross finishes, and absorbs matching `-free` deltas from
-/// re-crosses or subsequent set transitions so `PoolRoom::free` never transiently
-/// exceeds its true count and a self-canceling re-cross does not spuriously dip
+/// re-crosses or subsequent set transitions so published free counts never transiently
+/// exceed their true count and a self-canceling re-cross does not spuriously dip
 /// `free` or close the latch, while guaranteeing every remaining delta is flushed on
 /// drop.
 struct PendingFree<'a> {
@@ -665,6 +667,19 @@ impl<'a> PendingFree<'a> {
         }
     }
 
+    #[inline]
+    fn projected(&self, level: usize) -> (i32, i32) {
+        (self.deltas[level], bit_diff(0, self.prov_rel, level))
+    }
+
+    fn defer_prov(&mut self, dropped: u8) -> u8 {
+        let rel = (1..self.load_limits.hold.entries.levels())
+            .filter(|&l| self.deltas[l] > 0)
+            .fold(0u8, |m, l| m | (dropped & (1 << (l - 1))));
+        self.prov_rel |= rel;
+        rel
+    }
+
     fn defer(&mut self, mid: u64, next: u64) {
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
@@ -685,7 +700,7 @@ impl<'a> PendingFree<'a> {
 
     /// Applies a closing transition `(was, is)` (`is = was | added`), cancelling
     /// any `-free` delta against a previously deferred `+free` at the same level
-    /// before touching `PoolRoom::free`. Returns whether any level's published
+    /// before touching room free counts. Returns whether any level's published
     /// `free` count actually decreased and needs [`LoadLimits::close`].
     fn apply_closing(&mut self, was: u64, is: u64, (pp, np): (u8, u8)) -> bool {
         let mut decreased = false;
@@ -703,7 +718,7 @@ impl<'a> PendingFree<'a> {
                     let cancel = (*deferred).min(-delta);
                     *deferred -= cancel;
                     let rem = delta + cancel;
-                    if rem == 0 && bit_diff(0, self.prov_rel, level) != 0 {
+                    if *deferred == 0 && bit_diff(0, self.prov_rel, level) != 0 {
                         self.prov_rel &= !(1 << (level - 1));
                         dp -= 1;
                     }
@@ -1013,10 +1028,11 @@ impl Since {
         }
         let exp = self.expired_in(&g.wide_gen);
         drop(g);
-        if narrow & !clear & self.reopened.load(Relaxed) & exp == 0 {
+        let clearable = exp & !self.narrow_closed.load(Relaxed);
+        if narrow & !clear & self.reopened.load(Relaxed) & clearable == 0 {
             return Some(false);
         }
-        self.reopened.fetch_and(!exp, SeqCst);
+        self.reopened.fetch_and(!clearable, SeqCst);
         self.refresh_near(0, !self.load_limits.hold.follows());
         None
     }
@@ -1026,8 +1042,8 @@ impl Since {
     fn sync_reopened(
         &self,
         (was, next): (u64, u64),
-        (_, clear, narrow, ceil): ReopenTrack,
-        (gained, prov, in_restate, lowered): (u64, bool, bool, bool),
+        (newly, clear, narrow, ceil): ReopenTrack,
+        (mut gained, prov, in_restate, lowered): (u64, bool, bool, bool),
     ) -> (u8, u8) {
         let (lim, prev) = (&*self.load_limits, self.reopened.load(Relaxed));
         let (q, lvls) = (lim.queue_rules, lim.hold.entries.levels());
@@ -1037,16 +1053,26 @@ impl Since {
         let unc = (0..n_unc).fold(0, |a, i| {
             a | (u64::from(next & uncounted_bit(i) != 0) * (ev * over_bit(i, 0)))
         });
+        let old_nc = self.narrow_closed.load(Relaxed);
         let add = u64::from(prov).wrapping_neg() & narrow & !was;
-        let mut nc = (self.narrow_closed.load(Relaxed) | add) & next & !ceil & !unc & keep;
-        let mut reop = prev & !(clear | (next & OVER_MASK) | unc) & keep;
+        let nc = (old_nc | add) & next & !ceil & !unc & keep;
+        let drop_r = clear | (((next | old_nc) & !nc) & OVER_MASK) | unc;
+        let mut reop = prev & !drop_r & keep;
+        if nc != 0 && (lim.enforced_queue_pools() >> self.pool) & 1 != 0 {
+            let g = keep & newly & was & !next;
+            for l in 1..if g == 0 { 1 } else { lvls } {
+                if !has_room(was & q, l) && has_room((next & !nc) & q, l) {
+                    gained |= g & (OVER << l);
+                }
+            }
+        }
         let mut gen_ch = false;
         if gained != 0 || (in_restate && nc != 0) {
             let mut g = lim.pools[self.pool].narrow.lock();
             for l in (1..lvls).filter(|&l| gained & (OVER << l) != 0) {
                 let (b, gen) = (OVER << l, g.wide_gen[l - 1]);
                 if self.reopen_gen[l - 1].swap(gen, AcqRel) != gen {
-                    (reop, nc, gen_ch) = (reop & !b, nc & !b, true);
+                    (reop, gen_ch) = (reop & !b, true);
                 }
                 reop |= gained & b;
             }
@@ -1070,15 +1096,15 @@ impl Since {
         &self,
         (was, at, level): (u64, usize, usize),
         (rule, marks, held, added): (&LoadLimitRule, (f64, f64), (f64, f64), f64),
-        pending: i32,
+        pending: (i32, i32),
         (rule_over, (newly, clear, narrow, ceil)): (&mut u8, &mut ReopenTrack),
     ) -> bool {
         let (bit, lim) = (over_bit(at, level), &*self.load_limits);
         let at_ceil = lim.reaches(marks.0, held, added);
         let hard = u8::from(at_ceil) * 2;
-        let reop = level > 0 && self.reopened.load(Relaxed) & bit != 0;
         let still = || !lim.is_back(marks, held, added, 0.0);
         let nc_bit = || self.narrow_closed.load(Relaxed) & bit != 0;
+        let reop = level > 0 && self.reopened.load(Relaxed) & bit != 0 && !nc_bit();
         *ceil |= u64::from(at_ceil) * bit;
         if *rule_over != 0 {
             let hw = was & bit != 0 && still() && !nc_bit();
@@ -1109,7 +1135,8 @@ impl Since {
             let same = self.reopen_gen[level - 1].load(Acquire) == wg;
             *clear |= u64::from(!same) * bit;
             let enf = lim.enforced_queue_pools() & (1 << self.pool) != 0;
-            let open = pending <= 0 || (enf && is_narrow(c, pub_, pending));
+            let extra = pending.0 - if pub_ { pending.1 } else { 0 };
+            let open = pending.0 <= 0 || (enf && is_narrow(c, pub_, extra));
             let over = same && marks.0.is_finite() && open && still();
             *narrow |= u64::from(over && !at_ceil) * bit;
             hard.max(u8::from(over))
@@ -1265,7 +1292,7 @@ impl Since {
             let (held, added) = rule.live_with(&self.load, turn, held, stated, Some(defer));
             let mut rule_over = 0_u8;
             for level in 0..entries.levels() {
-                let d = pending.as_deref().map_or(0, |p| p.deltas[level]);
+                let d = pending.as_deref().map_or((0, 0), |p| p.projected(level));
                 let m = (rule, rule.marks(entries, level, cap), held, added);
                 if self.judge_level((0, at, level), m, d, (&mut rule_over, &mut track)) {
                     marks |= over_bit(at, level);
@@ -1361,16 +1388,38 @@ impl Since {
         let mut reopen = 0;
         if let Some(settled) = settled {
             self.drain_panic();
-            let exp = (1..self.load_limits.hold.entries.levels())
+            let (levels, q) = (
+                self.load_limits.hold.entries.levels(),
+                self.load_limits.queue_rules,
+            );
+            let exp = (1..levels)
                 .filter(|&l| self.reopen_gen[l - 1].load(Acquire) < settled[l - 1])
                 .fold(0, |a, l| a | (OVER << l));
-            reopen = self.narrow_closed.swap(0, SeqCst) & exp;
-            if self.reopened.fetch_and(!exp, SeqCst) & exp != 0 || reopen != 0 {
+            let nc = self.narrow_closed.swap(0, SeqCst);
+            let reop = self.reopened.load(Relaxed);
+            let over = self.load.over.load(SeqCst);
+            for at in 0..usize::from(nc != 0) * self.load_limits.rules.len() {
+                let mut held = over & over_bit(at, 0) != 0;
+                for l in 1..levels {
+                    let b = over_bit(at, l);
+                    if nc & b == 0 {
+                        held |= over & b != 0;
+                    } else {
+                        held |= reop & b != 0 && exp & b == 0;
+                        reopen |= u64::from(!held) * b;
+                    }
+                }
+            }
+            let closed = (1..levels)
+                .filter(|&l| !has_room((over & !reopen) & q, l))
+                .fold(0, |a, l| a | (OVER << l));
+            let drop_r = exp | nc | closed;
+            if self.reopened.fetch_and(!drop_r, SeqCst) & drop_r != 0 || reopen != 0 {
                 self.refresh_near(0, true);
             }
             self.load_limits
                 .moved(self.pool, 0, 0, (self.load.prov_levels.swap(0, SeqCst), 0));
-            if reopen == 0 || self.load.over.load(SeqCst) & (NOT_READY | RETIRED) != 0 {
+            if reopen == 0 || over & (NOT_READY | RETIRED) != 0 {
                 return false;
             }
         }
@@ -1483,7 +1532,7 @@ impl Since {
                     }
                     let bit = over_bit(at, level);
                     let m = (rule, (over, back), held, added);
-                    let (j, d) = ((was & !reopen, at, level), pending.deltas[level]);
+                    let (j, d) = ((was & !reopen, at, level), pending.projected(level));
                     if self.judge_level(j, m, d, (&mut rule_over, &mut rtrack)) {
                         next |= bit;
                     } else {
@@ -1542,8 +1591,7 @@ impl Since {
                     if cleared != 0 {
                         pending.defer(mid, next);
                     }
-                    let rel = if pending.any { p.0 & !p.1 } else { 0 };
-                    pending.prov_rel |= rel;
+                    let rel = pending.defer_prov(p.0 & !p.1);
                     let pp = p.0 & !rel;
                     if (added != 0 || pp != p.1) && pending.apply_closing(was, mid, (pp, p.1)) {
                         load_limits.close(self.pool);

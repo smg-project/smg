@@ -1619,3 +1619,144 @@ fn earlier_narrow_reopen_closed_by_wide_publication_reconciles_to_full_ceiling()
     );
     drop(placed);
 }
+
+#[test]
+fn propagated_narrow_closure_reopens_on_wide_settlement() {
+    use smg_worker::load::state::one_rank_load_reqs_only;
+
+    let load_limits = json!({
+        "single": [
+            { "limit": 100, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+            { "limit": 100, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] },
+        ],
+    });
+    let queues = json!([
+        { "priority": -100, "size": 32, "timeout_ms": 60_000, "limit_percent": 50 },
+        { "priority": -10, "size": 32, "timeout_ms": 60_000, "limit_percent": 54 },
+        { "priority": 0, "size": 32, "timeout_ms": 60_000, "limit_percent": 100 },
+    ]);
+    let doc = queued(
+        holding(stock("round_robin"), 1, load_limits, 32),
+        queues.clone(),
+    );
+    let engine = hosted(&doc);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |p: i32| engine.place(&request(p, 0, None, WorkerLists::Single(members.lent())));
+    drop(place(0).expect("staffs 2-worker pool"));
+
+    let mut now = Instant::now();
+    let mut report = |rows: [(i32, i32); 2]| {
+        now += Duration::from_secs(1);
+        let entries = list
+            .iter()
+            .zip(rows)
+            .map(|(w, (running, queued))| {
+                let mut load = one_rank_load_reqs_only(queued, 0.0, 0.0);
+                load.loads[0].num_running_reqs = running;
+                load.sampled_at = Some(now);
+                (w.url().to_owned(), load)
+            })
+            .collect();
+        engine.admitted_loads(&LoadSnapshot::from_loads_for_test(entries), now);
+    };
+
+    // W0 gains 54% only at step 2, then propagates 54% narrow closure to 50% as W1 reopens both.
+    report([(54, 54), (54, 54)]);
+    report([(45, 46), (54, 54)]);
+    report([(49, 45), (45, 45)]);
+
+    let mut placed = Vec::new();
+    loop {
+        match place(-100) {
+            Ok(p) => {
+                placed.push(p);
+                assert!(placed.len() <= 10, "bounded capacity");
+            }
+            Err(Unplaced::Held(t)) => {
+                engine.give_up(t, ReleaseReason::ClientGone);
+                break;
+            }
+            Err(other) => panic!("unexpected -100 result: {other:?}"),
+        }
+    }
+    assert_eq!(
+        placed.len(),
+        6,
+        "propagated 50% narrow closure must reopen on wide settlement (W0 gets 1, W1 gets 5)"
+    );
+    assert!(
+        placed.iter().any(|p| p.worker.url() == list[0].url()),
+        "W0 must accept a 50% placement at (49, 45) after wide settlement"
+    );
+    drop(placed);
+
+    // Converse: when W0 also had its own 50% reopen and only 54% settles wide, 50% stays capped.
+    report([(54, 54), (54, 54)]);
+    report([(45, 45), (54, 54)]);
+    report([(49, 45), (45, 48)]);
+
+    let Err(Unplaced::Held(t)) = place(-100) else {
+        panic!("W0 must keep its own 50% narrow cap when 50% settles narrow");
+    };
+    engine.give_up(t, ReleaseReason::ClientGone);
+    let mut mid = Vec::new();
+    loop {
+        match place(-10) {
+            Ok(p) => {
+                mid.push(p);
+                assert!(mid.len() <= 16, "bounded 54% capacity");
+            }
+            Err(Unplaced::Held(t)) => {
+                engine.give_up(t, ReleaseReason::ClientGone);
+                break;
+            }
+            Err(other) => panic!("unexpected -10 result: {other:?}"),
+        }
+    }
+    assert_eq!(
+        mid.len(),
+        11,
+        "54% settled wide so W0 takes 5 and W1 takes 6"
+    );
+    drop(mid);
+
+    // Case B: W0 gains 54% only at step 2, then L1 settles wide while Rule 1 opens L2 narrowly.
+    let load_limits_1k = json!({
+        "single": [
+            { "limit": 1000, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] },
+        ],
+    });
+    let doc_1k = queued(holding(stock("round_robin"), 1, load_limits_1k, 32), queues);
+    let engine_1k = hosted(&doc_1k);
+    let list_1k = pool(2);
+    let members_1k = PublishedList::new(Arc::clone(&list_1k));
+    let place_1k =
+        |p: i32| engine_1k.place(&request(p, 0, None, WorkerLists::Single(members_1k.lent())));
+    drop(place_1k(0).expect("staffs 2-worker pool"));
+    let mut report_1k = |rows: [(i32, i32); 2]| {
+        now += Duration::from_secs(1);
+        let entries = list_1k
+            .iter()
+            .zip(rows)
+            .map(|(w, (running, queued))| {
+                let mut load = one_rank_load_reqs_only(queued, 0.0, 0.0);
+                load.loads[0].num_running_reqs = running;
+                load.sampled_at = Some(now);
+                (w.url().to_owned(), load)
+            })
+            .collect();
+        engine_1k.admitted_loads(&LoadSnapshot::from_loads_for_test(entries), now);
+    };
+    report_1k([(540, 540), (540, 540)]);
+    report_1k([(450, 460), (540, 540)]);
+    report_1k([(487, 450), (450, 480)]);
+    let one = place_1k(-100).expect("W0 reopens 50% for one request when 54% settles wide");
+    assert_eq!(one.worker.url(), list_1k[0].url());
+    let Err(Unplaced::Held(t)) = place_1k(-100) else {
+        panic!("W0's narrow Rule 1 50% reopen must cap 50% after one request");
+    };
+    engine_1k.give_up(t, ReleaseReason::ClientGone);
+    drop(one);
+}

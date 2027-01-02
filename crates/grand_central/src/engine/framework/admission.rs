@@ -524,12 +524,11 @@ struct NarrowPool {
 
 #[derive(Debug, Default)]
 struct PoolRoom {
-    /// Workers with room per level. Signed because a mark may land before the preceding
-    /// clear, briefly giving -1 instead of wrapping to a large positive count.
+    /// Workers with room at level 0; lowered levels count theirs in `NarrowPool::counts`. Signed
+    /// because a mark may land before the preceding clear, briefly giving -1 instead of wrapping.
     free: [AtomicI32; 1],
-    /// Lowered-level counts, `wide_gen`, and publication reconciliation state. Leaf lock: taken
-    /// under `WorkerLoad::judging` or alone; `end_wide` drops it before `stabilize_with` takes
-    /// `judging`.
+    /// Lowered-level counts, `wide_gen`, and publication reconciliation state. Leaf lock: no other
+    /// lock is taken while held; `end_wide` drops it before `stabilize_with` takes `judging`.
     narrow: Mutex<NarrowPool>,
     /// `free` without the workers that only a request limit refuses, where such a limit stands.
     usable: [AtomicI32; BandEntries::LEVELS],
@@ -2349,7 +2348,8 @@ impl Held {
                         rooms[at][level] = load_limits.room_of(over, held, added);
                     }
                     let m = (rule, (over, back), held, added);
-                    if since.judge_level((was, at, level), m, 0, (&mut rule_over, &mut rtrack)) {
+                    if since.judge_level((was, at, level), m, (0, 0), (&mut rule_over, &mut rtrack))
+                    {
                         is |= bit;
                     }
                 }
