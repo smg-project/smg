@@ -268,6 +268,44 @@ impl Env {
         }
     }
 
+    fn can_remove_clear(&self, w: u32, s: usize, uniq: &FxHashSet<SequenceHash>) -> bool {
+        let mut by_run: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for &h in uniq {
+            let Some((at, g)) = self.maps[s].find(h) else {
+                continue;
+            };
+            if let Some((res, _)) = self.idx.resolve_from(at, g) {
+                by_run.entry(res.run).or_default().push(res.offset as usize);
+            }
+        }
+        for (run_id, mut offs) in by_run {
+            let (run, _, Some(coverage)) = self.idx.run_writer_and_coverage(run_id) else {
+                continue;
+            };
+            let state = RunState::read(run, coverage);
+            let current = self.idx.holding_of(state, w);
+            let mut held = current.held(state.len);
+            offs.retain(|&o| o < held);
+            offs.sort_unstable();
+            offs.dedup();
+            let mut i = offs.len();
+            while i > 0 {
+                let high = offs[i - 1];
+                let mut low = high;
+                i -= 1;
+                while i > 0 && offs[i - 1] + 1 == low {
+                    low -= 1;
+                    i -= 1;
+                }
+                if high + 1 < held || (low > 0 && matches!(current, Holding::Full)) {
+                    return true;
+                }
+                held = low;
+            }
+        }
+        false
+    }
+
     fn drain(&mut self, probe: &[ContentHash], r: &mut StdRng) {
         for s in 0..self.ws.len() {
             let w = self.ws[s];
@@ -408,13 +446,22 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                 if bs.is_empty() {
                     continue;
                 }
-                let mut moved_path = pp.clone();
-                let has_moved = bs.iter().any(|b| {
-                    moved_path.push(b.content_hash);
-                    ledgers[s]
+                let mut walk_path = pp.clone();
+                let (mut held_prefix, mut still_held, mut has_moved) = (0usize, true, false);
+                for b in &bs {
+                    walk_path.push(b.content_hash);
+                    if still_held && ledgers[s].iter().any(|(_, old)| old == &walk_path) {
+                        held_prefix += 1;
+                    } else {
+                        still_held = false;
+                    }
+                    if ledgers[s]
                         .iter()
-                        .any(|(h, old)| *h == b.seq_hash && old != &moved_path)
-                });
+                        .any(|(h, old)| *h == b.seq_hash && old != &walk_path)
+                    {
+                        has_moved = true;
+                    }
+                }
                 let was_empty = env.maps[s].is_empty();
                 let tag = match env.idx.apply_stored(w, &bs, p, &mut env.maps[s]) {
                     Ok(()) => {
@@ -437,7 +484,12 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                             env.ri.apply_cleared(w);
                             ledgers[s].clear();
                         } else {
-                            assert!(placed < bs.len(), "placed {placed}\n{}", env.tr);
+                            assert!(
+                                placed >= held_prefix && placed < bs.len(),
+                                "placed {placed} held_prefix {held_prefix} len {}\n{}",
+                                bs.len(),
+                                env.tr
+                            );
                             if placed > 0 {
                                 env.ri.apply_stored(w, &bs[..placed], p).expect("ref cap");
                                 record_ledger(&mut ledgers[s], p, &bs[..placed]);
@@ -463,10 +515,15 @@ fn run_exact_seed(env: &mut Env, pool: &HashPool, max: usize, cap: bool, r: &mut
                 let mut uniq = FxHashSet::default();
                 uniq.extend(hs.iter().copied().filter(|&h| env.maps[s].contains_key(h)));
                 let want_left = env.maps[s].len() - uniq.len();
+                let can_clear = cap && env.can_remove_clear(w, s, &uniq);
                 env.idx.apply_removed(w, &hs, &mut env.maps[s]);
                 let clr = env.maps[s].len() != want_left;
                 if clr {
-                    assert!(cap && env.maps[s].is_empty(), "bad clear\n{}", env.tr);
+                    assert!(
+                        can_clear && env.maps[s].is_empty(),
+                        "bad clear can_clear={can_clear}\n{}",
+                        env.tr
+                    );
                     env.clears += 1;
                     env.ri.apply_cleared(w);
                     l.clear();
@@ -598,8 +655,17 @@ impl TwinModel {
     }
     fn verify_maps(&self, env: &Env) {
         for (s, map) in env.maps.iter().enumerate() {
-            for &h in self.names[s].keys() {
-                assert!(map.find(h).is_some(), "missing live {h:?}\n{}", env.tr);
+            for (&h, path) in &self.names[s] {
+                let first_h = self.first[s][path];
+                let want = map
+                    .find(first_h)
+                    .and_then(|(at, g)| env.idx.resolve_from(at, g));
+                let got = map.find(h).and_then(|(at, g)| env.idx.resolve_from(at, g));
+                assert!(
+                    want.is_some() && got == want,
+                    "twin mismatch {h:?} vs {first_h:?}: got={got:?} want={want:?}\n{}",
+                    env.tr
+                );
             }
             for (h, _) in map.iter() {
                 let known = self.names[s].contains_key(&h) || self.stale[s].contains_key(&h);
