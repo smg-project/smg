@@ -29,7 +29,7 @@ tracing.workspace = true
 bincode = "1.3"
 bytes = "1"
 futures.workspace = true
-metrics = "0.24.6"
+metrics = "0.25.1"
 prost.workspace = true
 tokio-stream = "0.1"
 tonic = { workspace = true, features = ["tls-ring"] }

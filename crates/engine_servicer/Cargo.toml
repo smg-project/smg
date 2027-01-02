@@ -21,7 +21,7 @@ opentelemetry_sdk = { version = "0.32", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "grpc-tonic", "http-proto", "reqwest-blocking-client"] }
 # The `/metrics` endpoint: the gateway's recorder and exposition, on this
 # crate's own recorder instance.
-metrics = "0.24.6"
+metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 
 # The `/metrics` route and its server only. Declared directly rather than

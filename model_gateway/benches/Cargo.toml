@@ -71,7 +71,7 @@ smg-worker = { workspace = true, features = ["axum", "metrics", "runtime", "work
 criterion = { version = "0.8", features = ["html_reports"] }
 http-body-util = "0.1"
 lazy_static = "1.5"
-metrics = "0.24.6"
+metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"] }
 serde_json = { version = "1.0", default-features = false, features = ["std", "preserve_order", "raw_value"] }
 tempfile = "3.27"

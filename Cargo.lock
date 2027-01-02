@@ -2088,7 +2088,7 @@ dependencies = [
  "futures",
  "kv-index",
  "llm-tokenizer",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "openai-protocol",
  "opentelemetry 0.32.0",
@@ -4102,6 +4102,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4114,7 +4124,7 @@ dependencies = [
  "hyper-util",
  "indexmap 2.15.0",
  "ipnet",
- "metrics",
+ "metrics 0.24.6",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -4131,7 +4141,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "metrics",
+ "metrics 0.24.6",
  "quanta",
  "rand 0.9.5",
  "rand_xoshiro",
@@ -7275,7 +7285,7 @@ dependencies = [
  "lru",
  "memchr",
  "memmap2",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "metrics-util",
  "mock-worker",
@@ -7407,7 +7417,7 @@ dependencies = [
  "http",
  "http-body-util",
  "memchr",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "multer",
  "once_cell",
@@ -7474,7 +7484,7 @@ dependencies = [
  "lazy_static",
  "llm-tokenizer",
  "lru",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "mock-worker",
  "openai-protocol",
@@ -7524,7 +7534,7 @@ dependencies = [
  "kv-index",
  "llm-multimodal",
  "llm-tokenizer",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "mock-worker",
  "openai-protocol",
@@ -7597,7 +7607,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kv-index",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "mock-worker",
  "openai-protocol",
@@ -7709,7 +7719,7 @@ dependencies = [
  "futures",
  "http",
  "hyper-util",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "openssl",
  "parking_lot 0.13.0",
@@ -7794,7 +7804,7 @@ dependencies = [
  "futures",
  "http",
  "http-body-util",
- "metrics",
+ "metrics 0.25.1",
  "openai-protocol",
  "reqwest 0.13.4",
  "rustls",
@@ -7818,7 +7828,7 @@ dependencies = [
  "http",
  "k8s-openapi",
  "kube",
- "metrics",
+ "metrics 0.25.1",
  "notify",
  "openai-protocol",
  "openssl",
@@ -7864,7 +7874,7 @@ dependencies = [
  "http",
  "http-body-util",
  "llm-tokenizer",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "mock-worker",
  "openai-protocol",
@@ -7924,7 +7934,7 @@ dependencies = [
  "futures",
  "http",
  "kv-index",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "metrics-util",
  "once_cell",

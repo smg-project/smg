@@ -34,7 +34,7 @@ blake3.workspace = true
 futures = { workspace = true, optional = true }
 k8s-openapi = { version = "0.28.0", features = ["v1_33"], optional = true }
 kube = { version = "4.2.1", features = ["runtime", "derive"], optional = true }
-metrics = "0.24.6"
+metrics = "0.25.1"
 notify = { workspace = true, optional = true }
 openai-protocol.workspace = true
 parking_lot = { workspace = true, optional = true }

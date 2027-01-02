@@ -147,7 +147,7 @@ opentelemetry-otlp = { version = "0.32", features = ["trace", "grpc-tonic", "tls
 tracing-opentelemetry = "0.33"
 kube = { version = "4.2.1", features = ["runtime", "derive"] }
 k8s-openapi = { version = "0.28.0", features = ["v1_33"] }
-metrics = "0.24.6"
+metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"] }
 metrics-util = { version = "0.20.4", default-features = false, features = ["registry"] }
 regex = "1.12"
@@ -190,7 +190,7 @@ mock-worker = { path = "../crates/mock_worker" }
 tower = { version = "0.5", features = ["util"] }
 # Used by PD metrics integration tests to capture metric emission via a
 # thread-local Prometheus recorder (same versions as the runtime deps above).
-metrics = "0.24.6"
+metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 http-body-util = "0.1"
 portpicker = "0.1"
