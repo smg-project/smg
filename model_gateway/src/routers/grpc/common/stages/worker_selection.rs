@@ -274,7 +274,7 @@ impl WorkerSelectionStage {
                         return false;
                     }
                     if engine && w.worker_type() == &WorkerType::Decode {
-                        states_runtime(w) && prepared_decode_is_served(serving, w)
+                        states_runtime(w) && snapshot.routing().prepared_decode_is_served(w)
                     } else {
                         encoders.iter().any(|e| encoder_feeds(*e, w))
                     }
@@ -3760,17 +3760,12 @@ impl WorkerSelectionStage {
             missed: Some(inputs.missed.unwrap_or(&local)),
             ..inputs
         };
-        let serving = snapshot.pool(RoutingPool::GrpcEncode);
         let partition = demand.partition;
         // Its word is kept a generation and a partition demand
         // (`encode_rule` below): every clause reads a worker's
-        // construction, this generation and `partition` alone. A clause
-        // that reads anything else needs a cell of its own, or none.
-        let ruled = |worker: &dyn Worker| {
-            states_runtime(worker)
-                && prepared_decode_is_served(serving, worker)
-                && partition.met_by(worker)
-        };
+        // construction and `partition` alone. A clause that reads
+        // anything else needs a cell of its own, or none.
+        let ruled = |worker: &dyn Worker| states_runtime(worker) && partition.met_by(worker);
         let mut kept = EncodeKeys::default();
         let encode = Self::encode_ask(&snapshot, encode_item_hashes, demand, stated, &mut kept);
         // A controller's refusal is read ahead of the placing, which takes the answer whole.
@@ -3820,9 +3815,9 @@ impl WorkerSelectionStage {
         let ask = |rule: CandidateFilter<'_>| {
             ask_with(rule, encode, true).map_err(|miss| miss.into_failure(model_id))
         };
-        // The three rules read what a worker holds from its construction,
-        // the generation's encoders and the request's partition demand: the
-        // generation keeps their word of its two lists a demand.
+        // The two rules read what a worker holds from its construction and
+        // the request's partition demand: the generation keeps their word of
+        // its two lists a demand.
         if let Some([prefill, decode]) = stated.retained {
             let position = |pool, worker: &Arc<dyn Worker>| {
                 let index = snapshot.routing().pool_member_index(pool)?;
@@ -4528,15 +4523,6 @@ fn placement_answers(failure: &PairFailure) -> bool {
 fn states_runtime(worker: &dyn Worker) -> bool {
     worker.worker_type() != &WorkerType::Decode
         || worker.metadata().spec.runtime_type.is_specified()
-}
-
-fn prepared_decode_is_served(encoders: &[Arc<dyn Worker>], worker: &dyn Worker) -> bool {
-    worker.worker_type() != &WorkerType::Decode
-        || PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
-            != Some(EncodeHandoff::PreparedInput)
-        || encoders
-            .iter()
-            .any(|encoder| prepared_input::compatible(encoder.as_ref(), worker))
 }
 
 fn prepared_contract(worker: &dyn Worker) -> Option<String> {
