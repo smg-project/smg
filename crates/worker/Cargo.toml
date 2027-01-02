@@ -40,6 +40,7 @@ proto = ["dep:prost", "dep:prost-build"]
 runtime = [
     "metrics",
     "proto",
+    "smg-worker-core/runtime",
     "dep:anyhow",
     "dep:arc-swap",
     "dep:async-trait",
@@ -75,7 +76,7 @@ test-util = ["runtime", "dep:tonic-prost"]
 # The worker side of the workflows a host runs over its workers on the
 # workflow engine: the steps of a worker's removal, the start of a worker's
 # registration, the data they pass along and the host trait they read.
-workflow = ["runtime", "dep:bitflags", "dep:wfaas"]
+workflow = ["runtime", "smg-worker-core/workflow", "dep:bitflags", "dep:wfaas"]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }

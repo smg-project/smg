@@ -1434,15 +1434,19 @@ pub fn build_apps(
             )),
             None,
         ),
-        middleware::scheduler::AdmissionMode::Legacy
-            if app_state.context.rate_limiter.is_some() =>
-        {
-            (
-                None,
-                Some(middleware::ConcurrencyLimitLayer::new(app_state.clone())),
-            )
+        middleware::scheduler::AdmissionMode::Legacy => {
+            if let Some(bucket) = &app_state.context.rate_limiter {
+                if !bucket.is_fully_bypassed() {
+                    AdmissionQueue::log_state(app_state.admission_queue.as_deref());
+                }
+                (
+                    None,
+                    Some(middleware::ConcurrencyLimitLayer::new(app_state.clone())),
+                )
+            } else {
+                (None, None)
+            }
         }
-        middleware::scheduler::AdmissionMode::Legacy => (None, None),
     };
     let wasm_layer = (app_state.context.router_config.enable_wasm
         && app_state.context.wasm_manager.is_some())
@@ -2422,6 +2426,7 @@ fn serve_listeners(
     data_mode: ListenerServeMode,
     admin_mode: ListenerServeMode,
     router_config: &RouterConfig,
+    bypassed: bool,
 ) -> Result<(Serving, Serving), Box<dyn std::error::Error>> {
     let BoundListeners {
         addr,
@@ -2456,12 +2461,11 @@ fn serve_listeners(
         );
     }
     let admission_limit = effective_max_concurrent_requests(router_config.max_concurrent_requests);
-    if let Some(admission_limit) =
-        admission_limit.filter(|limit| max_connections > 0 && max_connections < *limit)
-    {
+    if max_connections > 0 && (bypassed || admission_limit.is_some_and(|l| max_connections < l)) {
         warn!(
             max_connections,
-            admission_limit,
+            admission_limit = (!bypassed).then_some(admission_limit).flatten(),
+            scheduler_bypass = bypassed,
             "The connection limit is below the admission limit: clients on HTTP/1, one request \
              per connection, are refused at the listener (a closed connection, no response) \
              before admission can queue or answer them"
@@ -2930,25 +2934,10 @@ async fn startup_with_inner(
     }
 
     let admission_queue =
-        if app_context.rate_limiter.is_some() && config.router_config.queue_size > 0 {
-            debug!(
-                "Admission queue enabled (size: {}, timeout: {}s)",
-                config.router_config.queue_size, config.router_config.queue_timeout_secs
-            );
-            Some(Arc::new(AdmissionQueue::new(
-                config.router_config.queue_size,
-                Duration::from_secs(config.router_config.queue_timeout_secs),
-            )))
-        } else {
-            None
-        };
+        AdmissionQueue::for_config(&config.router_config, app_context.rate_limiter.is_some());
 
     if app_context.rate_limiter.is_none() {
         info!("Admission control is disabled (max_concurrent_requests = 0)");
-    } else if admission_queue.is_none() {
-        debug!(
-            "Admission queue disabled (queue_size = 0): requests past the in-flight bound are rejected at once"
-        );
     }
 
     let mesh_cluster_state = mesh_handler.as_ref().map(|h| h.state.clone());
@@ -3248,12 +3237,14 @@ async fn startup_with_inner(
         .await
     });
 
+    let limiter = &app_context.rate_limiter;
     let (data_serving, admin_serving) = serve_listeners(
         listeners,
         apps,
         data_mode,
         admin_mode,
         &config.router_config,
+        limiter.as_ref().is_some_and(|b| b.is_bypassed()),
     )?;
     let (server_result, admin_result) = serve_until_drained(
         data_serving,
@@ -6225,7 +6216,15 @@ mod tests {
 
     #[test]
     fn the_start_says_once_which_engine_decides_and_by_which_spec() {
-        let classic = RouterConfig::default();
+        let default = RouterConfig::default();
+        assert_eq!(
+            start_line_engine(&default),
+            Some("Grand Central decides in process, by the policy spec that the routing settings mean".to_owned())
+        );
+        let classic = RouterConfig {
+            grand_central: false,
+            ..default
+        };
         assert_eq!(start_line_policy(&classic), format!("{:?}", classic.policy));
         assert_eq!(start_line_engine(&classic), None);
         let a_providers = RouterConfig {

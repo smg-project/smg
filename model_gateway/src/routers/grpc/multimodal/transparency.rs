@@ -1,6 +1,8 @@
 use llm_multimodal::{TransparencyPolicy, VisionPreProcessor};
 use smg_worker::identity::basic::RuntimeType;
 
+use crate::routers::grpc::common::runtime_caps::GrpcRuntimeCaps;
+
 pub(crate) fn frame_transparency(
     processor: Option<&dyn VisionPreProcessor>,
     engine: TransparencyPolicy,
@@ -13,16 +15,7 @@ pub(crate) fn frame_transparency(
 }
 
 pub(crate) fn runtime_transparency_policy(runtime: RuntimeType) -> TransparencyPolicy {
-    match runtime {
-        // vLLM's loader opens images in RGB mode and composites transparency over opaque white
-        // before the processor sees it (`ImageMediaIO(image_mode="RGB")`, `rgba_to_rgb`).
-        RuntimeType::Vllm => TransparencyPolicy::CompositeOverWhite,
-        // SGLang loads with `discard_alpha_channel=True` (Pillow `convert("RGB")`), dropping alpha;
-        // its GLM-4V edge-background path is not reproduced.
-        RuntimeType::Sglang => TransparencyPolicy::DropAlpha,
-        RuntimeType::TokenSpeed => TransparencyPolicy::KeepAlpha,
-        _ => TransparencyPolicy::KeepAlpha,
-    }
+    GrpcRuntimeCaps::of(runtime).transparency_policy()
 }
 
 #[cfg(test)]

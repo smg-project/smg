@@ -15,6 +15,8 @@ Pure worker wire types, settings, and label primitives shared across the SMG wor
 | none | The worker wire types, settings, endpoint parser, overload thresholds, label vocabulary, and KV-event port value types. | `bitflags`, `schemars`, `serde`, `serde_json`, `serde_with`, `url` |
 | `axum` | `IntoResponse` implementations for admin result types (`FlushCacheResult`, `ProfileResult`). | `axum` |
 | `metrics` | Bounded label interning (`BoundedLabels`, `intern_model_label`) and per-thread metric handle caches (`metrics::handles`). | `dashmap`, `rustc-hash` |
+| `runtime` | Self-hosting and prefill bootstrap capabilities. | |
+| `workflow` | Runtime detection, probing and discovery capabilities. | `runtime` |
 | `test-util` | Internal thread-local hooks used by `smg-worker` tests. | |
 
 `tests/default_layer.rs` keeps the default feature set empty at those six crates and verifies that no feature links `openai-protocol`.

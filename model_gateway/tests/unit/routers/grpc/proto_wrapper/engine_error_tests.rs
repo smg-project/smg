@@ -69,6 +69,53 @@ fn engine_error_is_true_only_for_complete_with_error_finish_reason() {
     assert!(!empty.engine_error());
 }
 
+fn chunks() -> [ProtoGenerateResponse; 5] {
+    [
+        ProtoGenerateResponse::Sglang(Box::new(sglang::GenerateResponse {
+            response: Some(sglang::generate_response::Response::Chunk(
+                Default::default(),
+            )),
+            ..Default::default()
+        })),
+        ProtoGenerateResponse::Vllm(Box::new(vllm::GenerateResponse {
+            response: Some(vllm::generate_response::Response::Chunk(Default::default())),
+        })),
+        ProtoGenerateResponse::Trtllm(Box::new(trtllm::GenerateResponse {
+            response: Some(trtllm::generate_response::Response::Chunk(
+                Default::default(),
+            )),
+            ..Default::default()
+        })),
+        ProtoGenerateResponse::Mlx(Box::new(mlx::GenerateResponse {
+            response: Some(mlx::generate_response::Response::Chunk(Default::default())),
+        })),
+        ProtoGenerateResponse::TokenSpeed(Box::new(tokenspeed::GenerateResponse {
+            response: Some(tokenspeed::generate_response::Response::Chunk(
+                Default::default(),
+            )),
+            ..Default::default()
+        })),
+    ]
+}
+
+#[test]
+fn is_complete_is_true_only_for_a_complete_on_every_wire() {
+    for reason in ["stop", "error", "abort"] {
+        assert!(completes(reason)
+            .iter()
+            .all(ProtoGenerateResponse::is_complete));
+    }
+    assert!(!chunks().iter().any(ProtoGenerateResponse::is_complete));
+    let empty = [
+        ProtoGenerateResponse::Sglang(Box::default()),
+        ProtoGenerateResponse::Vllm(Box::default()),
+        ProtoGenerateResponse::Trtllm(Box::default()),
+        ProtoGenerateResponse::Mlx(Box::default()),
+        ProtoGenerateResponse::TokenSpeed(Box::default()),
+    ];
+    assert!(!empty.iter().any(ProtoGenerateResponse::is_complete));
+}
+
 #[test]
 fn reject_engine_error_turns_error_complete_into_internal_status() {
     for response in completes("error") {

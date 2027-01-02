@@ -2373,6 +2373,14 @@ fn prefill_admission_rejects_priority_scheduler() {
     config.prefill_max_inflight_requests_per_worker = 1;
     config.priority_scheduler_enabled = true;
 
+    let gc_err = ConfigValidator::validate(&config).expect_err("refused under Grand Central");
+    assert!(
+        matches!(gc_err, ConfigError::InvalidValue { ref field, ref reason, .. }
+            if field == "priority_scheduler_enabled" && reason.contains("--grand-central off")),
+        "{gc_err:?}"
+    );
+
+    config.grand_central = false;
     assert!(matches!(
         ConfigValidator::validate(&config),
         Err(ConfigError::IncompatibleConfig { .. })
@@ -3238,6 +3246,36 @@ fn an_admin_connection_limit_above_the_permit_maximum_is_rejected() {
             assert!(reason.contains("0 = no bound"), "{reason}");
         }
         other => panic!("expected an invalid admin_max_connections, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_queue_size_above_the_permit_maximum_is_rejected() {
+    let config = |queue_size: Option<usize>| RouterConfig {
+        queue_size,
+        mode: RoutingMode::Regular {
+            worker_urls: vec!["http://worker:8000".to_string()],
+        },
+        ..Default::default()
+    };
+    for accepted in [None, Some(0), Some(1), Some(Semaphore::MAX_PERMITS)] {
+        ConfigValidator::validate(&config(accepted))
+            .unwrap_or_else(|e| panic!("queue_size {accepted:?}: {e}"));
+    }
+    match ConfigValidator::validate(&config(Some(Semaphore::MAX_PERMITS + 1))) {
+        Err(ConfigError::InvalidValue {
+            field,
+            value,
+            reason,
+        }) => {
+            assert_eq!(field, "queue_size");
+            assert_eq!(value, (Semaphore::MAX_PERMITS + 1).to_string());
+            assert!(
+                reason.contains(&Semaphore::MAX_PERMITS.to_string()),
+                "{reason}"
+            );
+        }
+        other => panic!("expected an invalid queue_size, got {other:?}"),
     }
 }
 

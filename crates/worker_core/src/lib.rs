@@ -20,6 +20,8 @@ pub mod model_type;
 pub mod models;
 pub mod pd;
 pub mod realtime;
+#[doc(hidden)]
+pub mod runtime_profile;
 pub mod settings;
 #[doc(hidden)]
 pub mod value_bounds;

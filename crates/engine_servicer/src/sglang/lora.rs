@@ -50,11 +50,20 @@ impl PreloadedLoras {
             {
                 return Err(invalid("ID, name and path must be non-empty".to_string()));
             }
-            for alias in [&adapter.lora_name, &adapter.lora_id] {
-                if let Some(previous) = loras.ids.insert(alias.clone(), adapter.lora_id.clone()) {
-                    if previous != adapter.lora_id {
-                        return Err(invalid(format!("ambiguous name or ID: {alias}")));
-                    }
+            let distinct_name =
+                (adapter.lora_name != adapter.lora_id).then_some(&adapter.lora_name);
+            for alias in distinct_name
+                .into_iter()
+                .chain(std::iter::once(&adapter.lora_id))
+            {
+                if loras
+                    .ids
+                    .insert(alias.clone(), adapter.lora_id.clone())
+                    .is_some()
+                {
+                    return Err(invalid(format!(
+                        "duplicate or ambiguous name or ID: {alias}"
+                    )));
                 }
             }
             loras.adapters.push(LoadedLoRaAdapter {

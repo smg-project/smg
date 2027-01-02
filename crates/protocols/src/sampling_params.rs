@@ -316,7 +316,7 @@ fn check_f32_range(
     max: Option<f64>,
 ) {
     if let Some(v) = val {
-        if (v as f64) < min || max.is_some_and(|hi| (v as f64) > hi) {
+        if !v.is_finite() || (v as f64) < min || max.is_some_and(|hi| (v as f64) > hi) {
             push_f32_range_error(errors, field, v, min, max);
         }
     }
@@ -336,13 +336,19 @@ fn add_custom_error<V: Serialize>(
 impl SamplingParams {
     #[inline]
     fn is_valid_fast(&self) -> bool {
-        !self.temperature.is_some_and(|v| v < 0.0)
+        !self.temperature.is_some_and(|v| !v.is_finite() || v < 0.0)
             && !self.top_p.is_some_and(|v| !(v > 0.0 && v <= 1.0))
             && !self.top_k.is_some_and(|v| v != -1 && v < 1)
-            && !self.frequency_penalty.is_some_and(|v| v < -2.0 || v > 2.0)
-            && !self.presence_penalty.is_some_and(|v| v < -2.0 || v > 2.0)
-            && !self.repetition_penalty.is_some_and(|v| v < 0.0 || v > 2.0)
-            && !self.min_p.is_some_and(|v| v < 0.0 || v > 1.0)
+            && !self
+                .frequency_penalty
+                .is_some_and(|v| !(-2.0..=2.0).contains(&v))
+            && !self
+                .presence_penalty
+                .is_some_and(|v| !(-2.0..=2.0).contains(&v))
+            && !self
+                .repetition_penalty
+                .is_some_and(|v| !(0.0..=2.0).contains(&v))
+            && !self.min_p.is_some_and(|v| !(0.0..=1.0).contains(&v))
             && !self.n.is_some_and(|v| !(1..=128).contains(&v))
             && !self
                 .stop
@@ -500,4 +506,107 @@ fn validate_sampling_params(params: &SamplingParams) -> Result<(), validator::Va
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use validator::{Validate, ValidateArgs};
+
+    use super::SamplingParams;
+
+    #[test]
+    fn validate_rejects_nonfinite_floats_and_preserves_exact_finite_bounds() {
+        type Setter = fn(&mut SamplingParams, f32);
+        let fields: &[(&str, Setter, f32, f32)] = &[
+            ("temperature", |p, v| p.temperature = Some(v), 0.0, f32::MAX),
+            (
+                "frequency_penalty",
+                |p, v| p.frequency_penalty = Some(v),
+                -2.0,
+                2.0,
+            ),
+            (
+                "presence_penalty",
+                |p, v| p.presence_penalty = Some(v),
+                -2.0,
+                2.0,
+            ),
+            (
+                "repetition_penalty",
+                |p, v| p.repetition_penalty = Some(v),
+                0.0,
+                2.0,
+            ),
+            ("min_p", |p, v| p.min_p = Some(v), 0.0, 1.0),
+        ];
+
+        for &(name, set, lo, hi) in fields {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut params = SamplingParams::default();
+                set(&mut params, bad);
+                let errs = params
+                    .validate()
+                    .expect_err(&format!("{name}={bad} must be rejected"));
+                let field_errs = errs.field_errors();
+                let list = field_errs
+                    .get(name)
+                    .unwrap_or_else(|| panic!("{name}={bad} missing field error: {errs:?}"));
+                assert_eq!(list[0].code, "range", "{name}={bad}");
+                assert!(params.validate_with_args(()).is_err(), "{name}={bad}");
+            }
+
+            for good in [lo, hi] {
+                let mut params = SamplingParams::default();
+                set(&mut params, good);
+                assert!(params.validate().is_ok(), "{name}={good} must be accepted");
+                // Also force collect_validation_errors() so check_f32_range accepts exact lo/hi.
+                params.n = Some(0);
+                let errs = params.validate().expect_err("n=0 must trigger slow path");
+                assert!(
+                    !errs.field_errors().contains_key(name),
+                    "{name}={good} must not report range error on slow path: {errs:?}"
+                );
+            }
+
+            let mut below = SamplingParams::default();
+            set(&mut below, lo - 0.01);
+            let below_errs = below.validate().expect_err("below min must fail");
+            assert_eq!(below_errs.field_errors()[name][0].code, "range");
+
+            if hi < f32::MAX {
+                let mut above = SamplingParams::default();
+                set(&mut above, hi + 0.01);
+                let above_errs = above.validate().expect_err("above max must fail");
+                assert_eq!(above_errs.field_errors()[name][0].code, "range");
+            }
+        }
+
+        // Without serde_json/float_roundtrip, 1e39 overflows f32 to +Inf and must fail validate();
+        // with float_roundtrip enabled, serde_json rejects it at parse time.
+        if let Ok(json_inf) = serde_json::from_str::<SamplingParams>(r#"{"temperature":1e39}"#) {
+            assert_eq!(json_inf.temperature, Some(f32::INFINITY));
+            let errs = json_inf
+                .validate()
+                .expect_err("JSON 1e39 temperature (+Inf) must fail validate");
+            assert_eq!(errs.field_errors()["temperature"][0].code, "range");
+        }
+
+        // All non-finite values on top_p remain rejected.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let params = SamplingParams {
+                top_p: Some(bad),
+                ..SamplingParams::default()
+            };
+            let errs = params.validate().expect_err("non-finite top_p must fail");
+            assert!(errs.field_errors().contains_key("top_p"));
+        }
+
+        for (top_k, ok) in [(-2, false), (-1, true), (0, false), (1, true)] {
+            let params = SamplingParams {
+                top_k: Some(top_k),
+                ..SamplingParams::default()
+            };
+            assert_eq!(params.validate().is_ok(), ok, "top_k={top_k}");
+        }
+    }
 }

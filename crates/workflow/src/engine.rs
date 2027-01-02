@@ -27,7 +27,15 @@ use crate::{
 };
 
 const CANCELLATION_READ_INTERVAL: Duration = Duration::from_millis(250);
+const MIN_CLEANUP_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_CLEANUP_INTERVAL: Duration = Duration::from_secs(31_536_000);
 const PLAIN_FAILURE: &str = "Step failed";
+
+fn clamp_cleanup_interval(interval: Option<Duration>) -> Duration {
+    interval
+        .unwrap_or(Duration::from_secs(300))
+        .clamp(MIN_CLEANUP_INTERVAL, MAX_CLEANUP_INTERVAL)
+}
 
 #[derive(Default)]
 struct StepTracker {
@@ -37,7 +45,7 @@ struct StepTracker {
     first_failed: Option<StepId>,
     skipped: HashSet<StepId>,
     running: HashSet<StepId>,
-    waiting_until: HashMap<usize, std::time::Instant>,
+    waiting_until: HashMap<usize, Option<std::time::Instant>>,
 }
 
 struct ReadyScan {
@@ -114,12 +122,9 @@ fn time_to_next_wait(t: &StepTracker) -> Duration {
     let now = std::time::Instant::now();
     t.waiting_until
         .values()
-        .filter_map(|&ready_at| {
-            if ready_at > now {
-                Some(ready_at - now)
-            } else {
-                None
-            }
+        .filter_map(|&ready_at| match ready_at {
+            Some(at) => at.checked_duration_since(now).filter(|d| !d.is_zero()),
+            None => Some(Duration::MAX),
         })
         .min()
         .unwrap_or(Duration::from_millis(10))
@@ -142,12 +147,12 @@ impl StepTracker {
         let now = std::time::Instant::now();
         self.waiting_until
             .iter()
-            .filter(|(_, &ready_at)| now >= ready_at)
+            .filter(|(_, &ready_at)| ready_at.is_some_and(|at| now >= at))
             .map(|(&idx, _)| idx)
             .collect()
     }
 
-    fn set_waiting(&mut self, step_idx: usize, ready_at: std::time::Instant) {
+    fn set_waiting(&mut self, step_idx: usize, ready_at: Option<std::time::Instant>) {
         self.waiting_until.insert(step_idx, ready_at);
     }
 
@@ -322,7 +327,7 @@ struct LinearBackoff {
 impl LinearBackoff {
     fn new(increment: Duration, max: Duration) -> Self {
         Self {
-            current: increment,
+            current: increment.min(max),
             increment,
             max,
         }
@@ -330,7 +335,7 @@ impl LinearBackoff {
 
     fn next_backoff(&mut self) -> Duration {
         let next = self.current;
-        self.current = (self.current + self.increment).min(self.max);
+        self.current = self.current.saturating_add(self.increment).min(self.max);
         next
     }
 }
@@ -348,7 +353,7 @@ impl ExponentialBackoff {
 
     fn new(initial: Duration, max: Duration) -> Self {
         Self {
-            current: initial,
+            current: initial.min(max),
             max,
         }
     }
@@ -519,7 +524,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         });
 
         match (step.delay, schedule_wait) {
-            (Some(delay), Some(schedule)) => Some(delay + schedule),
+            (Some(delay), Some(schedule)) => Some(delay.saturating_add(schedule)),
             (Some(delay), None) => Some(delay),
             (None, Some(schedule)) => Some(schedule),
             (None, None) => None,
@@ -532,8 +537,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// Spawns a task that every `interval` (five minutes by default) removes ended workflows older
-    /// than `ttl` (one hour by default), until [`Self::shutdown`].
+    /// Spawns a task that every `interval` (five minutes by default, clamped to `1 ms..=1 year`)
+    /// removes ended workflows older than `ttl` (one hour by default), until [`Self::shutdown`].
     pub fn start_cleanup_task(
         &self,
         ttl: Option<Duration>,
@@ -541,7 +546,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
     ) -> tokio::task::JoinHandle<()> {
         let state_store = self.state_store.clone();
         let ttl = ttl.unwrap_or(Duration::from_secs(3600));
-        let interval = interval.unwrap_or(Duration::from_secs(300));
+        let interval = clamp_cleanup_interval(interval);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         #[expect(
@@ -956,8 +961,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             let wait_duration = Self::calculate_wait_duration(step);
 
             if let Some(duration) = wait_duration {
-                if duration > Duration::ZERO {
-                    let ready_at = now + duration;
+                if !duration.is_zero() {
+                    let ready_at = now.checked_add(duration);
                     tracing::debug!(
                         step_id = %step.id,
                         wait_ms = duration.as_millis(),
@@ -1273,20 +1278,26 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             .publish(WorkflowEvent::StepRetrying {
                 instance_id,
                 step_id: step.id.clone(),
-                attempt: attempt + 1,
+                attempt: attempt.saturating_add(1),
                 delay,
             })
             .await;
 
         // Backoff can last minutes. End the wait early on cancellation or a read
         // error so the next attempt's check can report cancellation or missing state.
-        let deadline = tokio::time::Instant::now() + delay;
+        let deadline = tokio::time::Instant::now().checked_add(delay);
         loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return;
-            }
-            tokio::time::sleep((deadline - now).min(CANCELLATION_READ_INTERVAL)).await;
+            let wait = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return;
+                    }
+                    remaining.min(CANCELLATION_READ_INTERVAL)
+                }
+                None => CANCELLATION_READ_INTERVAL,
+            };
+            tokio::time::sleep(wait).await;
             if self
                 .state_store
                 .is_cancelled(instance_id)
@@ -1551,3 +1562,7 @@ mod scheduler_tests;
 #[cfg(test)]
 #[path = "../tests/unit/engine/backoff_tests.rs"]
 mod backoff_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/engine/timer_tests.rs"]
+mod timer_tests;

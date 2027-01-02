@@ -270,6 +270,31 @@ impl ProtoGenerateResponse {
         }
     }
 
+    pub(crate) fn is_complete(&self) -> bool {
+        match self {
+            Self::Sglang(r) => matches!(
+                r.response,
+                Some(sglang::generate_response::Response::Complete(_))
+            ),
+            Self::Vllm(r) => matches!(
+                r.response,
+                Some(vllm::generate_response::Response::Complete(_))
+            ),
+            Self::Trtllm(r) => matches!(
+                r.response,
+                Some(trtllm::generate_response::Response::Complete(_))
+            ),
+            Self::Mlx(r) => matches!(
+                r.response,
+                Some(mlx::generate_response::Response::Complete(_))
+            ),
+            Self::TokenSpeed(r) => matches!(
+                r.response,
+                Some(tokenspeed::generate_response::Response::Complete(_))
+            ),
+        }
+    }
+
     pub(crate) fn carries_output_tokens(&self) -> bool {
         macro_rules! carries {
             ($wire:ident, $response:expr) => {
@@ -2007,7 +2032,7 @@ impl ProtoStream {
         }
         match self {
             Self::Fanout(fanout) => fanout.next_timed().await,
-            _ => (self.next_inner(false).await, None),
+            _ => (self.next_unreported(false).await, None),
         }
     }
 
@@ -2026,6 +2051,36 @@ impl ProtoStream {
     }
 
     async fn next_inner(&mut self, reject: bool) -> FanoutItem {
+        let Self::Reported(reported) = self else {
+            return self.next_unreported(reject).await;
+        };
+        let (item, read_ahead, more_ahead) =
+            if reported.end.ttft_from.is_some() && reported.inner.holds_ahead() {
+                let (item, read_ahead) = reported.inner.next_untracked_timed().await;
+                (item, read_ahead, reported.inner.holds_ahead())
+            } else {
+                let item = reported.inner.next_unreported(false).await;
+                (item, None, false)
+            };
+        reported.met(item.as_ref(), read_ahead, more_ahead);
+        item.map(reject_engine_error)
+    }
+
+    async fn next_unreported(&mut self, reject: bool) -> FanoutItem {
+        match self {
+            Self::Tracked(t) if !reject => {
+                if let Some(item) = t.replay.take() {
+                    return item;
+                }
+                let item = t.inner.next_cooled(false).await;
+                t.book(item.as_ref());
+                item
+            }
+            _ => self.next_cooled(reject).await,
+        }
+    }
+
+    async fn next_cooled(&mut self, reject: bool) -> FanoutItem {
         let (stream, cooled) = match self {
             Self::Cooled(c) => (&mut c.0, Some(&mut c.1)),
             other => (other, None),
@@ -2091,20 +2146,7 @@ impl ProtoStream {
                 *self = std::mem::replace(&mut ahead.inner, empty);
                 first
             }
-            Self::Reported(reported) => {
-                let (item, read_ahead, more_ahead) = if reported.end.ttft_from.is_some()
-                    && reported.inner.holds_ahead()
-                {
-                    let (item, read_ahead) = Box::pin(reported.inner.next_untracked_timed()).await;
-                    (item, read_ahead, reported.inner.holds_ahead())
-                } else {
-                    let item = Box::pin(reported.inner.next_inner(false)).await;
-                    (item, None, false)
-                };
-                reported.met(item.as_ref(), read_ahead, more_ahead);
-                return item.map(reject_engine_error);
-            }
-            Self::Cooled(_) => return Box::pin(self.next_inner(reject)).await,
+            Self::Reported(_) | Self::Cooled(_) => return Box::pin(self.next_inner(reject)).await,
         };
         if reject {
             item.map(reject_engine_error)

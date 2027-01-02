@@ -1,6 +1,8 @@
 //! The worker's wire types: what a worker is on the gateway's admin API and in its registry, the
 //! model card a worker serves, and the entry a card becomes in a model listing.
 
+#[cfg(feature = "runtime")]
+pub(crate) use smg_worker_core::runtime_profile;
 #[doc(inline)]
 pub use smg_worker_core::{
     metrics_labels, model_card, model_type, models, realtime, UNKNOWN_MODEL_ID,

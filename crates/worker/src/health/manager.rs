@@ -2623,7 +2623,45 @@ impl WorkerManager {
         (Vec::new(), per_rank)
     }
 
-    /// As [`Self::flush_cache_all`], plus the raw URLs of the workers that succeeded.
+    async fn flush_zmq_group(
+        c: &dyn EngineConnection,
+        ranks: Vec<((String, String), Option<usize>)>,
+        ex: &parking_lot::Mutex<Vec<String>>,
+    ) -> AdminGroupOutcome {
+        let mut rep = None;
+        let out = c.flush_cache_ranks(0.0, &mut rep).await;
+        let (all_ok, rs) = (matches!(out, Ok(ref a) if a.success), rep.as_deref());
+        let unattributed = rs.map_or(0, |rs| rs.iter().filter(|r| r.is_none()).count());
+        let unmatched = ranks
+            .iter()
+            .filter(|(_, dp)| rs.zip(*dp).is_some_and(|(rs, r)| !rs.contains(&Some(r))))
+            .count();
+        let (covers, mut ok, mut rest) = (all_ok && unattributed >= unmatched, vec![], vec![]);
+        for (pair, dp) in ranks {
+            // (flushed, clear key anyway): unranked/unattributed entries clear conservatively.
+            let (flushed, clear) = match (dp, rs) {
+                (None, rs) => (all_ok, rs.is_some_and(|rs| !rs.is_empty())),
+                (Some(_), None) => (all_ok, false),
+                (Some(r), Some(rs)) if rs.contains(&Some(r)) => (true, false),
+                (Some(_), Some(_)) => (covers, unattributed > 0),
+            };
+            if flushed {
+                ok.push(pair);
+                continue;
+            }
+            if clear {
+                ex.lock().push(pair.1.clone());
+            }
+            rest.push(pair);
+        }
+        let miss = Err(tonic::Status::unknown(
+            "every engine confirmed the flush, but none is attributed to this DP rank",
+        ));
+        let (_, err) = Self::map_grpc_admin(rest, "flush_cache", if all_ok { miss } else { out });
+        (ok, err)
+    }
+
+    /// As [`Self::flush_cache_all`], plus raw URLs to clear from gateway prefix caches.
     pub async fn flush_cache_all_with_keys<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> (FlushCacheResult, Vec<String>) {
@@ -2644,7 +2682,8 @@ impl WorkerManager {
                     Ok(Some(client)) if client.carries_admin_calls() => {
                         let names = (worker.redacted_url().to_string(), worker.url().to_string());
                         let key = Arc::as_ptr(&client).cast::<()>().addr();
-                        zmq.entry(key).or_insert((client, Vec::new())).1.push(names);
+                        let group = zmq.entry(key).or_insert((client, Vec::new()));
+                        group.1.push((names, worker.dp_rank()));
                     }
                     Ok(Some(_)) => zmq_skipped += 1,
                     Ok(None) => {
@@ -2700,6 +2739,7 @@ impl WorkerManager {
 
         // One flush per DP engine (or shared ZMQ handle); all groups share MAX_CONCURRENT.
         let op_ref = &op;
+        let extra = &parking_lot::Mutex::new(Vec::new());
         let flushes: Vec<_> = direct
             .into_iter()
             .map(|((mode, _), members)| {
@@ -2709,11 +2749,7 @@ impl WorkerManager {
             })
             .chain(zmq.into_values().map(|(c, ranks)| {
                 futures::future::Either::Right(async move {
-                    Self::map_grpc_admin(
-                        ranks,
-                        op_ref.operation(),
-                        op_ref.call_grpc(c.as_ref()).await,
-                    )
+                    Self::flush_zmq_group(c.as_ref(), ranks, extra).await
                 })
             }))
             .collect();
@@ -2727,8 +2763,9 @@ impl WorkerManager {
             ok_pairs.extend(ok);
             failed.extend(err);
         }
-        let (successful, successful_keys): (Vec<String>, Vec<String>) =
+        let (successful, mut successful_keys): (Vec<String>, Vec<String>) =
             ok_pairs.into_iter().unzip();
+        successful_keys.extend(extra.lock().drain(..));
 
         let mut message = if failed.is_empty() {
             format!(

@@ -22,6 +22,9 @@ default = []
 axum = ["dep:axum"]
 # Bounded label interning and per-thread metric handle caches shared across crates.
 metrics = ["dep:dashmap", "dep:rustc-hash"]
+# Static capabilities used by the corresponding smg-worker features.
+runtime = []
+workflow = ["runtime"]
 # Internal test hooks enabled by `smg-worker` dev-dependencies during tests.
 test-util = []
 
