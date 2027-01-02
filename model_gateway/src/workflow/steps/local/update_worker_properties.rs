@@ -7,8 +7,9 @@ use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
     identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
     workflow::{
-        card_for_worker_labels, kv_transfer_value, report_for_rank, unnamed_grammar_start_warning,
-        validate_bootstrap_port_label, validate_constrained_decoding_label, DP_WIDTH_LABELS,
+        card_for_worker_labels, kv_transfer_value, report_for_rank, resolve_zmq_health_config,
+        unnamed_grammar_start_warning, validate_bootstrap_port_label,
+        validate_constrained_decoding_label, DP_WIDTH_LABELS,
     },
 };
 use tracing::{debug, info, warn};
@@ -213,10 +214,14 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             let updated_cost = request.cost.unwrap_or_else(|| worker.cost());
 
             let existing_health = &worker.metadata().health_config;
-            let updated_health_config = match &request.health {
-                Some(update) => update.apply_to(existing_health),
-                None => existing_health.clone(),
-            };
+            let updated_health_config = resolve_zmq_health_config(
+                match &request.health {
+                    Some(update) => update.apply_to(existing_health),
+                    None => existing_health.clone(),
+                },
+                *worker.connection_mode(),
+                worker.url(),
+            );
 
             let updated_api_key = request
                 .api_key

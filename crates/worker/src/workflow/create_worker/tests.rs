@@ -830,9 +830,14 @@ fn zmq_workers_keep_health_checks_enabled() {
     );
 
     assert!(
-        resolve_zmq_health_config(disabled, ConnectionMode::Http, "http://w:1")
+        resolve_zmq_health_config(disabled.clone(), ConnectionMode::Http, "http://w:1")
             .disable_health_check,
-        "other transports keep the operator's choice"
+        "HTTP transport keeps the operator's choice"
+    );
+    assert!(
+        resolve_zmq_health_config(disabled, ConnectionMode::Grpc, "grpc://w:1")
+            .disable_health_check,
+        "gRPC transport keeps the operator's choice"
     );
 }
 

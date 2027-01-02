@@ -1,5 +1,6 @@
 mod label_refresh;
 mod overload;
+mod zmq_health;
 
 use std::{collections::HashMap, time::Duration};
 
