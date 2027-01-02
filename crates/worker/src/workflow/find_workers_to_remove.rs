@@ -10,30 +10,50 @@ use super::{
     removal::FIND_WORKERS_TO_REMOVE_STEP,
     select::find_workers_by_url,
 };
-use crate::identity::{
-    basic::{BasicWorker, Worker, ZmqRankDiscovery},
-    endpoint::Endpoint,
+use crate::{
+    identity::{
+        basic::{BasicWorker, Worker, ZmqRankDiscovery},
+        endpoint::Endpoint,
+    },
+    registry::WorkerId,
 };
+
+const GROUP_PIN_PREFIX: &str = "group:";
+const RESERVATION_PIN_PREFIX: &str = "reservation:";
+const GENERATION_PIN_PREFIX: &str = "gen:";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkerRemovalRequest {
     pub url: String,
     /// Revision guards by registry worker id; a worker missing from the map is left alone, an id
     /// mapped to `None` is removed at any revision, and a `None` map removes every match.
-    /// [`Self::group_pin`] pins a whole group; [`Self::generation_pin`] pins registration generation.
+    /// [`Self::group_pin`] pins a whole group; [`Self::generation_pin`] pins registration
+    /// generation; [`Self::reservation_pin`] marks an unused reservation for the host's removal
+    /// job to release without matching any worker.
     pub expected_revisions: Option<HashMap<String, Option<u64>>>,
 }
 
 impl WorkerRemovalRequest {
     /// The pin that asks for a data-parallel group, whatever is pinned beside it: every worker at
     /// the URL goes if `id` names the URL when the removal runs and has no worker of its own.
-    pub fn group_pin(id: &crate::registry::WorkerId) -> String {
-        format!("group:{}", id.as_str())
+    pub fn group_pin(id: &WorkerId) -> String {
+        format!("{GROUP_PIN_PREFIX}{}", id.as_str())
+    }
+
+    /// The pin that matches no worker, so one registered under `id` stays; the host's removal job,
+    /// not this crate, gives the unused reservation back once no worker stands at the URL.
+    pub fn reservation_pin(id: &WorkerId) -> String {
+        format!("{RESERVATION_PIN_PREFIX}{}", id.as_str())
+    }
+
+    /// Returns the worker id inside a [`Self::reservation_pin`] key, or `None` for any other pin.
+    pub fn reservation_pin_id(pin: &str) -> Option<&str> {
+        pin.strip_prefix(RESERVATION_PIN_PREFIX)
     }
 
     /// Guards a worker by registration generation (`PATCH`/refresh match; full upserts do not).
-    pub fn generation_pin(id: &crate::registry::WorkerId) -> String {
-        format!("gen:{}", id.as_str())
+    pub fn generation_pin(id: &WorkerId) -> String {
+        format!("{GENERATION_PIN_PREFIX}{}", id.as_str())
     }
 }
 
@@ -337,11 +357,33 @@ mod tests {
         assert!(registry.get(&r1).is_none(), "merged revision pin matches");
 
         let orphan = rank(0);
-        let absent_id = crate::registry::WorkerId::new();
+        let absent_id = WorkerId::new();
         let guarded = HashMap::from([(WorkerRemovalRequest::generation_pin(&absent_id), Some(0))]);
         assert!(
             !pin_matches(&registry, &guarded, &absent_id, orphan.as_ref()),
             "guarded generation pin rejects when generation is unavailable"
         );
+    }
+
+    #[tokio::test]
+    async fn a_reservation_pin_leaves_a_worker_registered_under_its_id_standing() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = BasicWorkerBuilder::new("http://group:8000").build();
+        let id = registry.register(Arc::new(worker)).unwrap();
+        let pin = WorkerRemovalRequest::reservation_pin(&id);
+        assert_eq!(
+            WorkerRemovalRequest::reservation_pin_id(&pin),
+            Some(id.as_str())
+        );
+        assert_eq!(WorkerRemovalRequest::reservation_pin_id(id.as_str()), None);
+        assert_eq!(
+            WorkerRemovalRequest::reservation_pin_id(&WorkerRemovalRequest::group_pin(&id)),
+            None
+        );
+
+        let pins = HashMap::from([(pin, None)]);
+        remove_pinned(&registry, pins, || ()).await;
+        assert!(registry.get(&id).is_some());
+        assert_eq!(registry.len(), 1);
     }
 }

@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    ops::Deref,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
@@ -7,11 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwap;
 use kv_index::{
     hash_node_path, ModelPlacements, ModelTrees, PlacementMap, StampClock, StampKind, TenantId,
     TokenTree, Tree as StringTree,
 };
-use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
+use parking_lot::Mutex;
 use smg_worker::{
     periodic_task::PeriodicTask,
     registry::{event::WorkerEvent, Generation, WorkerRegistry},
@@ -28,8 +30,9 @@ use crate::{
     policies::cache_aware::Gates,
 };
 
-/// A pass runs on its store's timer thread and the key is asked under the owner's lock of its
-/// stores, so the host calls nothing of the owner from an answer.
+/// A pass runs on its store's timer thread; the owner asks the key and says its words with no
+/// store lock held, though peer writes ask the key under `purge`, so the host calls nothing of
+/// the owner from an answer.
 pub trait TreeHost: Send + Sync + 'static {
     /// One pass over `trees`: what no request used for `ttl` goes, then each token tree is held to
     /// `max_size` tokens and each string tree to that size in its own unit, as the classic policy's
@@ -96,9 +99,11 @@ const SENT_KEPT: usize = 1 << 14;
 /// tree for each side of its pair, and its placement map under a hash index.
 #[derive(Debug)]
 pub struct LentTrees<H> {
-    in_force: Mutex<InForce>,
+    in_force: ArcSwap<InForce>,
     stores: Mutex<Vec<SizedTrees>>,
+    stores_snap: ArcSwap<Vec<Arc<TreeStoreView>>>,
     placements: Mutex<Vec<TimedPlacements>>,
+    placements_snap: ArcSwap<Vec<Arc<PlacementStoreView>>>,
     keeps_sent: AtomicBool,
     /// Peer writes (`credit`, `apply_repair`) hold this across `takes` and insert; a purge passes
     /// through it before its walk (the registry drops a worker before announcing `Removed`).
@@ -106,10 +111,47 @@ pub struct LentTrees<H> {
     host: Arc<H>,
 }
 
+type TreeKey = (usize, u64, u32, u32);
+type PlacementKey = (u32, u32);
+
 #[derive(Debug)]
 struct InForce {
     document: PolicySpec,
     page: usize,
+}
+
+impl InForce {
+    fn entry<'a>(&'a self, model: &str, default: &'a IndexSpec) -> &'a IndexSpec {
+        self.document
+            .index_for(model)
+            .map_or(default, |(_, entry)| entry)
+    }
+
+    fn key_by(&self, entry: &IndexSpec) -> TreeKey {
+        (
+            self.page,
+            entry.max_size,
+            entry.ttl_seconds(),
+            entry.sweep_s,
+        )
+    }
+
+    fn tree_key(&self, model: &str) -> TreeKey {
+        let default = IndexSpec::default();
+        self.key_by(self.entry(model, &default))
+    }
+
+    fn tree_key_if_tree(&self, model: &str) -> Option<TreeKey> {
+        let default = IndexSpec::default();
+        let entry = self.entry(model, &default);
+        (entry.kind == IndexKind::Tree).then(|| self.key_by(entry))
+    }
+
+    fn placement_key(&self, model: &str) -> PlacementKey {
+        let default = IndexSpec::default();
+        let entry = self.entry(model, &default);
+        (entry.ttl_seconds(), entry.sweep_s)
+    }
 }
 
 fn page_of(document: &PolicySpec) -> usize {
@@ -118,14 +160,37 @@ fn page_of(document: &PolicySpec) -> usize {
 }
 
 #[derive(Debug)]
-struct TimedPlacements {
+struct PlacementStoreView {
     ttl_s: u32,
     sweep_s: u32,
     maps: Arc<ModelPlacements>,
+}
+
+impl PlacementStoreView {
+    fn key(&self) -> PlacementKey {
+        (self.ttl_s, self.sweep_s)
+    }
+}
+
+#[derive(Debug)]
+struct TimedPlacements {
+    view: Arc<PlacementStoreView>,
     _sweep: Option<PeriodicTask>,
 }
 
+impl Deref for TimedPlacements {
+    type Target = PlacementStoreView;
+
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
+
 impl TimedPlacements {
+    fn view(&self) -> Arc<PlacementStoreView> {
+        Arc::clone(&self.view)
+    }
+
     /// The longest cadence (the routing settings' interval of zero) starts no sweep: nothing bounds
     /// the map.
     fn new<H: TreeHost>(host: &Arc<H>, ttl_s: u32, sweep_s: u32) -> Self {
@@ -138,9 +203,11 @@ impl TimedPlacements {
             })
         });
         Self {
-            ttl_s,
-            sweep_s,
-            maps,
+            view: Arc::new(PlacementStoreView {
+                ttl_s,
+                sweep_s,
+                maps,
+            }),
             _sweep: sweep,
         }
     }
@@ -172,20 +239,43 @@ enum Kept {
 }
 
 #[derive(Debug)]
-struct SizedTrees {
+struct TreeStoreView {
     page: usize,
     max_size: u64,
     ttl_s: u32,
     sweep_s: u32,
     trees: Arc<ModelTrees>,
     sides: Arc<SideTrees>,
-    unsaid: bool,
+    unsaid: AtomicBool,
+}
+
+impl TreeStoreView {
+    fn key(&self) -> TreeKey {
+        (self.page, self.max_size, self.ttl_s, self.sweep_s)
+    }
+
+    fn maps(&self) -> (Arc<ModelTrees>, Arc<SideTrees>) {
+        (Arc::clone(&self.trees), Arc::clone(&self.sides))
+    }
+}
+
+#[derive(Debug)]
+struct SizedTrees {
+    view: Arc<TreeStoreView>,
     _size_pass: Option<PeriodicTask>,
 }
 
+impl Deref for SizedTrees {
+    type Target = TreeStoreView;
+
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
+
 impl SizedTrees {
-    fn maps(&self) -> (Arc<ModelTrees>, Arc<SideTrees>) {
-        (Arc::clone(&self.trees), Arc::clone(&self.sides))
+    fn view(&self) -> Arc<TreeStoreView> {
+        Arc::clone(&self.view)
     }
 
     /// The longest cadence (the routing settings' interval of zero) starts no pass: the trees are
@@ -210,13 +300,15 @@ impl SizedTrees {
             })
         });
         Self {
-            page,
-            max_size,
-            ttl_s,
-            sweep_s,
-            trees,
-            sides,
-            unsaid: size_pass.is_none() && max_size != u64::MAX,
+            view: Arc::new(TreeStoreView {
+                page,
+                max_size,
+                ttl_s,
+                sweep_s,
+                trees,
+                sides,
+                unsaid: AtomicBool::new(size_pass.is_none() && max_size != u64::MAX),
+            }),
             _size_pass: size_pass,
         }
     }
@@ -226,9 +318,11 @@ impl<H: TreeHost> LentTrees<H> {
     fn of_document(host: H, document: PolicySpec, page: u32) -> Self {
         let page = usize::try_from(page).unwrap_or(usize::MAX);
         Self {
-            in_force: Mutex::new(InForce { document, page }),
+            in_force: ArcSwap::from_pointee(InForce { document, page }),
             stores: Mutex::new(Vec::new()),
+            stores_snap: ArcSwap::from_pointee(Vec::new()),
             placements: Mutex::new(Vec::new()),
+            placements_snap: ArcSwap::from_pointee(Vec::new()),
             keeps_sent: AtomicBool::new(false),
             purge: Mutex::new(()),
             host: Arc::new(host),
@@ -337,14 +431,15 @@ impl<H: TreeHost> LentTrees<H> {
     /// each tree with its prompts.
     pub fn follow(&self, document: PolicySpec) -> PolicySpec {
         let page = page_of(&document);
-        std::mem::replace(&mut *self.in_force.lock(), InForce { document, page }).document
+        let prev = self.in_force.swap(Arc::new(InForce { document, page }));
+        Arc::try_unwrap(prev).map_or_else(|shared| shared.document.clone(), |owned| owned.document)
     }
 
     /// Lets go of every store of trees or maps whose page, size, lifetime or cadence the spec in
     /// force states no more.
     pub fn retire(&self) {
         let (page, (sized, timed)): (usize, (Vec<_>, Vec<_>)) = {
-            let in_force = self.in_force.lock();
+            let in_force = self.in_force.load();
             let defaults = IndexSpec::default();
             let entries = in_force.document.index.values().chain([&defaults]);
             let numbers = entries
@@ -365,16 +460,18 @@ impl<H: TreeHost> LentTrees<H> {
                     store.page == page
                         && sized.contains(&(store.max_size, store.ttl_s, store.sweep_s))
                 });
+            let views: Vec<_> = kept.iter().map(SizedTrees::view).collect();
             let lent: Vec<_> = kept
                 .iter()
                 .map(|store| ((store.max_size, store.ttl_s, store.sweep_s), store.maps()))
                 .collect();
             *stores = kept;
+            self.stores_snap.store(Arc::new(views));
             (lent, left)
         };
         // The gauges are set to nothing behind the drop, where no pass of the store writes them
         // again.
-        let gone: Vec<_> = left.iter().map(SizedTrees::maps).collect();
+        let gone: Vec<_> = left.iter().map(|store| store.maps()).collect();
         drop(left);
         for (trees, sides) in &gone {
             for map in each_map(trees, sides) {
@@ -415,11 +512,13 @@ impl<H: TreeHost> LentTrees<H> {
             let (kept, left): (Vec<_>, Vec<_>) = std::mem::take(&mut *stores)
                 .into_iter()
                 .partition(|store| timed.contains(&(store.ttl_s, store.sweep_s)));
+            let views: Vec<_> = kept.iter().map(TimedPlacements::view).collect();
             let lent: Vec<_> = kept
                 .iter()
                 .map(|store| ((store.ttl_s, store.sweep_s), Arc::clone(&store.maps)))
                 .collect();
             *stores = kept;
+            self.placements_snap.store(Arc::new(views));
             (lent, left)
         };
         // The maps' gauges the same way: a sweep at the longest lifetime drops no holder.
@@ -448,8 +547,13 @@ impl<H: TreeHost> LentTrees<H> {
     pub fn keep_sent(&self) {
         // Raised ahead of the copy: a tree made beside this call reads it, or is in the copy.
         self.keeps_sent.store(true, Ordering::Release);
-        let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
-        for (trees, _) in &stores {
+        let stores: Vec<_> = self
+            .stores
+            .lock()
+            .iter()
+            .map(|s| Arc::clone(&s.trees))
+            .collect();
+        for trees in &stores {
             for (_, tree) in trees.string_trees_by_model() {
                 tree.keep_ends(SENT_KEPT);
             }
@@ -461,20 +565,21 @@ impl<H: TreeHost> LentTrees<H> {
     /// may follow, retire or send, and a prompt it sends goes out at the next call.
     pub fn take_sent(&self, mut each: impl FnMut(&str, u64, &TenantId)) -> u64 {
         let unnamed = self.host.unnamed_key();
-        let stores: Vec<_> = {
-            let stores = self.stores.lock();
-            let tree = |m| {
-                let (p, e) = self.sized_by(m);
-                (e.kind == IndexKind::Tree).then_some((p, e.max_size, e.ttl_seconds(), e.sweep_s))
-            };
-            // In a store the empty id sizes and the unnamed key does not, the unnamed key's tree
-            // was lent to `""`: it goes out as `""`, which `dated_text_tree` takes back there.
-            let star = tree("").filter(|n| tree(unnamed).as_ref() != Some(n));
-            let snap = |s: &SizedTrees| {
-                let key = (s.page, s.max_size, s.ttl_s, s.sweep_s);
-                (star == Some(key), Arc::clone(&s.trees))
-            };
-            stores.iter().map(snap).collect()
+        let stores: Vec<_> = loop {
+            let in_force = self.in_force.load();
+            let snap = self.stores_snap.load();
+            if Arc::ptr_eq(&in_force, &self.in_force.load()) {
+                // In a store the empty id sizes and the unnamed key does not, the unnamed key's tree
+                // was lent to `""`: it goes out as `""`, which `dated_text_tree` takes back there.
+                let star = in_force
+                    .tree_key_if_tree("")
+                    .filter(|n| in_force.tree_key_if_tree(unnamed).as_ref() != Some(n));
+                break snap
+                    .iter()
+                    .map(|s| (star == Some(s.key()), Arc::clone(&s.trees)))
+                    .collect();
+            }
+            std::hint::spin_loop();
         };
         let (mut out, mut drained) = (0, Vec::new());
         for (as_empty, trees) in stores {
@@ -543,24 +648,42 @@ impl<H: TreeHost> LentTrees<H> {
         self.text_store(model).map(|(_, m, t)| (m.stamp_clock(), t))
     }
 
+    fn warm_hit<V, K: PartialEq, R>(
+        &self,
+        in_force: &Arc<InForce>,
+        snap: &ArcSwap<Vec<Arc<V>>>,
+        key: K,
+        view_key: impl Fn(&V) -> K,
+        f: impl FnOnce(&Arc<V>) -> R,
+    ) -> Option<R> {
+        let guard = snap.load();
+        let view = guard.iter().find(|v| view_key(v) == key)?;
+        Arc::ptr_eq(in_force, &self.in_force.load()).then(|| f(view))
+    }
+
     fn text_store(&self, model: &str) -> Option<(bool, Arc<ModelTrees>, Arc<StringTree>)> {
-        let mut stores = self.stores.lock();
-        let (page, entry) = self.sized_by(model);
-        if entry.kind != IndexKind::Tree {
-            return None;
-        }
-        let undated = entry.sweep_s == u32::MAX || entry.ttl_seconds() == u32::MAX;
-        let at = self.store_at(&mut stores, page, &entry);
-        let trees = Arc::clone(&stores[at].trees);
-        drop(stores);
-        let tree = self.lent_string_tree(&trees, model);
-        Some((undated, trees, tree))
+        let store = {
+            let f = self.in_force.load();
+            let key = f.tree_key_if_tree(model)?;
+            self.warm_hit(&f, &self.stores_snap, key, TreeStoreView::key, Arc::clone)
+        };
+        let store = match store {
+            Some(store) => store,
+            None => self.tree_store_or_insert(model)?,
+        };
+        let undated = store.sweep_s == u32::MAX || store.ttl_s == u32::MAX;
+        let tree = self.lent_string_tree(&store.trees, model);
+        Some((undated, Arc::clone(&store.trees), tree))
     }
 
     fn takes(&self, key: &str, stays: impl Fn(&IndexSpec) -> bool) -> bool {
         let unnamed = (key == self.host.unnamed_key()).then_some("");
-        let mut names = [Some(key), unnamed].into_iter().flatten();
-        names.any(|model| stays(&self.entry_of(model)))
+        let in_force = self.in_force.load();
+        let defaults = IndexSpec::default();
+        [Some(key), unnamed]
+            .into_iter()
+            .flatten()
+            .any(|model| stays(in_force.entry(model, &defaults)))
     }
 
     fn key_of<'a>(&'a self, model: &'a str) -> &'a str {
@@ -573,13 +696,13 @@ impl<H: TreeHost> LentTrees<H> {
 
     /// Whether the token tree page of the spec the trees follow is `block_size` tokens.
     pub fn pages_by(&self, block_size: u32) -> bool {
-        usize::try_from(block_size).is_ok_and(|size| size == self.in_force.lock().page)
+        usize::try_from(block_size).is_ok_and(|size| size == self.in_force.load().page)
     }
 
     /// The number of the spec the trees are sized by.
     #[cfg(any(test, feature = "test-util"))]
     pub fn follows(&self) -> u64 {
-        self.in_force.lock().document.generation
+        self.in_force.load().document.generation
     }
 
     /// Holds the lock of the stores of trees until dropped; a retirement waits on it.
@@ -591,8 +714,11 @@ impl<H: TreeHost> LentTrees<H> {
     /// How many maps of trees the stores made for a pair's sides.
     #[cfg(any(test, feature = "test-util"))]
     pub fn side_maps(&self) -> usize {
-        let stores = self.stores.lock();
-        stores.iter().map(|store| store.sides.made().count()).sum()
+        self.stores_snap
+            .load()
+            .iter()
+            .map(|store| store.sides.made().count())
+            .sum()
     }
 
     /// The token tree of `model`, as the engine is lent it.
@@ -613,38 +739,46 @@ impl<H: TreeHost> LentTrees<H> {
         self.placement_map_of(model)
     }
 
-    /// The stores' lock is the outer of the two: nothing takes a store's lock under the document's.
-    fn entry_of(&self, model: &str) -> IndexSpec {
-        self.sized_by(model).1
-    }
-
-    fn sized_by(&self, model: &str) -> (usize, IndexSpec) {
-        let in_force = self.in_force.lock();
-        let entry = in_force.document.index_for(model);
-        let entry = entry.map_or_else(IndexSpec::default, |(_, entry)| entry.clone());
-        (in_force.page, entry)
+    /// Re-reads `in_force` under `self.placements` so a slow-path creation stands whole on one
+    /// side of any concurrent `retire()` and never remakes a retired store.
+    #[cold]
+    #[inline(never)]
+    fn placement_or_insert(&self, model: &str) -> (Arc<ModelPlacements>, Option<PlacementKey>) {
+        let mut stores = self.placements.lock();
+        let key = self.in_force.load().placement_key(model);
+        if let Some(store) = stores.iter().find(|store| store.key() == key) {
+            return (Arc::clone(&store.maps), None);
+        }
+        let store = TimedPlacements::new(&self.host, key.0, key.1);
+        let unswept = store._sweep.is_none().then_some(key);
+        let maps = Arc::clone(&store.maps);
+        stores.push(store);
+        let views: Vec<_> = stores.iter().map(TimedPlacements::view).collect();
+        self.placements_snap.store(Arc::new(views));
+        (maps, unswept)
     }
 
     fn placement_map_of(&self, model: &str) -> Arc<PlacementMap> {
-        let mut stores = self.placements.lock();
-        let entry = self.entry_of(model);
-        let (ttl_s, sweep_s) = (entry.ttl_seconds(), entry.sweep_s);
-        let found = stores
-            .iter()
-            .position(|store| store.ttl_s == ttl_s && store.sweep_s == sweep_s);
-        let at = found.unwrap_or_else(|| {
-            stores.push(TimedPlacements::new(&self.host, ttl_s, sweep_s));
-            stores.len() - 1
-        });
-        let map = stores[at].maps.get_or_new(self.key_of(model));
-        let unswept = found.is_none() && stores[at]._sweep.is_none();
-        // The word is said with the lock let go, and its names are read
-        // behind the drop of the stores: no ask waits for the host's line.
-        drop(stores);
-        if unswept {
+        let hit = {
+            let f = self.in_force.load();
+            self.warm_hit(
+                &f,
+                &self.placements_snap,
+                f.placement_key(model),
+                PlacementStoreView::key,
+                |v| v.maps.get_or_new(self.key_of(model)),
+            )
+        };
+        if let Some(map) = hit {
+            return map;
+        }
+        let (maps, unswept) = self.placement_or_insert(model);
+        // No store lock is held across `get_or_new` or the host's word.
+        let map = maps.get_or_new(self.key_of(model));
+        if let Some((ttl_s, sweep_s)) = unswept {
             let index: Vec<String> = self
                 .in_force
-                .lock()
+                .load()
                 .document
                 .index
                 .iter()
@@ -664,27 +798,50 @@ impl<H: TreeHost> LentTrees<H> {
         map
     }
 
-    fn token_tree_of(&self, model: &str, kept: Kept) -> Arc<TokenTree> {
-        let mut store = self.store_of(model);
-        let (page, max_size, sweep_s) = (store.page, store.max_size, store.sweep_s);
-        let unheld = std::mem::take(&mut store.unsaid);
-        let (trees, sides) = store.maps();
-        // The lock is let go before the lookup and the host's word: a decision that builds a
-        // model's table waits on it for its tree.
-        drop(store);
+    fn token_tree_from(
+        &self,
+        store: &TreeStoreView,
+        model: &str,
+        kept: Kept,
+    ) -> (Arc<TokenTree>, Option<TreeKey>) {
+        let unheld = if store.unsaid.load(Ordering::Relaxed) {
+            store.unsaid.swap(false, Ordering::AcqRel)
+        } else {
+            false
+        };
         let side = match kept {
             Kept::Own => None,
-            Kept::Prefills => Some(&sides.prefills),
-            Kept::Decodes => Some(&sides.decodes),
+            Kept::Prefills => Some(&store.sides.prefills),
+            Kept::Decodes => Some(&store.sides.decodes),
         };
         // The side's map takes the store's own page: the page in force can have moved since the
         // store was found.
-        let map = side.map_or(&*trees, |side| side.get_or_init(|| ModelTrees::new(page)));
+        let map = side.map_or(&*store.trees, |side| {
+            side.get_or_init(|| ModelTrees::new(store.page))
+        });
         let tree = map.token_tree_or_new(self.key_of(model));
-        if unheld {
+        (tree, unheld.then(|| store.key()))
+    }
+
+    fn token_tree_of(&self, model: &str, kept: Kept) -> Arc<TokenTree> {
+        let hit = {
+            let f = self.in_force.load();
+            self.warm_hit(
+                &f,
+                &self.stores_snap,
+                f.tree_key(model),
+                TreeStoreView::key,
+                |s| self.token_tree_from(s, model, kept),
+            )
+        };
+        let (tree, unheld) = match hit {
+            Some(hit) => hit,
+            None => self.token_tree_from(&self.store_or_insert(model), model, kept),
+        };
+        if let Some((_, max_size, _, sweep_s)) = unheld {
             let index: Vec<String> = self
                 .in_force
-                .lock()
+                .load()
                 .document
                 .index
                 .iter()
@@ -705,8 +862,17 @@ impl<H: TreeHost> LentTrees<H> {
     }
 
     fn string_tree_of(&self, model: &str) -> Arc<StringTree> {
-        let trees = Arc::clone(&self.store_of(model).trees);
-        self.lent_string_tree(&trees, model)
+        let hit = {
+            let f = self.in_force.load();
+            self.warm_hit(
+                &f,
+                &self.stores_snap,
+                f.tree_key(model),
+                TreeStoreView::key,
+                |s| self.lent_string_tree(&s.trees, model),
+            )
+        };
+        hit.unwrap_or_else(|| self.lent_string_tree(&self.store_or_insert(model).trees, model))
     }
 
     fn lent_string_tree(&self, trees: &ModelTrees, model: &str) -> Arc<StringTree> {
@@ -717,30 +883,34 @@ impl<H: TreeHost> LentTrees<H> {
         tree
     }
 
-    /// The entry and page are read under the stores' lock so an ask stands whole on one side of a
-    /// retirement; read ahead of it, they could remake a store it just let go.
-    fn store_of(&self, model: &str) -> MappedMutexGuard<'_, SizedTrees> {
+    /// Re-reads `in_force` under `self.stores` so a slow-path creation stands whole on one side of
+    /// any concurrent `retire()` and never remakes a retired store.
+    #[cold]
+    #[inline(never)]
+    fn store_or_insert(&self, model: &str) -> Arc<TreeStoreView> {
         let mut stores = self.stores.lock();
-        let (page, entry) = self.sized_by(model);
-        let at = self.store_at(&mut stores, page, &entry);
-        MutexGuard::map(stores, |stores| &mut stores[at])
+        let key = self.in_force.load().tree_key(model);
+        self.store_at(&mut stores, key)
     }
 
-    fn store_at(&self, stores: &mut Vec<SizedTrees>, page: usize, entry: &IndexSpec) -> usize {
-        let numbers = (page, entry.max_size, entry.ttl_seconds(), entry.sweep_s);
-        let found = stores
-            .iter()
-            .position(|store| (store.page, store.max_size, store.ttl_s, store.sweep_s) == numbers);
-        found.unwrap_or_else(|| {
-            stores.push(SizedTrees::new(
-                &self.host,
-                page,
-                entry.max_size,
-                entry.ttl_seconds(),
-                entry.sweep_s,
-            ));
-            stores.len() - 1
-        })
+    #[cold]
+    #[inline(never)]
+    fn tree_store_or_insert(&self, model: &str) -> Option<Arc<TreeStoreView>> {
+        let mut stores = self.stores.lock();
+        let key = self.in_force.load().tree_key_if_tree(model)?;
+        Some(self.store_at(&mut stores, key))
+    }
+
+    fn store_at(&self, stores: &mut Vec<SizedTrees>, key: TreeKey) -> Arc<TreeStoreView> {
+        if let Some(store) = stores.iter().find(|store| store.key() == key) {
+            return store.view();
+        }
+        let store = SizedTrees::new(&self.host, key.0, key.1, key.2, key.3);
+        let view = store.view();
+        stores.push(store);
+        let views: Vec<_> = stores.iter().map(SizedTrees::view).collect();
+        self.stores_snap.store(Arc::new(views));
+        view
     }
 
     fn follow_removals<G: Generation>(
@@ -804,13 +974,12 @@ impl<H: TreeHost> LentTrees<H> {
         }
         // Barrier: drain in-flight peer writes without holding the lock across the walk.
         drop(self.purge.lock());
-        // The stores are copied out and the lock let go first: a purge walks a
-        // tree up to three times a worker, and a table's build asks under this lock.
-        let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
+        // Clone the outer snapshot `Arc` and drop the `ArcSwap` guard before slow tree purges.
+        let stores = self.stores_snap.load_full();
         let maps = || {
             stores
                 .iter()
-                .flat_map(|(trees, sides)| each_map(trees, sides))
+                .flat_map(|store| each_map(&store.trees, &store.sides))
         };
         for tree in maps().flat_map(ModelTrees::token_trees) {
             left.purge(
@@ -824,17 +993,12 @@ impl<H: TreeHost> LentTrees<H> {
                 |worker| tree.remove_tenant_all(worker),
             );
         }
-        let maps: Vec<Arc<ModelPlacements>> = self
-            .placements
-            .lock()
-            .iter()
-            .map(|store| Arc::clone(&store.maps))
-            .collect();
-        for maps in &maps {
+        let placements = self.placements_snap.load_full();
+        for store in placements.iter() {
             if left.unheard > 0 {
-                self.host.sweep(maps, Duration::ZERO, Instant::now());
+                self.host.sweep(&store.maps, Duration::ZERO, Instant::now());
             }
-            maps.remove_workers(&left.addresses);
+            store.maps.remove_workers(&left.addresses);
         }
     }
 }
@@ -938,3 +1102,7 @@ impl<E: CacheIndexes, H: TreeHost> CacheIndexes for EngineCaches<E, H> {
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/in_process/lent_trees/tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/lent_trees/concurrency.rs"]
+mod concurrency;

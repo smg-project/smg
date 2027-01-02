@@ -439,7 +439,10 @@ impl RequestPipeline {
             || code == placement::PREEMPTED_CODE
     }
 
-    async fn run_ingress(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
+    async fn run_ingress(
+        &self,
+        ctx: &mut RequestContext,
+    ) -> Result<(BuildOutput, Option<placement::Preemptible>), Response> {
         macro_rules! step {
             ($stage:expr, $result:expr) => {
                 $result.map_err(|response: Response| {
@@ -515,6 +518,9 @@ impl RequestPipeline {
             "WorkerSelection",
             stages.worker_selection.execute(ctx).await
         )?;
+        let wait = (self.mode == Mode::Regular)
+            .then(placement::take_preemptible)
+            .flatten();
         let workers = stage_output(ctx.state.workers.as_ref(), "run_ingress")?;
         // Keep this post-selection guard for paths without pre-filtering (EPD, direct ZMQ) and for
         // a model card updated during selection.
@@ -549,7 +555,7 @@ impl RequestPipeline {
             &mut build.plan,
             cache_partition::request_partition(&ctx.input.request_type),
         );
-        Ok(build)
+        Ok((build, wait))
     }
 
     async fn run_attempt(
@@ -566,7 +572,7 @@ impl RequestPipeline {
             error!(function = "run_attempt", "Execution plan already consumed");
             error::internal_error("execution_plan_consumed", "Execution plan already consumed")
         };
-        if attempt > 0 {
+        if attempt > 0 || dctx.requeue_hold.is_some() {
             // The reselection's pick is the one the attempt's stream is filed under, never the
             // failed attempt's.
             self.stages
@@ -687,8 +693,8 @@ impl RequestPipeline {
                 self.record_request(endpoint, &ctx.input.model_id, ctx.is_streaming());
             }
 
-            let build = match self.run_ingress(&mut ctx).await {
-                Ok(build) => build,
+            let (build, mut wait) = match self.run_ingress(&mut ctx).await {
+                Ok(out) => out,
                 Err(response) => {
                     attempt_ledger::charge_pending(&response);
                     self.record_error(metrics_endpoint, &ctx.input.model_id, &response);
@@ -721,22 +727,65 @@ impl RequestPipeline {
                     && !plan.replays_replica_bound_handoff(encode_handoff)
             });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
+            if stamp.id.is_stable()
+                || (prepared
+                    && request_execution::plan_sub_requests(&plan, dctx.workers.as_ref()) != 1)
+            {
+                if let Some(w) = wait.take() {
+                    use std::task::{Context, Waker};
+                    if let Some(answer) =
+                        placement::poll_preemptible(&w, &mut Context::from_waker(Waker::noop()))
+                    {
+                        self.record_error(metrics_endpoint, &dctx.model_id, &answer);
+                        return Err(answer);
+                    }
+                    let _ = placement::restore_preemptible(w);
+                }
+            }
+            let policies = &self.stages.worker_selection.policy_registry;
             let mut plan = Some(plan);
             let mut spec = Some(spec);
             let mut attempt: u32 = 0;
             loop {
                 let last_attempt = attempt + 1 >= max_attempts;
-                let mut failure = match self
-                    .run_attempt(
+                let keep = wait.is_some();
+                let saved = keep.then(|| dctx.response.prompt_text.clone()).flatten();
+                let ran = {
+                    let r = std::pin::pin!(self.run_attempt(
                         &mut dctx,
                         &mut plan,
                         &mut spec,
                         &stamp,
                         attempt,
-                        last_attempt,
+                        last_attempt && !keep,
+                    ));
+                    placement::watch_attempt(
+                        policies,
+                        &model_id,
+                        RoutingPool::GrpcPipelineRegular,
+                        wait.take(),
+                        r,
                     )
                     .await
-                {
+                };
+                let ran = match ran {
+                    Ok(res) => res,
+                    Err(turning) => {
+                        dctx.response.execution_result = None;
+                        (dctx.load_guards, dctx.clients, dctx.workers) = (None, None, None);
+                        if let Some(cell) = &dctx.rate_limit_cell {
+                            cell.reclaim_for_requeue();
+                        }
+                        match turning.await {
+                            Ok(h) => {
+                                (dctx.response.prompt_text, dctx.requeue_hold) = (saved, Some(h));
+                                continue;
+                            }
+                            Err(refusal) => Err(refusal),
+                        }
+                    }
+                };
+                let mut failure = match ran {
                     Ok(Some(response)) => {
                         if let Some(endpoint) = metrics_endpoint {
                             self.record_duration(endpoint, &dctx.model_id, start);

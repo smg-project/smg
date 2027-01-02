@@ -4343,6 +4343,461 @@ async fn a_delete_of_a_queued_post_whose_entry_another_job_took_leaves_no_rank()
 }
 
 #[tokio::test]
+async fn a_delete_of_a_queued_plain_worker_post_whose_entry_another_job_took_still_removes_it() {
+    use http::StatusCode;
+    use serde_json::json;
+    use smg_worker::registry::event::WorkerEvent;
+
+    use crate::app_context::testing::live_app_context;
+
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue is set");
+    let info = || (StatusCode::OK, json!({}));
+    let (base, _) = engine_whose_server_info_turns(info(), info()).await;
+
+    let state = QueueTest::state(queue);
+    let permits = u32::try_from(state.concurrency_limit.available_permits()).unwrap();
+    let parked = state.concurrency_limit.acquire_many(permits).await.unwrap();
+    let service = &context.worker_service;
+    let posted = service.create_worker(WorkerSpec::new(base.as_str())).await;
+    let id = posted.expect("the POST is accepted").worker_id;
+    state.status_map.remove(&base);
+    let deleted = service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+
+    let mut events = context.worker_registry.subscribe_events();
+    drop(parked);
+
+    wait_for_the_jobs_at(&context, &base).await;
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WorkerEvent::Registered { worker_id, .. } if worker_id == id => {
+                seen.push("registered");
+            }
+            WorkerEvent::Removed { worker_id, .. } if worker_id == id => {
+                seen.push("removed");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["registered", "removed"],
+        "the in-flight POST registered the plain worker and the kept DELETE removed it"
+    );
+    assert_eq!(standing_at(&context, &base), Vec::<String>::new());
+    assert_eq!(context.worker_registry.get_url_by_id(&id), None);
+}
+
+#[tokio::test]
+async fn a_delete_removes_a_worker_whose_post_completes_before_cancellation() {
+    use std::sync::atomic::Ordering;
+
+    use http::StatusCode;
+    use serde_json::json;
+    use smg_worker::registry::{RemoteWorkerState, WorkerOrigin};
+
+    use crate::{
+        app_context::testing::live_app_context, routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::steps::shared::registration_hold,
+    };
+
+    enum Starter {
+        ApiPost,
+        Discovery(WorkerRegistrationMode),
+    }
+    enum MidDeleteAction {
+        None,
+        AdoptMesh,
+        AdoptLocalDirect,
+        AdoptLocalViaDiscovery,
+        RemoveAndReimportMesh,
+    }
+
+    for (case, starter, info_body, hold_suffix, action) in [
+        (
+            "single worker",
+            Starter::ApiPost,
+            json!({}),
+            "",
+            MidDeleteAction::None,
+        ),
+        (
+            "discovery create-only single worker",
+            Starter::Discovery(WorkerRegistrationMode::CreateOnly),
+            json!({}),
+            "",
+            MidDeleteAction::None,
+        ),
+        (
+            "discovery upsert single worker",
+            Starter::Discovery(WorkerRegistrationMode::Upsert),
+            json!({}),
+            "",
+            MidDeleteAction::None,
+        ),
+        (
+            "dp group",
+            Starter::ApiPost,
+            json!({ "dp_size": 2 }),
+            "@0",
+            MidDeleteAction::None,
+        ),
+        (
+            "dp group with mesh import adopting reserved id",
+            Starter::ApiPost,
+            json!({ "dp_size": 2 }),
+            "@0",
+            MidDeleteAction::AdoptMesh,
+        ),
+        (
+            "dp group with local worker adopting reserved id",
+            Starter::ApiPost,
+            json!({ "dp_size": 2 }),
+            "@0",
+            MidDeleteAction::AdoptLocalDirect,
+        ),
+        (
+            "dp group with later discovery adopting reserved id",
+            Starter::ApiPost,
+            json!({ "dp_size": 2 }),
+            "@0",
+            MidDeleteAction::AdoptLocalViaDiscovery,
+        ),
+        (
+            "single worker removed and reimported from mesh under same id",
+            Starter::ApiPost,
+            json!({}),
+            "",
+            MidDeleteAction::RemoveAndReimportMesh,
+        ),
+    ] {
+        let context = live_app_context();
+        let queue = context.worker_job_queue.get().expect("the queue is set");
+        let (base, turned) = engine_whose_server_info_turns(
+            (StatusCode::OK, info_body),
+            (StatusCode::OK, json!({})),
+        )
+        .await;
+
+        let post_hold = registration_hold::place(&format!("{base}{hold_suffix}"));
+        let service = &context.worker_service;
+        let id = match starter {
+            Starter::ApiPost => {
+                let posted = service.create_worker(WorkerSpec::new(base.as_str())).await;
+                posted.expect("the POST is accepted").worker_id
+            }
+            Starter::Discovery(mode) => {
+                let id = context.worker_registry.reserve_id_for_url(&base);
+                let queued = queue
+                    .add_worker(
+                        WorkerSpec::new(base.as_str()),
+                        mode,
+                        WorkerJobAsker::Discovery,
+                    )
+                    .await;
+                assert_eq!(queued, Ok(true), "{case}: discovery registration is queued");
+                id
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), post_hold.reached.notified())
+            .await
+            .expect("the registration reaches its registry step");
+        assert!(
+            queue.has_registration_in_flight(&base),
+            "{case}: registration is in flight before DELETE starts"
+        );
+        assert!(
+            context.worker_registry.get(&id).is_none(),
+            "{case}: registration has not published its worker yet"
+        );
+
+        let delete_hold = registration_hold::place(&format!("cancel:{}", id.as_str()));
+        let complete_registration_mid_delete = async {
+            tokio::time::timeout(Duration::from_secs(30), delete_hold.reached.notified())
+                .await
+                .expect("the DELETE passes its initial worker read before cancellation");
+            post_hold.release.notify_one();
+            wait_for_the_jobs_at(&context, &base).await;
+            assert!(
+                !queue.has_registration_in_flight(&base),
+                "{case}: registration completed before cancellation ran"
+            );
+            assert!(
+                !standing_at(&context, &base).is_empty(),
+                "{case}: registration published its worker(s) before cancellation ran"
+            );
+            match action {
+                MidDeleteAction::None => {}
+                MidDeleteAction::AdoptMesh => {
+                    context
+                        .worker_registry
+                        .on_remote_worker_state(&RemoteWorkerState {
+                            worker_id: "peer-plain".to_string(),
+                            model_id: "m".to_string(),
+                            url: base.clone(),
+                            health: true,
+                            version: 1,
+                            spec: Vec::new(),
+                        });
+                    assert_eq!(
+                        context.worker_registry.origin_of(&id),
+                        Some(WorkerOrigin::Mesh),
+                        "{case}: plain mesh import adopted the DP group's reserved id"
+                    );
+                }
+                MidDeleteAction::AdoptLocalDirect => {
+                    let adopted = context
+                        .worker_registry
+                        .register(Arc::new(BasicWorkerBuilder::new(base.as_str()).build()))
+                        .expect("local worker adopts the DP group's reserved id");
+                    assert_eq!(adopted, id, "{case}");
+                    assert_eq!(
+                        context.worker_registry.origin_of(&id),
+                        Some(WorkerOrigin::Local),
+                        "{case}: plain local worker adopted the DP group's reserved id"
+                    );
+                }
+                MidDeleteAction::AdoptLocalViaDiscovery => {
+                    for rank_url in standing_at(&context, &base) {
+                        let rank_id = context
+                            .worker_registry
+                            .get_id_by_url(&rank_url)
+                            .expect("rank has an id");
+                        assert!(context.worker_registry.remove(&rank_id).is_some());
+                    }
+                    turned.store(true, Ordering::Relaxed);
+                    let queued = queue
+                        .add_worker(
+                            WorkerSpec::new(base.as_str()),
+                            WorkerRegistrationMode::CreateOnly,
+                            WorkerJobAsker::Discovery,
+                        )
+                        .await;
+                    assert_eq!(
+                        queued,
+                        Ok(true),
+                        "{case}: later discovery registration is queued"
+                    );
+                    wait_for_the_jobs_at(&context, &base).await;
+                    assert_eq!(
+                        context.worker_registry.origin_of(&id),
+                        Some(WorkerOrigin::Local),
+                        "{case}: later discovery adopted the DP group's reserved id"
+                    );
+                }
+                MidDeleteAction::RemoveAndReimportMesh => {
+                    assert!(
+                        context.worker_registry.remove(&id).is_some(),
+                        "{case}: remove POST's local worker before mesh reimport"
+                    );
+                    context
+                        .worker_registry
+                        .on_remote_worker_state(&RemoteWorkerState {
+                            worker_id: id.as_str().to_string(),
+                            model_id: "m".to_string(),
+                            url: base.clone(),
+                            health: true,
+                            version: 1,
+                            spec: Vec::new(),
+                        });
+                    assert_eq!(
+                        context.worker_registry.origin_of(&id),
+                        Some(WorkerOrigin::Mesh),
+                        "{case}: mesh import re-adopted the same worker id"
+                    );
+                }
+            }
+            delete_hold.release.notify_one();
+        };
+        let (deleted, ()) = tokio::join!(
+            service.delete_worker(id.as_str()),
+            complete_registration_mid_delete
+        );
+        assert!(deleted.is_ok(), "{case}: {deleted:?}");
+
+        wait_for_the_jobs_at(&context, &base).await;
+        let expected_survivor = match action {
+            MidDeleteAction::None => None,
+            MidDeleteAction::AdoptMesh | MidDeleteAction::RemoveAndReimportMesh => {
+                Some(WorkerOrigin::Mesh)
+            }
+            MidDeleteAction::AdoptLocalDirect | MidDeleteAction::AdoptLocalViaDiscovery => {
+                Some(WorkerOrigin::Local)
+            }
+        };
+        if let Some(origin) = expected_survivor {
+            assert_eq!(
+                standing_at(&context, &base),
+                vec![base.clone()],
+                "{case}: DELETE must leave the surviving worker at the base URL"
+            );
+            assert!(
+                context.worker_registry.get(&id).is_some(),
+                "{case}: surviving worker under the id must stay alive"
+            );
+            assert_eq!(
+                context.worker_registry.origin_of(&id),
+                Some(origin),
+                "{case}: surviving worker origin must be preserved"
+            );
+            assert_eq!(
+                context.worker_registry.get_url_by_id(&id).as_deref(),
+                Some(base.as_str()),
+                "{case}: surviving worker id must stay bound"
+            );
+        } else {
+            assert_eq!(
+                standing_at(&context, &base),
+                Vec::<String>::new(),
+                "{case}: DELETE must remove the worker(s) published by its in-flight registration"
+            );
+            assert!(
+                context.worker_registry.get(&id).is_none(),
+                "{case}: worker under the deleted id must be removed"
+            );
+            assert_eq!(
+                context.worker_registry.get_url_by_id(&id),
+                None,
+                "{case}: deleted id must be unbound"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delete_keeps_a_later_startup_registration_that_overtakes_an_in_flight_post() {
+    use http::StatusCode;
+    use serde_json::json;
+    use smg_worker::registry::WorkerOrigin;
+    use tokio::{sync::Notify, time::timeout};
+
+    use crate::{
+        app_context::testing::live_app_context, workflow::steps::shared::registration_hold,
+    };
+
+    for startup_before_delete in [false, true] {
+        let case = format!("startup_before_delete={startup_before_delete}");
+        let context = live_app_context();
+        let queue = context.worker_job_queue.get().expect("the queue is set");
+        let (base, _turned) = engine_whose_server_info_turns(
+            (StatusCode::OK, json!({})),
+            (StatusCode::OK, json!({})),
+        )
+        .await;
+
+        let post_hold = registration_hold::place(&base);
+        let service = &context.worker_service;
+        let id = service
+            .create_worker(WorkerSpec::new(base.as_str()))
+            .await
+            .expect("the POST is accepted")
+            .worker_id;
+        timeout(Duration::from_secs(30), post_hold.reached.notified())
+            .await
+            .expect("the POST reaches its registry step");
+
+        let startup_job = || Job::AddWorker {
+            config: Box::new(WorkerSpec::new(base.as_str())),
+            registration_mode: WorkerRegistrationMode::Upsert,
+            asker: WorkerJobAsker::Startup,
+            expected_pool_tls_digest: None,
+        };
+        let startup_hold = if startup_before_delete {
+            let hold = registration_hold::place(&base);
+            queue
+                .submit(startup_job())
+                .await
+                .expect("startup upsert is submitted before DELETE");
+            timeout(Duration::from_secs(30), hold.reached.notified())
+                .await
+                .expect("startup upsert reaches its registry step");
+            Some(hold)
+        } else {
+            None
+        };
+        assert!(
+            context.worker_registry.get(&id).is_none(),
+            "{case}: neither registration has published a worker yet"
+        );
+
+        let delete_hold = registration_hold::place(&format!("cancel:{}", id.as_str()));
+        let overtake_mid_delete = async {
+            timeout(Duration::from_secs(30), delete_hold.reached.notified())
+                .await
+                .expect("the DELETE passes its initial worker read before cancellation");
+            let startup_registered = Arc::new(Notify::new());
+            let notify = Arc::clone(&startup_registered);
+            registration_hold::on_after_register(&base, move || notify.notify_one());
+            if let Some(hold) = startup_hold {
+                hold.release.notify_one();
+            } else {
+                queue
+                    .submit(startup_job())
+                    .await
+                    .expect("startup upsert is submitted after DELETE began");
+            }
+            timeout(Duration::from_secs(30), startup_registered.notified())
+                .await
+                .expect("startup upsert registers under the reserved id");
+            post_hold.release.notify_one();
+            wait_for_the_jobs_at(&context, &base).await;
+            assert!(
+                !queue.has_registration_in_flight(&base),
+                "{case}: both registrations ended before cancellation ran"
+            );
+            assert_eq!(
+                context.worker_registry.origin_of(&id),
+                Some(WorkerOrigin::Local),
+                "{case}: startup worker stands under the reserved id"
+            );
+            delete_hold.release.notify_one();
+        };
+        let (deleted, ()) = tokio::join!(service.delete_worker(id.as_str()), overtake_mid_delete);
+        assert!(deleted.is_ok(), "{case}: {deleted:?}");
+
+        wait_for_the_jobs_at(&context, &base).await;
+        if startup_before_delete {
+            assert_eq!(
+                standing_at(&context, &base),
+                Vec::<String>::new(),
+                "{case}: DELETE must remove the startup worker that was already active"
+            );
+            assert!(
+                context.worker_registry.get(&id).is_none(),
+                "{case}: worker under the deleted id must be removed"
+            );
+            assert_eq!(
+                context.worker_registry.get_url_by_id(&id),
+                None,
+                "{case}: deleted id must be unbound"
+            );
+        } else {
+            assert_eq!(
+                standing_at(&context, &base),
+                vec![base.clone()],
+                "{case}: DELETE must keep the later startup worker"
+            );
+            assert!(
+                context.worker_registry.get(&id).is_some(),
+                "{case}: later startup worker under the id must stay alive"
+            );
+            assert_eq!(
+                context.worker_registry.origin_of(&id),
+                Some(WorkerOrigin::Local),
+                "{case}: later startup worker origin must stay Local"
+            );
+            assert_eq!(
+                context.worker_registry.get_url_by_id(&id).as_deref(),
+                Some(base.as_str()),
+                "{case}: later startup worker id must stay bound"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_delete_before_the_job_reads_its_runs_end_removes_the_ranks_of_that_run_alone() {
     use crate::app_context::testing::live_app_context;
 

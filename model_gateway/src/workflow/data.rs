@@ -60,6 +60,10 @@ pub trait WorkerRegistrationData: WorkflowData {
     fn registered_ids(&self) -> Option<&Arc<Mutex<Vec<WorkerId>>>> {
         None
     }
+
+    fn registration_admission(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// What the gateway's own steps keep on a registration between them.
@@ -67,6 +71,7 @@ pub trait WorkerRegistrationData: WorkflowData {
 pub struct RegistrationNotes {
     pub symphony_table: Option<&'static str>,
     pub registered_ids: Arc<Mutex<Vec<WorkerId>>>,
+    pub registration_admission: Option<u64>,
 }
 
 /// `ClassifyWorkerTypeStep` runs first and sets `worker_kind`; branch-specific steps return
@@ -104,6 +109,10 @@ impl WorkerRegistrationData for WorkerWorkflowData {
 
     fn registered_ids(&self) -> Option<&Arc<Mutex<Vec<WorkerId>>>> {
         Some(&self.host_notes.registered_ids)
+    }
+
+    fn registration_admission(&self) -> Option<u64> {
+        self.host_notes.registration_admission
     }
 }
 
