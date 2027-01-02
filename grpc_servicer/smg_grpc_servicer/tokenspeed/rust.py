@@ -113,6 +113,7 @@ from smg_grpc_servicer.tokenspeed import (
 from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView, advertise_running_window
 from smg_grpc_servicer.tokenspeed.kv_events import resolve_kv_events_config
 from smg_grpc_servicer.tokenspeed.loads import running_window
+from smg_grpc_servicer.tokenspeed.start_defaults import _import_optional_module
 from smg_grpc_servicer.tokenspeed.warmup import (
     DEFAULT_BUDGET_SECS,
     DEFAULT_REMAINDERS,
@@ -595,20 +596,6 @@ def cache_layer_labels(model_config: Any) -> tuple[str, ...]:
     return ()
 
 
-def _import_optional_module(module_name: str) -> Any | None:
-    """Import ``module_name``, returning ``None`` only when it or a parent is
-    absent; broken transitive or native imports raise with its name."""
-    try:
-        return importlib.import_module(module_name)
-    except ImportError as error:
-        parts = module_name.split(".")
-        if isinstance(error, ModuleNotFoundError) and error.name in {
-            ".".join(parts[: i + 1]) for i in range(len(parts))
-        }:
-            return None
-        raise ImportError(f"failed to import {module_name}: {error}", name=error.name) from error
-
-
 def kv_events_publish_full_history() -> bool:
     """Whether the installed engine publishes hybrid KV events from its
     continuous full-history cache group (marked by ``tokenspeed_engine.scheduler``)."""
@@ -621,7 +608,7 @@ def kv_events_name_their_group() -> bool:
 
     Checks ``tokenspeed_engine.scheduler`` first and falls back to
     ``tokenspeed_scheduler.tokenspeed_scheduler_ext`` for older wheels."""
-    for mod in ("tokenspeed_engine.scheduler", "tokenspeed_scheduler.tokenspeed_scheduler_ext"):
+    for mod in start_defaults._SCHED_MODS:
         scheduler_ext = _import_optional_module(mod)
         if scheduler_ext is None:
             continue
@@ -1358,10 +1345,13 @@ class TokenSpeedLauncher(RustLauncher):
 
     async def serve(self, args: Any) -> int:
         try:
-            return await super().serve(args)
+            with start_defaults._terminal_launch_disposal(args):
+                return await super().serve(args)
         finally:
             close_kv_bootstrap_server(self._bootstrap_server)
             self._bootstrap_server = None
+            if self._start_defaults_state is not None:
+                self._start_defaults_state.close()
 
     def warmup_inputs(self, args: Any, facts: Mapping[str, Any]) -> Any:
         return warmup_inputs(args, facts, remainders=self._remainders)

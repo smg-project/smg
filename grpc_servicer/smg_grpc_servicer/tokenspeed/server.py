@@ -37,7 +37,10 @@ from smg_grpc_servicer.tokenspeed.rust import (
 )
 from smg_grpc_servicer.tokenspeed.scheduler_launcher import launch_engine
 from smg_grpc_servicer.tokenspeed.servicer import TokenSpeedSchedulerServicer
-from smg_grpc_servicer.tokenspeed.start_defaults import apply_start_defaults
+from smg_grpc_servicer.tokenspeed.start_defaults import (
+    _terminal_launch_disposal,
+    apply_start_defaults,
+)
 from smg_grpc_servicer.tokenspeed.warmup import (
     DEFAULT_BUDGET_SECS,
     WARMUP_ENV,
@@ -173,7 +176,8 @@ async def serve_grpc(server_args: ServerArgs) -> None:
     encode_worker = server_args.disaggregation_mode == "encode"
     try:
         remainders = read_remainders_setting()
-        apply_start_defaults(server_args)
+        with _terminal_launch_disposal(server_args):
+            apply_start_defaults(server_args)
         if (
             not encode_worker
             and default_kv_events_config(server_args, exclude=reserved_launch_ports(server_args))
