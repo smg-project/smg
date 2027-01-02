@@ -31,7 +31,11 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.outputs import CompletionOutput, RequestOutput
-from vllm.sampling_params import RequestOutputKind, StructuredOutputsParams
+from vllm.sampling_params import (
+    RepetitionDetectionParams,
+    RequestOutputKind,
+    StructuredOutputsParams,
+)
 
 from smg_grpc_servicer.constrained_decoding import (
     VLLM_SCHEMA_BACKENDS,
@@ -1560,6 +1564,13 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             seed=(params.seed & 0xFFFFFFFF) if params.HasField("seed") else None,
             include_stop_str_in_output=params.include_stop_str_in_output,
             logit_bias=dict(params.logit_bias) if params.logit_bias else None,
+            repetition_detection=RepetitionDetectionParams(
+                max_pattern_size=params.repetition_detection.max_pattern_size,
+                min_pattern_size=params.repetition_detection.min_pattern_size,
+                min_count=params.repetition_detection.min_count,
+            )
+            if hasattr(params, "repetition_detection") and params.HasField("repetition_detection")
+            else None,
             structured_outputs=structured_outputs,
             extra_args=extra_args,
             # detokenize must be True if stop strings are used

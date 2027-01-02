@@ -90,6 +90,8 @@ message SamplingParams {
   // one at once (vLLM: the request's `reasoning_ended`). Unset for a
   // constraint the gateway did not shape, which starts where the engine does.
   bool grammar_from_first_token = 28;
+  // Ends the output once its last tokens repeat one pattern; unset for no check.
+  RepetitionDetectionParams repetition_detection = 30;
 
   // Structured outputs (one of) - matches vLLM's StructuredOutputsParams
   oneof constraint {
@@ -100,6 +102,13 @@ message SamplingParams {
     bool json_object = 20;  // Force JSON object output
     ChoiceConstraint choice = 21;  // List of allowed choices
   }
+}
+
+// vLLM's `RepetitionDetectionParams`.
+message RepetitionDetectionParams {
+  uint32 max_pattern_size = 1;  // Longest pattern to look for, in tokens; 0 turns the check off
+  uint32 min_pattern_size = 2;  // Shortest pattern, in tokens; 0 means 1
+  uint32 min_count = 3;         // How often the pattern must occur in a row; at least 2 unless the check is off
 }
 
 // Choice constraint for structured outputs
@@ -332,7 +341,7 @@ message GenerateStreamChunk {
 
 message GenerateComplete {
   repeated uint32 output_ids = 1;      // All output tokens
-  string finish_reason = 2;            // "stop", "length", "abort", "error"
+  string finish_reason = 2;            // "stop", "length", "abort", "error", "repetition"
   uint32 prompt_tokens = 3;
   uint32 completion_tokens = 4;
   uint32 cached_tokens = 5;

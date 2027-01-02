@@ -2,6 +2,8 @@ use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
     messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
 };
+use serde::Deserialize;
+use serde_json::{Map, Value};
 use tonic::Request;
 use tracing::{debug, warn};
 
@@ -192,6 +194,7 @@ impl VllmEngineClient {
                 .map(seeded_folded_i32)
                 .or_else(|| request.seed.map(seeded_i32)),
             constraint: Self::build_constraint_for_chat(request, constraint)?,
+            repetition_detection: repetition_detection(&request.other)?,
             ..Default::default()
         })
     }
@@ -388,6 +391,7 @@ impl VllmEngineClient {
                 .map(seeded_folded_i32)
                 .or_else(|| request.seed.map(seeded_i32)),
             constraint,
+            repetition_detection: repetition_detection(&request.other)?,
             ..Default::default()
         })
     }
@@ -435,6 +439,15 @@ impl VllmEngineClient {
             ..Default::default()
         })
     }
+}
+
+/// vLLM's `repetition_detection`, which the request types keep among their unknown fields.
+fn repetition_detection(
+    other: &Map<String, Value>,
+) -> Result<Option<proto::RepetitionDetectionParams>, String> {
+    other.get("repetition_detection").map_or(Ok(None), |rule| {
+        Option::deserialize(rule).map_err(|error| format!("repetition_detection: {error}"))
+    })
 }
 
 // The disaggregation fields stay absent until this wire exposes them.
@@ -800,6 +813,72 @@ mod tests {
         )
         .expect("build sampling params");
         assert_eq!(params.min_tokens, 0);
+    }
+
+    fn sampling_with_repetition_detection(
+        value: Value,
+    ) -> [Result<proto::SamplingParams, String>; 2] {
+        let chat: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "repetition_detection": value.clone()
+        }))
+        .expect("a chat request");
+        let completion: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "prompt": "hi", "repetition_detection": value
+        }))
+        .expect("a completion request");
+        [
+            VllmEngineClient::build_grpc_sampling_params_from_chat(
+                &chat,
+                OutputConstraint::default(),
+            ),
+            VllmEngineClient::build_grpc_sampling_params_from_completion(&completion),
+        ]
+    }
+
+    #[test]
+    fn chat_and_completion_sampling_params_carry_repetition_detection() {
+        let rule = |max_pattern_size, min_pattern_size, min_count| {
+            Some(proto::RepetitionDetectionParams {
+                max_pattern_size,
+                min_pattern_size,
+                min_count,
+            })
+        };
+        for (value, expected) in [
+            (
+                serde_json::json!({"max_pattern_size": 128, "min_pattern_size": 4, "min_count": 8}),
+                rule(128, 4, 8),
+            ),
+            (
+                serde_json::json!({"max_pattern_size": 128, "min_count": 8}),
+                rule(128, 0, 8),
+            ),
+            (serde_json::json!({}), rule(0, 0, 0)),
+            (Value::Null, None),
+        ] {
+            for params in sampling_with_repetition_detection(value.clone()) {
+                let params = params.expect("build sampling params");
+                assert_eq!(params.repetition_detection, expected, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_repetition_detection_is_refused() {
+        for value in [
+            serde_json::json!(true),
+            serde_json::json!({"max_pattern_size": -1, "min_count": 8}),
+            serde_json::json!({"max_pattern_size": "128", "min_count": 8}),
+        ] {
+            for params in sampling_with_repetition_detection(value.clone()) {
+                let error = params.expect_err("refused");
+                assert!(
+                    error.starts_with("repetition_detection"),
+                    "{value}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

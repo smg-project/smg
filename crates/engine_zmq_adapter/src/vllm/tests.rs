@@ -8,6 +8,7 @@ use engine_zmq_client::{
             logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
             output::{EngineCoreOutputs, RequestBatchOutputs},
             request::EngineCoreRequestType,
+            sampling::RepetitionDetectionParams,
         },
     },
 };
@@ -405,7 +406,7 @@ fn finish_reasons_map_to_vllm_strings() {
     assert_eq!(finish_reason_str(EngineCoreFinishReason::Length), "length");
     assert_eq!(
         finish_reason_str(EngineCoreFinishReason::Repetition),
-        "stop"
+        "repetition"
     );
     assert_eq!(finish_reason_str(EngineCoreFinishReason::Abort), "abort");
 }
@@ -470,6 +471,54 @@ fn vllm_forwards_prompt_logprobs() {
         request.sampling_params.as_ref().unwrap().prompt_logprobs,
         Some(2)
     );
+}
+
+fn translate_repetition_detection(
+    max_pattern_size: u32,
+    min_pattern_size: u32,
+    min_count: u32,
+) -> Result<EngineCoreRequest, String> {
+    translate_request(
+        tokenized_req(vllm::SamplingParams {
+            repetition_detection: Some(vllm::RepetitionDetectionParams {
+                max_pattern_size,
+                min_pattern_size,
+                min_count,
+            }),
+            ..Default::default()
+        }),
+        4096,
+        ModelDtype::BFloat16,
+        &EosTokenIds::default(),
+    )
+}
+
+#[test]
+fn vllm_forwards_repetition_detection() {
+    let request = translate_repetition_detection(128, 4, 8).expect("translated");
+    assert_eq!(
+        request.sampling_params.unwrap().repetition_detection,
+        Some(RepetitionDetectionParams {
+            max_pattern_size: 128,
+            min_pattern_size: 4,
+            min_count: 8,
+        })
+    );
+    translate_repetition_detection(0, 0, 0).expect("vLLM takes a check that is off");
+    translate_repetition_detection(4, 4, 2).expect("vLLM takes min equal to max and min_count 2");
+}
+
+#[test]
+fn a_repetition_detection_the_engine_would_refuse_is_refused_here() {
+    for (max_pattern_size, min_pattern_size, min_count, reason) in [
+        (4, 5, 8, "min_pattern_size <= max_pattern_size"),
+        (0, 1, 8, "min_pattern_size <= max_pattern_size"),
+        (128, 0, 1, "min_count must be >= 2"),
+    ] {
+        let error = translate_repetition_detection(max_pattern_size, min_pattern_size, min_count)
+            .expect_err("refused");
+        assert!(error.contains(reason), "{error}");
+    }
 }
 
 #[test]

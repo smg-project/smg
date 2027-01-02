@@ -19,7 +19,7 @@ use engine_zmq_client::{
             StopReason,
         },
         request::{EngineCoreRequest, MmFeaturesPayload, ReasoningParserKwargs},
-        sampling::EngineCoreSamplingParams,
+        sampling::{EngineCoreSamplingParams, RepetitionDetectionParams},
         structured_outputs::{StructuredOutputBackend, StructuredOutputsParams},
     },
 };
@@ -1044,6 +1044,13 @@ pub(crate) fn translate_sampling(
         seed: sp.seed.map(|seed| i64::from(seed as u32)),
         logprobs: sp.logprobs,
         prompt_logprobs: sp.prompt_logprobs,
+        repetition_detection: sp
+            .repetition_detection
+            .map(|rule| RepetitionDetectionParams {
+                max_pattern_size: rule.max_pattern_size,
+                min_pattern_size: rule.min_pattern_size,
+                min_count: rule.min_count,
+            }),
         logit_bias,
         structured_outputs: sp
             .constraint
@@ -1107,6 +1114,20 @@ pub(crate) fn validate_sampling(sp: &vllm::SamplingParams, max_tokens: u32) -> R
             "min_tokens must be less than or equal to max_tokens ({max_tokens}), got {}",
             sp.min_tokens
         ));
+    }
+    if let Some(rule) = &sp.repetition_detection {
+        if rule.min_pattern_size > rule.max_pattern_size {
+            return Err(format!(
+                "repetition_detection needs min_pattern_size <= max_pattern_size, got {} and {}",
+                rule.min_pattern_size, rule.max_pattern_size
+            ));
+        }
+        if rule.max_pattern_size > 0 && rule.min_count < 2 {
+            return Err(format!(
+                "repetition_detection.min_count must be >= 2, got {}",
+                rule.min_count
+            ));
+        }
     }
     for (name, value) in [
         ("logprobs", sp.logprobs),
@@ -1427,7 +1448,8 @@ pub(crate) fn map_matched_stop(reason: StopReason) -> vllm::generate_complete::M
 
 pub(crate) fn finish_reason_str(reason: EngineCoreFinishReason) -> &'static str {
     match reason {
-        EngineCoreFinishReason::Stop | EngineCoreFinishReason::Repetition => "stop",
+        EngineCoreFinishReason::Stop => "stop",
+        EngineCoreFinishReason::Repetition => "repetition",
         EngineCoreFinishReason::Length => "length",
         EngineCoreFinishReason::Abort => "abort",
         EngineCoreFinishReason::Error => "error",

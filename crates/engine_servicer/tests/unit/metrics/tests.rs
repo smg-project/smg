@@ -278,6 +278,27 @@ fn a_fan_out_counts_one_request_with_the_last_reason_and_an_abort_winning() {
 }
 
 #[test]
+fn a_request_ended_by_the_repetition_check_counts_as_repetition() {
+    let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
+    let request = metrics.request(Instant::now(), Some(0), 3, None, 1);
+    let mut choice = request.choice();
+    choice.complete("repetition", 3, 0);
+    drop((choice, request));
+    let body = metrics.render(snapshot());
+    for (reason, count) in [("repetition", 1.0), ("stop", 0.0)] {
+        assert_eq!(
+            sample(
+                &body,
+                names::REQUESTS_TOTAL,
+                &format!("finish_reason=\"{reason}\"")
+            ),
+            Some(count),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
 fn a_dropped_cut_or_failed_request_counts_under_its_reason() {
     let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
     drop(metrics.request(Instant::now(), Some(0), 3, None, 1));

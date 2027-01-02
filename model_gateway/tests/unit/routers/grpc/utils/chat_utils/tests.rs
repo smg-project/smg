@@ -3668,6 +3668,7 @@ fn the_completion_finish_reason_is_one_table() {
         (false, "abort", "abort"),
         (false, "error", "error"),
         (false, "failed", "failed"),
+        (false, "repetition", "repetition"),
         (false, r#"{"type":"timeout"}"#, "stop"),
         (false, "whatever", "stop"),
         (true, "length", "stop"),
