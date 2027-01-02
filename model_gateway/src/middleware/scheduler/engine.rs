@@ -17,15 +17,14 @@ use tokio::sync::{oneshot, watch, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+pub use super::permit::SchedulerPermit;
 use super::{
     inflight::{AdmissionOrder, InflightHandle},
-    queue::{self, ClassQueue, FifoClassQueue},
+    permit::PermitIssuer,
+    queue::{ClassQueue, FifoClassQueue, Waiter},
     slots::SlotPool,
     Class, ClassRuntimeConfig, SchedulerSettings,
 };
-use crate::middleware::edge_body::Permit;
-
-type Waiter = queue::Waiter<SchedulerPermit>;
 
 const PREEMPTION_WAIT_BUDGET: Duration = Duration::from_millis(50);
 
@@ -54,7 +53,7 @@ pub enum RejectionReason {
 
 pub struct PriorityScheduler {
     slot_pool: SlotPool,
-    class_queues: [Arc<dyn ClassQueue<SchedulerPermit>>; 4],
+    class_queues: [Arc<dyn ClassQueue>; 4],
     inflight_registry: RwLock<[AdmissionOrder; 4]>,
     /// Count before registration and decrement only after removal or loss of eligibility.
     /// This upper bound lets victim search skip a class when its count is zero.
@@ -91,8 +90,7 @@ impl PriorityScheduler {
             });
         }
 
-        let class_queues: [Arc<dyn ClassQueue<SchedulerPermit>>; 4] =
-            Class::ALL.map(|c| queue_for(settings, c));
+        let class_queues: [Arc<dyn ClassQueue>; 4] = Class::ALL.map(|c| queue_for(settings, c));
         let class_config: [ClassRuntimeConfig; 4] =
             Class::ALL.map(|c| ClassRuntimeConfig::from_class_config(settings.class_config(c)));
 
@@ -125,11 +123,7 @@ impl PriorityScheduler {
         let handle = Arc::new(InflightHandle::new(class, request_id));
         self.ahead_of_first_byte[class as usize].fetch_add(1, Ordering::AcqRel);
         let place = self.inflight_registry.write()[class as usize].push(Arc::clone(&handle));
-        SchedulerPermit {
-            scheduler: Arc::clone(self),
-            handle,
-            place,
-        }
+        SchedulerPermit::new(Arc::<Self>::clone(self), handle, place)
     }
 
     /// Fire `cancel` on disconnect to interrupt a queued wait.
@@ -184,7 +178,7 @@ impl PriorityScheduler {
         let (tx, rx) = oneshot::channel::<SchedulerPermit>();
         let waiter_cancel = cancel.child_token();
         let waiter = Waiter::new(class, waiter_cancel.clone(), request_id, tx);
-        let queue: &dyn ClassQueue<SchedulerPermit> = &*self.class_queues[class as usize];
+        let queue: &dyn ClassQueue = &*self.class_queues[class as usize];
         let Ok(ticket) = queue.try_enqueue(waiter) else {
             return AdmitOutcome::Rejected(RejectionReason::QueueFull);
         };
@@ -221,17 +215,6 @@ impl PriorityScheduler {
         super::metrics::record_queue_wait(class, enqueued_at.elapsed());
         drop(queued);
         outcome
-    }
-
-    fn release_inflight(&self, handle: &InflightHandle, place: usize) {
-        self.inflight_registry.write()[handle.class() as usize].remove(place, handle);
-        self.leave_ahead_count(handle);
-        self.slot_pool.release(handle.class());
-        self.release_notify.notify_one();
-    }
-
-    fn leave_ahead_count(&self, handle: &InflightHandle) {
-        handle.leave_ahead_count(&self.ahead_of_first_byte);
     }
 
     #[cfg(test)]
@@ -528,7 +511,7 @@ impl PriorityScheduler {
 struct QueuedWait<'a> {
     class: Class,
     enqueued_at: Instant,
-    queue: &'a dyn ClassQueue<SchedulerPermit>,
+    queue: &'a dyn ClassQueue,
     ticket: u64,
     admitted: bool,
     waiter_cancel: CancellationToken,
@@ -587,61 +570,22 @@ fn clamp_reservations_to_capacity(desired: [u16; 4], capacity: u16) -> [u16; 4] 
     out
 }
 
-fn queue_for(settings: &SchedulerSettings, class: Class) -> Arc<dyn ClassQueue<SchedulerPermit>> {
+fn queue_for(settings: &SchedulerSettings, class: Class) -> Arc<dyn ClassQueue> {
     Arc::new(FifoClassQueue::new(
         settings.class_config(class).queue_size as usize,
     ))
 }
 
-/// Holds one slot until drop, which unregisters the handle, releases the slot and wakes the
-/// dispatcher.
-pub struct SchedulerPermit {
-    scheduler: Arc<PriorityScheduler>,
-    handle: Arc<InflightHandle>,
-    place: usize,
-}
-
-impl SchedulerPermit {
-    pub fn handle(&self) -> &Arc<InflightHandle> {
-        &self.handle
+impl PermitIssuer for PriorityScheduler {
+    fn release_inflight(&self, handle: &InflightHandle, place: usize) {
+        self.inflight_registry.write()[handle.class() as usize].remove(place, handle);
+        self.leave_ahead_count(handle);
+        self.slot_pool.release(handle.class());
+        self.release_notify.notify_one();
     }
 
-    /// If preemption won, this returns `false` and the edge must end the stream without that frame.
-    pub fn try_mark_first_byte(&self) -> bool {
-        let now_ms = self.handle.admitted_at().elapsed().as_millis() as u64;
-        let marked = self.handle.try_mark_first_byte(now_ms);
-        if marked {
-            self.scheduler.leave_ahead_count(&self.handle);
-        }
-        marked
-    }
-
-    /// Returns the token the scheduler cancels when it preempts this request.
-    pub fn cancel_token(&self) -> CancellationToken {
-        self.handle.cancel_token()
-    }
-
-    /// See [`InflightHandle::is_preemptible`].
-    pub fn is_preemptible(&self) -> bool {
-        self.handle.is_preemptible()
-    }
-}
-
-impl std::fmt::Debug for SchedulerPermit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.handle.fmt_as("SchedulerPermit", f)
-    }
-}
-
-impl Drop for SchedulerPermit {
-    fn drop(&mut self) {
-        self.scheduler.release_inflight(&self.handle, self.place);
-    }
-}
-
-impl Permit for SchedulerPermit {
-    fn first_data_frame(&mut self) -> bool {
-        self.try_mark_first_byte()
+    fn leave_ahead_count(&self, handle: &InflightHandle) {
+        handle.leave_ahead_count(&self.ahead_of_first_byte);
     }
 }
 

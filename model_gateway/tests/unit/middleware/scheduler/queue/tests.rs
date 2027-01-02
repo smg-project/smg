@@ -5,12 +5,12 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::middleware::scheduler::Class;
 
-fn waiter(class: Class) -> Waiter<()> {
+fn waiter(class: Class) -> Waiter {
     let (tx, _rx) = oneshot::channel();
     Waiter::new(class, CancellationToken::new(), RequestId("t".into()), tx)
 }
 
-fn waiter_with_cancel(class: Class, cancel: CancellationToken) -> Waiter<()> {
+fn waiter_with_cancel(class: Class, cancel: CancellationToken) -> Waiter {
     let (tx, _rx) = oneshot::channel();
     Waiter::new(class, cancel, RequestId("t".into()), tx)
 }
@@ -41,7 +41,7 @@ fn test_pop_eligible_is_fifo() {
 
 #[test]
 fn test_pop_eligible_returns_none_when_empty() {
-    let q = FifoClassQueue::<()>::new(4);
+    let q = FifoClassQueue::new(4);
     assert!(q.pop_eligible().is_none());
 }
 
@@ -95,7 +95,7 @@ fn test_drop_cancelled_head_leaves_live_head_alone() {
 
 #[test]
 fn test_drop_cancelled_head_noop_on_empty_queue() {
-    let q = FifoClassQueue::<()>::new(4);
+    let q = FifoClassQueue::new(4);
     q.drop_cancelled_head();
     assert_eq!(q.depth(), 0);
 }

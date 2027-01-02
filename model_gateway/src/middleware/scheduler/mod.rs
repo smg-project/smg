@@ -6,6 +6,7 @@ pub mod error;
 pub mod extract;
 pub mod inflight;
 pub mod metrics;
+mod permit;
 pub mod policy;
 pub mod queue;
 pub mod slots;
