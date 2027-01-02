@@ -95,8 +95,7 @@ fn modules_on_the_page(page: &str) -> Facts {
 fn modules_in_the_library(library: &str) -> Facts {
     let mut facts = Facts::new();
     let mut above = "";
-    let mut lines = library.lines();
-    while let Some(line) = lines.next() {
+    for line in library.lines() {
         if let Some(rest) = line.strip_prefix("pub mod ") {
             let module = rest.trim_end_matches([';', '{', ' ']);
             facts.insert(format!("`{module}` is a row"));
@@ -104,38 +103,8 @@ fn modules_in_the_library(library: &str) -> Facts {
             for feature in features.filter_map(|rest| rest.split('"').next()) {
                 facts.insert(format!("`{module}` needs `{feature}`"));
             }
-        } else if let Some(rest) = line.strip_prefix("pub use smg_worker_core::") {
-            let mut stmt = rest.to_owned();
-            while !stmt.contains(';') {
-                let Some(next) = lines.next() else {
-                    break;
-                };
-                stmt.push(' ');
-                stmt.push_str(next.trim());
-            }
-            let body = stmt
-                .trim_end_matches(';')
-                .trim()
-                .trim_start_matches('{')
-                .trim_end_matches('}');
-            for item in body.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                // Module names are lowercase snake_case; re-exported constants are SCREAMING_CASE.
-                if item.starts_with(|c: char| c.is_ascii_lowercase()) {
-                    facts.insert(format!("`{item}` is a row"));
-                    let features = above.split("feature = \"").skip(1);
-                    for feature in features.filter_map(|rest| rest.split('"').next()) {
-                        facts.insert(format!("`{item}` needs `{feature}`"));
-                    }
-                }
-            }
         }
-        above = if line.starts_with("#[cfg(") {
-            line
-        } else if line.starts_with("#[doc(") {
-            above
-        } else {
-            ""
-        };
+        above = if line.starts_with("#[cfg(") { line } else { "" };
     }
     facts
 }
@@ -219,10 +188,6 @@ fn a_feature_one_side_alone_names_is_reported_on_that_side() {
 #[test]
 fn a_module_one_side_alone_names_is_reported_on_that_side() {
     let library = "\
-#[doc(inline)]
-pub use smg_worker_core::{
-    models, UNKNOWN_MODEL_ID,
-};
 pub mod worker;
 #[cfg(feature = \"runtime\")]
 pub mod registry;
@@ -238,7 +203,6 @@ pub mod common_proto {
     let page = "\
 | Module | Feature | What it holds |
 |---|---|---|
-| `models` | | Model listings. |
 | `worker` | | The wire types. |
 | `registry` | `runtime` | The registry. |
 | `test_support` | `runtime`, `test-util` | The test support. |

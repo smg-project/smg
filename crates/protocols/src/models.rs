@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[doc(inline)]
-pub use smg_worker_core::models::ModelObject;
+pub use smg_worker::models::ModelObject;
 
 use super::{model_card::ModelCard, worker::ProviderType};
 

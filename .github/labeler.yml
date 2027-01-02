@@ -75,7 +75,6 @@ protocols:
   - changed-files:
       - any-glob-to-any-file:
           - 'crates/protocols/**/*'
-          - 'crates/worker_core/**/*'
           - 'crates/worker/**/*'
 
 workflow:

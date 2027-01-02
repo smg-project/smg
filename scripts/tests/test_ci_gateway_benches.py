@@ -39,8 +39,6 @@ def test_pr_trigger_covers_every_gate_and_missing_verdict_builds_all():
     "path,default,test_util",
     [
         ("crates/worker/src/identity/key.rs", ["manual-policy", "request-processing"], []),
-        ("crates/worker_core/src/worker.rs", ["manual-policy", "request-processing"], []),
-        ("crates/worker_core/src/tests/load.rs", [], []),
         ("crates/protocols/src/lib.rs", ["request-processing"], ["stream-state-machines"]),
         (
             "model_gateway/src/routers/grpc/mod.rs",

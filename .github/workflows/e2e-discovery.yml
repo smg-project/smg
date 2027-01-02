@@ -27,8 +27,7 @@ on:
       - model_gateway/src/config/**
       # What a discovered worker becomes: its endpoint, and the workflow that
       # registers it.
-      - crates/worker_core/src/identity/endpoint.rs
-      - crates/worker_core/src/worker.rs
+      - crates/worker/src/identity/endpoint.rs
       - model_gateway/src/workflow/**
       - crates/workflow/**
       - crates/worker/src/workflow/**

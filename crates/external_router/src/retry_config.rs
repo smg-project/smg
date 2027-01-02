@@ -1,1 +1,1 @@
-pub use smg_worker_core::settings::RetryConfig;
+pub use smg_worker::settings::RetryConfig;

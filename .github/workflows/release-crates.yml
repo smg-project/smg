@@ -13,11 +13,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Tier 0: The worker wire types (which smg-worker of tier 1, openai-protocol of tier 2, and
-  # smg-external-router of tier 3 depend on), the workflow engine and the KV block index (which
-  # smg-worker of tier 1 names as optional dependencies), and the Gateway API crate (which smg of
-  # tier 6 names as one). cargo wants every dependency of a crate it publishes on the registry
-  # first, an optional one too.
+  # Tier 0: The workflow engine and the KV block index, which the worker crate of tier 1 names as optional
+  # dependencies, and the Gateway API crate, which smg of tier 6 names as one. cargo wants every dependency of a crate
+  # it publishes on the registry first, an optional one too.
   tier0:
     # A candidate never reaches crates.io: its dispatch is a no-op (every tier needs this one), and the first step says
     # why when the job is reached anyway.
@@ -27,8 +25,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - crate: smg-worker-core
-            path: crates/worker_core
           - crate: wfaas
             path: crates/workflow
           - crate: kv-index
@@ -54,7 +50,7 @@ jobs:
           path: ${{ matrix.path }}
           token: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
-  # Tier 1: The worker crate, which smg-grpc-client and smg-service-discovery of tier 3 depend on
+  # Tier 1: The worker crate, which the protocol crate of tier 2 depends on
   tier1:
     needs: tier0
     runs-on: ubuntu-latest
