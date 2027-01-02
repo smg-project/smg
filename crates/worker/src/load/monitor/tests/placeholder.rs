@@ -7681,3 +7681,260 @@ async fn excluded_append_placeholder_overlay_leaves_excluded_complete_false() {
         );
     }
 }
+
+#[tokio::test]
+async fn queued_window_does_not_overwrite_newer_verified_poll_capacity() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let push_load = |window: u32| common::EngineLoad {
+        running_requests: 8,
+        max_running_requests: window,
+        dp_rank_count: Some(2),
+        dp_rank_mask: None,
+        ..Default::default()
+    };
+    let poll_rows = |count: i32, rows: &[(i32, i32)], at: Instant| WorkerLoadResponse {
+        dp_rank_count: count,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(at),
+        loads: rows
+            .iter()
+            .map(|&(dp_rank, max_running_requests)| SchedulerLoadSnapshot {
+                dp_rank,
+                num_running_reqs: 8,
+                max_running_requests,
+                sampled_at: Some(at),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    for flush_step in [0_u8, 1] {
+        let url = format!("grpc://ph-excl-complete-persist-{flush_step}.invalid:50051");
+        let w = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+
+        let init = push_load(8);
+        monitor.apply_pushed_load(&w, 0, &init, t0);
+        monitor.apply_pushed_load(&w, 1, &init, t0);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .sample_for(&w)
+                .expect("initial flush published")
+                .running_window,
+            Some(16)
+        );
+        assert_eq!(w.max_running_requests(), Some(16));
+
+        let refresh = push_load(64);
+        monitor.apply_pushed_load(&w, 0, &refresh, t0 + Duration::from_millis(10));
+        if flush_step == 1 {
+            monitor.flush_pushed();
+            assert_eq!(w.max_running_requests(), Some(72));
+        }
+
+        let asked = t0 + Duration::from_millis(20);
+        publish_poll_at(&monitor, &w, asked, poll_rows(2, &[(1, 8), (2, 8)], asked));
+
+        let snap = monitor.load_snapshot();
+        let sample = snap.sample_for(&w).expect("verified poll published");
+        let raw: Vec<(i32, bool)> = sample
+            .load
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, r.verdict_excluded))
+            .collect();
+        if flush_step == 0 {
+            assert_eq!(raw, [(0, true), (1, false), (2, false)]);
+        } else {
+            assert_eq!(raw, [(1, false), (2, false)]);
+        }
+        assert_eq!(
+            sample.running_window,
+            Some(16),
+            "verified poll must expose 16-slot window (flush_step={flush_step})"
+        );
+        assert_eq!(
+            w.max_running_requests(),
+            Some(16),
+            "queued 72-slot push must not overwrite newer verified poll worker window (flush_step={flush_step})"
+        );
+
+        let next = t0 + Duration::from_millis(30);
+        publish_poll_at(&monitor, &w, next, poll_rows(2, &[(1, 8)], next));
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .sample_for(&w)
+                .expect("follow-up partial poll published")
+                .running_window,
+            Some(16),
+            "subsequent partial poll must retain verified poll's 16-slot window (flush_step={flush_step})"
+        );
+        assert_eq!(w.max_running_requests(), Some(16));
+    }
+
+    for (name, reply_rows, want_sample, want_worker, want_partial) in [
+        ("zero-window", [(1, 0), (2, 0)], None, Some(72), None),
+        (
+            "mixed-window",
+            [(1, 8), (2, 0)],
+            Some(72),
+            Some(72),
+            Some(72),
+        ),
+    ] {
+        for flush_step in [0_u8, 1] {
+            let url = format!("grpc://ph-excl-complete-{name}-{flush_step}.invalid:50051");
+            let w = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
+            registry.register(Arc::clone(&w)).expect("reg worker");
+
+            let init = push_load(8);
+            monitor.apply_pushed_load(&w, 0, &init, t0);
+            monitor.apply_pushed_load(&w, 1, &init, t0);
+            monitor.flush_pushed();
+
+            let refresh = push_load(64);
+            monitor.apply_pushed_load(&w, 0, &refresh, t0 + Duration::from_millis(10));
+            if flush_step == 1 {
+                monitor.flush_pushed();
+            }
+
+            let asked = t0 + Duration::from_millis(20);
+            publish_poll_at(&monitor, &w, asked, poll_rows(2, &reply_rows, asked));
+            assert_eq!(
+                monitor
+                    .load_snapshot()
+                    .sample_for(&w)
+                    .expect("poll published")
+                    .running_window,
+                want_sample,
+                "{name}: sample window must match across flush orders (flush_step={flush_step})"
+            );
+            assert_eq!(
+                w.max_running_requests(),
+                want_worker,
+                "{name}: worker window must match across flush orders (flush_step={flush_step})"
+            );
+
+            let next = t0 + Duration::from_millis(30);
+            publish_poll_at(&monitor, &w, next, poll_rows(2, &[(1, 8)], next));
+            assert_eq!(
+                monitor
+                    .load_snapshot()
+                    .sample_for(&w)
+                    .expect("partial poll published")
+                    .running_window,
+                want_partial,
+                "{name}: follow-up partial poll must match across flush orders (flush_step={flush_step})"
+            );
+        }
+    }
+
+    for flush_step in [0_u8, 1] {
+        let url = format!("grpc://ph-remap-union-transient-{flush_step}.invalid:50051");
+        let w = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+
+        let init = push_load(8);
+        monitor.apply_pushed_load(&w, 0, &init, t0);
+        monitor.apply_pushed_load(&w, 1, &init, t0);
+        monitor.flush_pushed();
+
+        let asked = t0 + Duration::from_millis(20);
+        let refresh = push_load(64);
+        monitor.apply_pushed_load(&w, 0, &refresh, t0 + Duration::from_millis(30));
+        if flush_step == 1 {
+            monitor.flush_pushed();
+        }
+
+        publish_poll_at(&monitor, &w, asked, poll_rows(2, &[(1, 8), (2, 8)], asked));
+        let snap = monitor.load_snapshot();
+        let sample = snap.sample_for(&w).expect("remap union published");
+        let raw: Vec<(i32, bool)> = sample
+            .load
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, r.verdict_excluded))
+            .collect();
+        assert_eq!(raw, [(0, false), (1, false), (2, false)]);
+        assert_eq!(
+            sample.running_window,
+            Some(80),
+            "conflicting remap union keeps transient 80-slot window (flush_step={flush_step})"
+        );
+        assert_eq!(
+            w.max_running_requests(),
+            Some(72),
+            "conflicting remap union must not overwrite worker window with 80 (flush_step={flush_step})"
+        );
+
+        let next = t0 + Duration::from_millis(40);
+        publish_poll_at(&monitor, &w, next, poll_rows(2, &[(1, 8)], next));
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .sample_for(&w)
+                .expect("follow-up partial poll published")
+                .running_window,
+            Some(72),
+            "conflicting remap union must retain queued 72-slot window (flush_step={flush_step})"
+        );
+    }
+
+    let push_w1 = common::EngineLoad {
+        running_requests: 8,
+        max_running_requests: 8,
+        dp_rank_count: Some(1),
+        dp_rank_mask: None,
+        ..Default::default()
+    };
+    for flush_step in [0_u8, 1] {
+        let url = format!("grpc://ph-excl-complete-no-queued-{flush_step}.invalid:50051");
+        let w = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+
+        let mut init_poll = poll_rows(2, &[(0, 64), (1, 64)], t0);
+        for r in &mut init_poll.loads {
+            r.max_total_num_tokens = 1_000;
+        }
+        publish_poll_at(&monitor, &w, t0, init_poll);
+        assert_eq!(w.max_running_requests(), Some(128));
+
+        monitor.apply_pushed_load(&w, 0, &push_w1, t0 + Duration::from_millis(10));
+        if flush_step == 1 {
+            monitor.flush_pushed();
+        }
+        let asked = t0 + Duration::from_millis(20);
+        publish_poll_at(&monitor, &w, asked, poll_rows(2, &[(1, 8), (2, 8)], asked));
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .sample_for(&w)
+                .expect("verified poll published")
+                .running_window,
+            Some(16),
+            "verified poll without queued window must expose 16 slots (flush_step={flush_step})"
+        );
+        assert_eq!(
+            w.max_running_requests(),
+            Some(16),
+            "verified poll without queued window must record 16 slots (flush_step={flush_step})"
+        );
+
+        let next = t0 + Duration::from_millis(30);
+        publish_poll_at(&monitor, &w, next, poll_rows(2, &[(1, 8)], next));
+        assert_eq!(
+            monitor
+                .load_snapshot()
+                .sample_for(&w)
+                .expect("follow-up partial poll published")
+                .running_window,
+            Some(16),
+            "subsequent partial poll must retain 16 slots without queued window (flush_step={flush_step})"
+        );
+    }
+}

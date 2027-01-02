@@ -158,11 +158,9 @@ impl<G: Generation> ClassicLoadSink<G> {
         merged: &MergedPoll,
         (version, remap_at, stays_demoted): (Option<(u64, u64)>, Option<Instant>, bool),
     ) {
-        if !worker.metadata().overload.is_enabled() {
-            return;
-        }
         let versioned = self.load_consumer.overload_writer().is_some();
-        if versioned && (version.is_none() || merged.pushed == report.loads.len()) {
+        let skip = versioned && (version.is_none() || merged.pushed == report.loads.len());
+        if !worker.metadata().overload.is_enabled() || skip {
             return;
         }
         let remap_stamp = remap_at.map(|asked| (version, asked));
@@ -175,9 +173,7 @@ impl<G: Generation> ClassicLoadSink<G> {
             return;
         }
         let def = super::DEFER_VERDICT;
-        let unjudged = file
-            .as_deref()
-            .is_some_and(|f| f.has_deferred(&reading.loads, def));
+        let unjudged = matches!(&file, Some(f) if f.has_deferred(&reading.loads, def));
         let demoted = stays_demoted && merged.placeholder_preserved && !unjudged;
         if !reading.loads.is_sorted_by_key(|row| row.dp_rank) {
             reading.to_mut().loads.sort_by_key(|row| row.dp_rank);
@@ -187,7 +183,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);
         if let Some(f) = file {
-            f.clear_deferred_for(&reading.loads, super::DEFER_VERDICT);
+            f.clear_deferred_for(&reading.loads, def);
         }
     }
 

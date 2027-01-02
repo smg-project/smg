@@ -138,14 +138,29 @@ impl LoadOutcome {
         self
     }
 
+    pub(super) fn complete_window(mut self) -> Self {
+        if let Self::Report(s, _) = &mut self {
+            let mut acc = WindowAccumulator::default();
+            let ranks = s.load.current_ranks();
+            ranks.for_each(|r| acc.push(r.max_running_requests));
+            let w = acc.finish();
+            s.window_incomplete = matches!(w, StatedWindow::Incomplete);
+            if let StatedWindow::Known(n) = w {
+                s.running_window = NonZeroU32::new(n);
+                s.retained_window = s.running_window;
+                s.retained_window_pushed = s.has_pushed;
+            }
+        }
+        self
+    }
+
     pub(super) fn with_poll_context(mut self, keep: bool, queued: Option<StatedWindow>) -> Self {
-        if let Self::Report(sample, _) = &mut self {
-            sample.keep_demoted = keep;
-            if sample.window_transient || sample.running_window.is_none() {
-                sample.retained_window_pushed =
-                    matches!(queued, Some(StatedWindow::Known(_) | StatedWindow::None));
+        if let Self::Report(s, _) = &mut self {
+            s.keep_demoted = keep;
+            if s.window_transient || s.running_window.is_none() {
+                s.retained_window_pushed = !matches!(queued, None | Some(StatedWindow::Incomplete));
                 if let Some(StatedWindow::Known(n)) = queued {
-                    sample.retained_window = NonZeroU32::new(n);
+                    s.retained_window = NonZeroU32::new(n);
                 }
             }
         }
@@ -2397,18 +2412,20 @@ impl<G: Generation> LoadState<G> {
                             None => continue,
                         }
                     }
+                    let mut record = None;
                     if !report.window_transient && report.running_window.is_some() {
-                        worker.record_running_window(&report.load);
+                        record = report.running_window;
                     } else if report.retained_window_pushed {
                         report.retained_window_pushed = false;
-                        let win = report.retained_window.take();
-                        let ok = worker.metadata().running_window.is_none();
-                        if let (Some(w), Some(s)) = (win, worker.reported_window().filter(|_| ok)) {
-                            s.record_window(w.get());
-                        }
-                        report.inherit_window(win.map(|w| (w, true)));
+                        record = report.retained_window.take();
+                        report.inherit_window(record.map(|w| (w, true)));
                     } else if let Some(old) = earlier {
                         report.inherit_window(old.retained_window_origin());
+                    }
+                    if let Some(w) = record.filter(|_| worker.metadata().running_window.is_none()) {
+                        if let Some(s) = worker.reported_window() {
+                            s.record_window(w.get());
+                        }
                     }
                     let prev_slot = earlier.and_then(|old| old.baseline_slot);
                     let resolved = earlier.map_or(read.baseline, |old| {
