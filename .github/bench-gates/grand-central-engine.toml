@@ -1,12 +1,12 @@
 # Regression gate for `cargo bench -p smg-grand-central --bench decision`, run by
-# .github/workflows/benchmark-grand-central-engine.yml on pull requests through scripts/bench_gate.py. It is the
-# first row of that workflow's matrix; grand-central-engine-power-of-two.toml, grand-central-engine-affinity.toml,
-# grand-central-engine-prefix-hash.toml and grand-central-engine-bucket.toml gate the second, the third, the fourth and the
-# fifth row's binaries.
+# .github/workflows/benchmark-grand-central-pr.yml on pull requests through scripts/bench_gate.py.
+# grand-central-engine-power-of-two.toml, grand-central-engine-affinity.toml,
+# grand-central-engine-prefix-hash.toml and grand-central-engine-bucket.toml gate the other four
+# engine binaries.
 #
 # The gate runs the whole file: the view build at 8, 64 and 512 workers (`engine/view_build/<n>`),
 # the decision per preset at the same sizes (`engine/decide/<preset>/<n>`; the `bucket` preset's rows
-# are the fifth row's), the least-load decision
+# are in grand-central-engine-bucket.toml), the least-load decision
 # with a credit held per row (`engine/decide/least_load_credited/<n>`), the steer of a pool over its
 # thresholds on every row (`engine/decide/all_vetoed/<n>`), a keyed decision under the
 # manual preset on its pin and off it at 8 workers (`engine/decide/manual_keyed_hit/8`,

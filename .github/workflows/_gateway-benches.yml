@@ -1,8 +1,11 @@
-name: Gateway benchmarks
+name: PR benchmarks
 
 on:
   workflow_call:
     inputs:
+      suite:
+        type: string
+        default: gateway
       features:
         type: string
         required: true
@@ -17,70 +20,99 @@ jobs:
   build:
     if: fromJSON(inputs.gates)[1] != null
     runs-on: ubuntu-latest
+    outputs:
+      measure_gates: ${{ steps.benches.outputs.measure_gates }}
+      has_measure_gates: ${{ steps.benches.outputs.has_measure_gates }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 100
           persist-credentials: false
-      - uses: ./.github/actions/build-gateway-benches
+      - id: benches
+        uses: ./.github/actions/build-gateway-benches
         timeout-minutes: 150
         with:
+          suite: ${{ inputs.suite }}
           features: ${{ inputs.features }}
           gates: ${{ join(fromJSON(inputs.gates), ' ') }}
+          check-identical: 'true'
       - uses: actions/upload-artifact@v7
+        if: steps.benches.outputs.has_measure_gates == 'true'
         with:
-          name: gateway-benches-${{ inputs.features }}
-          path: ${{ runner.temp }}/gateway/*/*
+          name: ${{ inputs.suite }}-benches-${{ inputs.features }}
+          path: ${{ runner.temp }}/${{ inputs.suite }}/bins
           retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v7
+        if: steps.benches.outputs.has_identical_results == 'true'
+        with:
+          name: ${{ inputs.suite }}-identical-results-${{ inputs.features }}-${{ github.sha }}
+          path: ${{ runner.temp }}/${{ inputs.suite }}/results
+          retention-days: 30
           if-no-files-found: error
           overwrite: true
 
   measure:
     name: ${{ matrix.gate }}
     needs: build
-    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    if: >-
+      !cancelled() && (
+        needs.build.result == 'skipped'
+        || (needs.build.result == 'success' && needs.build.outputs.has_measure_gates == 'true')
+      )
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        gate: ${{ fromJSON(inputs.gates) }}
+        gate: ${{ fromJSON(needs.build.outputs.measure_gates || inputs.gates) }}
     env:
       GATE: ${{ matrix.gate }}
+      SUITE: ${{ inputs.suite }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 100
           persist-credentials: false
+      - id: download
+        if: needs.build.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.suite }}-benches-${{ inputs.features }}
+          path: ${{ runner.temp }}/${{ inputs.suite }}/bins
+      - id: check-bins
+        if: needs.build.result == 'success'
+        env:
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+        run: |
+          pair="$RUNNER_TEMP/$SUITE/bins/$GATE"
+          if [[ "$DOWNLOAD_OUTCOME" == success && -s "$pair/pr" && ( -s "$pair/base" || -f "$pair/no-base" ) ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            rm -rf "$RUNNER_TEMP/$SUITE/bins"
+            echo "::notice::Shared build artifact unavailable for $GATE; rebuilding locally."
+          fi
       - uses: ./.github/actions/build-gateway-benches
-        if: needs.build.result == 'skipped'
+        if: needs.build.result == 'skipped' || steps.check-bins.outputs.ready != 'true'
         timeout-minutes: 120
         with:
+          suite: ${{ inputs.suite }}
           features: ${{ inputs.features }}
           gates: ${{ matrix.gate }}
-      - uses: actions/download-artifact@v8
-        if: needs.build.result == 'success'
-        with:
-          name: gateway-benches-${{ inputs.features }}
-          path: ${{ runner.temp }}/gateway
       - name: Install valgrind for instruction counts
-        if: matrix.gate == 'policy-selection'
         timeout-minutes: 5
         continue-on-error: true
-        run: bash scripts/ci_apt_install.sh sudo -y --no-install-recommends valgrind
+        run: |
+          if python3 -c 'from pathlib import Path; import sys, tomllib; raise SystemExit(0 if tomllib.loads(Path(sys.argv[1]).read_text()).get("count") is True else 1)' ".github/bench-gates/$GATE.toml"; then
+            bash scripts/ci_apt_install.sh sudo -y --no-install-recommends valgrind
+          fi
       - name: Run the benchmark gate
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           set -o pipefail
-          pair="$RUNNER_TEMP/gateway/$GATE"
-          chmod +x "$pair/pr"
-          if [[ -f "$pair/no-base" ]]; then
-            cd model_gateway || exit 1
-            CRITERION_HOME="$GITHUB_WORKSPACE/target/criterion" "$pair/pr" --bench --noplot 2>&1 | tee ../benchmark_output.txt
-          else
-            chmod +x "$pair/base"
-            python3 scripts/bench_gate.py run --gates ".github/bench-gates/$GATE.toml" \
-              --base "$pair/base" --pr "$pair/pr" --cwd model_gateway --out bench-gate 2>&1 | tee benchmark_output.txt
-          fi
+          python3 scripts/ci_gateway_benches.py measure \
+            --suite "$SUITE" --bins "$RUNNER_TEMP/$SUITE/bins" "$GATE" 2>&1 | tee benchmark_output.txt
       - uses: actions/upload-artifact@v7
         if: always()
         with:

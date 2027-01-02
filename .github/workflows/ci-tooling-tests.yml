@@ -10,6 +10,10 @@ on:
       - .github/workflows/benchmark-request-processing.yml
       - .github/workflows/benchmark-policy-selection.yml
       - .github/workflows/benchmark-stream-state-machines.yml
+      - .github/workflows/benchmark-grand-central-pr.yml
+      - .github/workflows/benchmark-grand-central-engine.yml
+      - .github/workflows/benchmark-policy-store.yml
+      - .github/workflows/benchmark-policy-store-journal.yml
       - .github/workflows/_gateway-benches.yml
       - .github/workflows/_comment-only.yml
       - .github/actions/build-gateway-benches/action.yml

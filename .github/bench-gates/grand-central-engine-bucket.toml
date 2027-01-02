@@ -1,6 +1,6 @@
-# Regression gate for `cargo bench -p smg-grand-central --bench bucket`, the fifth row of the matrix
-# in .github/workflows/benchmark-grand-central-engine.yml, run on pull requests through scripts/bench_gate.py. The
-# first row gates the `decision` binary with grand-central-engine.toml, which records the placement every row is
+# Regression gate for `cargo bench -p smg-grand-central --bench bucket`, run by
+# .github/workflows/benchmark-grand-central-pr.yml on pull requests through scripts/bench_gate.py.
+# grand-central-engine.toml gates the `decision` binary and records the placement every row is
 # built with (every function on a 64-byte boundary) and why.
 #
 # The gate runs the whole file: the `bucket` preset's rows (`engine/decide/<path>/<n>`), which the

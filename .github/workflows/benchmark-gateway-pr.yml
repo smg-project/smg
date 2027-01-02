@@ -73,7 +73,7 @@ jobs:
   comment-only:
     uses: ./.github/workflows/_comment-only.yml
     with:
-      gateway-benches: true
+      suite: gateway
 
   benchmarks:
     needs: comment-only
