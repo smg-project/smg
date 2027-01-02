@@ -122,6 +122,7 @@ struct Writer {
     root_held: Vec<[bool; 2]>,
     clear_epoch: Vec<usize>,
     epoch_destructive: Vec<bool>,
+    epoch_lcp_mask: Vec<Vec<u64>>,
     inserts: Vec<bool>,
     /// Peer's progress (`done.max(min_step)`) observed before step `s - 1` started (0 for `s == 0` or 1 writer).
     seen_before: Vec<AtomicUsize>,
@@ -141,11 +142,13 @@ impl Writer {
         let mut root_now = [false; 2];
         let mut clears = 0usize;
         let mut destructive = false;
+        let mut epoch_lcp = vec![1u64; prompts.len()];
         let mut held = vec![now.clone()];
         let mut inserted_prompt = vec![None];
         let mut root_held = vec![root_now];
         let mut clear_epoch = vec![clears];
         let mut epoch_destructive = vec![destructive];
+        let mut epoch_lcp_mask = vec![epoch_lcp.clone()];
         let mut inserts = vec![false];
         for &step in &script {
             let mut is_insert = false;
@@ -155,9 +158,12 @@ impl Writer {
                     is_insert = true;
                     ins_info = Some((p, w));
                     root_now[w] = true;
-                    for (probe, row) in prompts.iter().zip(&mut now) {
+                    for ((probe, row), lcp_mask) in prompts.iter().zip(&mut now).zip(&mut epoch_lcp)
+                    {
                         let pairs = probe.text.chars().zip(prompts[p].text.chars());
-                        row[w] = row[w].max(pairs.take_while(|(a, b)| a == b).count());
+                        let shared = pairs.take_while(|(a, b)| a == b).count();
+                        row[w] = row[w].max(shared);
+                        *lcp_mask |= 1u64 << shared;
                     }
                 }
                 Step::EvictIdle(cutoff) if cutoff == live_cutoff => {}
@@ -184,6 +190,7 @@ impl Writer {
                 Step::Clear => {
                     clears += 1;
                     destructive = false;
+                    epoch_lcp.fill(1u64);
                     root_now = [false; 2];
                     now.fill([0; 2]);
                 }
@@ -193,6 +200,7 @@ impl Writer {
             root_held.push(root_now);
             clear_epoch.push(clears);
             epoch_destructive.push(destructive);
+            epoch_lcp_mask.push(epoch_lcp.clone());
             inserts.push(is_insert);
         }
         let seen_before = (0..=script.len()).map(|_| AtomicUsize::new(0)).collect();
@@ -204,6 +212,7 @@ impl Writer {
             root_held,
             clear_epoch,
             epoch_destructive,
+            epoch_lcp_mask,
             inserts,
             seen_before,
             begun: AtomicUsize::new(0),
@@ -420,7 +429,9 @@ struct EpochSummary {
     longest: usize,
     destructive: bool,
     exact_lens: u64,
+    attainable_lens: u64,
     has_covering_coord: bool,
+    has_joint_coord: bool,
 }
 
 struct Run {
@@ -733,9 +744,12 @@ impl Run {
             // a zero-length StringTree miss reads root after observing no matching child, so its
             // named tenant comes from a state at or after a miss-capable state or removal.
             let mut allowed = mask;
+            let mut removable = 0u8;
+            let mut coord_lcp_mask = 1u64;
             let mut inflight_root = 0u8;
             let mut min_after_removes = 0usize;
             for (w, &s) in coords.iter().enumerate() {
+                coord_lcp_mask |= self.writers[w].epoch_lcp_mask[s][p];
                 let row = self.writers[w].held[s][p];
                 let mut after_w = row[0].max(row[1]);
                 if s < last[w] {
@@ -747,6 +761,7 @@ impl Run {
                         }
                         let next_row = self.writers[w].held[s + 1][p];
                         if self.writers[w].inserts[s + 1] {
+                            coord_lcp_mask |= self.writers[w].epoch_lcp_mask[s + 1][p];
                             if next_row[0] >= len {
                                 allowed |= 1u8 << (w * 2);
                             }
@@ -761,6 +776,12 @@ impl Run {
                                 inflight_root |= 1u8 << (w * 2 + 1);
                             }
                         } else {
+                            if next_row[0] < len {
+                                removable |= 1u8 << (w * 2);
+                            }
+                            if next_row[1] < len {
+                                removable |= 1u8 << (w * 2 + 1);
+                            }
                             after_w = next_row[0].max(next_row[1]);
                         }
                     }
@@ -780,14 +801,18 @@ impl Run {
             shortest = shortest.min(best);
             longest = longest.max(best);
             always_mask &= mask;
-            let covers = (returned_mask & !allowed) == 0;
+            let covers = (returned_mask & !allowed) == 0
+                && (len == 0 || ((mask & !removable) & !returned_mask) == 0);
+            let joint = len == best && covers;
             let best_bit = 1u64 << best;
             if let Some(entry) = epochs.iter_mut().find(|e| e.id == clear_epoch) {
                 entry.shortest = entry.shortest.min(best);
                 entry.longest = entry.longest.max(best);
                 entry.destructive |= coord_destructive;
                 entry.exact_lens |= best_bit;
+                entry.attainable_lens |= coord_lcp_mask;
                 entry.has_covering_coord |= covers;
+                entry.has_joint_coord |= joint;
             } else {
                 epochs.push(EpochSummary {
                     id: clear_epoch,
@@ -795,7 +820,9 @@ impl Run {
                     longest: best,
                     destructive: coord_destructive,
                     exact_lens: best_bit,
+                    attainable_lens: coord_lcp_mask,
                     has_covering_coord: covers,
+                    has_joint_coord: joint,
                 });
             }
         };
@@ -850,13 +877,21 @@ impl Run {
                 "{len} units of {prompt:?}: reachable {shortest}..={longest}, steps {eff_first:?}..={last:?}"
             ));
         }
+        let is_text = matches!(self.tree, TreeKind::Text(_));
         let same_epoch_ok = epochs.iter().any(|e| {
-            let len_ok = if e.destructive {
-                e.shortest <= len && len <= e.longest
+            if e.destructive {
+                e.shortest <= len
+                    && len <= e.longest
+                    && len < u64::BITS as usize
+                    && (e.attainable_lens & (1u64 << len)) != 0
+                    && e.has_covering_coord
+            } else if is_text {
+                e.has_joint_coord
             } else {
-                len < u64::BITS as usize && (e.exact_lens & (1u64 << len)) != 0
-            };
-            len_ok && e.has_covering_coord
+                len < u64::BITS as usize
+                    && (e.exact_lens & (1u64 << len)) != 0
+                    && e.has_covering_coord
+            }
         });
         if !same_epoch_ok {
             return Err(format!(
@@ -1158,7 +1193,14 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
     };
     let (abcq, abcdefgh, abcdefxy, abz) =
         (idx("abcq"), idx("abcdefgh"), idx("abcdefxy"), idx("abz"));
-    let (phi, sigma, lam, m) = (idx("abcφz"), idx("abcσz"), idx("abcλz"), idx("m"));
+    let (alpha, psi, phi, sigma, lam, m) = (
+        idx("abcαz"),
+        idx("abcψz"),
+        idx("abcφz"),
+        idx("abcσz"),
+        idx("abcλz"),
+        idx("m"),
+    );
     let empty = TenantId::from("empty");
     let foreign = TenantId::from("foreign");
     let both_trees: [fn() -> TreeKind; 2] = [
@@ -1205,9 +1247,12 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
         assert!(val(&basic, lam, &[1], &[1], 5, t0, &[t1]).is_err());
         assert!(val(&basic, lam, &[1], &[1], 5, &foreign, &[&foreign]).is_err());
         assert!(val(&basic, lam, &[1], &[1], 5, t0, &[t0, t0]).is_err());
-        // Quiesced exactness at [2]..=[2]: exact length and full holder set required.
+        // Quiesced exactness at [2]..=[2] and mandatory predecessor at [0]..=[2].
         assert!(val(&basic, lam, &[2], &[2], 4, t0, &[t0, t1]).is_err());
         assert!(val(&basic, lam, &[2], &[2], 5, t0, &[t0]).is_err());
+        assert!(val(&basic, lam, &[0], &[2], 5, t1, &[t1]).is_err());
+        assert!(val(&basic, lam, &[0], &[2], 5, t0, &[t0]).is_ok());
+        assert!(val(&basic, lam, &[0], &[2], 5, t1, &[t0, t1]).is_ok());
         assert!(val(&basic, lam, &[2], &[2], 5, t0, &[t0, t1]).is_ok());
 
         // Miss-tenant checks on both trees.
@@ -1293,6 +1338,46 @@ fn validator_rejects_window_epoch_holder_and_monotonic_violations() {
         assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_b, &[dj_a, dj_b]).is_err());
         assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_a, &[dj_a]).is_ok());
         assert!(val(&disjoint, lam, &[0, 0], &[2, 1], 5, dj_b, &[dj_b]).is_ok());
+
+        // Insert-only StringTree requires one coordinate covering both length and holders.
+        let joint_pin = one_w(
+            make,
+            vec![
+                Step::Insert(alpha, 0),
+                Step::Insert(psi, 0),
+                Step::Insert(lam, 1),
+            ],
+            false,
+        );
+        let (jt0, jt1) = (
+            &joint_pin.writers[0].tenants[0],
+            &joint_pin.writers[0].tenants[1],
+        );
+        if matches!(joint_pin.tree, TreeKind::Text(_)) {
+            assert!(val(&joint_pin, psi, &[1], &[3], 3, jt0, &[jt0, jt1]).is_err());
+        } else {
+            assert!(val(&joint_pin, psi, &[1], &[3], 3, jt0, &[jt0, jt1]).is_ok());
+        }
+        assert!(val(&joint_pin, psi, &[1], &[3], 3, jt0, &[jt0]).is_ok());
+        assert!(val(&joint_pin, psi, &[1], &[3], 5, jt0, &[jt0]).is_ok());
+
+        // Destructive epochs intersect `shortest..=longest` with attainable epoch LCP lengths.
+        let dest_lcp = one_w(
+            make,
+            vec![
+                Step::Insert(abz, 0),
+                Step::Insert(alpha, 0),
+                Step::Remove(0),
+                Step::Insert(lam, 1),
+                Step::Remove(1),
+            ],
+            false,
+        );
+        let dl_t1 = &dest_lcp.writers[0].tenants[1];
+        assert!(val(&dest_lcp, lam, &[4], &[5], 4, dl_t1, &[dl_t1]).is_err());
+        assert!(val(&dest_lcp, lam, &[4], &[5], 3, dl_t1, &[dl_t1]).is_ok());
+        assert!(val(&dest_lcp, lam, &[4], &[5], 5, dl_t1, &[dl_t1]).is_ok());
+        assert!(val(&dest_lcp, lam, &[4], &[5], 0, &empty, &[]).is_ok());
 
         // Same-Clear-epoch non-fabrication: pre-Clear holder cannot pair with post-Clear length
         // or post-Clear holder, and an empty-start insert-only post-Clear epoch rejects
