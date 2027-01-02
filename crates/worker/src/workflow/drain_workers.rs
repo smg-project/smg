@@ -253,15 +253,16 @@ mod tests {
         let host = make_host(&[build_worker(url, 0, WorkerStatus::Ready)]);
         let registry = host.worker_registry();
         let id = registry.get_id_by_url(url).expect("registered");
+        let g0 = registry.registration_generation(&id).expect("gen");
         let gen_key = WorkerRemovalRequest::generation_pin(&id);
 
         let merged = HashMap::from([
             (id.as_str().to_owned(), Some(0)),
-            (gen_key.clone(), Some(0)),
+            (gen_key.clone(), Some(g0)),
         ]);
         let merged_any_gen =
             HashMap::from([(id.as_str().to_owned(), Some(0)), (gen_key.clone(), None)]);
-        let gen_only = HashMap::from([(gen_key.clone(), Some(0))]);
+        let gen_only = HashMap::from([(gen_key.clone(), Some(g0))]);
 
         assert!(registry.replace_claiming_local(&id, build_worker(url, 0, WorkerStatus::Ready), 0));
         assert_eq!(
@@ -302,7 +303,7 @@ mod tests {
         );
         let merged_current_rev = HashMap::from([
             (id.as_str().to_owned(), Some(2)),
-            (gen_key.clone(), Some(0)),
+            (gen_key.clone(), Some(g0)),
         ]);
         assert_eq!(
             pin(registry, Some(&merged_current_rev), url),
@@ -448,15 +449,17 @@ mod tests {
                 ));
             }))),
         });
-        let race_id = race_registry.register(wrapped).expect("registered");
-        let race_pins = HashMap::from([(WorkerRemovalRequest::generation_pin(&race_id), Some(0))]);
+        let (race_id, g0) = race_registry
+            .register_with_generation(wrapped)
+            .expect("registered");
+        let race_pins = HashMap::from([(WorkerRemovalRequest::generation_pin(&race_id), Some(g0))]);
         assert_eq!(
             pin(&race_registry, Some(&race_pins), race_url),
             Pin::LeftAlone,
             "pin must reject a concurrent upsert whose revision became visible"
         );
         assert_eq!(race_registry.get(&race_id).unwrap().revision(), 1);
-        assert_eq!(race_registry.registration_generation(&race_id), Some(1));
+        assert!(race_registry.registration_generation(&race_id) > Some(g0));
     }
 
     fn build_worker(url: &str, drain_secs: u64, status: WorkerStatus) -> Arc<dyn Worker> {
@@ -814,10 +817,11 @@ mod tests {
             let host = make_host(&[Arc::clone(&worker)]);
             let registry = &host.worker_registry;
             let worker_id = registry.get_id_by_url(url).expect("registered");
+            let g0 = registry.registration_generation(&worker_id).expect("gen");
             let mut ctx = make_context(Arc::clone(&host), vec![Arc::clone(&worker)]);
             ctx.data.config.expected_revisions = Some(HashMap::from([(
                 WorkerRemovalRequest::generation_pin(&worker_id),
-                Some(0),
+                Some(g0),
             )]));
 
             let result = registry.with_another_write_before_the_lock(
@@ -845,9 +849,8 @@ mod tests {
             let current = registry.get(&worker_id).expect("rebuilt worker stands");
             assert_eq!(current.revision(), 1, "{label}");
             if is_registration {
-                assert_eq!(
-                    registry.registration_generation(&worker_id),
-                    Some(1),
+                assert!(
+                    registry.registration_generation(&worker_id) > Some(g0),
                     "{label}"
                 );
                 assert_eq!(current.status(), WorkerStatus::Ready, "{label}");
@@ -862,7 +865,7 @@ mod tests {
             } else {
                 assert_eq!(
                     registry.registration_generation(&worker_id),
-                    Some(0),
+                    Some(g0),
                     "{label}"
                 );
                 assert_eq!(current.status(), WorkerStatus::Draining, "{label}");
@@ -1145,12 +1148,14 @@ mod tests {
             let registry = Arc::clone(&host.worker_registry);
             let r0_id = registry.get_id_by_url(&r0_url).expect("r0 registered");
             let r1_id = registry.get_id_by_url(&r1_url).expect("r1 registered");
+            let r0_gen = registry.registration_generation(&r0_id).expect("r0 gen");
+            let r1_gen = registry.registration_generation(&r1_id).expect("r1 gen");
             let mut ctx = make_pinned_context(
                 Arc::clone(&host),
                 vec![Arc::clone(&r0), Arc::clone(&r1)],
                 HashMap::from([
-                    (WorkerRemovalRequest::generation_pin(&r0_id), Some(0)),
-                    (WorkerRemovalRequest::generation_pin(&r1_id), Some(0)),
+                    (WorkerRemovalRequest::generation_pin(&r0_id), Some(r0_gen)),
+                    (WorkerRemovalRequest::generation_pin(&r1_id), Some(r1_gen)),
                 ]),
             );
 
@@ -1227,10 +1232,11 @@ mod tests {
             let host = make_host(&[Arc::clone(&w)]);
             let registry = Arc::clone(&host.worker_registry);
             let id = registry.get_id_by_url(&solo_url).expect("registered");
+            let g0 = registry.registration_generation(&id).expect("gen");
             let mut ctx = make_pinned_context(
                 Arc::clone(&host),
                 vec![Arc::clone(&w)],
-                HashMap::from([(WorkerRemovalRequest::generation_pin(&id), Some(0))]),
+                HashMap::from([(WorkerRemovalRequest::generation_pin(&id), Some(g0))]),
             );
             let start = tokio::time::Instant::now();
             assert_eq!(
@@ -1268,12 +1274,14 @@ mod tests {
             let registry = Arc::clone(&host.worker_registry);
             let r0_id = registry.get_id_by_url(&r0_url).expect("r0 registered");
             let r1_id = registry.get_id_by_url(&r1_url).expect("r1 registered");
+            let r0_gen = registry.registration_generation(&r0_id).expect("r0 gen");
+            let r1_gen = registry.registration_generation(&r1_id).expect("r1 gen");
             let mut ctx = make_pinned_context(
                 Arc::clone(&host),
                 vec![Arc::clone(&r0), Arc::clone(&r1)],
                 HashMap::from([
-                    (WorkerRemovalRequest::generation_pin(&r0_id), Some(0)),
-                    (WorkerRemovalRequest::generation_pin(&r1_id), Some(0)),
+                    (WorkerRemovalRequest::generation_pin(&r0_id), Some(r0_gen)),
+                    (WorkerRemovalRequest::generation_pin(&r1_id), Some(r1_gen)),
                 ]),
             );
             let start = tokio::time::Instant::now();
@@ -1517,12 +1525,14 @@ mod tests {
                 let registry = Arc::clone(&host.worker_registry);
                 let r0_id = registry.get_id_by_url(&r0_url).expect("r0 registered");
                 let r1_id = registry.get_id_by_url(&r1_url).expect("r1 registered");
+                let r0_gen = registry.registration_generation(&r0_id).expect("r0 gen");
+                let r1_gen = registry.registration_generation(&r1_id).expect("r1 gen");
                 let mut ctx = make_pinned_context(
                     Arc::clone(&host),
                     vec![Arc::clone(&r0), Arc::clone(&r1)],
                     HashMap::from([
-                        (WorkerRemovalRequest::generation_pin(&r0_id), Some(0)),
-                        (WorkerRemovalRequest::generation_pin(&r1_id), Some(0)),
+                        (WorkerRemovalRequest::generation_pin(&r0_id), Some(r0_gen)),
+                        (WorkerRemovalRequest::generation_pin(&r1_id), Some(r1_gen)),
                     ]),
                 );
 
@@ -1561,7 +1571,7 @@ mod tests {
                     WorkerStatus::Draining,
                     "{label}/{case}: non-adopting carry must not make a drained rank Ready"
                 );
-                assert_eq!(registry.registration_generation(&r1_id), Some(0));
+                assert_eq!(registry.registration_generation(&r1_id), Some(r1_gen));
 
                 tokio::time::advance(Duration::from_secs(5)).await;
                 let (res, mut ctx) = step_handle.await.unwrap();
@@ -2132,5 +2142,354 @@ mod tests {
             );
             assert_eq!(alias_reg.get(&alias_id).unwrap().revision(), 0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_generation_pin_never_deletes_a_mesh_reimport_reusing_the_worker_id() {
+        let r0_url = "http://mesh-reuse-gen:8000@0";
+        let r1_url = "http://mesh-reuse-gen:8000@1";
+        let r0 = build_worker(r0_url, 10, WorkerStatus::Ready);
+        let r1 = build_worker(r1_url, 10, WorkerStatus::Pending);
+        let host = make_host(&[Arc::clone(&r0), Arc::clone(&r1)]);
+        let registry = Arc::clone(&host.worker_registry);
+        let r0_id = registry.get_id_by_url(r0_url).expect("r0 registered");
+        let r1_id = registry.get_id_by_url(r1_url).expect("r1 registered");
+        let r0_gen = registry.registration_generation(&r0_id).expect("r0 gen");
+        let r1_gen = registry.registration_generation(&r1_id).expect("r1 gen");
+
+        let mut ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&r0), Arc::clone(&r1)],
+            HashMap::from([
+                (WorkerRemovalRequest::generation_pin(&r0_id), Some(r0_gen)),
+                (WorkerRemovalRequest::generation_pin(&r1_id), Some(r1_gen)),
+            ]),
+        );
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only spawn awaited via the JoinHandle below"
+        )]
+        let drain_handle = tokio::spawn(async move {
+            let res = DrainWorkersStep.execute(&mut ctx).await;
+            (res, ctx)
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(
+            registry.get(&r0_id).unwrap().status(),
+            WorkerStatus::Draining
+        );
+        assert_eq!(
+            registry.get(&r1_id).unwrap().status(),
+            WorkerStatus::Draining
+        );
+        assert!(!drain_handle.is_finished());
+
+        assert!(registry.remove(&r1_id).is_some());
+        registry.on_remote_worker_state(&RemoteWorkerState {
+            worker_id: r1_id.as_str().to_string(),
+            model_id: "llama".to_string(),
+            url: r1_url.to_string(),
+            health: true,
+            version: 2,
+            spec: vec![],
+        });
+        assert_eq!(registry.get_id_by_url(r1_url), Some(r1_id.clone()));
+        assert_eq!(registry.get(&r1_id).unwrap().status(), WorkerStatus::Ready);
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (res, mut ctx) = drain_handle.await.unwrap();
+        assert_eq!(res.unwrap(), StepResult::Success);
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(registry.get(&r0_id).is_none(), "r0 leaves");
+        assert!(
+            registry.get(&r1_id).is_some(),
+            "stale generation pin must not delete a mesh reimport reusing the worker id"
+        );
+        assert_ne!(
+            registry.registration_generation(&r1_id),
+            Some(r1_gen),
+            "reused worker id must receive a distinct registration generation"
+        );
+    }
+
+    #[test]
+    fn a_transparent_basic_worker_wrapper_sharing_runtime_is_rejected_on_carry() {
+        use crate::identity::basic::BasicWorker;
+
+        #[repr(transparent)]
+        #[derive(Debug)]
+        struct TransparentBasicWrapper(BasicWorker);
+
+        #[async_trait]
+        impl Worker for TransparentBasicWrapper {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self.0.as_any()
+            }
+            fn url(&self) -> &str {
+                self.0.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.0.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.0.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.0.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.0.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.0.set_status(status);
+            }
+            fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+                self.0.runtime_state()
+            }
+            fn load(&self) -> usize {
+                self.0.load()
+            }
+            fn increment_load(&self) {
+                self.0.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.0.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.0.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.0.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.0.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.0.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.0.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.0.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.0.metadata()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.0.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.0.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.0.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.0.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.0.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.0.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.0.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.0.engine_connection().await
+            }
+        }
+
+        let url = "http://transparent-wrapper-alias:8000";
+        let base = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .status(WorkerStatus::Ready)
+            .build();
+        let shared_wrapper: Arc<dyn Worker> = Arc::new(TransparentBasicWrapper(base.clone()));
+        let registry = WorkerRegistry::new();
+        let id = registry.register(Arc::new(base)).expect("registered");
+
+        assert!(
+            !registry.replace(&id, Arc::clone(&shared_wrapper)),
+            "repr(transparent) wrapper forwarding as_any must be rejected on replace"
+        );
+        assert!(
+            !registry.replace_claiming_local(&id, shared_wrapper, 0),
+            "repr(transparent) wrapper forwarding as_any must be rejected on replace_claiming_local"
+        );
+        assert_eq!(registry.get(&id).unwrap().revision(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_draining_carry_with_drain_mark_above_public_revision_is_rejected_without_stranding()
+    {
+        let url = "http://diverged-drain-mark:8000";
+        let w0 = build_worker(url, 10, WorkerStatus::Ready);
+        let host = make_host(&[Arc::clone(&w0)]);
+        let registry = Arc::clone(&host.worker_registry);
+        let id = registry.get_id_by_url(url).expect("w0 registered");
+
+        let fixed_zero: Arc<dyn Worker> = Arc::new(NonAdoptingWorker {
+            inner: build_worker(url, 10, WorkerStatus::Ready),
+            allow_status_write: true,
+            expose_runtime: true,
+            expose_basic: false,
+            fixed_zero_revision: true,
+            own_revision: None,
+        });
+        assert_eq!(
+            registry.register_or_replace_clearing_drain(Arc::clone(&fixed_zero)),
+            id
+        );
+        let current = registry.get(&id).expect("fixed-zero registered");
+        assert_eq!(current.revision(), 0);
+        assert_eq!(current.runtime_state().unwrap().revision(), 1);
+
+        let mut pin0_ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&current)],
+            HashMap::from([(id.as_str().to_string(), Some(0))]),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only spawn awaited via the JoinHandle below"
+        )]
+        let drain_handle = tokio::spawn(async move {
+            let res = DrainWorkersStep.execute(&mut pin0_ctx).await;
+            (res, pin0_ctx)
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
+        assert_eq!(
+            registry
+                .get(&id)
+                .unwrap()
+                .runtime_state()
+                .unwrap()
+                .drained_at(),
+            1
+        );
+        assert!(!drain_handle.is_finished());
+
+        let carried = registry.replace(&id, build_worker(url, 10, WorkerStatus::Ready));
+        let claimed =
+            registry.replace_claiming_local(&id, build_worker(url, 10, WorkerStatus::Ready), 0);
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (res, mut pin0_ctx) = drain_handle.await.unwrap();
+        assert_eq!(res.unwrap(), StepResult::Success);
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut pin0_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            registry.get(&id).is_none(),
+            "pin-0 removal must not strand worker when runtime drain mark exceeded public revision"
+        );
+        assert!(
+            !carried,
+            "carry must reject draining predecessor whose drain mark exceeds public revision"
+        );
+        assert!(
+            !claimed,
+            "replace_claiming_local must reject draining predecessor whose drain mark exceeds public revision"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_revision_pin_cannot_remove_a_draining_runtimeless_worker_at_a_newer_revision()
+    {
+        use crate::identity::basic::worker_runtime;
+
+        let url = "http://runtimeless-stale-pin:8000";
+        let make_runtimeless = || -> Arc<dyn Worker> {
+            Arc::new(NonAdoptingWorker {
+                inner: build_worker(url, 10, WorkerStatus::Ready),
+                allow_status_write: true,
+                expose_runtime: false,
+                expose_basic: false,
+                fixed_zero_revision: false,
+                own_revision: Some(AtomicU64::new(0)),
+            })
+        };
+
+        let w0 = make_runtimeless();
+        assert!(worker_runtime(w0.as_ref()).is_none());
+        let host = make_host(&[Arc::clone(&w0)]);
+        let registry = Arc::clone(&host.worker_registry);
+        let id = registry.get_id_by_url(url).expect("w0 registered");
+
+        let mut stale_ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&w0)],
+            HashMap::from([(id.as_str().to_string(), Some(0))]),
+        );
+
+        let w1 = make_runtimeless();
+        assert!(worker_runtime(w1.as_ref()).is_none());
+        assert_eq!(
+            registry.register_or_replace_clearing_drain(Arc::clone(&w1)),
+            id
+        );
+        let live = registry.get(&id).expect("w1 stands");
+        assert_eq!(live.revision(), 1);
+
+        let mut newer_ctx = make_pinned_context(
+            Arc::clone(&host),
+            vec![Arc::clone(&live)],
+            HashMap::from([(id.as_str().to_string(), Some(1))]),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only spawn awaited via the JoinHandle below"
+        )]
+        let newer_drain = tokio::spawn(async move {
+            let res = DrainWorkersStep.execute(&mut newer_ctx).await;
+            (res, newer_ctx)
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
+        assert!(!newer_drain.is_finished());
+
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut stale_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(
+            registry.get(&id).is_some(),
+            "stale rev-0 pin must not remove a newer rev-1 runtimeless worker mid-settle"
+        );
+        assert!(stale_ctx.data.removed_workers.is_empty());
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (res, mut newer_ctx) = newer_drain.await.unwrap();
+        assert_eq!(res.unwrap(), StepResult::Success);
+        assert_eq!(
+            RemoveFromWorkerRegistryStep
+                .execute(&mut newer_ctx)
+                .await
+                .unwrap(),
+            StepResult::Success
+        );
+        assert!(registry.get(&id).is_none());
+        assert_eq!(newer_ctx.data.removed_workers.len(), 1);
     }
 }

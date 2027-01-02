@@ -1862,15 +1862,7 @@ pub(crate) fn worker_runtime(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> 
 }
 
 pub(crate) fn is_basic_worker(worker: &dyn Worker) -> bool {
-    worker
-        .as_any()
-        .downcast_ref::<BasicWorker>()
-        .is_some_and(|basic| {
-            std::ptr::eq(
-                std::ptr::from_ref(worker).cast::<()>(),
-                std::ptr::from_ref(basic).cast::<()>(),
-            )
-        })
+    basic_worker(worker).is_some()
 }
 
 #[async_trait]

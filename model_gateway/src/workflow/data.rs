@@ -55,9 +55,10 @@ pub trait WorkerRegistrationData: WorkflowData {
         None
     }
 
-    /// Ids that a `CreateOnly` run of [`crate::workflow::RegisterWorkersStep`] acquired, pushed as
-    /// each lands (other modes push none); clones share the list.
-    fn registered_ids(&self) -> Option<&Arc<Mutex<Vec<WorkerId>>>> {
+    /// Ids and registration generations that a `CreateOnly` run of
+    /// [`crate::workflow::RegisterWorkersStep`] acquired, pushed as each lands (other modes push
+    /// none); clones share the list.
+    fn registered_ids(&self) -> Option<&RegisteredIds> {
         None
     }
 
@@ -66,11 +67,14 @@ pub trait WorkerRegistrationData: WorkflowData {
     }
 }
 
+/// Acquired worker ids paired with their registration generation tokens.
+pub type RegisteredIds = Arc<Mutex<Vec<(WorkerId, u64)>>>;
+
 /// What the gateway's own steps keep on a registration between them.
 #[derive(Debug, Clone, Default)]
 pub struct RegistrationNotes {
     pub symphony_table: Option<&'static str>,
-    pub registered_ids: Arc<Mutex<Vec<WorkerId>>>,
+    pub registered_ids: RegisteredIds,
     pub registration_admission: Option<u64>,
 }
 
@@ -107,7 +111,7 @@ impl WorkerRegistrationData for WorkerWorkflowData {
         self.expected_pool_tls_digest
     }
 
-    fn registered_ids(&self) -> Option<&Arc<Mutex<Vec<WorkerId>>>> {
+    fn registered_ids(&self) -> Option<&RegisteredIds> {
         Some(&self.host_notes.registered_ids)
     }
 

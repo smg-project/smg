@@ -140,6 +140,9 @@ async fn registered_entries_guards_discovery_create_only_by_generation() {
         .expect("both ranks register");
     let r0 = registry.get_id_by_url(&format!("{base}@0")).unwrap();
     let r1 = registry.get_id_by_url(&format!("{base}@1")).unwrap();
+    let r0_gen = registry.registration_generation(&r0).unwrap();
+    let r1_gen = registry.registration_generation(&r1).unwrap();
+    assert_ne!(r0_gen, r1_gen);
     let state = WorkflowState::new(
         WorkflowInstanceId::new(),
         WorkflowId::new("worker_registration"),
@@ -150,8 +153,8 @@ async fn registered_entries_guards_discovery_create_only_by_generation() {
     assert_eq!(
         registered_entries(&registry, &state),
         HashMap::from([
-            (WorkerRemovalRequest::generation_pin(&r0), Some(0)),
-            (WorkerRemovalRequest::generation_pin(&r1), Some(0)),
+            (WorkerRemovalRequest::generation_pin(&r0), Some(r0_gen)),
+            (WorkerRemovalRequest::generation_pin(&r1), Some(r1_gen)),
         ])
     );
 
@@ -161,7 +164,25 @@ async fn registered_entries_guards_discovery_create_only_by_generation() {
     );
     assert_eq!(
         registered_entries(&registry, &state),
-        HashMap::from([(WorkerRemovalRequest::generation_pin(&r1), Some(0))])
+        HashMap::from([(WorkerRemovalRequest::generation_pin(&r1), Some(r1_gen))])
+    );
+
+    registry.remove(&r1);
+    registry.on_remote_worker_state(&smg_worker::registry::RemoteWorkerState {
+        worker_id: r1.as_str().to_string(),
+        model_id: "llama".to_string(),
+        url: format!("{base}@1"),
+        health: true,
+        version: 2,
+        spec: vec![],
+    });
+    assert_eq!(
+        registry.get_id_by_url(&format!("{base}@1")),
+        Some(r1.clone())
+    );
+    assert!(
+        registered_entries(&registry, &state).is_empty(),
+        "mesh reimport reusing worker id must not match stale registration generation"
     );
 
     registry.remove(&r1);
@@ -259,7 +280,7 @@ fn upsert_replaces_the_worker_at_the_same_url() {
     let registry = WorkerRegistry::new();
     let original_id = registry.register(worker("original-model")).unwrap();
 
-    let new_id = register_worker(
+    let (new_id, _) = register_worker(
         &registry,
         worker("replacement-model"),
         &WorkerRegistrationMode::Upsert,
@@ -385,7 +406,7 @@ fn replace_by_id_applies_the_new_spec() {
     let registry = WorkerRegistry::new();
     let original_id = registry.register(worker("original-model")).unwrap();
 
-    let new_id = register_worker(
+    let (new_id, _) = register_worker(
         &registry,
         worker("replacement-model"),
         &replace_by_id(&original_id, 0),

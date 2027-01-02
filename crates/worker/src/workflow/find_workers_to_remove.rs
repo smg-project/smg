@@ -335,14 +335,15 @@ mod tests {
     #[tokio::test]
     async fn a_generation_pin_removes_carry_rebuilds_and_keeps_re_registrations() {
         let registry = Arc::new(WorkerRegistry::new());
-        let r0 = registry.register(rank(0)).unwrap();
-        let r1 = registry.register(rank(1)).unwrap();
+        let (r0, g0) = registry.register_with_generation(rank(0)).unwrap();
+        let (r1, g1) = registry.register_with_generation(rank(1)).unwrap();
+        assert_ne!(g0, g1);
         assert!(registry.replace_claiming_local(&r0, rank(0), 0));
         assert_eq!(registry.register_or_replace_clearing_drain(rank(1)), r1);
 
         let pins = HashMap::from([
-            (WorkerRemovalRequest::generation_pin(&r0), Some(0)),
-            (WorkerRemovalRequest::generation_pin(&r1), Some(0)),
+            (WorkerRemovalRequest::generation_pin(&r0), Some(g0)),
+            (WorkerRemovalRequest::generation_pin(&r1), Some(g1)),
         ]);
         remove_pinned(&registry, pins, || ()).await;
 
@@ -350,7 +351,7 @@ mod tests {
         assert!(registry.get(&r1).is_some(), "re-registered rank stays");
 
         let merged = HashMap::from([
-            (WorkerRemovalRequest::generation_pin(&r1), Some(0)),
+            (WorkerRemovalRequest::generation_pin(&r1), Some(g1)),
             (r1.as_str().to_owned(), Some(1)),
         ]);
         remove_pinned(&registry, merged, || ()).await;
@@ -358,7 +359,7 @@ mod tests {
 
         let orphan = rank(0);
         let absent_id = WorkerId::new();
-        let guarded = HashMap::from([(WorkerRemovalRequest::generation_pin(&absent_id), Some(0))]);
+        let guarded = HashMap::from([(WorkerRemovalRequest::generation_pin(&absent_id), Some(g0))]);
         assert!(
             !pin_matches(&registry, &guarded, &absent_id, orphan.as_ref()),
             "guarded generation pin rejects when generation is unavailable"

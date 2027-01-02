@@ -26,7 +26,9 @@ use crate::{
         common::{pd_admission, snapshot::WorkerRegistry},
         grpc::regular::symphony::telemetry,
     },
-    workflow::data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode},
+    workflow::data::{
+        require_app_context, RegisteredIds, WorkerRegistrationData, WorkerRegistrationMode,
+    },
 };
 
 /// Registers workers in the registry, singly or as a batch.
@@ -56,13 +58,13 @@ pub fn registered_entries<D: WorkerRegistrationData>(
             let is_api = state.context.data.asker() == WorkerJobAsker::Api;
             return ids
                 .iter()
-                .filter_map(|id| {
+                .filter_map(|(id, generation)| {
                     registry.get(id)?;
                     if is_api {
                         Some((id.as_str().to_string(), None))
                     } else {
-                        (registry.registration_generation(id) == Some(0))
-                            .then(|| (WorkerRemovalRequest::generation_pin(id), Some(0)))
+                        (registry.registration_generation(id) == Some(*generation))
+                            .then(|| (WorkerRemovalRequest::generation_pin(id), Some(*generation)))
                     }
                 })
                 .collect();
@@ -164,12 +166,15 @@ fn register_worker(
     registry: &WorkerRegistry,
     worker: Arc<dyn Worker>,
     registration_mode: &WorkerRegistrationMode,
-) -> WorkflowResult<WorkerId> {
+) -> WorkflowResult<(WorkerId, Option<u64>)> {
     match registration_mode {
         WorkerRegistrationMode::CreateOnly => registry
-            .register(worker.clone())
+            .register_with_generation(worker.clone())
+            .map(|(id, generation)| (id, Some(generation)))
             .ok_or_else(|| step_failed(format!("Worker {} already exists", worker.redacted_url()))),
-        WorkerRegistrationMode::Upsert => Ok(registry.register_or_replace_clearing_drain(worker)),
+        WorkerRegistrationMode::Upsert => {
+            Ok((registry.register_or_replace_clearing_drain(worker), None))
+        }
         WorkerRegistrationMode::ReplaceById {
             worker_id,
             expected_revision,
@@ -181,7 +186,7 @@ fn register_worker(
                 worker,
                 *expected_revision,
             ) {
-                Ok(worker_id)
+                Ok((worker_id, None))
             } else {
                 Err(step_failed(format!(
                     "Worker {} at {address} is no longer at revision {expected_revision} or \
@@ -227,7 +232,7 @@ fn write_batch(
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
     symphony_table: Option<&'static str>,
-    registered_ids: Option<&Arc<Mutex<Vec<WorkerId>>>>,
+    registered_ids: Option<&RegisteredIds>,
     notify_admission: Option<u64>,
 ) -> WorkflowResult<()> {
     let _writes = WRITES.lock();
@@ -242,9 +247,10 @@ fn write_batch(
     let mut worker_ids = Vec::with_capacity(workers.len());
     registry.batch_membership(workers.len(), || -> WorkflowResult<()> {
         for worker in workers {
-            let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
-            if let Some(ids) = registered_ids {
-                ids.lock().push(worker_id.clone());
+            let (worker_id, generation) =
+                register_worker(registry, Arc::clone(worker), registration_mode)?;
+            if let (Some(ids), Some(generation)) = (registered_ids, generation) {
+                ids.lock().push((worker_id.clone(), generation));
             }
             if let (Some(admission), Some(engines)) =
                 (notify_admission, app_context.workflow_engines.get())

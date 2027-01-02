@@ -826,6 +826,8 @@ pub struct WorkerRegistry<G> {
 
     registration_generations: Arc<DashMap<WorkerId, u64>>,
 
+    next_registration_generation: AtomicU64,
+
     import_records: Arc<DashMap<WorkerId, ImportRecord>>,
 
     event_tx: broadcast::Sender<WorkerEvent>,
@@ -909,6 +911,7 @@ impl<G: Generation> WorkerRegistry<G> {
             retry_overrides_stored: AtomicUsize::new(0),
             worker_origins: Arc::new(DashMap::with_shard_amount(capped_shards)),
             registration_generations: Arc::new(DashMap::with_shard_amount(capped_shards)),
+            next_registration_generation: AtomicU64::new(1),
             import_records: Arc::new(DashMap::with_shard_amount(capped_shards)),
             // A lagged subscriber forces a full state resync, so the capacity should comfortably
             // exceed realistic worker counts.
@@ -936,9 +939,14 @@ impl<G: Generation> WorkerRegistry<G> {
         self.worker_origins.get(worker_id).map(|entry| *entry)
     }
 
-    /// Monotonic count of full registrations under `worker_id` (`None` when absent).
+    /// Non-repeating token allocated on each full registration under `worker_id` (`None` when absent).
     pub fn registration_generation(&self, worker_id: &WorkerId) -> Option<u64> {
         self.registration_generations.get(worker_id).map(|e| *e)
+    }
+
+    fn next_registration_generation(&self) -> u64 {
+        self.next_registration_generation
+            .fetch_add(1, Ordering::Relaxed)
     }
 
     /// Whether a worker this node owns serves the canonical model `model_id`.
@@ -1980,6 +1988,11 @@ impl<G: Generation> WorkerRegistry<G> {
         self.register_inner(worker, WorkerOrigin::Local, true)
     }
 
+    /// Register a new local worker and return its id with its unique registration generation.
+    pub fn register_with_generation(&self, worker: Arc<dyn Worker>) -> Option<(WorkerId, u64)> {
+        self.register_inner_with_generation(worker, WorkerOrigin::Local, true)
+    }
+
     /// Register or replace a worker (upsert).
     pub fn register_or_replace(&self, worker: Arc<dyn Worker>) -> WorkerId {
         self.upsert(worker, ReplacementStatus::Inherit)
@@ -2064,16 +2077,16 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Replace the worker under `worker_id` with `new_worker` at the same URL; `false` when it is
     /// gone, the URL differs, runtime state cannot be preserved or verified independent,
-    /// `new_worker` cannot raise its revision past the predecessor's, or it cannot hold a
-    /// `Draining` predecessor's status and drain mark.
+    /// `new_worker` cannot raise its revision past the predecessor's, or a `Draining`
+    /// predecessor's status and drain mark cannot be preserved.
     pub fn replace(&self, worker_id: &WorkerId, new_worker: Arc<dyn Worker>) -> bool {
         self.replace_inner(worker_id, new_worker, None, None, None)
     }
 
     /// Replace an existing worker and claim local ownership of its URL; `false` when it is gone,
     /// its revision is not `expected_revision`, runtime state cannot be preserved or verified
-    /// independent, `new_worker` cannot raise its revision past the predecessor's, or it cannot
-    /// hold a `Draining` predecessor's status and drain mark.
+    /// independent, `new_worker` cannot raise its revision past the predecessor's, or a `Draining`
+    /// predecessor's status and drain mark cannot be preserved.
     pub fn replace_claiming_local(
         &self,
         worker_id: &WorkerId,
@@ -2214,6 +2227,11 @@ impl<G: Generation> WorkerRegistry<G> {
             replacement == Replacement::Carry && old_worker.status() == WorkerStatus::Draining;
         if replacement == Replacement::Carry {
             let reject_carry = match (&old_runtime, &new_runtime) {
+                _ if preserve_drain
+                    && old_drained_at.is_some_and(|mark| mark > old_worker.revision()) =>
+                {
+                    Some("predecessor drain mark exceeds public revision")
+                }
                 (Some(old_rt), Some(new_rt)) if Arc::ptr_eq(old_rt, new_rt) => {
                     if !is_basic_worker(new_worker.as_ref()) {
                         Some("replacement shares predecessor runtime state")
@@ -2236,8 +2254,10 @@ impl<G: Generation> WorkerRegistry<G> {
                 (None, None) if preserve_drain => {
                     Some("replacement cannot preserve runtime drain mark")
                 }
-                (Some(_), Some(new_rt)) => {
-                    new_rt.raise_revision_to(next_revision);
+                (_, new_rt) => {
+                    if let Some(rt) = new_rt {
+                        rt.raise_revision_to(next_revision);
+                    }
                     new_worker.raise_revision_to(next_revision);
                     if new_worker.revision() < next_revision {
                         Some("replacement did not preserve revision monotonicity")
@@ -2245,22 +2265,8 @@ impl<G: Generation> WorkerRegistry<G> {
                         if new_worker.status() != WorkerStatus::Draining {
                             new_worker.set_status(WorkerStatus::Draining);
                         }
-                        if new_worker.status() == WorkerStatus::Draining {
-                            if let Some(mark) = old_drained_at {
-                                new_rt.set_drained_at(mark);
-                            }
-                            None
-                        } else {
-                            Some("replacement did not preserve Draining status")
-                        }
-                    } else {
-                        None
-                    }
-                }
-                (None, None) => {
-                    new_worker.raise_revision_to(next_revision);
-                    if new_worker.revision() < next_revision {
-                        Some("replacement did not preserve revision monotonicity")
+                        (new_worker.status() != WorkerStatus::Draining)
+                            .then_some("replacement did not preserve Draining status")
                     } else {
                         None
                     }
@@ -2293,20 +2299,14 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut promote_to_ready = false;
         let prepare = || {
             if replacement == Replacement::Registration {
-                *self
-                    .registration_generations
-                    .entry(worker_id.clone())
-                    .or_default() += 1;
+                self.registration_generations
+                    .insert(worker_id.clone(), self.next_registration_generation());
             }
             if new_worker.inherit_shared_state_from(&*old_worker) {
-                if let Some(rt) =
-                    worker_runtime(new_worker.as_ref()).filter(|rt| rt.revision() < next_revision)
-                {
+                if let Some(rt) = worker_runtime(new_worker.as_ref()) {
                     rt.raise_revision_to(next_revision);
                 }
-                if new_worker.revision() < next_revision {
-                    new_worker.raise_revision_to(next_revision);
-                }
+                new_worker.raise_revision_to(next_revision);
             } else {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
@@ -3289,6 +3289,16 @@ impl<G: Generation> WorkerRegistry<G> {
         origin: WorkerOrigin,
         use_reservation: bool,
     ) -> Option<WorkerId> {
+        self.register_inner_with_generation(worker, origin, use_reservation)
+            .map(|(id, _)| id)
+    }
+
+    fn register_inner_with_generation(
+        &self,
+        worker: Arc<dyn Worker>,
+        origin: WorkerOrigin,
+        use_reservation: bool,
+    ) -> Option<(WorkerId, u64)> {
         let _drain = DrainPromotionsGuard::new(self);
         let _write = self.atomic_gate.enter_write();
         let worker_id = match self.url_to_id.entry(worker.url().to_string()) {
@@ -3329,7 +3339,7 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(lock);
             drop(_write);
             drop(_drain);
-            return self.register_inner(worker, origin, use_reservation);
+            return self.register_inner_with_generation(worker, origin, use_reservation);
         }
 
         // Checking under `global_routing_update` also serializes against a mesh reimport that
@@ -3347,7 +3357,9 @@ impl<G: Generation> WorkerRegistry<G> {
         // Before the worker becomes visible: with no origin it would read as mesh-imported, and a
         // load publish that sees the handle must find all of its models.
         self.worker_origins.insert(worker_id.clone(), origin);
-        self.registration_generations.insert(worker_id.clone(), 0);
+        let generation = self.next_registration_generation();
+        self.registration_generations
+            .insert(worker_id.clone(), generation);
         self.record_registered_models(&worker, model_ids.iter().map(String::as_str));
         // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
         // builds then, and a still-retired address hands out no-op ones.
@@ -3417,7 +3429,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
         drop(_guard);
         drop(lock);
-        Some(worker_id)
+        Some((worker_id, generation))
     }
 
     fn add_worker_to_model_index(

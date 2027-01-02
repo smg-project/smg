@@ -189,36 +189,55 @@ fn registration_generation_increments_on_registration_and_holds_across_carry_reb
     let url = "http://gen-test:8000";
     let build = || Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>;
 
-    let id = registry.register(build()).expect("initial register");
+    let (id, g0) = registry
+        .register_with_generation(build())
+        .expect("initial register");
     assert_eq!(registry.get(&id).unwrap().revision(), 0);
-    assert_eq!(registry.registration_generation(&id), Some(0));
+    assert_eq!(registry.registration_generation(&id), Some(g0));
 
     assert!(registry.replace_claiming_local(&id, build(), 0));
     assert_eq!(registry.get(&id).unwrap().revision(), 1);
-    assert_eq!(registry.registration_generation(&id), Some(0));
+    assert_eq!(registry.registration_generation(&id), Some(g0));
 
     assert!(registry.replace(&id, build()));
     assert_eq!(registry.get(&id).unwrap().revision(), 2);
-    assert_eq!(registry.registration_generation(&id), Some(0));
+    assert_eq!(registry.registration_generation(&id), Some(g0));
 
     assert_eq!(registry.register_or_replace_clearing_drain(build()), id);
     assert_eq!(registry.get(&id).unwrap().revision(), 3);
-    assert_eq!(registry.registration_generation(&id), Some(1));
+    let g1 = registry.registration_generation(&id).unwrap();
+    assert!(g1 > g0);
 
     assert!(registry.replace_claiming_local(&id, build(), 3));
     assert_eq!(registry.get(&id).unwrap().revision(), 4);
-    assert_eq!(registry.registration_generation(&id), Some(1));
+    assert_eq!(registry.registration_generation(&id), Some(g1));
 
     assert_eq!(registry.register_or_replace(build()), id);
     assert_eq!(registry.get(&id).unwrap().revision(), 5);
-    assert_eq!(registry.registration_generation(&id), Some(2));
+    let g2 = registry.registration_generation(&id).unwrap();
+    assert!(g2 > g1);
 
     assert!(registry.replace_claiming_local_unless_draining(&id, build(), 5));
     assert_eq!(registry.get(&id).unwrap().revision(), 6);
-    assert_eq!(registry.registration_generation(&id), Some(3));
+    let g3 = registry.registration_generation(&id).unwrap();
+    assert!(g3 > g2);
 
     assert!(registry.remove(&id).is_some());
     assert_eq!(registry.registration_generation(&id), None);
+
+    registry.on_remote_worker_state(&RemoteWorkerState {
+        worker_id: id.as_str().to_string(),
+        model_id: "llama".to_string(),
+        url: url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let g4 = registry.registration_generation(&id).unwrap();
+    assert!(
+        g4 > g3,
+        "reusing a removed worker id must allocate a non-repeating generation"
+    );
 }
 
 #[test]
@@ -339,7 +358,9 @@ fn registration_replacement_bumps_generation_before_revision_becomes_visible() {
     let url = "http://gen-order:8000";
     let registry = Arc::new(WorkerRegistry::new());
     let initial: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
-    let id = registry.register(initial).expect("initial register");
+    let (id, g0) = registry
+        .register_with_generation(initial)
+        .expect("initial register");
 
     let seen = Arc::new(Mutex::new(None));
     let seen_hook = Arc::clone(&seen);
@@ -362,15 +383,17 @@ fn registration_replacement_bumps_generation_before_revision_becomes_visible() {
             {
                 use crate::workflow::{pin, WorkerRemovalRequest};
                 let pins =
-                    HashMap::from([(WorkerRemovalRequest::generation_pin(&id_hook), Some(0))]);
+                    HashMap::from([(WorkerRemovalRequest::generation_pin(&id_hook), Some(g0))]);
                 *seen_pin_hook.lock().unwrap() = Some(pin(&reg_hook, Some(&pins), url));
             }
         }))),
     });
     assert_eq!(registry.register_or_replace_clearing_drain(upsert), id);
+    let g1 = registry.registration_generation(&id).unwrap();
+    assert!(g1 > g0);
     assert_eq!(
         *seen.lock().unwrap(),
-        Some((1, Some(1))),
+        Some((1, Some(g1))),
         "generation must already be bumped when revision 1 becomes visible"
     );
     #[cfg(feature = "workflow")]
@@ -379,10 +402,9 @@ fn registration_replacement_bumps_generation_before_revision_becomes_visible() {
         assert_eq!(
             *seen_pin.lock().unwrap(),
             Some(Pin::LeftAlone),
-            "concurrent pin() must not see revision 1 under generation 0"
+            "concurrent pin() must not see revision 1 under initial generation"
         );
     }
-    assert_eq!(registry.registration_generation(&id), Some(1));
 
     let carry_seen = Arc::new(Mutex::new(None));
     let carry_seen_hook = Arc::clone(&carry_seen);
@@ -398,7 +420,7 @@ fn registration_replacement_bumps_generation_before_revision_becomes_visible() {
         }))),
     });
     assert!(registry.replace_claiming_local(&id, carry, 1));
-    assert_eq!(*carry_seen.lock().unwrap(), Some((2, Some(1))));
+    assert_eq!(*carry_seen.lock().unwrap(), Some((2, Some(g1))));
 
     let non_adopting: Arc<dyn Worker> = Arc::new(ObserveOnInherit {
         inner: Arc::new(BasicWorkerBuilder::new(url).build()),
@@ -409,9 +431,9 @@ fn registration_replacement_bumps_generation_before_revision_becomes_visible() {
         registry.register_or_replace_clearing_drain(non_adopting),
         id
     );
-    assert_eq!(
-        registry.registration_generation(&id),
-        Some(2),
+    let g2 = registry.registration_generation(&id).unwrap();
+    assert!(
+        g2 > g1,
         "non-adopting registration must still advance the per-id generation"
     );
 }
@@ -419,10 +441,12 @@ fn registration_replacement_bumps_generation_before_revision_becomes_visible() {
 #[cfg(feature = "workflow")]
 #[test]
 fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_generation_pins() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use crate::{
         connection::engine::EngineConnection,
         health::resilience::ResolvedResilience,
-        identity::{error::WorkerResult, metadata::WorkerMetadata},
+        identity::{basic::worker_runtime, error::WorkerResult, metadata::WorkerMetadata},
         runtime::WorkerRuntime,
         workflow::{pin, Pin, WorkerRemovalRequest},
     };
@@ -432,6 +456,7 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
         adopt: bool,
         expose_runtime: bool,
         allow_status_write: bool,
+        own_revision: Option<AtomicU64>,
     }
 
     impl std::fmt::Debug for CustomReplaceWorker {
@@ -443,7 +468,11 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
     #[async_trait::async_trait]
     impl Worker for CustomReplaceWorker {
         fn as_any(&self) -> &dyn std::any::Any {
-            self.inner.as_any()
+            if self.expose_runtime {
+                self.inner.as_any()
+            } else {
+                self
+            }
         }
         fn url(&self) -> &str {
             self.inner.url()
@@ -461,7 +490,15 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
             self.inner.status()
         }
         fn revision(&self) -> u64 {
-            self.inner.revision()
+            match &self.own_revision {
+                Some(rev) => rev.load(Ordering::Acquire),
+                None => self.inner.revision(),
+            }
+        }
+        fn raise_revision_to(&self, floor: u64) {
+            if let Some(rev) = &self.own_revision {
+                rev.fetch_max(floor, Ordering::AcqRel);
+            }
         }
         fn set_status(&self, status: WorkerStatus) {
             if self.allow_status_write {
@@ -540,105 +577,126 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
             adopt,
             expose_runtime,
             allow_status_write,
+            own_revision: (!expose_runtime).then(|| AtomicU64::new(0)),
         })
     };
     let wrap =
         |adopt, expose_runtime| wrap_with(adopt, expose_runtime, true, WorkerStatus::Pending);
-    let id = registry.register(wrap(true, true)).expect("register");
+    let (id, g0) = registry
+        .register_with_generation(wrap(true, true))
+        .expect("register");
     let check_gen = |expected: u64| {
         let pins = HashMap::from([(WorkerRemovalRequest::generation_pin(&id), Some(expected))]);
         pin(&registry, Some(&pins), url)
     };
 
-    assert!(matches!(check_gen(0), Pin::Held { .. }), "initial gen 0");
+    assert!(matches!(check_gen(g0), Pin::Held { .. }), "initial gen");
 
-    // 1st full upsert: gen 0 -> 1.
     assert_eq!(
         registry.register_or_replace_clearing_drain(wrap(true, true)),
         id
     );
-    assert_eq!(check_gen(0), Pin::LeftAlone, "stale gen 0 rejected");
-    assert!(
-        matches!(check_gen(1), Pin::Held { .. }),
-        "live gen 1 matches"
-    );
+    let g1 = registry.registration_generation(&id).unwrap();
+    assert!(g1 > g0);
+    assert_eq!(check_gen(g0), Pin::LeftAlone, "stale g0 rejected");
+    assert!(matches!(check_gen(g1), Pin::Held { .. }), "live g1 matches");
 
-    // Non-adopting carry: must retain gen 1, never reset to 0, and advance revision monotonically.
     assert!(registry.replace(&id, wrap(false, true)));
     assert_eq!(registry.get(&id).unwrap().revision(), 2);
     assert_eq!(
-        check_gen(0),
+        check_gen(g0),
         Pin::LeftAlone,
-        "non-adopting carry must not revalidate stale gen 0 pin"
+        "non-adopting carry must not revalidate stale g0 pin"
     );
     assert!(
-        matches!(check_gen(1), Pin::Held { .. }),
-        "non-adopting carry retains gen 1"
+        matches!(check_gen(g1), Pin::Held { .. }),
+        "non-adopting carry retains g1"
     );
 
-    // Non-adopting full upsert: must advance 1 -> 2, never reset to 1.
     assert_eq!(
         registry.register_or_replace_clearing_drain(wrap(false, true)),
         id
     );
+    let g2 = registry.registration_generation(&id).unwrap();
+    assert!(g2 > g1);
     assert_eq!(registry.get(&id).unwrap().revision(), 3);
     assert_eq!(
-        check_gen(1),
+        check_gen(g1),
         Pin::LeftAlone,
-        "non-adopting upsert must not revalidate stale gen 1 pin"
+        "non-adopting upsert must not revalidate stale g1 pin"
     );
     assert!(
-        matches!(check_gen(2), Pin::Held { .. }),
-        "non-adopting upsert advances to gen 2"
+        matches!(check_gen(g2), Pin::Held { .. }),
+        "non-adopting upsert advances to g2"
     );
 
-    // Runtimeless full upsert: must advance 2 -> 3, never report 0.
+    let runtimeless_upsert = wrap(false, false);
+    assert!(
+        worker_runtime(runtimeless_upsert.as_ref()).is_none(),
+        "opaque runtimeless worker must expose no runtime via either path"
+    );
     assert_eq!(
-        registry.register_or_replace_clearing_drain(wrap(false, false)),
+        registry.register_or_replace_clearing_drain(runtimeless_upsert),
         id
     );
+    let g3 = registry.registration_generation(&id).unwrap();
+    assert!(g3 > g2);
     assert_eq!(registry.get(&id).unwrap().revision(), 4);
     assert_eq!(
-        check_gen(0),
+        check_gen(g0),
         Pin::LeftAlone,
-        "runtimeless worker must not match stale gen 0 pin"
+        "runtimeless worker must not match stale g0 pin"
     );
-    assert_eq!(check_gen(2), Pin::LeftAlone, "stale gen 2 rejected");
+    assert_eq!(check_gen(g2), Pin::LeftAlone, "stale g2 rejected");
     assert!(
-        matches!(check_gen(3), Pin::Held { .. }),
-        "runtimeless upsert advances to gen 3"
+        matches!(check_gen(g3), Pin::Held { .. }),
+        "runtimeless upsert advances to g3"
     );
 
-    // Runtimeless carry: must retain gen 3 and advance revision monotonically.
-    assert!(registry.replace(&id, wrap(false, false)));
+    let runtimeless_carry = wrap(false, false);
+    assert!(worker_runtime(runtimeless_carry.as_ref()).is_none());
+    assert!(registry.replace(&id, runtimeless_carry));
     assert_eq!(registry.get(&id).unwrap().revision(), 5);
-    assert_eq!(check_gen(0), Pin::LeftAlone);
-    assert!(matches!(check_gen(3), Pin::Held { .. }));
+    assert_eq!(check_gen(g0), Pin::LeftAlone);
+    assert!(matches!(check_gen(g3), Pin::Held { .. }));
 
-    // Carry over a Draining worker preserves Draining, or rejects if replacement cannot hold it.
+    assert_eq!(
+        registry.transition_status(&id, WorkerStatus::Draining),
+        Some((WorkerStatus::Pending, WorkerStatus::Draining))
+    );
+    assert!(!registry.replace(&id, wrap(false, false)));
+    assert!(!registry.replace(&id, wrap_with(false, true, true, WorkerStatus::Ready)));
+    assert_eq!(registry.get(&id).unwrap().revision(), 5);
+
+    assert_eq!(
+        registry.register_or_replace_clearing_drain(wrap(false, true)),
+        id
+    );
+    let g4 = registry.registration_generation(&id).unwrap();
+    assert!(g4 > g3);
+    assert_eq!(registry.get(&id).unwrap().revision(), 6);
     assert_eq!(
         registry.transition_status(&id, WorkerStatus::Draining),
         Some((WorkerStatus::Pending, WorkerStatus::Draining))
     );
     assert!(registry.replace(&id, wrap_with(false, true, true, WorkerStatus::Ready)));
-    assert_eq!(registry.get(&id).unwrap().revision(), 6);
+    assert_eq!(registry.get(&id).unwrap().revision(), 7);
     assert_eq!(
         registry.get(&id).unwrap().status(),
         WorkerStatus::Draining,
         "non-adopting carry must preserve Draining status"
     );
     assert!(!registry.replace(&id, wrap_with(false, true, false, WorkerStatus::Ready)));
-    assert_eq!(registry.get(&id).unwrap().revision(), 6);
+    assert_eq!(registry.get(&id).unwrap().revision(), 7);
     assert_eq!(
         registry.get(&id).unwrap().status(),
         WorkerStatus::Draining,
         "un-drainable non-adopting carry must be rejected"
     );
-    assert!(matches!(check_gen(3), Pin::Held { .. }));
+    assert!(matches!(check_gen(g4), Pin::Held { .. }));
 
-    // Removed worker: pin returns Absent.
     assert!(registry.remove(&id).is_some());
-    assert_eq!(check_gen(3), Pin::Absent);
+    assert_eq!(check_gen(g4), Pin::Absent);
 }
 
 #[test]

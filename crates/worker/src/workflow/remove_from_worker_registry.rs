@@ -73,7 +73,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                                         || (worker.status() == WorkerStatus::Draining
                                             && pinned.is_some_and(|rev| {
                                                 worker_runtime(worker.as_ref())
-                                                    .is_none_or(|rt| rt.drained_at() <= rev)
+                                                    .is_some_and(|rt| rt.drained_at() <= rev)
                                             }))
                                 });
                                 if removed.is_none() && registry.get(&worker_id).is_some() {
@@ -574,8 +574,8 @@ mod tests {
             let registry = Arc::new(WorkerRegistry::new());
             let found = build_worker(url);
             found.set_status(WorkerStatus::NotReady);
-            let found_id = registry
-                .register(Arc::clone(&found))
+            let (found_id, found_gen) = registry
+                .register_with_generation(Arc::clone(&found))
                 .expect("the worker registers");
             let mut ctx = make_context(
                 make_host(Arc::clone(&registry)),
@@ -583,7 +583,7 @@ mod tests {
                 vec![Arc::clone(&found)],
                 Some(HashMap::from([(
                     WorkerRemovalRequest::generation_pin(&found_id),
-                    Some(0),
+                    Some(found_gen),
                 )])),
             );
             let next = build_worker(url);
