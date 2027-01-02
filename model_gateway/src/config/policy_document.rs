@@ -479,11 +479,13 @@ impl RouterConfig {
     pub(crate) fn hosted_policy_with_caps(
         &self,
         labels: &BTreeMap<String, String>,
+        pd_runtime: Option<&'static str>,
         generation: u64,
         stages: &StageRegistry,
         caps: Option<&SchedulerSettings>,
     ) -> Result<(PolicySpec, AppliedSpec), String> {
-        let settings = self.routing_settings();
+        let mut settings = self.routing_settings();
+        settings.pd_runtime = pd_runtime.or(settings.pd_runtime);
         let document = match settings.policy_document_with_labels_in(labels, stages) {
             Ok(document) => document,
             Err(RoutingSettingsError::Label { reason, .. }) => return Err(reason),
@@ -575,6 +577,7 @@ impl RouterConfig {
             worker_overload_token_usage: self.worker_overload_token_usage,
             worker_overload_stated: self.worker_overload_stated,
             worker_overload_shed: self.worker_overload_shed,
+            pd_runtime: self.startup_worker_runtime_type.map(|r| r.as_str()),
         }
     }
 }

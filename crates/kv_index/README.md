@@ -517,9 +517,10 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
   (`--worker-warmup-thin-ratio`), receives a share of cache-miss traffic (plus one cache hit in
   `--worker-warmup-divert-every` while thin) until its index grows, keeping an empty index from
   starving while other workers hold prompts.
-- **Protection by default:** classic routing and prefill/decode pairs have overload steering by
-  default (8 waiting requests, 0.8 KV usage); plain workers under `--grand-central on` omit both
-  unless `--worker-overload-protection` or a threshold flag is given. A worker at or above
+- **Protection by default:** classic routing and vLLM, unknown, or mixed prefill/decode pairs have
+  overload steering by default (8 waiting requests, 0.8 KV usage); plain workers and homogeneous
+  SGLang or TokenSpeed PD pools under `--grand-central on` omit both unless
+  `--worker-overload-protection` or a threshold flag is given. A worker at or above
   `--worker-overload-waiting-requests` or `--worker-overload-token-usage` is skipped while another
   worker is under them; a fleet uniformly over them routes to its least-loaded worker. Shedding
   stays opt-in (`--worker-overload-shed`).

@@ -323,7 +323,30 @@ pub(super) fn written_with<'a>(
                 }
                 shared.bound.encode_side = true;
             }
-            write_policy(policy, config, profile, &mut shared)?;
+            // Unset `decode_policy` borrows `config.policy` directly.
+            if side == "decode"
+                && std::ptr::eq(policy, &config.policy)
+                && config.pd_runtime == Some("sglang")
+                && matches!(policy, PolicySettings::CacheAware { .. })
+            {
+                let mut check = Shared::default();
+                (check.block_size, check.boundaries, check.index) =
+                    (shared.block_size, shared.boundaries, shared.index);
+                write_policy(policy, config, profile, &mut check)?;
+                let mut probe = PolicySpec::pair_presets("round_robin", "cache_aware")?;
+                probe.profiles.insert("decode".into(), profile.clone());
+                check.write(&mut probe)?;
+                probe.validate()?;
+                (profile.score, profile.pick) = (vec!["least-load".into()], "best".into());
+                if let Some(p) = document.profiles.remove("decode") {
+                    document.profiles.insert("least_load".into(), p);
+                }
+                if let Some(ProfileNames::Sides(s)) = &mut document.bindings[0].profile {
+                    s.insert("decode".into(), "least_load".into());
+                }
+            } else {
+                write_policy(policy, config, profile, &mut shared)?;
+            }
             if side != ENCODE_SIDE {
                 if matches!(policy, PolicySettings::Manual { .. }) {
                     shared.bound.manual_sides.push(side);

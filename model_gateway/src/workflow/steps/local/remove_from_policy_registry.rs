@@ -16,7 +16,10 @@ use crate::{
     app_context::AppContext,
     policies::PolicyRegistry,
     routers::common::snapshot::WorkerRegistry,
-    workflow::data::{require_app_context, WorkerRemovalWorkflowData},
+    workflow::{
+        data::{require_app_context, WorkerRemovalWorkflowData},
+        steps::shared::sync_pd_runtime,
+    },
 };
 
 /// The worker has already left the routing registry before any task waits here.
@@ -77,6 +80,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
             &context.data.removed_workers,
         )
         .await;
+        sync_pd_runtime(app_context).await?;
 
         Ok(StepResult::Success)
     }

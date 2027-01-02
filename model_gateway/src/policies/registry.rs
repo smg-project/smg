@@ -1004,6 +1004,7 @@ impl EngineHost {
             warn!("Grand Central is already set: the second one is not taken");
             self.refresh_text_needs();
         } else {
+            self.labels.host().init_limits(&engine.spec());
             self.read_spec_again(engine);
         }
     }
@@ -1135,9 +1136,9 @@ impl EngineHost {
     pub(crate) fn set_respec(&self, respec: labels::Respec, workers: Arc<WorkerRegistry>) {
         let [text, pairs] = [&self.text_needs, &self.pair_text_needs].map(Arc::clone);
         let callers = Arc::clone(&self.callers);
-        let joining = move |labels: &_, generation| {
-            let made = respec(labels, generation);
-            made.inspect(|(_, spec)| join_needs([&text, &pairs], &callers, spec))
+        let joining = move |labels: &_, pd, generation| {
+            let made = respec(labels, pd, generation);
+            made.inspect(|(_, spec, _)| join_needs([&text, &pairs], &callers, spec))
         };
         let (trees, keep) = (
             Arc::clone(&self.lent_trees),
@@ -1396,6 +1397,14 @@ impl PolicyRegistry {
             );
             self.refresh_text_needs();
         }
+    }
+    pub(crate) fn pd_sync(&self, refresh: bool) -> Option<&labels::StreamSync> {
+        let sync = (!self.classic).then(|| self.host.labels.host().stream_sync())??;
+        if refresh {
+            self.host
+                .relabelled(|l, e| l.refresh(e, || l.host().pd_changed()));
+        }
+        Some(sync)
     }
 
     /// The policy kept for `model_id`, or `None` when the model has none.
@@ -5554,14 +5563,14 @@ mod tests {
         let engine = reg.engine().expect("engine set");
         let overtaken = Arc::new(AtomicBool::new(false));
         let overtakes = Arc::clone(&overtaken);
-        let respec: labels::Respec = Box::new(move |labels, generation| {
+        let respec: labels::Respec = Box::new(move |labels, _, generation| {
             let preset = labels.values().next();
-            let made = build(preset.map_or("round_robin", String::as_str), generation);
+            let (doc, spec) = build(preset.map_or("round_robin", String::as_str), generation);
             if overtakes.load(Ordering::Relaxed) {
                 let ahead = build("round_robin", generation + 1).1;
                 engine.apply(ahead).expect("a later generation");
             }
-            Ok(made)
+            Ok((doc, spec, None))
         });
         reg.set_respec(respec, Arc::new(WorkerRegistry::new()));
         let steps = Steps(reg.clone(), Arc::default());

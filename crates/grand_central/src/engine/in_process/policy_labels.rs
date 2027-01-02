@@ -30,6 +30,8 @@ pub trait PolicyLabelHost {
 
     /// The engine accepted `generation` with `labels` model labels.
     fn applied(&self, generation: u64, labels: usize);
+    /// The rebuilt spec matched the standing digest and needed no apply.
+    fn unchanged(&self) {}
 
     /// On refusal, restore what the host lends the engine to its previous state.
     fn stale(&self, followed: Option<PolicySpec>, refusal: &dyn fmt::Display);
@@ -93,6 +95,12 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
             _ => false,
         }
     }
+    pub fn refresh(&self, engine: &InProcess, changed: impl FnOnce() -> bool) -> bool {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
+        let decided = self.decided.lock();
+        changed() && self.put_in_force(engine, &decided, None).1
+    }
 
     /// Does `hint` name the policy placing `model`'s single requests?
     pub fn places(
@@ -148,6 +156,7 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
             return (false, false);
         };
         if spec.digest() == standing.digest() {
+            self.host.unchanged();
             return (true, false);
         }
         let followed = self.host.before_apply(document, &spec);

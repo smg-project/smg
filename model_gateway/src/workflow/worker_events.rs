@@ -26,7 +26,10 @@ use super::{
         DeferredReadyRecovery, PendingReadyRecovery, TokenizerCandidate, TokenizerConfigRequest,
     },
 };
-use crate::{app_context::AppContext, routers::common::snapshot::WorkerRegistry};
+use crate::{
+    app_context::AppContext, routers::common::snapshot::WorkerRegistry,
+    workflow::steps::shared::sync_pd_runtime,
+};
 
 #[derive(Clone, Copy)]
 enum ImportLoadMode {
@@ -99,6 +102,14 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     &context.worker_registry,
                     worker.base_url(),
                 );
+            }
+            match &event {
+                Some(WorkerEvent::StatusChanged { .. }) => {}
+                Some(
+                    WorkerEvent::Registered { worker_id: id, .. }
+                    | WorkerEvent::Replaced { worker_id: id, .. },
+                ) if !registered_by_no_workflow(&context, id) => {}
+                _ => _ = sync_pd_runtime(&context).await,
             }
             if let Some(monitor) = &context.kv_event_monitor {
                 let registry = &context.worker_registry;

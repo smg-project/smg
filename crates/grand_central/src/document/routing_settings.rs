@@ -45,8 +45,8 @@ pub struct RoutingSettings {
     pub worker_warmup_thin_ratio: f32,
     pub worker_warmup_divert_every: u64,
     pub routing_key_override: RoutingKeyOverrideSettings,
-    /// Writes each threshold as a load limit (plain `single` needs stated or off-default; non-IGW
-    /// HTTP PD keeps defaults for prefill token counts). With no limits, disables controller defaults.
+    /// Writes each threshold as a load limit (plain `single` and SGLang/TokenSpeed PD need stated
+    /// or off-default; non-IGW HTTP PD follows its pair). With no limits, disables defaults.
     pub worker_overload_protection: bool,
     /// None writes no limit of waiting requests.
     pub worker_overload_waiting_requests: Option<usize>,
@@ -55,6 +55,8 @@ pub struct RoutingSettings {
     /// Whether `(waiting_requests, token_usage)` were stated; see `worker_overload_protection`.
     pub worker_overload_stated: (bool, bool),
     pub worker_overload_shed: bool,
+    /// Homogeneous PD pool runtime (`"sglang"`, `"tokenspeed"`, `"vllm"`, etc.) for PD defaults.
+    pub pd_runtime: Option<&'static str>,
 }
 
 const SINGLE_WAITING_ON: bool = false;
@@ -86,6 +88,7 @@ impl Default for RoutingSettings {
             worker_overload_token_usage: Some(OVERLOAD_TOKEN_USAGE),
             worker_overload_stated: (false, false),
             worker_overload_shed: false,
+            pd_runtime: None,
         }
     }
 }
@@ -614,6 +617,7 @@ impl RoutingSettings {
             mode: self.mode.with_defaults(),
             enable_igw: self.enable_igw,
             connection_mode: self.connection_mode,
+            pd_runtime: self.pd_runtime,
             ..defaults.clone()
         };
         let overload = |settings: &Self| {
@@ -666,8 +670,9 @@ impl RoutingSettings {
 
     pub(super) fn overload_thresholds_for(&self, plan: PlanName) -> (Option<usize>, Option<f64>) {
         let (w, u) = self.overload_thresholds();
-        if plan != PlanName::Single
-            || (!self.enable_igw && matches!(self.mode, ModeSettings::PrefillDecode { .. }))
+        if !matches!(self.pd_runtime, Some("sglang" | "tokenspeed"))
+            && (plan != PlanName::Single
+                || (!self.enable_igw && matches!(self.mode, ModeSettings::PrefillDecode { .. })))
         {
             return (w, u);
         }

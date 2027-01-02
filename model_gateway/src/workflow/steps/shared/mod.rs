@@ -13,7 +13,7 @@ pub use register::{registered_entries, registered_in, RegisterWorkersStep};
 use smg_worker::identity::basic::Worker;
 pub use update_policies::UpdatePoliciesStep;
 pub(crate) use update_policies::{
-    follow_spec, retire_unstarted_stalls, start_kv_stream, RetireUnstartedStalls,
+    follow_spec, retire_unstarted_stalls, start_kv_stream, sync_pd_runtime, RetireUnstartedStalls,
 };
 
 pub type WorkerList = Vec<Arc<dyn Worker>>;

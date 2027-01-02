@@ -479,7 +479,7 @@ struct RoutingArgs {
 
     /// Worker overload protection is on by default. Steer away from workers at or above
     /// --worker-overload-waiting-requests or --worker-overload-token-usage.
-    /// Under --grand-central on, plain workers omit both limits unless this or a threshold flag is set.
+    /// Under --grand-central on, plain workers and SGLang/TokenSpeed PD omit both unless this or a threshold flag is set.
     /// Local registration drops worker overrides. A worker that reaches a limit stays
     /// overloaded until its load falls to 90% of it. If all workers are overloaded, the profile
     /// picks one unless --worker-overload-shed asks for a 503.
@@ -498,7 +498,7 @@ struct RoutingArgs {
 
     /// Queued (waiting) requests, summed across DP ranks, at or above which a
     /// worker counts as overloaded. Must be >= 1: the comparison is inclusive,
-    /// so 0 would veto every worker unconditionally. Default 8 (unset on --grand-central on plain workers)
+    /// so 0 would veto every worker unconditionally. Default 8 (unset on --grand-central on plain workers and SGLang/TokenSpeed PD)
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Routing Policy")]
     worker_overload_waiting_requests: Option<usize>,
 
@@ -507,7 +507,7 @@ struct RoutingArgs {
     /// reads, applied as an absolute per-worker ceiling rather than a
     /// fleet-relative spread. Backend must report token_usage. Must be in
     /// (0.0, 1.0]: the comparison is inclusive, so 0.0 would veto every worker
-    /// unconditionally. Default 0.8 (unset on --grand-central on plain workers).
+    /// unconditionally. Default 0.8 (unset on --grand-central on plain workers and SGLang/TokenSpeed PD).
     /// Distinct from --overload-token-usage-threshold (cache-aware affinity only)
     #[arg(long, value_parser = parse_unit_fraction, help_heading = "Routing Policy")]
     worker_overload_token_usage: Option<f64>,
