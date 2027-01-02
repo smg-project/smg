@@ -128,33 +128,54 @@ pub fn split_stored_message_content(raw: Value) -> (Value, Option<MessagePhase>)
     (raw, None)
 }
 
-/// An id the store already holds yields the stored item, linked only when the caller's tenant may
-/// read it; `added_at` stamps from one [`AddedAtSequence`] keep link order.
-pub async fn create_and_link_item(
+async fn create_checked_item(
     item_storage: &Arc<dyn ConversationItemStorage>,
-    conv_id_opt: Option<&ConversationId>,
     mut new_item: NewConversationItem,
-    added_at: DateTime<Utc>,
-) -> Result<(), String> {
+    tenant: Option<&str>,
+    check_tenant: bool,
+) -> Result<ConversationItem, String> {
     if new_item.status.is_none() {
         new_item.status = Some("completed".to_string());
     }
-    let tenant = new_item.tenant.clone();
 
     let created = item_storage
         .create_item(new_item)
         .await
         .map_err(|e| format!("Failed to create item: {e}"))?;
 
+    // The item under an echoed id may be another tenant's: linked here, it would be read
+    // through this conversation. Tenant scope decides before the link, as for a referenced id.
+    if check_tenant && !created.is_visible_to(tenant) {
+        return Err(format!(
+            "Failed to link item {}: the item under this id is held by another tenant",
+            created.id.0
+        ));
+    }
+
+    Ok(created)
+}
+
+/// An id the store already holds yields the stored item, linked only when the caller's tenant may
+/// read it; `added_at` stamps from one [`AddedAtSequence`] keep link order.
+pub async fn create_and_link_item(
+    item_storage: &Arc<dyn ConversationItemStorage>,
+    conv_id_opt: Option<&ConversationId>,
+    new_item: NewConversationItem,
+    added_at: DateTime<Utc>,
+) -> Result<(), String> {
+    let tenant = conv_id_opt
+        .is_some()
+        .then(|| new_item.tenant.clone())
+        .flatten();
+    let created = create_checked_item(
+        item_storage,
+        new_item,
+        tenant.as_deref(),
+        conv_id_opt.is_some(),
+    )
+    .await?;
+
     if let Some(conv_id) = conv_id_opt {
-        // The item under an echoed id may be another tenant's: linked here, it would be read
-        // through this conversation. Tenant scope decides before the link, as for a referenced id.
-        if !created.is_visible_to(tenant.as_deref()) {
-            return Err(format!(
-                "Failed to link item {}: the item under this id is held by another tenant",
-                created.id.0
-            ));
-        }
         item_storage
             .link_item(conv_id, &created.id, added_at)
             .await
@@ -372,30 +393,30 @@ async fn link_items_to_conversation(
     response_id: &str,
     tenant: Option<&str>,
 ) -> Result<(), String> {
+    let total = input_items.len() + output_items.len();
+    if total == 0 {
+        return Ok(());
+    }
+
     let response_id_opt = Some(response_id.to_string());
     let mut stamps = AddedAtSequence::new();
+    let mut links = Vec::with_capacity(total);
 
-    for item in input_items {
-        let new_item = item_to_new_conversation_item(item, response_id_opt.clone(), true, tenant);
-        create_and_link_item(
-            item_storage,
-            Some(conv_id),
-            new_item,
-            stamps.next_added_at(),
-        )
-        .await?;
+    for (is_input, item) in input_items
+        .into_iter()
+        .map(|item| (true, item))
+        .chain(output_items.into_iter().map(|item| (false, item)))
+    {
+        let new_item =
+            item_to_new_conversation_item(item, response_id_opt.clone(), is_input, tenant);
+        let created = create_checked_item(item_storage, new_item, tenant, true).await?;
+        links.push((created.id, stamps.next_added_at()));
     }
 
-    for item in output_items {
-        let new_item = item_to_new_conversation_item(item, response_id_opt.clone(), false, tenant);
-        create_and_link_item(
-            item_storage,
-            Some(conv_id),
-            new_item,
-            stamps.next_added_at(),
-        )
-        .await?;
-    }
+    item_storage
+        .link_items(conv_id, &links)
+        .await
+        .map_err(|e| format!("Failed to link items: {e}"))?;
 
     Ok(())
 }

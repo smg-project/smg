@@ -428,3 +428,265 @@ async fn a_record_that_holds_this_runs_result_is_linked_and_a_close_from_elsewhe
     assert!(is_result_status("completed") && is_result_status("incomplete"));
     assert!(!is_result_status("cancelled") && !is_result_status("failed"));
 }
+
+#[tokio::test]
+async fn persisting_a_turn_links_all_items_in_one_batch_call() {
+    use std::sync::{Mutex, PoisonError};
+
+    use async_trait::async_trait;
+    use smg_data_connector::{
+        create_storage, BeforeHookResult, ExtraColumns, HistoryBackend, HookError, ListParams,
+        NewConversation, RequestContext, SortOrder, StorageFactoryConfig, StorageHook,
+        StorageOperation,
+    };
+
+    #[derive(Default)]
+    struct RecordedOps(Mutex<Vec<StorageOperation>>);
+
+    impl RecordedOps {
+        fn take(&self) -> Vec<StorageOperation> {
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    #[async_trait]
+    impl StorageHook for RecordedOps {
+        async fn before(
+            &self,
+            operation: StorageOperation,
+            _context: Option<&RequestContext>,
+            _payload: &Value,
+        ) -> Result<BeforeHookResult, HookError> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(operation);
+            Ok(BeforeHookResult::default())
+        }
+
+        async fn after(
+            &self,
+            _operation: StorageOperation,
+            _context: Option<&RequestContext>,
+            _payload: &Value,
+            _result: &Value,
+            extra: &ExtraColumns,
+        ) -> Result<ExtraColumns, HookError> {
+            Ok(extra.clone())
+        }
+    }
+
+    let ops = Arc::new(RecordedOps::default());
+    let stores = create_storage(StorageFactoryConfig {
+        backend: &HistoryBackend::Memory,
+        oracle: None,
+        postgres: None,
+        redis: None,
+        memory: None,
+        hook: Some(ops.clone()),
+    })
+    .await
+    .unwrap();
+    let conversation = stores
+        .conversation_storage
+        .create_conversation(NewConversation::default())
+        .await
+        .unwrap();
+    let _ = ops.take();
+
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": "hi",
+        "conversation": conversation.id.0,
+    }))
+    .unwrap();
+    let response = json!({
+        "id": "resp_batch",
+        "object": "response",
+        "model": "m",
+        "status": "completed",
+        "output": (0..3).map(|i| json!({
+            "type": "message",
+            "id": format!("msg_{i}"),
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": format!("part {i}"), "annotations": []}]
+        })).collect::<Vec<_>>(),
+    });
+
+    persist_conversation_items(
+        stores.conversation_storage.clone(),
+        stores.conversation_item_storage.clone(),
+        stores.response_storage.clone(),
+        &response,
+        &request,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let recorded = ops.take();
+    assert_eq!(
+        recorded,
+        vec![
+            StorageOperation::StoreResponse,
+            StorageOperation::GetConversation,
+            StorageOperation::CreateItem,
+            StorageOperation::CreateItem,
+            StorageOperation::CreateItem,
+            StorageOperation::CreateItem,
+            StorageOperation::LinkItems,
+        ]
+    );
+
+    let linked = stores
+        .conversation_item_storage
+        .list_items(
+            &conversation.id,
+            ListParams {
+                limit: 20,
+                order: SortOrder::Asc,
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 4);
+    assert_eq!(linked[0].role.as_deref(), Some("user"));
+    let output_ids: Vec<&str> = linked[1..].iter().map(|i| i.id.0.as_str()).collect();
+    assert_eq!(output_ids, vec!["msg_0", "msg_1", "msg_2"]);
+
+    let _ = ops.take();
+    let empty_request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [],
+        "conversation": conversation.id.0,
+    }))
+    .unwrap();
+    let empty_response = json!({
+        "id": "resp_empty",
+        "object": "response",
+        "model": "m",
+        "status": "completed",
+        "output": [],
+    });
+    persist_conversation_items(
+        stores.conversation_storage,
+        stores.conversation_item_storage,
+        stores.response_storage,
+        &empty_response,
+        &empty_request,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ops.take(),
+        vec![
+            StorageOperation::StoreResponse,
+            StorageOperation::GetConversation,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_turn_with_an_echoed_id_held_by_another_tenant_links_none_of_its_items() {
+    use smg_data_connector::{
+        ListParams, MemoryConversationItemStorage, MemoryConversationStorage,
+        MemoryResponseStorage, NewConversation, SortOrder,
+    };
+
+    let conversations: Arc<dyn ConversationStorage> = Arc::new(MemoryConversationStorage::new());
+    let items: Arc<dyn ConversationItemStorage> = Arc::new(MemoryConversationItemStorage::new());
+    let responses: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
+
+    items
+        .create_item(NewConversationItem {
+            id: Some(ConversationItemId::from("msg_theirs")),
+            response_id: None,
+            item_type: "message".to_string(),
+            role: Some("assistant".to_string()),
+            content: json!([{"type": "output_text", "text": "secret", "annotations": []}]),
+            status: Some("completed".to_string()),
+            tenant: Some("tenant-a".to_string()),
+        })
+        .await
+        .unwrap();
+
+    let conv_b = conversations
+        .create_conversation(NewConversation {
+            tenant: Some("tenant-b".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": "hi",
+        "conversation": conv_b.id.0,
+    }))
+    .unwrap();
+    let response = json!({
+        "id": "resp_cross_tenant",
+        "object": "response",
+        "model": "m",
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_ok",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "first", "annotations": []}]
+            },
+            {
+                "type": "message",
+                "id": "msg_theirs",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "spoofed", "annotations": []}]
+            }
+        ]
+    });
+
+    let err = persist_conversation_items(
+        conversations,
+        items.clone(),
+        responses,
+        &response,
+        &request,
+        Some("tenant-b"),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.step, PersistStep::Linking);
+    assert!(!err.retryable);
+    assert!(err.message.contains("held by another tenant"), "{err}");
+
+    let linked = items
+        .list_items(
+            &conv_b.id,
+            ListParams {
+                limit: 20,
+                order: SortOrder::Asc,
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        linked.is_empty(),
+        "none of the turn's items are linked: {linked:?}"
+    );
+    assert!(
+        items
+            .get_item(&ConversationItemId::from("msg_ok"))
+            .await
+            .unwrap()
+            .is_some(),
+        "earlier items created before refusal remain unlinked in item storage"
+    );
+}
