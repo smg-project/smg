@@ -158,6 +158,7 @@ mod in_process {
     use crate::{
         allocations_during, bytes_held,
         in_process::{ready_list, MODEL},
+        peak_bytes_during,
     };
 
     #[test]
@@ -277,6 +278,28 @@ mod in_process {
             allocations(named),
             allocations(hash_of(2)),
             "the named tenant's amounts are found with no allocation"
+        );
+    }
+
+    #[test]
+    fn a_long_profile_name_with_many_bucket_scorers_stays_within_the_apply_budget() {
+        let long_name = "b".repeat(32 * 1024);
+        let scorers = vec!["\"bucket\""; 4_096].join(",");
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,"profiles":{{"{long_name}":{{"filter":["healthy"],"score":[{scorers}],"pick":"best"}}}}}}"#
+        );
+        assert!(
+            json.len() <= 128 * 1024,
+            "fits within the 128 KiB document limit: {}",
+            json.len()
+        );
+        let document: PolicySpec = serde_json::from_str(&json).expect("a valid document");
+        let (applied, peak) =
+            peak_bytes_during(|| AppliedSpec::validate(&document).expect("the document validates"));
+        assert_eq!(applied.generation(), 1);
+        assert!(
+            peak < 8 * 1024 * 1024,
+            "AppliedSpec::validate peaked at {peak} live bytes (expected < 8 MiB, well under the 64 MiB apply budget)"
         );
     }
 }

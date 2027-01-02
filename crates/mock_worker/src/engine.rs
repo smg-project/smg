@@ -615,6 +615,14 @@ impl EngineParams {
     pub(crate) fn capacity_blocks(&self) -> u64 {
         (self.kv_capacity_tokens / u64::from(self.block_size.max(1))).max(1)
     }
+
+    pub(crate) fn reported_kv_pages(&self) -> u64 {
+        if self.kv_capacity_tokens > 0 {
+            self.capacity_blocks()
+        } else {
+            0
+        }
+    }
 }
 
 pub struct NewRequest {
@@ -670,6 +678,128 @@ impl RequestNamespace {
                 let offset = media.offset as i64 - start as i64;
                 (media.identifier.as_str(), offset)
             })
+    }
+}
+
+/// A rank's load as TokenSpeed states it on each batch. `kv_total_pages == 0` (`Default`)
+/// means no load (`load: None`); otherwise `kv_active_pages <= kv_total_pages`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PassLoad {
+    pub num_running: u64,
+    pub num_waiting: u64,
+    pub kv_active_pages: u64,
+    pub kv_total_pages: u64,
+}
+
+/// All events emitted in one scheduler pass for a pass-batched consumer, in scheduler order,
+/// paired with that pass's pre-retirement load.
+pub(crate) struct PassBatch {
+    pub events: Vec<(u64, GenEvent)>,
+    pub pass_load: PassLoad,
+}
+
+/// Drop guard keeping a pass-batched request alive on the engine; dropping it marks the
+/// request closed so `reap_closed` and `step_pass` release its slot and blocks at once.
+pub(crate) struct PassLease(Arc<AtomicBool>);
+
+#[cfg(test)]
+impl PassLease {
+    pub(crate) fn dummy_for_test() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+}
+
+impl Drop for PassLease {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Rank-wide receiver of per-pass batches; dropping it marks every pass-batched request on
+/// this engine closed at once. It ends when the engine's actor does, which drops batches still
+/// waiting out `request_overhead_ms`, so hold an `Engine` handle until the last batch is read.
+pub(crate) struct PassReceiver {
+    rx: mpsc::UnboundedReceiver<PassBatch>,
+    closed: Arc<AtomicBool>,
+}
+
+impl PassReceiver {
+    pub(crate) async fn recv(&mut self) -> Option<PassBatch> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for PassReceiver {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+struct PassSink {
+    seq: u64,
+    req_closed: Arc<AtomicBool>,
+    rx_closed: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+enum EventSink {
+    Plain(mpsc::UnboundedSender<GenEvent>),
+    Pass(PassSink),
+}
+
+enum DeliverItem {
+    Plain(mpsc::UnboundedSender<GenEvent>, GenEvent),
+    Pass(mpsc::WeakUnboundedSender<PassBatch>, PassBatch),
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct SendClosed;
+
+impl EventSink {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Plain(tx) => tx.is_closed(),
+            Self::Pass(sink) => {
+                sink.req_closed.load(Ordering::Acquire) || sink.rx_closed.load(Ordering::Acquire)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn send(&self, ev: GenEvent) -> Result<(), SendClosed> {
+        match self {
+            Self::Plain(tx) => tx.send(ev).map_err(|_| SendClosed),
+            Self::Pass(_) => Ok(()),
+        }
+    }
+}
+
+struct QueuedRequest {
+    request_id: String,
+    prompt_token_ids: Vec<u32>,
+    max_new: u32,
+    choice: u32,
+    events: EventSink,
+}
+
+impl From<NewRequest> for QueuedRequest {
+    fn from(req: NewRequest) -> Self {
+        let NewRequest {
+            request_id,
+            prompt_token_ids,
+            max_new,
+            choice,
+            events,
+        } = req;
+        Self {
+            request_id,
+            prompt_token_ids,
+            max_new,
+            choice,
+            events: EventSink::Plain(events),
+        }
     }
 }
 
@@ -788,7 +918,7 @@ struct EngineShared {
     snapshot: RwLock<PublishedLoad>,
     kv_tx: broadcast::Sender<Published>,
     publish_tx: mpsc::UnboundedSender<(Published, Instant)>,
-    deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
+    deliver_tx: mpsc::UnboundedSender<(Instant, DeliverItem)>,
     kv_replay: Mutex<VecDeque<Arc<common::KvEventBatch>>>,
     kv_incarnation: AtomicU64,
     dp_rank: i32,
@@ -820,7 +950,7 @@ impl EngineShared {
         name: String,
         kv_tx: broadcast::Sender<Published>,
         publish_tx: mpsc::UnboundedSender<(Published, Instant)>,
-        deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
+        deliver_tx: mpsc::UnboundedSender<(Instant, DeliverItem)>,
     ) -> Self {
         Self {
             snapshot: RwLock::new(PublishedLoad::idle(params)),
@@ -1100,7 +1230,7 @@ pub(crate) enum Place {
 
 enum EngineMsg {
     Request(
-        NewRequest,
+        QueuedRequest,
         Option<Vec<u32>>,
         Option<String>,
         Option<Arc<RequestNamespace>>,
@@ -1416,11 +1546,20 @@ impl Engine {
         Self::spawn_named(params, String::new(), false)
     }
 
+    pub fn spawn_named(params: EngineParams, name: String, register: bool) -> Engine {
+        Self::spawn_inner(params, name, register, None)
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "engine actor self-terminates when its request channel closes"
     )]
-    pub fn spawn_named(params: EngineParams, name: String, register: bool) -> Engine {
+    fn spawn_inner(
+        params: EngineParams,
+        name: String,
+        register: bool,
+        pass_tx: Option<mpsc::UnboundedSender<PassBatch>>,
+    ) -> Engine {
         let (tx, rx) = mpsc::unbounded_channel();
         let (kv_tx, _) = broadcast::channel(params.kv_broadcast_capacity.max(1));
         let (publish_tx, publish_rx) = mpsc::unbounded_channel();
@@ -1434,7 +1573,7 @@ impl Engine {
         ));
         tokio::spawn(publish(publish_rx, kv_tx, Arc::downgrade(&shared)));
         tokio::spawn(deliver(deliver_rx));
-        tokio::spawn(run(params, rx, shared.clone()));
+        tokio::spawn(run(params, rx, shared.clone(), pass_tx));
         let engine = Engine { tx, shared };
         if register {
             let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
@@ -1454,11 +1593,36 @@ impl Engine {
         }
     }
 
+    pub(crate) fn spawn_named_for_pass(
+        params: EngineParams,
+        name: String,
+        register: bool,
+    ) -> (Engine, PassReceiver) {
+        let (pass_tx, pass_rx) = mpsc::unbounded_channel();
+        let engine = Self::spawn_inner(params, name, register, Some(pass_tx));
+        let receiver = PassReceiver {
+            rx: pass_rx,
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        (engine, receiver)
+    }
+
+    #[cfg(test)]
     pub(crate) fn spawn_oracle_only(params: EngineParams, name: String) -> Engine {
         let engine = Self::spawn_named(params, name, false);
         let mut list = oracle_only().lock().unwrap_or_else(|p| p.into_inner());
         Arc::make_mut(&mut list).push(engine.clone());
         engine
+    }
+
+    pub(crate) fn spawn_oracle_only_for_pass(
+        params: EngineParams,
+        name: String,
+    ) -> (Engine, PassReceiver) {
+        let (engine, receiver) = Self::spawn_named_for_pass(params, name, false);
+        let mut list = oracle_only().lock().unwrap_or_else(|p| p.into_inner());
+        Arc::make_mut(&mut list).push(engine.clone());
+        (engine, receiver)
     }
 
     pub fn submit(&self, req: NewRequest) {
@@ -1478,7 +1642,7 @@ impl Engine {
         let cache_salt = normalize_salt(cache_salt);
         let _ = self
             .tx
-            .send(EngineMsg::Request(req, None, cache_salt, namespace));
+            .send(EngineMsg::Request(req.into(), None, cache_salt, namespace));
     }
 
     pub(crate) fn submit_keyed(&self, req: NewRequest, key_token_ids: Option<Vec<u32>>) {
@@ -1492,11 +1656,40 @@ impl Engine {
         cache_salt: Option<String>,
     ) {
         let _ = self.tx.send(EngineMsg::Request(
-            req,
+            req.into(),
             key_token_ids,
             normalize_salt(cache_salt),
             None,
         ));
+    }
+
+    pub(crate) fn submit_for_pass(
+        &self,
+        request_id: String,
+        prompt_token_ids: Vec<u32>,
+        max_new: u32,
+        seq: u64,
+        pass_rx: &PassReceiver,
+    ) -> PassLease {
+        let req_closed = Arc::new(AtomicBool::new(false));
+        let lease = PassLease(Arc::clone(&req_closed));
+        let _ = self.tx.send(EngineMsg::Request(
+            QueuedRequest {
+                request_id,
+                prompt_token_ids,
+                max_new,
+                choice: 0,
+                events: EventSink::Pass(PassSink {
+                    seq,
+                    req_closed,
+                    rx_closed: Arc::clone(&pass_rx.closed),
+                }),
+            },
+            None,
+            None,
+            None,
+        ));
+        lease
     }
 
     pub(crate) fn reap_closed(&self) {
@@ -2168,6 +2361,7 @@ async fn run(
     params: EngineParams,
     mut rx: mpsc::UnboundedReceiver<EngineMsg>,
     shared: Arc<EngineShared>,
+    pass_tx: Option<mpsc::UnboundedSender<PassBatch>>,
 ) {
     let mut state = SchedulerState::new();
     let mut schedule = PassSchedule::default();
@@ -2275,17 +2469,40 @@ async fn run(
         if let Some(batch) = replay_batch {
             release_kv_batch(&shared, batch, step.spans);
         }
-        if params.request_overhead_ms > 0.0 {
-            let overhead = ms_to_duration(params.request_overhead_ms);
-            let at = Instant::now() + overhead;
-            state.deliver_sends(step.sends, |tx, mut ev| {
-                ev.shift_scheduling(overhead);
-                let _ = shared.deliver_tx.send((at, tx, ev));
-            });
-        } else {
-            state.deliver_sends(step.sends, |tx, ev| {
-                let _ = tx.send(ev);
-            });
+        let pass_load = step.pass_load;
+        let overhead =
+            (params.request_overhead_ms > 0.0).then(|| ms_to_duration(params.request_overhead_ms));
+        let at = overhead.map(|d| Instant::now() + d);
+        let mut pass_events: Vec<(u64, GenEvent)> = Vec::new();
+        state.deliver_sends(step.sends, |sink, mut ev| {
+            if let Some(d) = overhead {
+                ev.shift_scheduling(d);
+            }
+            match sink {
+                EventSink::Plain(tx) => {
+                    if let Some(at) = at {
+                        let _ = shared.deliver_tx.send((at, DeliverItem::Plain(tx, ev)));
+                    } else {
+                        let _ = tx.send(ev);
+                    }
+                }
+                EventSink::Pass(pass) => pass_events.push((pass.seq, ev)),
+            }
+        });
+        if !pass_events.is_empty() {
+            if let Some(tx) = &pass_tx {
+                let batch = PassBatch {
+                    events: pass_events,
+                    pass_load,
+                };
+                if let Some(at) = at {
+                    let _ = shared
+                        .deliver_tx
+                        .send((at, DeliverItem::Pass(tx.downgrade(), batch)));
+                } else {
+                    let _ = tx.send(batch);
+                }
+            }
         }
     }
 }
@@ -2400,12 +2617,19 @@ async fn publish(
     }
 }
 
-async fn deliver(
-    mut rx: mpsc::UnboundedReceiver<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
-) {
-    while let Some((at, tx, ev)) = rx.recv().await {
+async fn deliver(mut rx: mpsc::UnboundedReceiver<(Instant, DeliverItem)>) {
+    while let Some((at, item)) = rx.recv().await {
         tokio::time::sleep_until(at).await;
-        let _ = tx.send(ev);
+        match item {
+            DeliverItem::Plain(tx, ev) => {
+                let _ = tx.send(ev);
+            }
+            DeliverItem::Pass(tx, batch) => {
+                if let Some(tx) = tx.upgrade() {
+                    let _ = tx.send(batch);
+                }
+            }
+        }
     }
 }
 
@@ -2566,12 +2790,16 @@ fn handle_msg(
             if let Some(batch) = replay_batch {
                 release_kv_batch(shared, batch, Vec::new());
             }
-            for (tx, event) in aborted.sends {
-                if params.request_overhead_ms > 0.0 {
-                    // Keep the terminal event behind tokens awaiting delivery.
-                    let _ = shared.deliver_tx.send((Instant::now(), tx, event));
-                } else {
-                    let _ = tx.send(event);
+            for (sink, event) in aborted.sends {
+                if let EventSink::Plain(tx) = sink {
+                    if params.request_overhead_ms > 0.0 {
+                        // Keep the terminal event behind tokens awaiting delivery.
+                        let _ = shared
+                            .deliver_tx
+                            .send((Instant::now(), DeliverItem::Plain(tx, event)));
+                    } else {
+                        let _ = tx.send(event);
+                    }
                 }
             }
         }
@@ -2630,7 +2858,7 @@ fn handle_msg(
 
 struct RunningReq {
     request_id: String,
-    events: mpsc::UnboundedSender<GenEvent>,
+    events: EventSink,
     seq_prompt: Vec<u32>,
     seq_key: Option<Vec<u32>>,
     cache_salt: Option<String>,
@@ -2682,7 +2910,7 @@ struct Resume {
 }
 
 struct WaitingReq {
-    req: NewRequest,
+    req: QueuedRequest,
     key_ids: Option<Vec<u32>>,
     cache_salt: Option<String>,
     namespace: Option<Arc<RequestNamespace>>,
@@ -2900,16 +3128,17 @@ struct SchedulerState {
     longest_run: u32,
     next_arrival_seq: u64,
     planned_cutoff: Option<u64>,
-    spare_sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
+    spare_sends: Vec<(EventSink, GenEvent)>,
     l3: &'static Mutex<GlobalL3>,
 }
 
 struct Step {
     duration: Duration,
-    sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
+    sends: Vec<(EventSink, GenEvent)>,
     batch: Option<common::KvEventBatch>,
     spans: Vec<(usize, Vec<u32>)>,
     snapshot: LoadSnapshot,
+    pass_load: PassLoad,
     inserted: Vec<(u64, u8)>,
     evicted: Vec<u64>,
     #[cfg(test)]
@@ -2936,7 +3165,7 @@ struct CompletedBlock {
 
 struct AbortOutcome {
     freed: usize,
-    sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
+    sends: Vec<(EventSink, GenEvent)>,
     batch: Option<common::KvEventBatch>,
     inserted: Vec<(u64, u8)>,
 }
@@ -3066,11 +3295,7 @@ impl SchedulerState {
     }
 
     #[cfg(test)]
-    fn abort(
-        &mut self,
-        request_id: &str,
-        p: &EngineParams,
-    ) -> Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)> {
+    fn abort(&mut self, request_id: &str, p: &EngineParams) -> Vec<(EventSink, GenEvent)> {
         let out = self.abort_request(request_id, p);
         assert!(
             out.batch.is_none() && out.inserted.is_empty(),
@@ -3200,7 +3425,14 @@ impl SchedulerState {
     fn enqueue_hashed(&mut self, req: NewRequest, p: &EngineParams, oracle_tokens: u32) {
         let (keys, rolling_hash) = prompt_blocks(&req.prompt_token_ids, p.block_size as usize);
         let partition = (None, None);
-        self.enqueue_with_oracle(req, None, partition, (keys, rolling_hash), p, oracle_tokens);
+        self.enqueue_with_oracle(
+            req.into(),
+            None,
+            partition,
+            (keys, rolling_hash),
+            p,
+            oracle_tokens,
+        );
     }
 
     #[cfg(test)]
@@ -3214,7 +3446,7 @@ impl SchedulerState {
         let cache_salt = normalize_salt(cache_salt);
         let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
         let blocks = namespaced_blocks(ids, p.block_size as usize, cache_salt.as_deref(), None);
-        self.enqueue_with_oracle(req, key_ids, (cache_salt, None), blocks, p, 0);
+        self.enqueue_with_oracle(req.into(), key_ids, (cache_salt, None), blocks, p, 0);
     }
 
     fn match_reusable(&self, keys: &[u64], prompt_len: u32, p: &EngineParams) -> (usize, usize) {
@@ -3258,7 +3490,7 @@ impl SchedulerState {
 
     fn enqueue_with_oracle(
         &mut self,
-        req: NewRequest,
+        req: QueuedRequest,
         key_ids: Option<Vec<u32>>,
         (cache_salt, namespace): (Option<String>, Option<Arc<RequestNamespace>>),
         blocks: (Vec<u64>, u64),
@@ -3297,6 +3529,19 @@ impl SchedulerState {
 
     fn active_tokens(&self, p: &EngineParams) -> u64 {
         self.pool.referenced() * u64::from(p.block_size)
+    }
+
+    fn pass_load(&self, p: &EngineParams) -> PassLoad {
+        let kv_total_pages = p.reported_kv_pages();
+        if kv_total_pages == 0 {
+            return PassLoad::default();
+        }
+        PassLoad {
+            num_running: self.running.len() as u64,
+            num_waiting: self.waiting.len() as u64,
+            kv_active_pages: self.pool.referenced().min(kv_total_pages),
+            kv_total_pages,
+        }
     }
 
     fn prefill_throughput(&self) -> Option<f64> {
@@ -3515,7 +3760,7 @@ impl SchedulerState {
             let Some(w) = self.waiting.pop_front() else {
                 break;
             };
-            let NewRequest {
+            let QueuedRequest {
                 request_id,
                 prompt_token_ids,
                 max_new,
@@ -3639,6 +3884,9 @@ impl SchedulerState {
             }
         }
 
+        // Capture pre-retirement load after this pass's admissions/preemptions and
+        // before finished requests release their active blocks.
+        let pass_load = self.pass_load(p);
         let mut running = std::mem::take(&mut self.running);
         running.retain_mut(|r| {
             if r.finished() || r.events.is_closed() {
@@ -3713,6 +3961,7 @@ impl SchedulerState {
             spans,
             // `finish_pass` fills in the waiting uncached count after the pass's tier write.
             snapshot: self.snapshot_with(p, 0),
+            pass_load,
             inserted,
             evicted,
             #[cfg(test)]
@@ -3758,8 +4007,8 @@ impl SchedulerState {
 
     fn deliver_sends(
         &mut self,
-        mut sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
-        mut deliver: impl FnMut(mpsc::UnboundedSender<GenEvent>, GenEvent),
+        mut sends: Vec<(EventSink, GenEvent)>,
+        mut deliver: impl FnMut(EventSink, GenEvent),
     ) {
         for (tx, ev) in sends.drain(..) {
             deliver(tx, ev);
@@ -3846,7 +4095,7 @@ impl SchedulerState {
             r.namespace.as_deref(),
         );
         self.waiting.push_front(WaitingReq {
-            req: NewRequest {
+            req: QueuedRequest {
                 request_id: r.request_id,
                 prompt_token_ids: seq,
                 max_new: r.max_new,
@@ -4030,12 +4279,7 @@ impl SchedulerState {
         stored
     }
 
-    fn emit_token(
-        &mut self,
-        idx: usize,
-        sends: &mut Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
-        p: &EngineParams,
-    ) {
+    fn emit_token(&mut self, idx: usize, sends: &mut Vec<(EventSink, GenEvent)>, p: &EngineParams) {
         let bs = p.block_size.max(1) as usize;
         let r = &mut self.running[idx];
         debug_assert!(r.pending.len() < bs);
@@ -4954,7 +5198,7 @@ mod tests {
                 &mut state,
                 &engines[0].shared,
                 &params,
-                EngineMsg::Request(request, None, None, None),
+                EngineMsg::Request(request.into(), None, None, None),
             );
             assert_eq!(state.in_flight(), 1, "the arrival is queued");
             cloned.push(FLEET_HANDLES_CLONED.get());
@@ -6077,7 +6321,7 @@ mod tests {
             &mut st,
             &engine.shared,
             &p,
-            EngineMsg::Request(closed, None, None, None),
+            EngineMsg::Request(closed.into(), None, None, None),
         );
         assert!(st.in_flight() == 0 && st.waiting.is_empty() && st.held_ids.is_empty());
         assert!(st.abort("y", &p).is_empty());
@@ -11902,7 +12146,7 @@ mod tests {
         }
         st.running.push(RunningReq {
             request_id: "gap".to_string(),
-            events: tx,
+            events: EventSink::Plain(tx),
             seq_keys: keys.clone(),
             seq_prompt: prompt,
             seq_key: None,
@@ -13020,7 +13264,7 @@ mod tests {
             assert!(times.windows(2).all(|w| w[0] <= w[1]));
             times
         };
-        let assert_abort_empty = |aborted: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>| {
+        let assert_abort_empty = |aborted: Vec<(EventSink, GenEvent)>| {
             assert_eq!(aborted.len(), 1);
             let GenEvent::Done {
                 finish_reason: "abort",
@@ -18736,7 +18980,7 @@ mod tests {
             assert!(st.pool.register(keys[0]));
             st.running.push(RunningReq {
                 request_id: "lora".to_string(),
-                events: tx,
+                events: EventSink::Plain(tx),
                 seq_keys: keys.clone(),
                 seq_prompt: prompt.clone(),
                 seq_key: None,
@@ -18893,5 +19137,553 @@ mod tests {
         assert_eq!(rec.oracle_tokens, 0);
         let rec = run_one(&l3_recv6, "media-l3bs-none", p4, None).await;
         assert_eq!(rec.oracle_tokens, 0);
+    }
+
+    #[test]
+    fn pass_load_captures_same_pass_shared_prefix_multi_finish() {
+        let p = EngineParams {
+            block_size: 16,
+            kv_capacity_tokens: 16 * 64,
+            max_running: 2,
+            max_batched_tokens: 256,
+            prefix_cache: true,
+            ..EngineParams::default()
+        };
+        let mut st = SchedulerState::new();
+        let mut prompt_a: Vec<u32> = (1..=16).collect();
+        prompt_a.extend(101..=114);
+        let mut prompt_b: Vec<u32> = (1..=16).collect();
+        prompt_b.extend(201..=214);
+        let (ra, _rxa) = req("a", prompt_a, 2);
+        let (rb, _rxb) = req("b", prompt_b, 2);
+        st.enqueue(ra, &p);
+        st.enqueue(rb, &p);
+
+        let s1 = st.step(&p);
+        assert_eq!(
+            s1.pass_load,
+            PassLoad {
+                num_running: 2,
+                num_waiting: 0,
+                kv_active_pages: 3,
+                kv_total_pages: 64,
+            }
+        );
+
+        let s2 = st.step(&p);
+        assert_eq!(
+            s2.pass_load,
+            PassLoad {
+                num_running: 2,
+                num_waiting: 0,
+                kv_active_pages: 3,
+                kv_total_pages: 64,
+            }
+        );
+        assert_eq!(s2.snapshot.num_running_reqs, 0);
+    }
+
+    #[test]
+    fn pass_load_captures_finish_with_queued_waiter_and_post_admission_next_pass() {
+        let p = EngineParams {
+            block_size: 16,
+            kv_capacity_tokens: 16 * 64,
+            max_running: 1,
+            max_batched_tokens: 256,
+            ..EngineParams::default()
+        };
+        let mut st = SchedulerState::new();
+        let (ra, _rxa) = req("a", (1..=14).collect(), 1);
+        let (rb, _rxb) = req("b", (101..=114).collect(), 1);
+        st.enqueue(ra, &p);
+        st.enqueue(rb, &p);
+
+        let s1 = st.step(&p);
+        assert_eq!(
+            s1.pass_load,
+            PassLoad {
+                num_running: 1,
+                num_waiting: 1,
+                kv_active_pages: 1,
+                kv_total_pages: 64,
+            }
+        );
+
+        let s2 = st.step(&p);
+        assert_eq!(
+            s2.pass_load,
+            PassLoad {
+                num_running: 1,
+                num_waiting: 0,
+                kv_active_pages: 1,
+                kv_total_pages: 64,
+            }
+        );
+    }
+
+    #[test]
+    fn pass_load_captures_preemption_force_reserve_clamp_and_zero_kv() {
+        for prefill_first in [false, true] {
+            let p_preempt = EngineParams {
+                block_size: 16,
+                kv_capacity_tokens: 16 * 2,
+                max_running: 2,
+                max_batched_tokens: 256,
+                prefix_cache: false,
+                prefill_first,
+                ..EngineParams::default()
+            };
+            let mut st = SchedulerState::new();
+            let (ra, _rxa) = req("a", (1..=14).collect(), 3);
+            let (rb, _rxb) = req("b", (101..=114).collect(), 3);
+            st.enqueue(ra, &p_preempt);
+            st.enqueue(rb, &p_preempt);
+
+            let s1 = st.step(&p_preempt);
+            let s2 = st.step(&p_preempt);
+            assert_eq!(
+                s1.pass_load,
+                PassLoad {
+                    num_running: 2,
+                    num_waiting: 0,
+                    kv_active_pages: 2,
+                    kv_total_pages: 2,
+                },
+                "prefill_first={prefill_first}"
+            );
+            assert_eq!(s2.pass_load, s1.pass_load, "prefill_first={prefill_first}");
+
+            // Pass 3 grows `a` past 16 tokens and preempts `b` back to waiting.
+            let s3 = st.step(&p_preempt);
+            assert_eq!(
+                s3.pass_load,
+                PassLoad {
+                    num_running: 1,
+                    num_waiting: 1,
+                    kv_active_pages: 2,
+                    kv_total_pages: 2,
+                },
+                "prefill_first={prefill_first}"
+            );
+
+            // Single-request boundary page allocation under both decode loops.
+            let p_single = EngineParams {
+                block_size: 16,
+                kv_capacity_tokens: 16 * 8,
+                max_running: 2,
+                max_batched_tokens: 256,
+                prefix_cache: false,
+                prefill_first,
+                ..EngineParams::default()
+            };
+            let mut st_single = SchedulerState::new();
+            let (rs, _rxs) = req("s", (1..=14).collect(), 4);
+            st_single.enqueue(rs, &p_single);
+            let pages: Vec<u64> = (0..4)
+                .map(|_| st_single.step(&p_single).pass_load.kv_active_pages)
+                .collect();
+            assert_eq!(pages, vec![1, 1, 2, 2], "prefill_first={prefill_first}");
+        }
+
+        // Single-request force_reserve allocates 2 blocks against a 1-block pool; clamped to 1.
+        let p_clamp = EngineParams {
+            block_size: 16,
+            kv_capacity_tokens: 16,
+            max_running: 1,
+            max_batched_tokens: 256,
+            prefix_cache: false,
+            ..EngineParams::default()
+        };
+        let mut st_clamp = SchedulerState::new();
+        let (rc, _rxc) = req("c", (1..=14).collect(), 3);
+        st_clamp.enqueue(rc, &p_clamp);
+        let _ = st_clamp.step(&p_clamp);
+        let _ = st_clamp.step(&p_clamp);
+        let s_clamp = st_clamp.step(&p_clamp);
+        assert_eq!(
+            s_clamp.pass_load,
+            PassLoad {
+                num_running: 1,
+                num_waiting: 0,
+                kv_active_pages: 1,
+                kv_total_pages: 1,
+            }
+        );
+
+        // Zero KV capacity reports all zeros (load: None on the wire).
+        let p_zero = EngineParams {
+            block_size: 16,
+            kv_capacity_tokens: 0,
+            max_running: 2,
+            ..EngineParams::default()
+        };
+        let mut st_zero = SchedulerState::new();
+        let (rz, _rxz) = req("z", (1..=8).collect(), 1);
+        st_zero.enqueue(rz, &p_zero);
+        assert_eq!(st_zero.step(&p_zero).pass_load, PassLoad::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_for_pass_keeps_originating_pass_under_request_overhead() {
+        let p = EngineParams {
+            block_size: 16,
+            kv_capacity_tokens: 16 * 64,
+            max_running: 4,
+            max_batched_tokens: 256,
+            timing: TimingModel::Linear {
+                prefill_tps: 100_000.0,
+                decode_base_ms: 100.0,
+                decode_per_req_ms: 0.0,
+            },
+            request_overhead_ms: 250.0,
+            ..EngineParams::default()
+        };
+        let overhead = ms_to_duration(p.request_overhead_ms);
+        let decode_step =
+            ms_to_duration(p.timing.decode_ms(1, 0, p.kv_capacity_tokens) * p.pass_time_scale);
+        let (engine, mut pass_rx) = Engine::spawn_named_for_pass(p, "test-pass-load".into(), false);
+        engine.pause();
+        let _l1 = engine.submit_for_pass("r1".into(), (1..=14).collect(), 4, 1, &pass_rx);
+        let _l2 = engine.submit_for_pass("r2".into(), (101..=114).collect(), 2, 2, &pass_rx);
+        fence(&engine).await;
+        let resumed_at = Instant::now();
+        engine.resume();
+
+        // Pass 1 (28 prefill tokens at 100k tps = ~0.28ms) must NOT arrive before the 250ms
+        // request overhead elapses, and must arrive once it has elapsed.
+        assert!(
+            tokio::time::timeout(overhead - Duration::from_millis(10), pass_rx.recv())
+                .await
+                .is_err(),
+            "pass batch arrived before request_overhead_ms elapsed"
+        );
+
+        let mut batches = Vec::new();
+        let mut received_at = Vec::new();
+        let mut done_seqs = 0usize;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = pass_rx.recv().await {
+                received_at.push(resumed_at.elapsed());
+                let seqs: Vec<(u64, bool)> = batch
+                    .events
+                    .iter()
+                    .map(|(seq, ev)| (*seq, matches!(ev, GenEvent::Done { .. })))
+                    .collect();
+                done_seqs += seqs.iter().filter(|(_, d)| *d).count();
+                batches.push((seqs, batch.pass_load));
+                if done_seqs == 2 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("all delayed pass batches must arrive within 10s");
+        assert!(
+            received_at[0] >= overhead,
+            "pass 1 arrived at {:?}, before request overhead {overhead:?}",
+            received_at[0]
+        );
+        assert!(
+            received_at
+                .windows(2)
+                .all(|w| w[1].saturating_sub(w[0]) >= decode_step),
+            "delayed pass batches must stay at least one decode pass ({decode_step:?}) apart: {received_at:?}"
+        );
+        // Passes 1-2: r1 + r2 share (2, 0, 2, 64) with r2 finishing on pass 2; passes 3-4:
+        // r1 grows to 2 pages alone (1, 0, 2, 64) and finishes on pass 4.
+        assert_eq!(batches.len(), 4);
+        assert_eq!(
+            batches[0],
+            (
+                vec![(1, false), (2, false)],
+                PassLoad {
+                    num_running: 2,
+                    num_waiting: 0,
+                    kv_active_pages: 2,
+                    kv_total_pages: 64,
+                },
+            )
+        );
+        assert_eq!(
+            batches[1],
+            (
+                vec![(1, false), (2, false), (2, true)],
+                PassLoad {
+                    num_running: 2,
+                    num_waiting: 0,
+                    kv_active_pages: 2,
+                    kv_total_pages: 64,
+                },
+            )
+        );
+        assert_eq!(
+            batches[2],
+            (
+                vec![(1, false)],
+                PassLoad {
+                    num_running: 1,
+                    num_waiting: 0,
+                    kv_active_pages: 2,
+                    kv_total_pages: 64,
+                },
+            )
+        );
+        assert_eq!(
+            batches[3],
+            (
+                vec![(1, false), (1, true)],
+                PassLoad {
+                    num_running: 1,
+                    num_waiting: 0,
+                    kv_active_pages: 2,
+                    kv_total_pages: 64,
+                },
+            )
+        );
+    }
+
+    #[test]
+    fn reported_kv_pages_covers_zero_sub_block_and_ordinary_pools() {
+        let mk = |kv_capacity_tokens| EngineParams {
+            block_size: 16,
+            kv_capacity_tokens,
+            ..EngineParams::default()
+        };
+        assert_eq!(mk(0).reported_kv_pages(), 0);
+        assert_eq!(mk(8).reported_kv_pages(), 1);
+        assert_eq!(mk(16 * 64).reported_kv_pages(), 64);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_for_pass_reap_closed_frees_paused_running_waiting_arriving_and_receiver_drop() {
+        let p = EngineParams {
+            block_size: 16,
+            kv_capacity_tokens: 16 * 8,
+            max_running: 1,
+            max_batched_tokens: 256,
+            timing: TimingModel::Linear {
+                prefill_tps: 1e9,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        };
+        let (engine, mut pass_rx) =
+            Engine::spawn_named_for_pass(p, "test-pass-load-reap-paused".into(), false);
+
+        let lease_run = engine.submit_for_pass("run-p".into(), vec![1; 8], 4096, 1, &pass_rx);
+        let first = tokio::time::timeout(Duration::from_secs(10), pass_rx.recv())
+            .await
+            .expect("first pass must arrive within 10s")
+            .expect("first pass");
+        assert!(matches!(
+            first.events.as_slice(),
+            [(1, GenEvent::Token { .. })]
+        ));
+
+        let lease_wait = engine.submit_for_pass("wait-p".into(), vec![2; 8], 4096, 2, &pass_rx);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = pass_rx.recv().await {
+                assert!(matches!(
+                    batch.events.as_slice(),
+                    [(1, GenEvent::Token { .. })]
+                ));
+                if batch.pass_load.num_waiting == 1 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("waiting request must appear in pass_load within 10s");
+
+        engine.pause();
+        fence(&engine).await;
+        let before = engine.load();
+        assert_eq!(
+            (
+                engine.in_flight(),
+                before.num_running_reqs,
+                before.num_waiting_reqs,
+            ),
+            (2, 1, 1)
+        );
+        assert!(before.num_used_tokens >= 16);
+
+        drop(lease_run);
+        drop(lease_wait);
+        engine.reap_closed();
+        fence(&engine).await;
+        let after = engine.load();
+        assert_eq!(
+            (
+                engine.in_flight(),
+                after.num_running_reqs,
+                after.num_waiting_reqs,
+                after.num_used_tokens,
+            ),
+            (0, 0, 0, 0)
+        );
+
+        let lease_closed =
+            engine.submit_for_pass("arrived-closed".into(), vec![3; 8], 4, 3, &pass_rx);
+        drop(lease_closed);
+        engine.reap_closed();
+        fence(&engine).await;
+        let after_arrival = engine.load();
+        assert_eq!(
+            (
+                engine.in_flight(),
+                after_arrival.num_running_reqs,
+                after_arrival.num_waiting_reqs,
+            ),
+            (0, 0, 0)
+        );
+
+        // Dropping the rank-wide receiver closes every live lease on that engine at once.
+        let _keep1 = engine.submit_for_pass("rx-drop-1".into(), vec![4; 8], 4096, 4, &pass_rx);
+        let _keep2 = engine.submit_for_pass("rx-drop-2".into(), vec![5; 8], 4096, 5, &pass_rx);
+        fence(&engine).await;
+        assert_eq!(engine.in_flight(), 2);
+        drop(pass_rx);
+        engine.reap_closed();
+        fence(&engine).await;
+        let after_rx_drop = engine.load();
+        assert_eq!(
+            (
+                engine.in_flight(),
+                after_rx_drop.num_running_reqs,
+                after_rx_drop.num_waiting_reqs,
+                after_rx_drop.num_used_tokens,
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_for_pass_step_pass_retires_dropped_running_and_waiting() {
+        let p = EngineParams {
+            block_size: 16,
+            kv_capacity_tokens: 16 * 8,
+            max_running: 1,
+            max_batched_tokens: 256,
+            timing: TimingModel::Linear {
+                prefill_tps: 1e9,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        };
+        let (engine, mut pass_rx) =
+            Engine::spawn_named_for_pass(p, "test-pass-load-reap-step".into(), false);
+
+        let lease_run = engine.submit_for_pass("run-s".into(), vec![1; 8], 4096, 1, &pass_rx);
+        let first = tokio::time::timeout(Duration::from_secs(10), pass_rx.recv())
+            .await
+            .expect("first pass must arrive within 10s")
+            .expect("first pass");
+        assert!(matches!(
+            first.events.as_slice(),
+            [(1, GenEvent::Token { .. })]
+        ));
+
+        let lease_wait = engine.submit_for_pass("wait-s".into(), vec![2; 8], 4096, 2, &pass_rx);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = pass_rx.recv().await {
+                assert!(matches!(
+                    batch.events.as_slice(),
+                    [(1, GenEvent::Token { .. })]
+                ));
+                if batch.pass_load.num_waiting == 1 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("waiting request must appear in pass_load within 10s");
+
+        // Pause so both leases drop while `run-s` is in `running` and `wait-s` is in `waiting`,
+        // then resume without `reap_closed` so `step_pass` must retire both itself.
+        engine.pause();
+        fence(&engine).await;
+        drop(lease_run);
+        drop(lease_wait);
+
+        let _lease_keep = engine.submit_for_pass("survivor".into(), vec![3; 8], 1, 3, &pass_rx);
+        let t0 = tokio::time::Instant::now();
+        engine.resume();
+
+        let mut done_load = None;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = pass_rx.recv().await {
+                if batch
+                    .events
+                    .iter()
+                    .any(|(seq, ev)| *seq == 3 && matches!(ev, GenEvent::Done { .. }))
+                {
+                    done_load = Some(batch.pass_load);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("survivor must finish within 10s after dropped leases retire");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "dropped PassLease requests held the slot for {elapsed:?} instead of retiring in step_pass"
+        );
+        assert_eq!(
+            done_load,
+            Some(PassLoad {
+                num_running: 1,
+                num_waiting: 0,
+                kv_active_pages: 1,
+                kv_total_pages: 8,
+            })
+        );
+
+        fence(&engine).await;
+        let idle = engine.load();
+        assert_eq!(
+            (
+                engine.in_flight(),
+                idle.num_running_reqs,
+                idle.num_waiting_reqs,
+                idle.num_used_tokens,
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_for_pass_engine_stop_closes_receiver_before_delayed_overhead_deadline() {
+        let mut p = base_params(16, 16 * 8, 256, 1);
+        p.timing = TimingModel::linear();
+        p.request_overhead_ms = 60_000.0;
+        let (engine, mut pass_rx) =
+            Engine::spawn_named_for_pass(p, "test-pass-eof-overhead".into(), false);
+
+        let _la = engine.submit_for_pass("a".into(), vec![1; 8], 4096, 1, &pass_rx);
+        let _lb = engine.submit_for_pass("b".into(), vec![2; 8], 4096, 2, &pass_rx);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(engine.in_flight(), 2);
+        let snap = engine.load();
+        assert_eq!((snap.num_running_reqs, snap.num_waiting_reqs), (1, 1));
+        match pass_rx.rx.try_recv() {
+            Err(mpsc::error::TryRecvError::Empty) => {}
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                panic!("engine exited and closed pass_rx before explicit stop");
+            }
+            Ok(_) => panic!("delayed batch arrived before 60s request_overhead_ms elapsed"),
+        }
+
+        engine.stop_for_test();
+        let next = tokio::time::timeout(Duration::from_secs(1), pass_rx.recv())
+            .await
+            .expect("pass_rx must close immediately on engine stop before 60s overhead deadline");
+        assert!(
+            next.is_none(),
+            "ended engine must drop delayed batches and close pass_rx"
+        );
     }
 }

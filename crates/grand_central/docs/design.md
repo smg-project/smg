@@ -59,12 +59,12 @@ The same engine is meant to run in two places:
 
 | Mode | Who decides | Who finds the workers and holds their data | Mark |
 |---|---|---|---|
-| Classic (the default) | the gateway's classic policies | the gateway | **[built]** |
-| Engine in the gateway | the engine, inside the gateway | the gateway, in the same structures as classic | **[partly]** |
+| Classic (`--grand-central off`) | the gateway's classic policies | the gateway | **[built]** |
+| Engine in the gateway (the default) | the engine, inside the gateway | the gateway, in the same structures as classic | **[partly]** |
 | Engine in a controller | the controller | the controller | **[partly]** |
 
 Section 14 says what each of the two modes marked **[partly]** is missing.
-On main the gateway calls the engine behind an option that is off by default (section 9).
+On main the gateway calls the engine by default, with `--grand-central off` kept for one release (section 9).
 It once called the engine through an earlier integration.
 That integration was taken out first (stage 0 of section 16), so that the crate could be finished before the gateway depended on it.
 The engine then came back as one change.
