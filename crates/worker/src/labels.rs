@@ -10,6 +10,7 @@ pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POO
 use crate::{
     identity::basic::{Worker, NIXL_CONNECTOR},
     pd::encode::{encode_handoff, EncodeHandoff},
+    runtime_profile::RuntimeProfile,
     worker::{ConnectionMode, RuntimeType, WorkerSpec, WorkerType},
 };
 
@@ -53,16 +54,7 @@ pub const CACHE_PARTITION_FIELDS_LABEL: &str = "cache_partition_fields";
 
 #[cfg(feature = "runtime")]
 pub fn cache_partition_fields(runtime: RuntimeType) -> &'static [&'static str] {
-    match runtime {
-        RuntimeType::Vllm => &["cache_salt"],
-        RuntimeType::Sglang => &["cache_salt", "extra_key"],
-        RuntimeType::Trtllm
-        | RuntimeType::Mlx
-        | RuntimeType::TokenSpeed
-        | RuntimeType::Unspecified
-        | RuntimeType::Generic
-        | RuntimeType::External => &[],
-    }
+    RuntimeProfile::of(runtime).cache_partition_fields()
 }
 
 /// Whether the worker and its gRPC wire both pass the salt and the extra key, respectively.
