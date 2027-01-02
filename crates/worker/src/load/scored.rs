@@ -213,13 +213,14 @@ impl ScoredSummary {
             queued += i64::from(rank.num_waiting_reqs.max(0));
             uncached += i64::from(rank.num_waiting_uncached_tokens.max(0));
             window.push(rank.max_running_requests);
-            measured += usize::from(!rank.is_placeholder);
-            if !rank.is_placeholder && rank.token_usage.is_finite() {
+            let has_kv = !rank.is_placeholder && !rank.kv_unmeasured;
+            measured += usize::from(has_kv);
+            if has_kv && rank.token_usage.is_finite() {
                 kv_usage += rank.token_usage.clamp(0.0, 1.0);
                 kv_usage_valid += 1;
             }
             let active = rank.active_token_usage.unwrap_or(rank.token_usage);
-            if !rank.is_placeholder && active.is_finite() {
+            if has_kv && active.is_finite() {
                 active_kv += active.clamp(0.0, 1.0);
                 active_kv_valid += 1;
             }

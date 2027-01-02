@@ -1998,6 +1998,7 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
                     ..Default::default()
                 },
                 received_at: base.into_std(),
+                kv_measured_at: Some(base.into_std()),
                 kv_fresh: true,
             },
         );
@@ -6767,6 +6768,7 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
                     ..Default::default()
                 },
                 received_at: now,
+                kv_measured_at: Some(now),
                 kv_fresh: true,
             },
         );
@@ -6782,6 +6784,7 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
                     ..Default::default()
                 },
                 received_at: now,
+                kv_measured_at: Some(now),
                 kv_fresh: true,
             },
         );
@@ -6826,6 +6829,7 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
                     ReceivedLoad {
                         load,
                         received_at: now,
+                        kv_measured_at: Some(now),
                         kv_fresh: true,
                     },
                 );
@@ -6834,6 +6838,7 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
                     ReceivedLoad {
                         load,
                         received_at: now,
+                        kv_measured_at: Some(now),
                         kv_fresh: true,
                     },
                 );
@@ -7357,8 +7362,13 @@ async fn cold_non_finite_kv_preserves_queue_counts_for_rank_selection() {
         .engine_load(0)
         .expect("cold non-finite KV report must preserve queue counts");
     assert_eq!(load0.num_waiting, 100);
-    assert!(load0.kv_cache_usage.is_nan());
+    assert_eq!(load0.kv_cache_usage, 0.0);
     assert_eq!(load0.active_kv_usage, None);
+    let sample0 = client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .expect("cold sample");
+    assert!(sample0.kv_measured_at.is_none());
+    assert!(!sample0.kv_fresh);
 
     let r1 = engines_id(&client, 1);
     for id in ["pick-0", "pick-1"] {

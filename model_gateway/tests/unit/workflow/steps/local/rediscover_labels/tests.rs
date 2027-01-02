@@ -416,19 +416,20 @@ async fn a_direct_zmq_vllm_label_refresh_propagates_bf16_media_per_rank_window_a
 
     let solo_dir = tempfile::tempdir().unwrap();
     let solo_ep = |name: &str| format!("ipc://{}", solo_dir.path().join(name).display());
-    let (shs, sinp, sout) = (solo_ep("hs.sock"), solo_ep("in.sock"), solo_ep("out.sock"));
+    let (solo_hs, solo_in, solo_out) =
+        (solo_ep("hs.sock"), solo_ep("in.sock"), solo_ep("out.sock"));
     let (solo_client, solo_eng) = tokio::join!(
         ZmqEngineClient::connect(
-            &shs,
-            &sinp,
-            &sout,
+            &solo_hs,
+            &solo_in,
+            &solo_out,
             1,
             "test-model".to_string(),
             EosTokenIds::default(),
             RuntimeType::Vllm,
             Duration::from_secs(10),
         ),
-        connect_to_frontend(&shs, EngineId::from_engine_index(0), ready(0, 64)),
+        connect_to_frontend(&solo_hs, EngineId::from_engine_index(0), ready(0, 64)),
     );
     let _solo_eng = solo_eng.expect("solo eng");
     let solo_worker: Arc<dyn Worker> = Arc::new(
@@ -646,7 +647,7 @@ async fn a_direct_zmq_vllm_grouped_window_sums_ranks_in_either_order() {
                 .worker_type(WorkerType::Regular)
                 .model(ModelCard::new("test-model"))
                 .health_config(no_health_check())
-                .engine_connection(BackendClient::Zmq(client))
+                .engine_connection(BackendClient::Zmq(client.clone()))
                 .status(WorkerStatus::Pending)
                 .build(),
         );
@@ -692,8 +693,115 @@ async fn a_direct_zmq_vllm_grouped_window_sums_ranks_in_either_order() {
         );
         let expanded = exp_ctx.data.updated_workers.expect("expanded ranks");
         assert_eq!(expanded.len(), 2);
-        assert_eq!(expanded[0].max_running_requests(), None);
-        assert_eq!(expanded[1].max_running_requests(), None);
+        let exp_win_of = |rank: usize| {
+            expanded
+                .iter()
+                .find(|w| w.dp_rank() == Some(rank))
+                .expect("expanded rank present")
+                .max_running_requests()
+        };
+        assert_eq!(
+            exp_win_of(0),
+            Some(w0 as u16),
+            "order=({w0}, {w1}): expanded rank 0 must have READY window before next refresh"
+        );
+        assert_eq!(
+            exp_win_of(1),
+            Some(w1 as u16),
+            "order=({w0}, {w1}): expanded rank 1 must have READY window before next refresh"
+        );
+        let exp_bucket = Arc::new(TokenBucket::new(4096, 0));
+        let exp_bound = AutoAdmissionBound::new(Arc::clone(&exp_bucket), 4096);
+        exp_bound.watch_workers(Arc::clone(&app_exp.worker_registry));
+        for w in &expanded {
+            let id = app_exp.worker_registry.get_id_by_url(w.url()).unwrap();
+            app_exp
+                .worker_registry
+                .transition_status(&id, WorkerStatus::Ready);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while (exp_bucket.available_tokens() - 172.0).abs() > f64::EPSILON {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "order=({w0}, {w1}): promoted expanded ranks must bound to 172, got {}",
+                exp_bucket.available_tokens()
+            )
+        });
+        for (override_key, override_val, expected_win) in [
+            ("max_running_requests", "32", 32_u16),
+            ("max_num_seqs", "192", 192_u16),
+        ] {
+            let app_ov = create_test_app_context();
+            let ov_url = format!("ipc:///tmp/vllm-exp-ov-{override_key}-{w0}-{w1}.sock");
+            let ov_seed = connected_zmq_group(&ov_url, 2);
+            let ov_worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::carrying(&ov_seed)
+                    .runtime_type(RuntimeType::Vllm)
+                    .worker_type(WorkerType::Regular)
+                    .model(ModelCard::new("test-model"))
+                    .label(override_key, override_val)
+                    .health_config(no_health_check())
+                    .engine_connection(BackendClient::Zmq(client.clone()))
+                    .status(WorkerStatus::Pending)
+                    .build(),
+            );
+            app_ov
+                .worker_registry
+                .register(Arc::clone(&ov_worker))
+                .unwrap();
+            let mut ov_ctx = WorkflowContext::new(
+                WorkflowInstanceId::new(),
+                WorkerUpdateWorkflowData {
+                    asker: WorkerJobAsker::Health,
+                    config: WorkerUpdateRequest {
+                        priority: None,
+                        cost: None,
+                        labels: None,
+                        api_key: None,
+                        health: None,
+                    },
+                    worker_url: ov_url,
+                    app_context: Some(Arc::clone(&app_ov)),
+                    workers_to_update: None,
+                    updated_workers: None,
+                    refresh_discovered_labels: true,
+                    fresh_engine_labels: None,
+                    expanded_zmq_source: None,
+                    snapshot: None,
+                },
+            );
+            assert_eq!(
+                FindWorkerToUpdateStep.execute(&mut ov_ctx).await.unwrap(),
+                StepResult::Success
+            );
+            assert_eq!(
+                RediscoverLabelsStep.execute(&mut ov_ctx).await.unwrap(),
+                StepResult::Success
+            );
+            assert_eq!(
+                UpdateWorkerPropertiesStep
+                    .execute(&mut ov_ctx)
+                    .await
+                    .unwrap(),
+                StepResult::Success
+            );
+            let ov_ranks = ov_ctx
+                .data
+                .updated_workers
+                .expect("expanded override ranks");
+            assert_eq!(ov_ranks.len(), 2);
+            for rank in &ov_ranks {
+                assert_eq!(
+                    rank.max_running_requests(),
+                    Some(expected_win),
+                    "override {override_key}={override_val} must survive expansion"
+                );
+            }
+        }
         let mut pinned_ctx = WorkflowContext::new(
             WorkflowInstanceId::new(),
             WorkerUpdateWorkflowData {
@@ -734,9 +842,14 @@ async fn a_direct_zmq_vllm_grouped_window_sums_ranks_in_either_order() {
             StepResult::Success
         );
         let refreshed = pinned_ctx.data.updated_workers.expect("refreshed ranks");
-        assert_eq!(refreshed.len(), 2);
+        assert!(
+            refreshed.is_empty(),
+            "follow-up refresh is a no-op once expansion installed per-rank READY windows"
+        );
+        let registered = app_exp.worker_registry.get_all();
+        assert_eq!(registered.len(), 2);
         let win_of = |rank: usize| {
-            refreshed
+            registered
                 .iter()
                 .find(|w| w.dp_rank() == Some(rank))
                 .expect("rank present")

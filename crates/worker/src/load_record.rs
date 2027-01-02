@@ -40,8 +40,16 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
         let values = read_values(&record.values);
         let signed = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
         let disagg = record.disaggregation.as_ref();
+        let unm = record.token_usage.is_nan() && record.active_token_usage.is_none();
+        let kv_unmeasured = unm && record.dp_rank_count != Some(0);
+        let usage = if kv_unmeasured {
+            0.0
+        } else {
+            record.token_usage
+        };
         Self {
             is_placeholder: record.dp_rank_count == Some(0),
+            kv_unmeasured,
             active_token_usage: record.active_token_usage,
             num_resident_tokens: record
                 .num_resident_tokens
@@ -57,13 +65,13 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
             ),
             num_used_tokens: record.num_used_tokens.unwrap_or(0),
             max_total_num_tokens: record.max_total_num_tokens.unwrap_or(0),
-            token_usage: record.token_usage,
+            token_usage: usage,
             gen_throughput: record.gen_throughput,
             prefill_throughput: record.prefill_throughput,
             estimated_running_prefill_tokens: record.estimated_running_prefill_tokens,
             estimated_prefill_token_rate: record.estimated_prefill_token_rate,
             cache_hit_rate: record.cache_hit_rate.unwrap_or(0.0),
-            utilization: record.token_usage,
+            utilization: usage,
             max_running_requests: signed(record.max_running_requests),
             memory: record
                 .memory

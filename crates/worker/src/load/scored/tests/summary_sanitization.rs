@@ -167,6 +167,20 @@ fn placeholder_rows_are_excluded_from_kv_usage_average_without_failing_closed() 
     let ph_only = summarize(vec![ph]);
     assert_eq!(ph_only.kv_usage_permille, 0);
     assert_eq!(ph_only.active_kv_permille, 0);
+
+    let mut unmeasured = rank(1, 1, 100, 0, 0.0, None, 0.0);
+    unmeasured.kv_unmeasured = true;
+    let mixed_unm = summarize(vec![
+        rank(0, 2, 0, 0, 0.95, Some(0.95), 0.0),
+        unmeasured.clone(),
+    ]);
+    assert_eq!(mixed_unm.kv_usage_permille, 950);
+    assert_eq!(mixed_unm.active_kv_permille, 950);
+    assert_eq!(mixed_unm.queued, 100);
+
+    let unm_only = summarize(vec![unmeasured]);
+    assert_eq!(unm_only.kv_usage_permille, 0);
+    assert_eq!(unm_only.active_kv_permille, 0);
 }
 
 #[test]

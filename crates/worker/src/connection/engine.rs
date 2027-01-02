@@ -146,6 +146,11 @@ pub trait EngineConnection: Any + Send + Sync {
         None
     }
 
+    /// Per-rank READY running window (`max_num_seqs`) when the wire states windows per rank.
+    fn zmq_rank_window(&self, _rank: usize) -> Option<i32> {
+        None
+    }
+
     /// Ask the engine whether it is healthy: its whole answer. An answer of
     /// either verdict says the engine speaks this connection's wire.
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status>;

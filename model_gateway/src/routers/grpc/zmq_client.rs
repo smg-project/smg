@@ -9,7 +9,9 @@ use llm_tokenizer::traits::Tokenizer;
 use smg_grpc_client::engine_labels::{ModelInfo, ServerInfo};
 use smg_worker::{
     identity::basic::CONTEXT_WINDOW_LABELS,
-    labels::{PEER_PREFIX_ENDPOINTS_LABEL, PEER_PREFIX_IDENTITY_LABEL},
+    labels::{
+        CACHE_PARTITION_FIELDS_LABEL, PEER_PREFIX_ENDPOINTS_LABEL, PEER_PREFIX_IDENTITY_LABEL,
+    },
 };
 
 use crate::routers::{common::placement::CountAtSend, grpc::proto_wrapper::ProtoGenerateRequest};
@@ -79,19 +81,20 @@ fn vllm_link_labels(client: &ZmqEngineClient, rank: Option<usize>) -> HashMap<St
     if let Some(v) = out.remove("block_size") {
         out.insert("page_size".into(), v);
     }
-    out.retain(|k, _| LINK_OWNED_LABELS.contains(&k.as_str()) || k == "cache_partition_fields");
+    out.retain(|k, _| LINK_OWNED_LABELS.contains(&k.as_str()) || k == CACHE_PARTITION_FIELDS_LABEL);
     out.remove("max_num_seqs");
     let e = client.engines();
     if !e.is_empty() {
         out.insert("dp_size".into(), e.len().to_string());
     }
+    let sum = || {
+        e.iter()
+            .fold(0u64, |s, x| s.saturating_add(x.ready_response.max_num_seqs))
+    };
     let win = match rank {
         Some(r) => vllm_rank_window(client, r),
         None if !e.is_empty() && e.iter().all(|x| x.ready_response.max_num_seqs > 0) => {
-            let s = e
-                .iter()
-                .fold(0u64, |s, x| s.saturating_add(x.ready_response.max_num_seqs));
-            Some(i32::try_from(s).unwrap_or(i32::MAX))
+            Some(i32::try_from(sum()).unwrap_or(i32::MAX))
         }
         None => None,
     };

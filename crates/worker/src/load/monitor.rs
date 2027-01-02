@@ -1003,9 +1003,10 @@ impl PushedFile {
             if let Err(pos) = rows.binary_search_by_key(&polled.dp_rank, |r| r.dp_rank) {
                 let mut row = polled.clone();
                 let sampled = *row.sampled_at.get_or_insert(received);
+                let used = row.used_tokens_stated_at(sampled);
                 rows.insert(pos, row);
                 let s = RankSample::polled((sampled, asked), ver, 0, RankVerification::Unattested);
-                self.samples.insert(pos, s);
+                self.samples.insert(pos, RankSample { used, ..s });
             }
         }
     }
@@ -1366,7 +1367,14 @@ impl RankSample {
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
         let total = kept.contains(LoadTelemetry::TOTAL_TOKENS);
-        entry.kept_used_tokens_age_ms = age_at(&mut self.used, used, fresh);
+        entry.kept_used_tokens_age_ms = if let Some(ms) = entry.stated_used_tokens_age_ms() {
+            let age = Duration::from_millis(u64::from(ms));
+            self.used = Some(fresh.checked_sub(age).unwrap_or(fresh));
+            entry.kept |= LoadTelemetry::USED_TOKENS;
+            Some(ms)
+        } else {
+            age_at(&mut self.used, used, fresh)
+        };
         entry.kept_total_tokens_age_ms = age_at(&mut self.total, total, fresh);
     }
 }
@@ -2097,7 +2105,9 @@ impl<G: Generation> WorkerMonitor<G> {
                         };
                     let verification = sample.verification.on_poll(polled_verified_width);
                     let asked = sample.same_version_poll(version, asked);
+                    let used = row.used_tokens_stated_at(at);
                     *sample = RankSample::polled((at, asked), version, pushed_width, verification);
+                    sample.used = used;
                     return true;
                 }
                 if !newer && !leaving {

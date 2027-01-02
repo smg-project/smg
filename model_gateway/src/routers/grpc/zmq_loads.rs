@@ -5,28 +5,41 @@ use std::{
 
 use engine_zmq_client::{protocol::EngineLoad as NativeLoad, LoadSignal};
 use futures::stream;
-use smg_grpc_client::common_proto::{EngineLoad, KvEventBatch};
-use smg_worker::connection::engine::LoadRecordStream;
-use tokio::{sync::watch, time::Instant as TokioInstant};
+use smg_grpc_client::common_proto::{EngineLoad, KvEventBatch, NamedValue};
+use smg_worker::{connection::engine::LoadRecordStream, worker::KV_TOKENS_USED};
+use tokio::{sync::watch, time::Instant as TInstant};
 use tonic::Status;
 
 use super::zmq_client::{ZmqDialect, ZmqEngineClient};
 use crate::middleware::request_start::clock_now;
 
 const HEARTBEAT: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
-type VllmStamp = ([i32; 2], [bool; 4], [Option<u64>; 2], [f64; 2]);
-type VllmMeta = (u32, [Option<i32>; 2], [bool; 2], Duration, TokioInstant);
-fn stamp_changed(a: VllmStamp, b: VllmStamp) -> bool {
+type Stamp = (
+    [i32; 2],
+    [bool; 4],
+    [Option<u64>; 2],
+    [f64; 2],
+    Option<Instant>,
+);
+type Meta = (
+    u32,
+    [Option<i32>; 2],
+    Option<u32>,
+    [bool; 2],
+    Duration,
+    TInstant,
+);
+fn stamp_changed(a: Stamp, b: Stamp) -> bool {
     let near = |x: f64, y: f64| (!x.is_finite() && !y.is_finite()) || (x - y).abs() <= 0.005;
-    (a.0, a.1, a.2) != (b.0, b.1, b.2) || !near(a.3[0], b.3[0]) || !near(a.3[1], b.3[1])
+    (a.0, a.1, a.2, a.4) != (b.0, b.1, b.2, b.4) || !near(a.3[0], b.3[0]) || !near(a.3[1], b.3[1])
 }
 
 struct VllmHeartbeat {
     signal: LoadSignal,
     closed: watch::Receiver<bool>,
-    clocks: Vec<(Option<VllmStamp>, Option<TokioInstant>, u32, u64)>,
-    last_read: Option<(TokioInstant, u64)>,
-    wake_at: Option<TokioInstant>,
+    clocks: Vec<(Option<Stamp>, Option<TInstant>, u32, u64)>,
+    last_read: Option<(TInstant, u64)>,
+    wake_at: Option<TInstant>,
 }
 
 struct ZmqLoads {
@@ -35,7 +48,7 @@ struct ZmqLoads {
     ranks: Vec<(i32, u32)>,
     dp_rank_mask: Option<u64>,
     seen: Vec<Option<Instant>>,
-    pending: VecDeque<(i32, NativeLoad, Option<VllmMeta>, Instant)>,
+    pending: VecDeque<(i32, NativeLoad, Option<Meta>, Instant)>,
     heartbeat: Option<VllmHeartbeat>,
     sample: u64,
 }
@@ -44,13 +57,12 @@ fn closed() -> Status {
     Status::unavailable("ZMQ engine connection is closed")
 }
 
+fn age_ms_dur(d: Duration) -> u32 {
+    u32::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
+}
+
 fn age_ms_since(received_at: Instant, now: Instant) -> u32 {
-    u32::try_from(
-        now.saturating_duration_since(received_at)
-            .as_nanos()
-            .div_ceil(1_000_000),
-    )
-    .unwrap_or(u32::MAX)
+    age_ms_dur(now.saturating_duration_since(received_at))
 }
 
 pub(super) fn ensure_alive(client: &ZmqEngineClient) -> Result<(), Status> {
@@ -83,12 +95,12 @@ impl ZmqLoads {
         }
         let seen = hb.signal.version();
         ensure_alive(&self.client)?;
-        let (c, now) = (&self.client, TokioInstant::now());
+        let (c, now) = (&self.client, TInstant::now());
         hb.last_read = Some((now, seen));
         let (s, p) = (c.output_silence(), c.prefill_pending_tokens());
         let (sil, pp) = (s.map(|d| d.as_secs()), (c.engine_count() == 1).then_some(p));
         let sil_at = s.map(|d| now + Duration::from_millis(1_000 - u64::from(d.subsec_millis())));
-        let mut wake_at = None::<TokioInstant>;
+        let mut wake_at = None::<TInstant>;
         let step = |n: u32| HEARTBEAT[usize::from(n >= 2)];
         for (slot, &(rank, index)) in self.ranks.iter().enumerate() {
             let sample = c.rank_load_sample_by_rank(index);
@@ -96,14 +108,24 @@ impl ZmqLoads {
             if sample.is_none() && last.is_none() && s.is_none() && p == 0 {
                 continue;
             }
-            let (snap, ph, kf, age, at) = match sample {
-                Some(x) => (x.snapshot, false, x.kv_fresh, x.age, x.measured_at),
-                None => (c.vllm_placeholder(index), true, false, Duration::ZERO, now),
+            let (ph, kf, kv_at, age, at) = match &sample {
+                Some(x) => (false, x.kv_fresh, x.kv_measured_at, x.age, x.measured_at),
+                None => (true, false, None, Duration::ZERO, now),
             };
-            let (r, w) = (snap.num_running_reqs, snap.num_waiting_reqs);
-            let (u, a) = (snap.token_usage, snap.active_token_usage);
+            let snap = sample.map_or_else(|| c.vllm_placeholder(index), |x| x.snapshot);
+            let (r, w, a) = (
+                snap.num_running_reqs,
+                snap.num_waiting_reqs,
+                snap.active_token_usage,
+            );
+            let u = if snap.kv_unmeasured {
+                f64::NAN
+            } else {
+                snap.token_usage
+            };
             let f = [ph, a.is_some(), c.reports_steps(), kf];
-            let stamp = ([r, w], f, [sil, pp], [u, a.unwrap_or(u)]);
+            let k = (!kf).then_some(kv_at).flatten();
+            let stamp = ([r, w], f, [sil, pp], [u, a.unwrap_or(u)], k);
             let changed = last.is_none_or(|prev| stamp_changed(stamp, prev));
             if changed || sent_at.is_none_or(|t| now.saturating_duration_since(t) >= step(*idle)) {
                 *idle = if changed { 0 } else { idle.saturating_add(1) };
@@ -111,9 +133,12 @@ impl ZmqLoads {
                 let g = c.rank_output_generation(index);
                 let replayed = std::mem::replace(seen_gen, g) == g;
                 let cap = (snap.max_total_num_tokens > 0).then_some(snap.max_total_num_tokens);
-                let used = cap.filter(|_| kf).map(|_| snap.num_used_tokens);
+                let used = cap.filter(|_| !ph).map(|_| snap.num_used_tokens);
+                let at_std = at.into_std();
+                let b = at_std.checked_sub(age).unwrap_or(at_std);
+                let ua = used.filter(|_| !kf).and(kv_at).map(|m| age_ms_since(m, b));
                 let win = snap.max_running_requests.max(0) as u32;
-                let meta = (win, [cap, used], [ph, replayed], age, at);
+                let meta = (win, [cap, used], ua, [ph, replayed], age, at);
                 let mut l = NativeLoad::default();
                 (l.num_running, l.num_waiting) = (r.max(0) as u64, w.max(0) as u64);
                 (l.kv_cache_usage, l.active_kv_usage) = (u, a);
@@ -135,15 +160,23 @@ impl ZmqLoads {
             }
             ensure_alive(&self.client)?;
             if let Some((rank, load, meta, received_at)) = self.pending.pop_front() {
-                let now = clock_now();
-                let (win, [cap, used], [ph, replayed], age_ms) = match meta {
-                    Some((w, t, f, age, at)) => {
-                        let ns = age.saturating_add(at.elapsed()).as_nanos();
-                        let ms = ns.div_ceil(1_000_000).min(u128::from(u32::MAX)) as u32;
-                        (w, t, f, ms)
-                    }
-                    None => (0, [None; 2], [false; 2], age_ms_since(received_at, now)),
+                let (win, [cap, used], ua, [ph, replayed], age_ms) = match meta {
+                    Some((w, t, ua, f, age, at)) => (w, t, ua, f, age_ms_dur(age + at.elapsed())),
+                    None => (
+                        0,
+                        [None; 2],
+                        None,
+                        [false; 2],
+                        age_ms_since(received_at, clock_now()),
+                    ),
                 };
+                let nv = |(n, ms)| NamedValue {
+                    name: KV_TOKENS_USED.into(),
+                    unit: "tokens".into(),
+                    value: f64::from(n),
+                    age_ms: Some(ms),
+                };
+                let values: Vec<_> = used.zip(ua).map(nv).into_iter().collect();
                 let n = u32::try_from(self.client.engine_count()).ok();
                 let dp_rank_count = if ph { Some(0) } else { n };
                 self.sample += 1;
@@ -163,6 +196,7 @@ impl ZmqLoads {
                         max_running_requests: win,
                         num_used_tokens: used,
                         max_total_num_tokens: cap,
+                        values,
                         dp_rank_count,
                         dp_rank_mask: self.dp_rank_mask,
                         num_resident_tokens: load.num_resident_tokens,
@@ -1041,7 +1075,14 @@ mod tests {
                 .load
                 .expect("load");
             assert_eq!(pushed.max_total_num_tokens, Some(100_000));
-            assert_eq!(pushed.num_used_tokens, None);
+            assert_eq!(pushed.num_used_tokens, Some(100_000));
+            assert!(
+                pushed
+                    .values
+                    .iter()
+                    .any(|v| v.name == KV_TOKENS_USED && v.age_ms.is_some()),
+                "substituted KV ratio must carry aged kv_tokens_used"
+            );
             assert!(
                 (pushed.token_usage - 1.0).abs() < 1e-9,
                 "non-finite usage must preserve prior finite pressure, got {}",
@@ -1544,7 +1585,6 @@ mod tests {
             identity::basic::Worker,
             load::monitor::WorkerMonitor,
             test_support::{no_health_check, LoadReaders},
-            worker::KV_TOKENS_USED,
         };
 
         use crate::routers::{
@@ -1604,38 +1644,49 @@ mod tests {
             waiting_requests: None,
             token_usage: Some(0.90),
         };
+        tokio::time::pause();
+        let mut updates = client.load_updates();
         for (running, bad, secs) in [(3_u64, f64::NAN, 5_u64), (4, f64::INFINITY, 10)] {
+            tokio::time::advance(Duration::from_secs(5)).await;
             send_vllm_stats(&mut engines[0], 0, running, 0, bad).await;
-            let pushed = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            while client
+                .engine_load(0)
+                .is_none_or(|l| l.num_running != running)
+            {
+                updates.changed().await.unwrap();
+            }
+            let pushed = stream
+                .next()
                 .await
-                .expect("non-finite")
                 .expect("item")
                 .expect("ok")
                 .load
                 .expect("load");
-            assert_eq!(
-                pushed.num_used_tokens, None,
-                "substituted KV ratio must omit num_used_tokens so monitor ages it"
-            );
+            assert_eq!(pushed.num_used_tokens, Some(95_000));
+            let stated_age = pushed
+                .values
+                .iter()
+                .find(|v| v.name == KV_TOKENS_USED)
+                .and_then(|v| v.age_ms)
+                .expect("substituted KV ratio must carry aged kv_tokens_used");
+            assert!(stated_age >= (secs * 1_000) as u32, "got {stated_age}");
             assert!((pushed.token_usage - 0.95).abs() < 1e-9);
-            let expected_age = (secs * 1_000)
-                .saturating_add(u64::from(valid.age_ms))
-                .saturating_sub(u64::from(pushed.age_ms)) as u32;
             monitor.apply_pushed_load(&worker, 0, &pushed, t0 + Duration::from_secs(secs));
             monitor.flush_pushed_for_test();
             let snap = monitor.load_snapshot();
             let published = snap.get(worker.url()).unwrap();
             let row = &published.loads[0];
             assert_eq!(row.num_used_tokens, 95_000);
-            assert_eq!(row.kept_used_tokens_age_ms, Some(expected_age));
+            assert_eq!(row.kept_used_tokens_age_ms, Some(stated_age));
             let kv_val = row
                 .named_values()
                 .find(|v| v.name.as_ref() == KV_TOKENS_USED)
                 .expect("kept kv_tokens_used offered with age");
             assert_eq!(kv_val.value, 95_000.0);
-            assert_eq!(kv_val.age_ms, Some(expected_age));
+            assert_eq!(kv_val.age_ms, Some(stated_age));
             assert!(overload.is_overloaded(published));
         }
+        tokio::time::resume();
 
         send_vllm_stats(&mut engines[0], 0, 5, 0, 0.5).await;
         let fresh = tokio::time::timeout(Duration::from_secs(5), stream.next())
@@ -1652,5 +1703,118 @@ mod tests {
         let row = &snap.get(worker.url()).unwrap().loads[0];
         assert_eq!(row.num_used_tokens, 50_000);
         assert_eq!(row.kept_used_tokens_age_ms, None);
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_vllm_coalesced_valid_and_nan_publishes_latest_aged_token_count() {
+        use std::{sync::Arc, task::Poll};
+
+        use openai_protocol::{
+            model_card::ModelCard,
+            worker::{ConnectionMode, WorkerStatus, WorkerType},
+        };
+        use smg_worker::{
+            identity::basic::Worker,
+            load::monitor::WorkerMonitor,
+            test_support::{no_health_check, LoadReaders},
+        };
+
+        use crate::routers::{
+            common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connect_vllm_ranks(
+            dir.path(),
+            vec![EngineCoreReadyResponse {
+                max_num_seqs: 64,
+                kv_cache_size_tokens: Some(100_000),
+                ..default_ready_response()
+            }],
+        )
+        .await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = {
+            let built = BasicWorkerBuilder::new("ipc:///tmp/vllm-zmq-coalesce-nan.sock")
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::Vllm)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("test-model"))
+                .health_config(no_health_check())
+                .build();
+            built.set_status(WorkerStatus::Ready);
+            Arc::new(built)
+        };
+        registry.register(Arc::clone(&worker)).expect("register");
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let mut stream = records(&client, None).expect("vLLM load stream");
+        let mut updates = client.load_updates();
+
+        send_vllm_stats(&mut engines[0], 0, 1, 0, 0.10).await;
+        let init = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("initial 10%")
+            .expect("item")
+            .expect("ok")
+            .load
+            .expect("load");
+        assert_eq!(init.num_used_tokens, Some(10_000));
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&worker, 0, &init, t0);
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            monitor.load_snapshot().get(worker.url()).unwrap().loads[0].num_used_tokens,
+            10_000
+        );
+
+        tokio::time::pause();
+        {
+            let mut next = std::pin::pin!(stream.next());
+            assert!(futures::poll!(next.as_mut()).is_pending());
+
+            tokio::time::advance(Duration::from_millis(5)).await;
+            send_vllm_stats(&mut engines[0], 0, 2, 0, 0.95).await;
+            while client.engine_load(0).is_none_or(|l| l.num_running != 2) {
+                updates.changed().await.unwrap();
+            }
+
+            tokio::time::advance(Duration::from_millis(5)).await;
+            send_vllm_stats(&mut engines[0], 0, 3, 0, f64::NAN).await;
+            while client.engine_load(0).is_none_or(|l| l.num_running != 3) {
+                updates.changed().await.unwrap();
+            }
+
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(12)).await;
+            let Poll::Ready(Some(Ok(batch))) = futures::poll!(next.as_mut()) else {
+                panic!("coalesced batch must emit once 20ms gap elapses");
+            };
+            let coalesced = batch.load.expect("coalesced load");
+            assert!((coalesced.token_usage - 0.95).abs() < 1e-9);
+            monitor.apply_pushed_load(&worker, 0, &coalesced, t0 + Duration::from_millis(22));
+            monitor.flush_pushed_for_test();
+            let snap = monitor.load_snapshot();
+            let row = &snap.get(worker.url()).unwrap().loads[0];
+            assert_eq!(
+                row.num_used_tokens, 95_000,
+                "coalesced valid+NaN must update monitor token count from 10_000 to 95_000"
+            );
+            let kv_val = row
+                .named_values()
+                .find(|v| v.name.as_ref() == KV_TOKENS_USED)
+                .expect("aged kv_tokens_used offered");
+            assert_eq!(kv_val.value, 95_000.0);
+            assert!(
+                kv_val.age_ms.is_some_and(|ms| ms >= 5),
+                "aged kv_tokens_used must carry age since valid 95% reading, got {:?}",
+                kv_val.age_ms
+            );
+        }
     }
 }

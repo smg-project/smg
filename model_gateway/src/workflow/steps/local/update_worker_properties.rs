@@ -17,10 +17,7 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 use super::check_local_worker::{validate_parser_overrides, warn_on_conflicting_parser_overrides};
 use crate::{
     admin::worker_service::{client_label_count, MAX_WORKER_LABELS},
-    routers::grpc::{
-        backend_client::{backend_client_if_initialized, BackendClient, BasicWorkerBuilder},
-        zmq_client,
-    },
+    routers::grpc::backend_client::BasicWorkerBuilder,
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
         steps::shared::{between_batches, retire_unstarted_stalls},
@@ -451,12 +448,11 @@ fn fresh_in_rank_space(
         }
     }
     let mut mapped = report_for_rank(fresh, worker.dp_rank().zip(worker.dp_size()), &width_source);
-    let w = worker.as_ref();
-    let link = backend_client_if_initialized(w).ok().flatten();
-    if let Some(win) = match (w.dp_rank(), link.as_deref()) {
-        (Some(r), Some(BackendClient::Zmq(c))) => zmq_client::vllm_rank_window(c, r),
-        _ => None,
-    } {
+    if let Some(win) = worker
+        .dp_rank()
+        .zip(worker.engine_connection_if_initialized())
+        .and_then(|(r, c)| c.zmq_rank_window(r))
+    {
         mapped.remove("max_num_seqs");
         if win > 0 {
             mapped.insert("max_num_seqs".into(), win.to_string());
