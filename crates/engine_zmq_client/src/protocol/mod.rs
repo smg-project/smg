@@ -95,7 +95,7 @@ pub(crate) fn finished_request_ids<O: EngineOutput>(outputs: &[O]) -> Vec<FrameS
     ids
 }
 
-pub use self::kv_transfer::StepTelemetry;
+pub use self::kv_transfer::{StepMetrics, StepTelemetry};
 
 /// One decoded engine tick: the per-request outputs plus the piggybacked load signal and any
 /// out-of-band finished ids.

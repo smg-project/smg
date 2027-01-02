@@ -802,7 +802,7 @@ pub(crate) async fn yield_for_flush() {
     .await;
 }
 
-fn ceil_millis(duration: Duration) -> u32 {
+pub(crate) fn ceil_millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 

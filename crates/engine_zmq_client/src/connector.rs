@@ -44,7 +44,8 @@ use crate::{
     protocol::{
         cache_hits::CacheHits, kv_transfer::KvTransferStats, sglang::SglangProtocol,
         tokenspeed::TokenSpeedProtocol, trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch,
-        EngineLoad, EngineOutput, EngineProtocol, StepTelemetry, UtilityReply, WaveEvent,
+        EngineLoad, EngineOutput, EngineProtocol, StepMetrics, StepTelemetry, UtilityReply,
+        WaveEvent,
     },
     transport::{
         run_output_loop_stamped, send_message, ConnectedEngine, ConnectedTransport, EngineId,
@@ -820,7 +821,7 @@ struct RoutingState {
     /// Cached prompt tokens by source per rank since the last [`Client::take_cache_hits`].
     cache_hits: HashMap<u32, CacheHits>,
     step_telemetry: HashMap<u32, StepTelemetry>,
-    step_metrics: HashMap<u32, (StepTelemetry, Vec<f64>)>,
+    step_metrics: HashMap<u32, StepMetrics>,
     /// Per-rank in-flight floor, abort tracking, and idle-KV state, keyed by
     /// engine index.
     ranks: HashMap<u32, RankAccounting>,
@@ -840,31 +841,6 @@ impl RoutingState {
         if let Some(ReceivedLoad { load, .. }) = self.load.get_mut(&index) {
             load.active_kv_usage = None;
         }
-    }
-
-    fn record_step(
-        &mut self,
-        index: u32,
-        preemptions: u64,
-        eager_step: Option<bool>,
-        kv: Option<&KvTransferStats>,
-        keep: bool,
-    ) {
-        let mut step = StepTelemetry {
-            counters: [preemptions, u64::from(eager_step == Some(true)), 0, 0, 0],
-            last_step_eager: eager_step,
-            ..StepTelemetry::default()
-        };
-        if keep {
-            let (delta, durs) = self.step_metrics.entry(index).or_default();
-            if let Some(stats) = kv {
-                stats.fold_into(&mut step, Some((durs, MAX_PENDING_TRANSFER_DURATIONS)));
-            }
-            delta.merge(step);
-        } else if let Some(stats) = kv {
-            stats.fold_into(&mut step, None);
-        }
-        self.step_telemetry.entry(index).or_default().merge(step);
     }
 }
 
@@ -2236,23 +2212,17 @@ impl<P: EngineProtocol> Client<P> {
     }
 
     /// Pending per-rank step telemetry deltas and KV-transfer durations since the last call.
-    pub fn take_step_metrics(&self) -> Vec<(u32, StepTelemetry, Vec<f64>)> {
-        let mut out: Vec<_> = std::mem::take(&mut self.inner.routing.lock().step_metrics)
-            .into_iter()
-            .map(|(i, (t, d))| (i, t, d))
-            .collect();
-        out.sort_unstable_by_key(|(i, _, _)| *i);
+    pub fn take_step_metrics(&self) -> Vec<(u32, StepMetrics)> {
+        let map = std::mem::take(&mut self.inner.routing.lock().step_metrics);
+        let mut out: Vec<_> = map.into_iter().collect();
+        out.sort_unstable_by_key(|(i, _)| *i);
         out
     }
 
     /// Cumulative step telemetry for `engine_index`, if any has arrived.
     pub fn step_telemetry(&self, engine_index: u32) -> Option<StepTelemetry> {
-        self.inner
-            .routing
-            .lock()
-            .step_telemetry
-            .get(&engine_index)
-            .copied()
+        let routing = self.inner.routing.lock();
+        routing.step_telemetry.get(&engine_index).copied()
     }
 
     /// How long the engine has produced nothing while this client holds
@@ -2900,13 +2870,30 @@ impl<P: EngineProtocol> Dispatcher<P> {
                     );
                 }
                 if has_step {
-                    routing.record_step(
-                        batch.engine_index,
-                        batch.preemptions,
-                        batch.eager_step,
-                        batch.kv_transfer.as_deref(),
-                        inner.cache_hits_wanted.load(Ordering::Relaxed),
-                    );
+                    let at = received_at.into_std();
+                    let mut step = StepTelemetry {
+                        preemptions: batch.preemptions,
+                        eager_steps: u64::from(batch.eager_step == Some(true)),
+                        last_step_eager: batch.eager_step.map(|e| (e, at)),
+                        ..StepTelemetry::default()
+                    };
+                    let kv = batch.kv_transfer.as_deref();
+                    if inner.cache_hits_wanted.load(Ordering::Relaxed) {
+                        let m = routing.step_metrics.entry(batch.engine_index).or_default();
+                        if let Some(stats) = kv {
+                            let cap = MAX_PENDING_TRANSFER_DURATIONS;
+                            let d = stats.fold_into(&mut step, at, Some((&mut m.durations, cap)));
+                            m.dropped_durations = m.dropped_durations.saturating_add(d);
+                        }
+                        m.telemetry.merge(step);
+                    } else if let Some(stats) = kv {
+                        stats.fold_into(&mut step, at, None);
+                    }
+                    let slot = routing
+                        .step_telemetry
+                        .entry(batch.engine_index)
+                        .or_default();
+                    slot.merge(step);
                 }
                 let kv_transfer = batch
                     .kv_transfer

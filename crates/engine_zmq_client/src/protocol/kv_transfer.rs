@@ -1,7 +1,7 @@
 //! The KV-transfer samples a connector-equipped engine piggybacks on its scheduler stats, folded
 //! per rank between stats ticks.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 use crate::codec::OpaqueValue;
 
@@ -24,23 +24,37 @@ pub enum KvTransferSeries {
 /// Per-rank engine step telemetry (cumulative snapshot or drained delta).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StepTelemetry {
-    /// `[preemptions, eager_steps, kv_transfer_bytes, kv_transfer_failures, kv_transfer_expired]`.
-    pub counters: [u64; 5],
-    pub last_step_eager: Option<bool>,
+    pub preemptions: u64,
+    pub eager_steps: u64,
+    pub kv_transfer_bytes: u64,
+    pub kv_transfer_failures: u64,
+    pub kv_transfer_expired: u64,
+    pub last_step_eager: Option<(bool, Instant)>,
     pub saw_kv_transfer: bool,
-    pub last_kv_transfer_latency_ms: Option<f64>,
+    pub last_kv_transfer_latency_ms: Option<(f64, Instant)>,
+}
+
+/// Pending per-rank step telemetry, duration samples, and drop count since the last drain.
+#[derive(Debug, Default, PartialEq)]
+pub struct StepMetrics {
+    pub telemetry: StepTelemetry,
+    pub durations: Vec<f64>,
+    pub dropped_durations: u64,
 }
 
 impl StepTelemetry {
     pub(crate) fn merge(&mut self, o: Self) {
-        for (d, s) in self.counters.iter_mut().zip(o.counters) {
-            *d = d.saturating_add(s);
-        }
+        let add = |d: &mut u64, s| *d = d.saturating_add(s);
+        add(&mut self.preemptions, o.preemptions);
+        add(&mut self.eager_steps, o.eager_steps);
+        add(&mut self.kv_transfer_bytes, o.kv_transfer_bytes);
+        add(&mut self.kv_transfer_failures, o.kv_transfer_failures);
+        add(&mut self.kv_transfer_expired, o.kv_transfer_expired);
         self.saw_kv_transfer |= o.saw_kv_transfer;
         self.last_step_eager = o.last_step_eager.or(self.last_step_eager);
-        self.last_kv_transfer_latency_ms = o
-            .last_kv_transfer_latency_ms
-            .or(self.last_kv_transfer_latency_ms);
+        if o.last_kv_transfer_latency_ms.is_some() {
+            self.last_kv_transfer_latency_ms = o.last_kv_transfer_latency_ms;
+        }
     }
 }
 
@@ -158,26 +172,33 @@ impl KvTransferStats {
         }
     }
 
-    /// Fold flat and stacked connector series into `t` and optional bounded duration sink.
-    pub fn fold_into(&self, t: &mut StepTelemetry, sink: Option<(&mut Vec<f64>, usize)>) {
-        fn walk(stats: &KvTransferStats, durs: &mut Vec<f64>, c: &mut [u64; 5]) {
+    /// Fold flat and stacked connector series into `t`; returns durations dropped at `sink`'s cap.
+    pub fn fold_into(
+        &self,
+        t: &mut StepTelemetry,
+        at: Instant,
+        sink: Option<(&mut Vec<f64>, usize)>,
+    ) -> u64 {
+        fn walk(stats: &KvTransferStats, durs: &mut Vec<f64>, t: &mut StepTelemetry) {
             let raw_b = stats.samples("bytes_transferred").unwrap_or(&[]);
             let raw_d = stats.samples("transfer_duration").unwrap_or(&[]);
             for (i, &d) in raw_d.iter().enumerate() {
                 let b = raw_b.get(i).copied();
                 if d.is_finite() && d >= 0.0 && b.is_none_or(|v| v.is_finite() && v >= 0.0) {
-                    c[2] = c[2].saturating_add(b.map_or(0, |v| v.round() as u64));
+                    let bytes = b.map_or(0, |v| v.round() as u64);
+                    t.kv_transfer_bytes = t.kv_transfer_bytes.saturating_add(bytes);
                     durs.push(if d == 0.0 { 0.0 } else { d });
                 }
             }
+            let ok = |xs: &[f64]| xs.iter().filter(|v| v.is_finite() && **v >= 0.0).count() as u64;
             for (k, s) in &stats.series {
                 match s {
-                    KvTransferSeries::Connector(inner) => walk(inner, durs, c),
+                    KvTransferSeries::Connector(inner) => walk(inner, durs, t),
                     KvTransferSeries::Samples(xs) if k.starts_with("num_failed_") => {
-                        c[3] = c[3].saturating_add(xs.len() as u64);
+                        t.kv_transfer_failures = t.kv_transfer_failures.saturating_add(ok(xs));
                     }
                     KvTransferSeries::Samples(xs) if k == "num_kv_expired_reqs" => {
-                        c[4] = c[4].saturating_add(xs.len() as u64);
+                        t.kv_transfer_expired = t.kv_transfer_expired.saturating_add(ok(xs));
                     }
                     KvTransferSeries::Samples(_) => {}
                 }
@@ -185,16 +206,19 @@ impl KvTransferStats {
         }
         let mut durs = Vec::new();
         t.saw_kv_transfer = true;
-        walk(self, &mut durs, &mut t.counters);
+        walk(self, &mut durs, t);
         if !durs.is_empty() {
             let ms = mean(&durs) * 1e3;
             if ms.is_finite() {
-                t.last_kv_transfer_latency_ms = Some(if ms == 0.0 { 0.0 } else { ms });
+                t.last_kv_transfer_latency_ms = Some((if ms == 0.0 { 0.0 } else { ms }, at));
             }
         }
         if let Some((out, cap)) = sink {
-            out.extend_from_slice(&durs[..cap.saturating_sub(out.len()).min(durs.len())]);
+            let keep = cap.saturating_sub(out.len()).min(durs.len());
+            out.extend_from_slice(&durs[..keep]);
+            return (durs.len() - keep) as u64;
         }
+        0
     }
 
     /// One connector's line mirrors the engine frontend's after `KV Transfer metrics: `; the
@@ -756,6 +780,7 @@ mod tests {
 
     #[test]
     fn fold_into_handles_flat_stacked_partial_negative_extreme_and_capped_samples() {
+        let at1 = Instant::now();
         let flat = KvTransferStats::default()
             .with_samples("transfer_duration", vec![0.01, -0.5, f64::NAN, 0.03])
             .with_samples("bytes_transferred", vec![1024.0, 9999.0, 9999.0, 3072.0])
@@ -764,51 +789,80 @@ mod tests {
             .with_samples("num_kv_expired_reqs", vec![1.0]);
         let mut t = StepTelemetry::default();
         let mut durs = Vec::new();
-        flat.fold_into(&mut t, Some((&mut durs, 16)));
+        assert_eq!(flat.fold_into(&mut t, at1, Some((&mut durs, 16))), 0);
         assert!(t.saw_kv_transfer);
-        assert_eq!(t.counters, [0, 0, 4096, 3, 1]);
+        assert_eq!(
+            (
+                t.preemptions,
+                t.eager_steps,
+                t.kv_transfer_bytes,
+                t.kv_transfer_failures,
+                t.kv_transfer_expired
+            ),
+            (0, 0, 4096, 3, 1)
+        );
         assert_eq!(durs, vec![0.01, 0.03]);
-        assert!((t.last_kv_transfer_latency_ms.unwrap() - 20.0).abs() < 1e-9);
+        let (ms, observed) = t.last_kv_transfer_latency_ms.unwrap();
+        assert!((ms - 20.0).abs() < 1e-9);
+        assert_eq!(observed, at1);
 
         let neg_bytes = KvTransferStats::default()
             .with_samples("transfer_duration", vec![0.02, 0.04])
             .with_samples("bytes_transferred", vec![-100.0, 2048.0]);
         let mut t_neg = StepTelemetry::default();
         let mut d_neg = Vec::new();
-        neg_bytes.fold_into(&mut t_neg, Some((&mut d_neg, 16)));
-        assert_eq!(t_neg.counters, [0, 0, 2048, 0, 0]);
+        assert_eq!(
+            neg_bytes.fold_into(&mut t_neg, at1, Some((&mut d_neg, 16))),
+            0
+        );
+        assert_eq!(t_neg.kv_transfer_bytes, 2048);
         assert_eq!(d_neg, vec![0.04]);
 
         let no_bytes = KvTransferStats::default().with_samples("transfer_duration", vec![0.05]);
         let mut t_nb = StepTelemetry::default();
-        no_bytes.fold_into(&mut t_nb, None);
-        assert_eq!(t_nb.counters, [0, 0, 0, 0, 0]);
-        assert!((t_nb.last_kv_transfer_latency_ms.unwrap() - 50.0).abs() < 1e-9);
+        assert_eq!(no_bytes.fold_into(&mut t_nb, at1, None), 0);
+        assert_eq!(t_nb.kv_transfer_bytes, 0);
+        assert!((t_nb.last_kv_transfer_latency_ms.unwrap().0 - 50.0).abs() < 1e-9);
 
         let neg_zero = KvTransferStats::default().with_samples("transfer_duration", vec![-0.0]);
         let mut t_nz = StepTelemetry::default();
         let mut d_nz = Vec::new();
-        neg_zero.fold_into(&mut t_nz, Some((&mut d_nz, 4)));
+        assert_eq!(neg_zero.fold_into(&mut t_nz, at1, Some((&mut d_nz, 4))), 0);
         assert!(d_nz[0].is_sign_positive() && d_nz[0] == 0.0);
-        assert!(t_nz.last_kv_transfer_latency_ms.unwrap().is_sign_positive());
+        assert!(t_nz
+            .last_kv_transfer_latency_ms
+            .unwrap()
+            .0
+            .is_sign_positive());
 
         let extreme = KvTransferStats::default().with_samples("transfer_duration", vec![1e308]);
         let mut t_ext = StepTelemetry::default();
         let mut d_ext = Vec::new();
-        extreme.fold_into(&mut t_ext, Some((&mut d_ext, 16)));
+        assert_eq!(
+            extreme.fold_into(&mut t_ext, at1, Some((&mut d_ext, 16))),
+            0
+        );
         assert_eq!(d_ext, vec![1e308]);
         assert_eq!(t_ext.last_kv_transfer_latency_ms, None);
 
+        let at2 = at1 + std::time::Duration::from_secs(5);
         let fail_only = KvTransferStats::default()
             .with_samples("num_failed_transfers", vec![1.0, 1.0])
             .with_samples("num_kv_expired_reqs", vec![1.0]);
         let mut t_fail = StepTelemetry::default();
-        fail_only.fold_into(&mut t_fail, None);
+        assert_eq!(fail_only.fold_into(&mut t_fail, at2, None), 0);
         assert!(t_fail.saw_kv_transfer);
         assert_eq!(t_fail.last_kv_transfer_latency_ms, None);
         t.merge(t_fail);
-        assert_eq!(t.counters, [0, 0, 4096, 5, 2]);
-        assert!((t.last_kv_transfer_latency_ms.unwrap() - 20.0).abs() < 1e-9);
+        assert_eq!(
+            (
+                t.kv_transfer_bytes,
+                t.kv_transfer_failures,
+                t.kv_transfer_expired
+            ),
+            (4096, 5, 2)
+        );
+        assert_eq!(t.last_kv_transfer_latency_ms.unwrap().1, at1);
 
         let stacked = KvTransferStats::from_wire(&map(vec![
             (
@@ -831,9 +885,34 @@ mod tests {
         ]));
         let mut t_stack = StepTelemetry::default();
         let mut capped = Vec::new();
-        stacked.fold_into(&mut t_stack, Some((&mut capped, 2)));
-        assert_eq!(t_stack.counters, [0, 0, 600, 1, 0]);
+        assert_eq!(
+            stacked.fold_into(&mut t_stack, at2, Some((&mut capped, 2))),
+            2
+        );
+        assert_eq!(
+            (
+                t_stack.kv_transfer_bytes,
+                t_stack.kv_transfer_failures,
+                t_stack.kv_transfer_expired
+            ),
+            (600, 1, 0)
+        );
         assert_eq!(capped.len(), 2);
-        assert!((t_stack.last_kv_transfer_latency_ms.unwrap() - 25.0).abs() < 1e-9);
+        let (ms_stack, obs_stack) = t_stack.last_kv_transfer_latency_ms.unwrap();
+        assert!((ms_stack - 25.0).abs() < 1e-9);
+        assert_eq!(obs_stack, at2);
+    }
+
+    #[test]
+    fn fold_into_ignores_negative_failure_and_expiration_samples() {
+        let wire = KvTransferStats::from_wire(&map(vec![
+            ("num_failed_transfers", numbers(&[-1.0, 1.0])),
+            ("num_failed_handshakes", numbers(&[-3.0, 0.0, 2.0])),
+            ("num_kv_expired_reqs", numbers(&[-2.0, 1.0, 1.0])),
+        ]));
+        let mut t = StepTelemetry::default();
+        assert_eq!(wire.fold_into(&mut t, Instant::now(), None), 0);
+        assert_eq!(t.kv_transfer_failures, 3);
+        assert_eq!(t.kv_transfer_expired, 2);
     }
 }

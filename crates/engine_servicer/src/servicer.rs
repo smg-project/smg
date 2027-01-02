@@ -461,8 +461,8 @@ impl Shared {
 
     pub(crate) fn take_step_metrics(&self) {
         if let Some(client) = self.engine.client.get() {
-            for (engine_index, delta, durations) in client.take_step_metrics() {
-                self.metrics.step_metrics(engine_index, &delta, &durations);
+            for (engine_index, delta) in client.take_step_metrics() {
+                self.metrics.step_metrics(engine_index, &delta);
             }
         }
     }

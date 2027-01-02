@@ -47,7 +47,7 @@ use axum::{
 };
 use engine_zmq_client::protocol::{
     cache_hits::{CacheHitSource, CacheHits},
-    StepTelemetry,
+    StepMetrics,
 };
 use futures::FutureExt;
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Label, Level, Metadata, Recorder};
@@ -240,7 +240,7 @@ struct RankHandles {
     prompt_tokens_cached: Counter,
     /// Indexed by [`CacheHitSource`] discriminant.
     prompt_tokens_cached_by_source: Option<[Counter; CacheHitSource::ALL.len()]>,
-    step_telemetry: Option<([Counter; STEP_COUNTERS.len()], Histogram)>,
+    step_telemetry: Option<StepTelemetryHandles>,
     generation_tokens: Counter,
     string_stops: Option<Counter>,
     time_to_first_token: Histogram,
@@ -251,6 +251,16 @@ struct RankHandles {
     request_generation_tokens: Histogram,
     request_params_max_tokens: Histogram,
     request_params_n: Histogram,
+}
+
+struct StepTelemetryHandles {
+    rank: Box<str>,
+    preemptions: Counter,
+    eager_steps: OnceLock<Counter>,
+    bytes: Counter,
+    failures: Counter,
+    expired: Counter,
+    duration: Histogram,
 }
 
 /// These exist whether or not a listener does: the periodic stats line reads the token totals.
@@ -272,6 +282,7 @@ struct Recorded {
     active: Gauge,
     state: [Gauge; ServicerState::ALL.len()],
     dropped_inter_token: Counter,
+    dropped_kv: Option<Counter>,
     scrape_seconds: Gauge,
     scrapes_ok: Counter,
     scrapes_failed: Counter,
@@ -351,11 +362,14 @@ impl Registrar {
                     )
                 })
             }),
-            step_telemetry: cache_hits.then(|| {
-                (
-                    STEP_COUNTERS.map(|(name, _)| self.counter(name, labels)),
-                    self.histogram(names::KV_TRANSFER_DURATION_SECONDS, labels),
-                )
+            step_telemetry: cache_hits.then(|| StepTelemetryHandles {
+                rank: rank.into(),
+                preemptions: self.counter(names::PREEMPTIONS_TOTAL, labels),
+                eager_steps: OnceLock::new(),
+                bytes: self.counter(names::KV_TRANSFER_BYTES_TOTAL, labels),
+                failures: self.counter(names::KV_TRANSFER_FAILURES_TOTAL, labels),
+                expired: self.counter(names::KV_TRANSFER_EXPIRED_TOTAL, labels),
+                duration: self.histogram(names::KV_TRANSFER_DURATION_SECONDS, labels),
             }),
             generation_tokens: self.counter(names::GENERATION_TOKENS_TOTAL, labels),
             string_stops: string_stops.then(|| self.counter(names::STRING_STOPS_TOTAL, labels)),
@@ -371,14 +385,6 @@ impl Registrar {
         }
     }
 }
-
-const STEP_COUNTERS: [(&str, &str); 5] = [
-    (names::PREEMPTIONS_TOTAL, "Engine request preemptions."),
-    (names::EAGER_STEPS_TOTAL, "Steps run without CUDA graphs."),
-    (names::KV_TRANSFER_BYTES_TOTAL, "KV transfer bytes moved."),
-    (names::KV_TRANSFER_FAILURES_TOTAL, "Failed KV transfers."),
-    (names::KV_TRANSFER_EXPIRED_TOTAL, "KV-expired requests."),
-];
 
 pub(crate) mod names {
     pub(crate) const REQUESTS_TOTAL: &str = "smg_servicer_requests_total";
@@ -869,18 +875,25 @@ impl ServicerMetrics {
         }
     }
 
-    pub(crate) fn step_metrics(&self, engine_index: u32, delta: &StepTelemetry, durations: &[f64]) {
-        let Some((counters, duration)) = self
-            .rank_handles(self.slot(Some(engine_index)))
-            .and_then(|handles| handles.step_telemetry.as_ref())
-        else {
+    pub(crate) fn step_metrics(&self, engine_index: u32, delta: &StepMetrics) {
+        let Some(rec) = &self.recorded else { return };
+        let Some(r) = self.rank_handles(self.slot(Some(engine_index))) else {
             return;
         };
-        for (counter, value) in counters.iter().zip(delta.counters) {
-            counter.increment(value);
+        let Some(h) = &r.step_telemetry else { return };
+        let t = &delta.telemetry;
+        h.preemptions.increment(t.preemptions);
+        if t.last_step_eager.is_some() || t.eager_steps > 0 {
+            let r = &rec.registrar;
+            let c = || r.counter(names::EAGER_STEPS_TOTAL, &[("rank", &h.rank)]);
+            h.eager_steps.get_or_init(c).increment(t.eager_steps);
         }
-        for &seconds in durations {
-            duration.record(seconds);
+        h.bytes.increment(t.kv_transfer_bytes);
+        h.failures.increment(t.kv_transfer_failures);
+        h.expired.increment(t.kv_transfer_expired);
+        delta.durations.iter().for_each(|&s| h.duration.record(s));
+        if let Some(d) = &rec.dropped_kv {
+            d.increment(delta.dropped_durations);
         }
     }
 
@@ -1158,6 +1171,7 @@ impl Recorded {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or(Duration::ZERO),
         );
+        let kv_drop = [("family", "kv_transfer_duration")];
         Ok(Self {
             handle,
             ranks,
@@ -1170,6 +1184,9 @@ impl Recorded {
                 names::METRICS_DROPPED_TOTAL,
                 &[("family", "inter_token_latency")],
             ),
+            dropped_kv: identity
+                .reports_cache_hits
+                .then(|| registrar.counter(names::METRICS_DROPPED_TOTAL, &kv_drop)),
             scrape_seconds: registrar.gauge(names::METRICS_SCRAPE_SECONDS, &[]),
             scrapes_ok: registrar.counter(names::METRICS_SCRAPES_TOTAL, &[("code", "200")]),
             scrapes_failed: registrar.counter(names::METRICS_SCRAPES_TOTAL, &[("code", "500")]),
@@ -1266,7 +1283,13 @@ fn describe(registrar: &Registrar) {
          external_unspecified (no tier named, one this servicer does not know, or a vLLM \
          before 0.32).",
     );
-    for (name, help) in STEP_COUNTERS {
+    for (name, help) in [
+        (names::PREEMPTIONS_TOTAL, "Engine request preemptions."),
+        (names::EAGER_STEPS_TOTAL, "Steps run without CUDA graphs."),
+        (names::KV_TRANSFER_BYTES_TOTAL, "KV transfer bytes moved."),
+        (names::KV_TRANSFER_FAILURES_TOTAL, "Failed KV transfers."),
+        (names::KV_TRANSFER_EXPIRED_TOTAL, "KV-expired requests."),
+    ] {
         registrar.describe_counter(name, help);
     }
     registrar.describe_histogram(

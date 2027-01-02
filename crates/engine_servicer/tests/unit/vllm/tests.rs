@@ -6511,7 +6511,6 @@ fn batch_with_prefill(
 
 const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_e2e_request_latency_seconds Seconds from a request's arrival at the servicer to the end of its stream.
-# HELP smg_servicer_eager_steps_total Steps run without CUDA graphs.
 # HELP smg_servicer_generation_tokens_total Generated tokens streamed to callers.
 # HELP smg_servicer_inter_token_latency_seconds Seconds between consecutive output chunks of a choice, per token when a chunk carries several (servicer clock; sampled above a pending-observation bound).
 # HELP smg_servicer_kv_transfer_bytes_total KV transfer bytes moved.
@@ -6539,7 +6538,6 @@ const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_string_stops_total Requests this servicer ended on a stop string it matched itself.
 # HELP smg_servicer_time_to_first_token_seconds Seconds from a request's arrival at the servicer to its first output.
 # TYPE smg_servicer_e2e_request_latency_seconds histogram
-# TYPE smg_servicer_eager_steps_total counter
 # TYPE smg_servicer_generation_tokens_total counter
 # TYPE smg_servicer_inter_token_latency_seconds histogram
 # TYPE smg_servicer_kv_transfer_bytes_total counter
@@ -6568,7 +6566,6 @@ const GOLDEN_SCRAPE: &str = r#"
 # TYPE smg_servicer_time_to_first_token_seconds histogram
 smg_servicer_e2e_request_latency_seconds_count{model="served",wire="vllm",rank="0"} 5
 smg_servicer_e2e_request_latency_seconds_sum{model="served",wire="vllm",rank="0"} <v>
-smg_servicer_eager_steps_total{model="served",wire="vllm",rank="0"} 0
 smg_servicer_generation_tokens_total{model="served",wire="vllm",rank="0"} 8
 smg_servicer_inter_token_latency_seconds_count{model="served",wire="vllm",rank="0"} 2
 smg_servicer_inter_token_latency_seconds_sum{model="served",wire="vllm",rank="0"} <v>
@@ -6578,6 +6575,7 @@ smg_servicer_kv_transfer_duration_seconds_sum{model="served",wire="vllm",rank="0
 smg_servicer_kv_transfer_expired_total{model="served",wire="vllm",rank="0"} 0
 smg_servicer_kv_transfer_failures_total{model="served",wire="vllm",rank="0"} 0
 smg_servicer_metrics_dropped_total{model="served",wire="vllm",family="inter_token_latency"} 0
+smg_servicer_metrics_dropped_total{model="served",wire="vllm",family="kv_transfer_duration"} 0
 smg_servicer_metrics_scrape_seconds{model="served",wire="vllm"} <v>
 smg_servicer_metrics_scrapes_total{model="served",wire="vllm",code="200"} 0
 smg_servicer_metrics_scrapes_total{model="served",wire="vllm",code="500"} 0
@@ -7033,7 +7031,7 @@ async fn the_scrape_and_loads_expose_preemptions_eager_steps_and_kv_transfers() 
         Some(&[0.01, 0.03][..])
     );
 
-    // Both GetLoads and pushed EngineLoad.values carry identical NamedValue signals.
+    // Both GetLoads and pushed EngineLoad.values carry identical (name, unit, value) signals.
     let polled = h
         .client
         .get_loads(vllm::GetLoadsRequest::default())
@@ -7045,7 +7043,20 @@ async fn the_scrape_and_loads_expose_preemptions_eager_steps_and_kv_transfers() 
         .state
         .rank_load(Some(0))
         .expect("pushed EngineLoad");
-    assert_eq!(polled.loads[0].values, pushed.values);
+    fn fields(values: &[common::NamedValue]) -> Vec<(&str, &str, f64, bool)> {
+        values
+            .iter()
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.unit.as_str(),
+                    e.value,
+                    e.age_ms.is_some(),
+                )
+            })
+            .collect()
+    }
+    assert_eq!(fields(&polled.loads[0].values), fields(&pushed.values));
     let named: BTreeMap<&str, (&str, f64)> = pushed
         .values
         .iter()
@@ -7116,6 +7127,7 @@ async fn without_the_engines_statistics_step_telemetry_is_absent_from_scrape_and
             .any(|load| load.num_running_reqs == 1)
     })
     .await;
+    assert!(client.take_step_metrics().is_empty());
     let body = scrape(&h.server);
     for family in [
         "smg_servicer_preemptions_total",
@@ -7124,10 +7136,10 @@ async fn without_the_engines_statistics_step_telemetry_is_absent_from_scrape_and
         "smg_servicer_kv_transfer_bytes_total",
         "smg_servicer_kv_transfer_failures_total",
         "smg_servicer_kv_transfer_expired_total",
+        "family=\"kv_transfer_duration\"",
     ] {
         assert!(!body.contains(family), "{family} must be absent");
     }
-    assert!(client.take_step_metrics().is_empty());
     let polled = h
         .client
         .get_loads(vllm::GetLoadsRequest::default())
@@ -7164,6 +7176,296 @@ async fn without_a_metrics_endpoint_step_metrics_are_not_buffered_while_load_val
     assert_eq!(named.get("eager_steps_total"), Some(&1.0));
     assert_eq!(named.get("eager_step"), Some(&1.0));
     assert!(!named.contains_key("kv_transfer_latency_ms"));
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn step_telemetry_last_seen_values_report_growing_age_ms_on_both_load_paths() {
+    use rmpv::Value;
+
+    let mut h = harness(model_info(), None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    let kv_report = Value::Map(vec![
+        (
+            Value::from("transfer_duration"),
+            Value::Array(vec![Value::from(0.02f64)]),
+        ),
+        (
+            Value::from("bytes_transferred"),
+            Value::Array(vec![Value::from(1024u64)]),
+        ),
+    ]);
+    let step1 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, Some("NONE"), Some(kv_report));
+    h.engine_out.send_frames(step1).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let step2 = wire_step_with_cudagraph_and_kv(Vec::new(), 2, None, None);
+    h.engine_out.send_frames(step2).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 2)
+    })
+    .await;
+
+    let age_of = |values: &[common::NamedValue], name: &str| {
+        values
+            .iter()
+            .find(|v| v.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .age_ms
+    };
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let pushed = h.server.state.rank_load(Some(0)).expect("pushed");
+    for values in [&polled.loads[0].values, &pushed.values] {
+        for counter in [
+            "preemptions_total",
+            "eager_steps_total",
+            "kv_transfer_bytes_total",
+            "kv_transfer_failures_total",
+            "kv_transfer_expired_total",
+        ] {
+            assert_eq!(age_of(values, counter), None, "{counter} has no age_ms");
+        }
+        let eager_age = age_of(values, "eager_step").expect("eager_step age_ms");
+        let kv_age = age_of(values, "kv_transfer_latency_ms").expect("kv_transfer_latency_ms age");
+        assert!(eager_age >= 70, "eager_age={eager_age}");
+        assert!(kv_age >= 70, "kv_age={kv_age}");
+    }
+
+    let idle_step = wire_step_with_cudagraph_and_kv(Vec::new(), 0, None, None);
+    h.engine_out.send_frames(idle_step).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 0)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let pushed_idle = h.server.state.rank_load(Some(0)).expect("pushed idle");
+    assert_eq!(pushed_idle.age_ms, 0, "confirmed idle rank reads zero age");
+    assert!(
+        age_of(&pushed_idle.values, "eager_step").expect("idle eager_step age") >= 140,
+        "idle heartbeat must not reset eager_step age"
+    );
+    assert!(
+        age_of(&pushed_idle.values, "kv_transfer_latency_ms").expect("idle kv age") >= 140,
+        "idle heartbeat must not reset kv_transfer_latency_ms age"
+    );
+
+    let fail_only = Value::Map(vec![(
+        Value::from("num_failed_transfers"),
+        Value::Array(vec![Value::from(1u64)]),
+    )]);
+    let step4 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, Some("FULL"), Some(fail_only));
+    h.engine_out.send_frames(step4).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+    let pushed_refreshed = h.server.state.rank_load(Some(0)).expect("refreshed");
+    let eager_reset = age_of(&pushed_refreshed.values, "eager_step").expect("reset eager_step");
+    let kv_kept = age_of(&pushed_refreshed.values, "kv_transfer_latency_ms").expect("kept kv age");
+    assert!(eager_reset < 60, "eager_reset={eager_reset}");
+    assert!(
+        kv_kept >= 140,
+        "fail-only kv stats must keep old latency age: {kv_kept}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn configured_kv_connector_emits_no_kv_transfer_load_values_before_first_report() {
+    use rmpv::Value;
+
+    let mut model = model_info();
+    model.kv_connector = "NixlConnector".into();
+    let mut h = harness(model, None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    let step1 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, None, None);
+    h.engine_out.send_frames(step1).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let pushed = h.server.state.rank_load(Some(0)).expect("pushed");
+    for values in [&polled.loads[0].values, &pushed.values] {
+        for name in [
+            "kv_transfer_latency_ms",
+            "kv_transfer_bytes_total",
+            "kv_transfer_failures_total",
+            "kv_transfer_expired_total",
+        ] {
+            assert!(
+                !values.iter().any(|v| v.name == name),
+                "{name} must stay absent before the engine reports kv_connector_stats"
+            );
+        }
+    }
+
+    let fail_only = Value::Map(vec![(
+        Value::from("num_failed_transfers"),
+        Value::Array(vec![Value::from(1u64)]),
+    )]);
+    let step2 = wire_step_with_cudagraph_and_kv(Vec::new(), 2, None, Some(fail_only));
+    h.engine_out.send_frames(step2).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 2)
+    })
+    .await;
+    let after = h.server.state.rank_load(Some(0)).expect("pushed after");
+    let named: BTreeMap<&str, f64> = after
+        .values
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.value))
+        .collect();
+    assert_eq!(named.get("kv_transfer_bytes_total"), Some(&0.0));
+    assert_eq!(named.get("kv_transfer_failures_total"), Some(&1.0));
+    assert_eq!(named.get("kv_transfer_expired_total"), Some(&0.0));
+    assert!(!named.contains_key("kv_transfer_latency_ms"));
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn kv_transfer_duration_overflow_increments_metrics_dropped_total() {
+    use rmpv::Value;
+
+    let mut h = metrics_harness(model_info(), None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    for running in [1u64, 2u64] {
+        let kv_report = Value::Map(vec![
+            (
+                Value::from("transfer_duration"),
+                Value::Array(vec![Value::from(0.001f64); 5_000]),
+            ),
+            (
+                Value::from("bytes_transferred"),
+                Value::Array(vec![Value::from(1u64); 5_000]),
+            ),
+        ]);
+        let step = wire_step_with_cudagraph_and_kv(Vec::new(), running, None, Some(kv_report));
+        h.engine_out.send_frames(step).await.unwrap();
+        wait_until(|| {
+            client
+                .get_loads()
+                .loads
+                .iter()
+                .any(|load| load.num_running_reqs == running as i32)
+        })
+        .await;
+    }
+
+    let body = scrape(&h.server);
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_kv_transfer_duration_seconds_count",
+            "rank=\"0\""
+        ),
+        8_192.0
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_metrics_dropped_total",
+            "family=\"kv_transfer_duration\""
+        ),
+        1_808.0
+    );
+    assert_eq!(
+        sample(&body, "smg_servicer_kv_transfer_bytes_total", "rank=\"0\""),
+        10_000.0
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn eager_steps_prometheus_family_is_absent_until_cudagraph_stats_arrives() {
+    let mut h = metrics_harness(model_info(), None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    let step1 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, None, None);
+    h.engine_out.send_frames(step1).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+    let before = scrape(&h.server);
+    assert!(
+        !before.contains("smg_servicer_eager_steps_total"),
+        "eager_steps_total must stay absent before cudagraph_stats arrives"
+    );
+
+    let step2 = wire_step_with_cudagraph_and_kv(Vec::new(), 2, Some("FULL"), None);
+    h.engine_out.send_frames(step2).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 2)
+    })
+    .await;
+    let graphed = scrape(&h.server);
+    assert_eq!(
+        sample(&graphed, "smg_servicer_eager_steps_total", "rank=\"0\""),
+        0.0
+    );
+
+    let step3 = wire_step_with_cudagraph_and_kv(Vec::new(), 3, Some("NONE"), None);
+    h.engine_out.send_frames(step3).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 3)
+    })
+    .await;
+    let eager = scrape(&h.server);
+    assert_eq!(
+        sample(&eager, "smg_servicer_eager_steps_total", "rank=\"0\""),
+        1.0
+    );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

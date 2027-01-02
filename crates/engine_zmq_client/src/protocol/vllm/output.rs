@@ -375,11 +375,15 @@ struct WireSchedulerStats {
     eager_step: Option<bool>,
 }
 
-type StatsBeside = (Option<Box<KvTransferStats>>, Option<Box<CacheHits>>);
+type StatsBeside = (
+    Option<Box<KvTransferStats>>,
+    Option<Box<CacheHits>>,
+    Option<bool>,
+);
 
 impl WireSchedulerStats {
-    /// The load and, when the step recorded any, connector samples, cache hits, and eager flag.
-    fn split(self) -> (SchedulerStats, StatsBeside, Option<bool>) {
+    /// The load and, when the step recorded any, the connector's samples and cache hits.
+    fn split(self) -> (SchedulerStats, StatsBeside) {
         let Self {
             num_running_reqs,
             num_waiting_reqs,
@@ -402,7 +406,7 @@ impl WireSchedulerStats {
             .filter(|stats| !stats.is_empty())
             .map(Box::new);
         let hits = CacheHits::of_step(local_hits, connector_hits);
-        (load, (transfers, hits), eager_step)
+        (load, (transfers, hits, eager_step))
     }
 }
 
@@ -613,12 +617,12 @@ impl WireEngineCoreOutputs {
             wave_complete,
             start_wave,
         } = self;
-        let (scheduler_stats, (kv_transfer, cache_hits), eager_step) = match scheduler_stats {
+        let (scheduler_stats, (kv_transfer, cache_hits, eager_step)) = match scheduler_stats {
             Some(stats) => {
-                let (load, beside, eager) = stats.split();
-                (Some(load), beside, eager)
+                let (load, beside) = stats.split();
+                (Some(load), beside)
             }
-            None => (None, (None, None), None),
+            None => (None, (None, None, None)),
         };
         let has_request_payload =
             !outputs.is_empty() || scheduler_stats.is_some() || finished_requests.is_some();
