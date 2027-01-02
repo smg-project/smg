@@ -1,21 +1,6 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    future::{pending, ready},
-    io,
-    pin::Pin,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Weak,
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use engine_servicer::{
-    kv_events::{RankSource, RelayCounts, DEFAULT_HISTORY_BYTES},
-    FrameMessage, KvEventRelay, LoadSource, RelayConfig, ReplayFrameStream, SubFrameStream,
-    ZmqFrameTransport,
-};
-use futures::{future::BoxFuture, Stream};
+use engine_servicer::{kv_events::RelayCounts, KvEventRelay};
 use kv_index::{
     compute_request_content_hashes, salt::request_content_hashes_with_seed, ContentHash,
     SequenceHash,
@@ -25,18 +10,11 @@ use mock_worker::{
         AdapterNamespace, Engine, EngineParams, GenEvent, KvCacheGroup, NewRequest,
         RequestNamespace, TimingModel,
     },
-    kv_zmq::{run_frames, KvZmqConfig, ReplayRequest, Wire},
+    kv_zmq::Wire,
 };
 use openai_protocol::{common::CachePartition, model_card::ModelCard};
 use parking_lot::Mutex;
-use smg_grpc_client::{
-    common_proto as common,
-    vllm_proto::{
-        self as vllm,
-        vllm_engine_server::{VllmEngine, VllmEngineServer},
-    },
-    Channel, NoopTraceInjector, VllmEngineClient,
-};
+use smg_grpc_client::common_proto as common;
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker},
     kv_events::{
@@ -47,23 +25,21 @@ use smg_worker::{
     worker::WorkerType,
 };
 use tokio::{
-    io::DuplexStream,
-    sync::{mpsc, oneshot, watch, Notify},
+    sync::{mpsc, Notify},
     task::JoinSet,
     time::timeout,
 };
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::{transport::Server, Request, Response, Status};
 
 use super::super::{
-    connection_reset::wait_for, IndexSink, KvEventMonitor, KvIndex, OpenRow, RowId,
+    connection_reset::wait_for,
+    fault_bed::harness::{Address, FrameHub, RelayServer},
+    IndexSink, KvEventMonitor, KvIndex, OpenRow, RowId,
 };
 use crate::{
     policies::{CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, SelectWorkerInfo},
     routers::{common::cache_namespace::CacheNamespace, grpc::backend_client::BasicWorkerBuilder},
 };
 
-const TOPIC: &str = "kv";
 pub(super) const MODEL: &str = "m";
 pub(super) const BLOCK_SIZE: usize = 16;
 /// Mismatched fallback so routing must rely on `block_size` learned from live events or snapshots.
@@ -199,316 +175,6 @@ impl FleetConfig {
     }
 }
 
-struct FrameHub {
-    live: Mutex<Vec<(String, mpsc::UnboundedSender<FrameMessage>)>>,
-    replay: Mutex<mpsc::UnboundedSender<ReplayRequest>>,
-    asked: AtomicUsize,
-    answers: watch::Sender<bool>,
-    moved: Arc<Notify>,
-}
-
-impl FrameHub {
-    fn new() -> Self {
-        Self {
-            live: Mutex::default(),
-            replay: Mutex::new(mpsc::unbounded_channel().0),
-            asked: AtomicUsize::new(0),
-            answers: watch::channel(true).0,
-            moved: Arc::default(),
-        }
-    }
-
-    fn attach(self: &Arc<Self>, engine: &Engine, wire: Wire, buffer_steps: usize) -> JoinSet<()> {
-        let config = KvZmqConfig {
-            topic: TOPIC.to_owned(),
-            buffer_steps,
-            wire,
-            ..KvZmqConfig::default()
-        };
-        let (live_tx, mut live) = mpsc::unbounded_channel::<FrameMessage>();
-        let (replay, replay_rx) = mpsc::unbounded_channel();
-        let publisher =
-            run_frames(engine.clone(), config, live_tx, replay_rx).expect("a wire for the engine");
-        *self.replay.lock() = replay;
-        let hub = Arc::clone(self);
-        let mut tasks = JoinSet::new();
-        tasks.spawn(publisher);
-        tasks.spawn(async move {
-            while let Some(frame) = live.recv().await {
-                hub.live.lock().retain(|(topic, subscriber)| {
-                    !frame[0].starts_with(topic.as_bytes())
-                        || subscriber.send(frame.clone()).is_ok()
-                });
-            }
-        });
-        tasks
-    }
-}
-
-impl ZmqFrameTransport for FrameHub {
-    fn subscribe(
-        &self,
-        _endpoint: &str,
-        topic: &str,
-    ) -> BoxFuture<'_, Result<Box<dyn SubFrameStream>, Status>> {
-        let (subscriber, frames) = mpsc::unbounded_channel();
-        self.live.lock().push((topic.to_owned(), subscriber));
-        let moved = Arc::clone(&self.moved);
-        Box::pin(ready(Ok(
-            Box::new(LiveFrames { frames, moved }) as Box<dyn SubFrameStream>
-        )))
-    }
-
-    fn open_replay(
-        &self,
-        _endpoint: &str,
-        from: u64,
-    ) -> BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>> {
-        let (reply, page) = oneshot::channel();
-        let _ = self.replay.lock().send(ReplayRequest { from, reply });
-        self.asked.fetch_add(1, Ordering::Relaxed);
-        self.moved.notify_waiters();
-        let answers = self.answers.subscribe();
-        Box::pin(ready(Ok(Box::new(ReplayPage {
-            answers,
-            page: Some(page),
-            frames: VecDeque::new(),
-        }) as Box<dyn ReplayFrameStream>)))
-    }
-}
-
-struct LiveFrames {
-    frames: mpsc::UnboundedReceiver<FrameMessage>,
-    moved: Arc<Notify>,
-}
-
-impl SubFrameStream for LiveFrames {
-    fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>> {
-        self.moved.notify_waiters();
-        Box::pin(async move {
-            match self.frames.recv().await {
-                Some(frame) => Ok(frame),
-                None => pending().await,
-            }
-        })
-    }
-}
-
-struct ReplayPage {
-    answers: watch::Receiver<bool>,
-    page: Option<oneshot::Receiver<Vec<FrameMessage>>>,
-    frames: VecDeque<FrameMessage>,
-}
-
-impl ReplayFrameStream for ReplayPage {
-    fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>> {
-        Box::pin(async move {
-            let _ = self.answers.wait_for(|open| *open).await;
-            if let Some(page) = &mut self.page {
-                self.frames = page.await.unwrap_or_default().into();
-                self.page = None;
-            }
-            match self.frames.pop_front() {
-                Some(frame) => Ok(frame),
-                None => pending().await,
-            }
-        })
-    }
-}
-
-struct IdleLoads;
-
-impl LoadSource for IdleLoads {
-    fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
-        Some(common::EngineLoad {
-            dp_rank_count: Some(1),
-            ..Default::default()
-        })
-    }
-}
-
-type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
-
-struct RelayService(Weak<KvEventRelay>);
-
-fn unused<T>() -> Result<Response<T>, Status> {
-    Err(Status::unimplemented("not part of the regret harness"))
-}
-
-#[tonic::async_trait]
-impl VllmEngine for RelayService {
-    type GenerateStream = BoxStream<vllm::GenerateResponse>;
-    type GetTokenizerStream = BoxStream<common::GetTokenizerChunk>;
-    type SubscribeKvEventsStream = BoxStream<common::KvEventBatch>;
-
-    async fn subscribe_kv_events(
-        &self,
-        request: Request<common::SubscribeKvEventsRequest>,
-    ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
-        let relay = self
-            .0
-            .upgrade()
-            .ok_or_else(|| Status::unavailable("the relay is gone"))?;
-        relay.subscribe(request.into_inner()).map(Response::new)
-    }
-
-    async fn generate(
-        &self,
-        _: Request<vllm::GenerateRequest>,
-    ) -> Result<Response<Self::GenerateStream>, Status> {
-        unused()
-    }
-
-    async fn embed(
-        &self,
-        _: Request<vllm::EmbedRequest>,
-    ) -> Result<Response<vllm::EmbedResponse>, Status> {
-        unused()
-    }
-
-    async fn health_check(
-        &self,
-        _: Request<vllm::HealthCheckRequest>,
-    ) -> Result<Response<vllm::HealthCheckResponse>, Status> {
-        unused()
-    }
-
-    async fn flush_cache(
-        &self,
-        _: Request<common::FlushCacheRequest>,
-    ) -> Result<Response<common::FlushCacheResponse>, Status> {
-        unused()
-    }
-
-    async fn start_profile(
-        &self,
-        _: Request<common::StartProfileRequest>,
-    ) -> Result<Response<common::ProfileResponse>, Status> {
-        unused()
-    }
-
-    async fn stop_profile(
-        &self,
-        _: Request<common::StopProfileRequest>,
-    ) -> Result<Response<common::ProfileResponse>, Status> {
-        unused()
-    }
-
-    async fn abort(
-        &self,
-        _: Request<vllm::AbortRequest>,
-    ) -> Result<Response<vllm::AbortResponse>, Status> {
-        unused()
-    }
-
-    async fn get_model_info(
-        &self,
-        _: Request<vllm::GetModelInfoRequest>,
-    ) -> Result<Response<vllm::GetModelInfoResponse>, Status> {
-        unused()
-    }
-
-    async fn get_server_info(
-        &self,
-        _: Request<vllm::GetServerInfoRequest>,
-    ) -> Result<Response<vllm::GetServerInfoResponse>, Status> {
-        unused()
-    }
-
-    async fn get_loads(
-        &self,
-        _: Request<vllm::GetLoadsRequest>,
-    ) -> Result<Response<vllm::GetLoadsResponse>, Status> {
-        unused()
-    }
-
-    async fn get_tokenizer(
-        &self,
-        _: Request<common::GetTokenizerRequest>,
-    ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        unused()
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-struct Address(Arc<Mutex<Option<mpsc::UnboundedSender<io::Result<DuplexStream>>>>>);
-
-impl Address {
-    async fn client(&self) -> VllmEngineClient {
-        let address = self.clone();
-        let channel = Channel::connect_with_connector(move || {
-            let (client, server) = tokio::io::duplex(64 * 1024);
-            let listener = address.0.lock();
-            let taken = listener
-                .as_ref()
-                .is_some_and(|l| l.send(Ok(server)).is_ok());
-            ready(if taken {
-                Ok(client)
-            } else {
-                Err(io::ErrorKind::ConnectionRefused.into())
-            })
-        })
-        .await
-        .expect("dial the relay's server");
-        VllmEngineClient::from_channel(channel, Arc::new(NoopTraceInjector))
-    }
-}
-
-struct RelayServer {
-    relay: Arc<KvEventRelay>,
-    shutdown: oneshot::Sender<()>,
-    served: JoinSet<Result<(), tonic::transport::Error>>,
-}
-
-impl RelayServer {
-    fn start(hub: &Arc<FrameHub>, address: &Address, history_batches: usize) -> Self {
-        let source = RankSource {
-            rank: 0,
-            endpoint: "inproc://live".to_owned(),
-            replay_endpoint: Some("inproc://replay".to_owned()),
-            topic: None,
-        };
-        let mut config = RelayConfig::from_sources(vec![source], TOPIC);
-        config.history_batches = history_batches;
-        config.history_bytes = DEFAULT_HISTORY_BYTES;
-        let transport = Arc::clone(hub) as Arc<dyn ZmqFrameTransport>;
-        let relay = KvEventRelay::with_transport(config, None, transport);
-        assert!(relay.set_load_source(Arc::new(IdleLoads)));
-        relay.start();
-
-        let (listener, incoming) = mpsc::unbounded_channel();
-        *address.0.lock() = Some(listener);
-        let (shutdown, stopping) = oneshot::channel::<()>();
-        let service = VllmEngineServer::new(RelayService(Arc::downgrade(&relay)));
-        let mut served = JoinSet::new();
-        served.spawn(
-            Server::builder()
-                .add_service(service)
-                .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming), async {
-                    let _ = stopping.await;
-                }),
-        );
-        Self {
-            relay,
-            shutdown,
-            served,
-        }
-    }
-
-    async fn stop(mut self, address: &Address) {
-        *address.0.lock() = None;
-        drop(self.relay);
-        let _ = self.shutdown.send(());
-        let ended = timeout(LIMIT, self.served.join_next())
-            .await
-            .expect("the server ends with its relay's streams");
-        ended
-            .expect("one server")
-            .expect("no panic")
-            .expect("served");
-    }
-}
-
 pub(super) struct WorkerNode {
     pub(super) url: String,
     pub(super) engine: Engine,
@@ -584,7 +250,7 @@ impl WorkerNode {
     }
 
     pub(super) fn relay(&self) -> &KvEventRelay {
-        &self.relay.as_ref().expect("a running relay").relay
+        self.relay.as_ref().expect("a running relay").relay()
     }
 
     pub(super) fn relay_counts(&self) -> RelayCounts {
@@ -598,23 +264,19 @@ impl WorkerNode {
         want: u64,
     ) {
         let reached = || count(&self.relay().counts()) == want;
-        wait_for(&self.hub.moved, LIMIT, what, reached).await;
+        self.hub.wait_moved(what, reached).await;
     }
 
     pub(super) fn hold_replay(&self) {
-        self.hub.asked.store(0, Ordering::Relaxed);
-        self.hub.answers.send_replace(false);
+        self.hub.hold_replay();
     }
 
     pub(super) async fn replay_asked(&self) {
-        wait_for(&self.hub.moved, LIMIT, "a replay request", || {
-            self.hub.asked.load(Ordering::Relaxed) > 0
-        })
-        .await;
+        self.hub.replay_asked().await;
     }
 
     pub(super) fn release_replay(&self) {
-        self.hub.answers.send_replace(true);
+        self.hub.release_replay();
     }
 
     pub(super) async fn stop_relay(&mut self) {

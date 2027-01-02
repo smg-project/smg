@@ -360,6 +360,20 @@ async fn live_and_snapshot_joined_gateways_route_with_exact_parity_and_zero_regr
         assert!(snap_stats.total_oracle_cached_blocks > 0);
 
         // Advance both gateways through post-snapshot live events and evictions; parity holds.
+        let wave0_probes: Vec<PromptSpec> = (0..6u32)
+            .map(|conv| {
+                let system_id = conv % 3;
+                let salt = SALTS[(conv as usize) % SALTS.len()];
+                let lora = (wire == Wire::Vllm && conv % 3 == 1).then_some((11, "adapter-a"));
+                PromptSpec::new(conversation_prompt(system_id, 3, conv, 6, 2), lora, salt)
+            })
+            .collect();
+        for probe in &wave0_probes {
+            let live_before = fleet.probe_exact(&fleet.live, probe);
+            let snap_before = fleet.probe_exact(&snapshot_gw, probe);
+            assert_eq!(live_before.routed_cached_blocks, 6);
+            assert_eq!(snap_before.routed_cached_blocks, 6);
+        }
         for conv in 6..12u32 {
             let system_id = conv % 3;
             let salt = SALTS[(conv as usize) % SALTS.len()];
@@ -376,6 +390,20 @@ async fn live_and_snapshot_joined_gateways_route_with_exact_parity_and_zero_regr
                 fleet.live.predicted_scores(&probe_next)
             );
             fleet.probe_exact(&snapshot_gw, &probe_next);
+        }
+        // Re-probe wave-0 conversations whose tail blocks were evicted by turn 6: both gateways
+        // must agree with ground truth that overlap dropped from 6 blocks down to 4.
+        for probe in &wave0_probes {
+            assert_eq!(
+                snapshot_gw.predicted_scores(probe),
+                fleet.live.predicted_scores(probe),
+                "post-eviction snapshot predicted scores diverged from live ({wire:?})"
+            );
+            let live_after = fleet.probe_exact(&fleet.live, probe);
+            let snap_after = fleet.probe_exact(&snapshot_gw, probe);
+            assert_eq!(live_after.routed_cached_blocks, 4);
+            assert_eq!(snap_after.routed_cached_blocks, 4);
+            assert_eq!(snap_after.routed_worker, live_after.routed_worker);
         }
 
         snapshot_gw.assert_removal_frees_all(&fleet.nodes).await;
@@ -434,6 +462,14 @@ async fn fault_drop_gap_and_reconnect_recover_to_zero_regret() {
             let w = w as u32;
             let probe = PromptSpec::new(conversation_prompt(w, 3, w, 7, 1), None, salt);
             fleet.probe_exact(&fleet.live, &probe);
+        }
+        // Verify positive cache-hit routing from replayed Stored events across both replay pages
+        // (filler 101 from page 1 retains 3 blocks; filler 103 from page 2 retains all 4 blocks).
+        for (filler_id, want_blocks) in [(101u32, 3u32), (103, 4)] {
+            let probe = PromptSpec::new(filler_prompt(filler_id, 4), None, SALTS[0]);
+            let dec = fleet.probe_exact(&fleet.live, &probe);
+            assert_eq!(dec.routed_worker, 0);
+            assert_eq!(dec.routed_cached_blocks, want_blocks);
         }
 
         // Arc B: relay stop + outage evictions + relay restart reconnects and returns to regret 0.
@@ -500,10 +536,18 @@ async fn fault_drop_gap_and_reconnect_recover_to_zero_regret() {
             "lost evictions on worker 1 must cause exact 4-block transient regret ({wire:?})"
         );
 
-        // Clear worker 1 and join a fresh snapshot-synced gateway; regret returns strictly to 0.
+        // Clear worker 1 and verify the live gateway's regret returns to 0 immediately on
+        // AllBlocksCleared, then join a fresh snapshot-synced gateway to clear degraded state too.
         fleet.nodes[1].engine.reset();
         let fresh_w1 = PromptSpec::new(conversation_prompt(1, 3, 11, 1, 2), None, SALTS[1]);
         fleet.serve_on_worker(1, &fresh_w1).await;
+        let fresh_probe = PromptSpec::new(conversation_prompt(1, 3, 11, 2, 2), None, SALTS[1]);
+        let live_repaired = fleet.probe_exact(&fleet.live, &stale_probe);
+        assert_eq!(live_repaired.routed_worker, 3);
+        assert_eq!(live_repaired.routed_cached_blocks, 4);
+        let live_fresh = fleet.probe_exact(&fleet.live, &fresh_probe);
+        assert_eq!(live_fresh.routed_worker, 1);
+        assert_eq!(live_fresh.routed_cached_blocks, 5);
 
         let snapshots_before: Vec<u64> = fleet
             .nodes
@@ -527,7 +571,6 @@ async fn fault_drop_gap_and_reconnect_recover_to_zero_regret() {
         let repaired_dec = fleet.probe_exact(&recovered_gw, &stale_probe);
         assert_eq!(repaired_dec.routed_worker, 3);
         assert_eq!(repaired_dec.routed_cached_blocks, 4);
-        let fresh_probe = PromptSpec::new(conversation_prompt(1, 3, 11, 2, 2), None, SALTS[1]);
         let fresh_dec = fleet.probe_exact(&recovered_gw, &fresh_probe);
         assert_eq!(fresh_dec.routed_worker, 1);
         assert_eq!(fresh_dec.routed_cached_blocks, 5);
