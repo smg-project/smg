@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        mpsc as std_mpsc, Arc,
     },
 };
 
@@ -12623,4 +12623,272 @@ async fn contact_probe_overwriting_queued_deadline_does_not_renew_liveness_coold
     .await;
 
     manager.shutdown().await;
+}
+
+struct PausingReplaceWorker {
+    inner: Arc<dyn Worker>,
+    entered: parking_lot::Mutex<Option<std_mpsc::Sender<()>>>,
+    release: parking_lot::Mutex<Option<std_mpsc::Receiver<()>>>,
+}
+
+impl std::fmt::Debug for PausingReplaceWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.inner, f)
+    }
+}
+
+#[async_trait]
+impl Worker for PausingReplaceWorker {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.inner.as_any()
+    }
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+    fn worker_type(&self) -> &WorkerType {
+        self.inner.worker_type()
+    }
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+    fn revision(&self) -> u64 {
+        self.inner.revision()
+    }
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        self.inner.runtime_state()
+    }
+    fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
+        let inherited = self.inner.inherit_shared_state_from(other);
+        if let Some(tx) = self.entered.lock().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.release.lock().take() {
+            let _ = rx.recv();
+        }
+        inherited
+    }
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.inner.routing_key_inflight(routing_key)
+    }
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.inner.increment_routing_key_load(routing_key);
+    }
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.inner.decrement_routing_key_load(routing_key);
+    }
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+    fn metadata(&self) -> &WorkerMetadata {
+        self.inner.metadata()
+    }
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        Ok(())
+    }
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+}
+
+struct NotifyingConnectSink {
+    registry: Arc<WorkerRegistry>,
+    connected_calls: Arc<AtomicUsize>,
+    reached_tx: parking_lot::Mutex<Option<std_mpsc::Sender<()>>>,
+}
+
+impl HealthSink for NotifyingConnectSink {
+    fn probe_outcome(
+        &self,
+        worker_id: &WorkerId,
+        passed: bool,
+        revision: u64,
+        launched: WorkerStatus,
+    ) -> ProbeAnswer {
+        self.registry
+            .probe_outcome(worker_id, passed, revision, launched)
+    }
+
+    fn connected(
+        &self,
+        worker_id: &WorkerId,
+        revision: u64,
+    ) -> Option<(WorkerStatus, WorkerStatus)> {
+        self.connected_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = self.reached_tx.lock().take() {
+            let _ = tx.send(());
+        }
+        self.registry.connected(worker_id, revision)
+    }
+}
+
+#[test]
+fn apply_connect_signal_resolves_probe_policy_atomically_across_replacement() {
+    use std::thread;
+
+    let url = "http://atomic-probe-swap:8000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_worker = unprobed_worker(url);
+    old_worker.set_status(WorkerStatus::NotReady);
+    let old_rev = old_worker.revision();
+    let worker_id = registry.register(Arc::clone(&old_worker)).unwrap();
+
+    let (entered_tx, entered_rx) = std_mpsc::channel();
+    let (release_tx, release_rx) = std_mpsc::channel();
+    let probed_inner = probed_worker(url, ConnectionMode::Http);
+    let replacement: Arc<dyn Worker> = Arc::new(PausingReplaceWorker {
+        inner: Arc::clone(&probed_inner),
+        entered: parking_lot::Mutex::new(Some(entered_tx)),
+        release: parking_lot::Mutex::new(Some(release_rx)),
+    });
+
+    let reg_replace = Arc::clone(&registry);
+    let id_replace = worker_id.clone();
+    let replace_thread = thread::spawn(move || reg_replace.replace(&id_replace, replacement));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement paused after bumping revision and before swapping entry");
+
+    let new_rev = old_rev + 1;
+    assert_eq!(old_worker.revision(), new_rev);
+
+    let connected_calls = Arc::new(AtomicUsize::new(0));
+    let (reached_tx, reached_rx) = std_mpsc::channel();
+    let (started_tx, started_rx) = std_mpsc::channel();
+    let sink = NotifyingConnectSink {
+        registry: Arc::clone(&registry),
+        connected_calls: Arc::clone(&connected_calls),
+        reached_tx: parking_lot::Mutex::new(Some(reached_tx)),
+    };
+    let reg_signal = Arc::clone(&registry);
+    let signal_thread = thread::spawn(move || {
+        let mut next_check = DeadlineSchedule::new();
+        let before = tokio::time::Instant::now();
+        started_tx.send(()).unwrap();
+        let moved = apply_connect_signal(
+            &reg_signal,
+            &sink,
+            WorkerConnected {
+                url: url.to_string(),
+                revision: new_rev,
+            },
+            &mut next_check,
+            &test_config(),
+        );
+        (moved, next_check, before)
+    });
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("signal thread started");
+    let _ = reached_rx.recv_timeout(Duration::from_millis(100));
+    release_tx.send(()).unwrap();
+
+    assert!(replace_thread.join().unwrap());
+    let (moved, next_check, before) = signal_thread.join().unwrap();
+
+    assert_eq!(
+        connected_calls.load(Ordering::SeqCst),
+        0,
+        "connect signal during replacement must wait for the atomic probe snapshot instead of bypassing the replacement health probe"
+    );
+    assert!(
+        moved.is_none(),
+        "probe-enabled replacement must not be promoted by a connect signal"
+    );
+    assert_eq!(
+        registry.get(&worker_id).unwrap().status(),
+        WorkerStatus::NotReady,
+        "probe-enabled replacement must remain NotReady until its health probe passes"
+    );
+    let due = next_check
+        .get(&worker_id)
+        .copied()
+        .expect("probe-enabled replacement must schedule an immediate health probe");
+    assert!(
+        due >= before && due <= tokio::time::Instant::now(),
+        "scheduled probe must run immediately"
+    );
+}
+
+#[test]
+fn apply_connect_signal_rejects_mismatched_revision_before_calling_sink() {
+    let url = "http://stale-unprobed:8000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_worker = unprobed_worker(url);
+    old_worker.set_status(WorkerStatus::NotReady);
+    let stale_rev = old_worker.revision();
+    let worker_id = registry.register(old_worker).unwrap();
+    let replacement = unprobed_worker(url);
+    assert!(registry.replace(&worker_id, replacement));
+
+    let connected_calls = Arc::new(AtomicUsize::new(0));
+    let sink = NotifyingConnectSink {
+        registry: Arc::clone(&registry),
+        connected_calls: Arc::clone(&connected_calls),
+        reached_tx: parking_lot::Mutex::new(None),
+    };
+    let mut next_check = DeadlineSchedule::new();
+    let moved = apply_connect_signal(
+        &registry,
+        &sink,
+        WorkerConnected {
+            url: url.to_string(),
+            revision: stale_rev,
+        },
+        &mut next_check,
+        &test_config(),
+    );
+
+    assert!(moved.is_none());
+    assert_eq!(
+        connected_calls.load(Ordering::SeqCst),
+        0,
+        "stale revision must be rejected from the atomic snapshot before calling sink.connected"
+    );
+    assert_eq!(
+        registry.get(&worker_id).unwrap().status(),
+        WorkerStatus::NotReady
+    );
 }

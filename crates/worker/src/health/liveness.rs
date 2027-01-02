@@ -181,6 +181,8 @@ fn wedge_bound(state: Option<&WorkerRuntime>, wedge: Duration) -> Duration {
 }
 
 fn wedge_bound_given(state: Option<&WorkerRuntime>, wedge: Duration, grace: Duration) -> Duration {
+    #[cfg(test)]
+    tests::fire_liveness_hook(tests::LivenessHook::AfterSilenceSample);
     bound_over(
         wedge,
         state
@@ -994,6 +996,8 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
         state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age),
         stale,
     );
+    let sample = state.map(|s| (s, s.reserve_report_gen(), s.progress_reference_ms()));
+    let progress_age = sample.map_or(Duration::ZERO, |(_, _, ms)| WorkerRuntime::age_of(ms));
     match stall_reason_of(worker, state) {
         Some(u @ StallReason::Unreachable) => {
             if let Some(s) = state.filter(|s| {
@@ -1024,6 +1028,17 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
                 );
             } else if load == 0 && !state.is_some_and(WorkerRuntime::engine_stalled) {
                 set(worker, state, None, "drained");
+            } else if !wedge.is_zero()
+                && wedged_by_pile(
+                    load,
+                    previous_load,
+                    progress_age,
+                    wedge_bound_given(state, wedge, Duration::ZERO),
+                )
+            {
+                if let Some((s, gen, ms)) = sample {
+                    s.commit_local_stall(gen, ms);
+                }
             }
             return;
         }
@@ -1048,12 +1063,8 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
         return;
     }
     if !wedge.is_zero()
-        && wedged_by_pile(
-            load,
-            previous_load,
-            state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age),
-            wedge_bound(state, wedge),
-        )
+        && wedged_by_pile(load, previous_load, progress_age, wedge_bound(state, wedge))
+        && sample.is_none_or(|(s, gen, ms)| s.commit_provisional_stall(gen, Some(ms), false))
     {
         set(
             worker,
@@ -1067,20 +1078,14 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
 /// `now_ms` is on the gateway clock (`now_ms`'s), a stamp the caller read once for this note and
 /// the others of the same message.
 pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
-    let state = worker.runtime_state();
-    let state = state.as_deref();
+    if let Some(rt) = worker.runtime_state() {
+        return on_token_progress_on(&rt, worker, now_ms);
+    }
     if let Some(activity) = worker.engine_activity() {
         activity.note_engine_progress_at(now_ms);
     }
-    if let Some(state) = state {
-        state.note_token_contact_at(now_ms);
-    }
-    if state.map_or_else(
-        || worker.stall_reason().is_some(),
-        WorkerRuntime::has_stall_or_provisional,
-    ) {
-        let _liveness = state.map(WorkerRuntime::liveness_lock);
-        set(worker, state, None, "progress");
+    if worker.stall_reason().is_some() {
+        set(worker, None, None, "progress");
     }
 }
 
@@ -1104,6 +1109,10 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
     if !runtime.has_stall_or_provisional() {
         return;
     }
+    let progress_gen = worker.engine_activity().map_or_else(
+        || runtime.engine_activity().progress_gen(),
+        |activity| activity.progress_gen(),
+    );
     with_live_worker(runtime, worker, true, |target| {
         #[cfg(test)]
         tests::fire_liveness_hook(tests::LivenessHook::TokenBeforeLivenessLock);
@@ -1117,10 +1126,12 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
                 drop(liveness);
                 signal_if_demoted(target);
             }
-            Some(StallReason::Wedged) => {
+            Some(StallReason::Wedged)
+                if runtime.can_clear_wedged_on_progress(progress_gen, now_ms) =>
+            {
                 set(target, Some(runtime), None, "progress");
             }
-            Some(StallReason::Unreachable) | None => {}
+            Some(StallReason::Wedged | StallReason::Unreachable) | None => {}
         }
     });
 }
@@ -1248,14 +1259,20 @@ fn on_load_report_on(
             return;
         }
     }
+    let gen = activity.as_deref().map_or_else(
+        || state.map(WorkerRuntime::reserve_report_gen),
+        |a| Some(a.reserve_report_gen()),
+    );
     let tracked_load = activity.as_deref().map_or(0, EngineActivity::tracked_load);
-    let token_age = activity
+    let ref_ms = activity
         .as_deref()
-        .map_or(Duration::ZERO, EngineActivity::token_progress_age);
+        .map(EngineActivity::progress_reference_ms);
+    let token_age = ref_ms.map_or(Duration::ZERO, WorkerRuntime::age_of);
     let previous = state.map_or(0, |state| state.swap_waiting_reqs(waiting));
     // The cold-shape grace arms no veto and lifts none: a worker vetoed before the longer prompt
     // reached it is judged as before until it produces.
-    let standing = stall_reason_of(worker, state).is_some();
+    let veto = stall_reason_of(worker, state);
+    let standing = veto.is_some();
     let grace = if standing {
         Duration::ZERO
     } else {
@@ -1276,16 +1293,21 @@ fn on_load_report_on(
         ),
         Silence::Poll => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
     };
+    let q = !wedge.is_zero() && wedged_by_queue(tracked_load, waiting, previous, token_age, bound);
     if pushed {
         if let Some(state) = state {
             state.note_pushed_load_report();
-            if stall_reason_of(worker, Some(state)) != Some(StallReason::Unreachable) {
-                state.note_engine_stall(engine_stalled);
+            if veto != Some(StallReason::Unreachable) && !(veto.is_none() && engine_stalled) {
+                state.commit_engine_stall(engine_stalled, gen.unwrap_or(0));
             }
         }
     }
-    match stall_reason_of(worker, state) {
+    let engine_stalled = engine_stalled || state.is_some_and(WorkerRuntime::engine_stalled);
+    match veto {
         Some(StallReason::Wedged) => {
+            if let (Some(s), Some(g), Some(ms)) = (state.filter(|_| q), gen, ref_ms) {
+                s.commit_local_stall(g, ms);
+            }
             // A clock that restarted with this gateway's first dispatch is not progress while the
             // engine still reports silence.
             if !engine_stalled && token_age < wedge {
@@ -1296,16 +1318,20 @@ fn on_load_report_on(
         }
         Some(StallReason::Unreachable) => {}
         None => {
-            if pushed && engine_stalled {
+            let eng = pushed && engine_stalled;
+            let prov = |ms, e| {
+                state
+                    .zip(gen)
+                    .is_none_or(|(s, g)| s.commit_provisional_stall(g, ms, e))
+            };
+            if eng && prov(ref_ms.filter(|_| q), true) {
                 set(
                     worker,
                     state,
                     Some(StallReason::Wedged),
                     "the engine reports no output for its in-flight requests",
                 );
-            } else if !wedge.is_zero()
-                && wedged_by_queue(tracked_load, waiting, previous, token_age, bound)
-            {
+            } else if !eng && q && prov(ref_ms, false) {
                 set(
                     worker,
                     state,
@@ -1465,6 +1491,7 @@ mod tests {
         ContactBeforeLivenessLock,
         ProbeBeforeLivenessLock,
         TokenBeforeLivenessLock,
+        AfterSilenceSample,
     }
 
     type LivenessHookFn = Box<dyn FnMut(LivenessHook)>;
@@ -6179,5 +6206,154 @@ mod tests {
             50
         );
         assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
+    }
+
+    #[test]
+    fn delayed_token_stamped_before_stall_does_not_clear_newer_wedged_veto() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum WedgeMode {
+            PushedEngineSilence,
+            PolledQueue,
+            SweepPile,
+        }
+
+        let wedge = Duration::from_secs(1);
+        for (mode, name) in [
+            (WedgeMode::PushedEngineSilence, "pushed_engine_silence"),
+            (WedgeMode::PolledQueue, "polled_queue"),
+            (WedgeMode::SweepPile, "sweep_pile"),
+        ] {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://w-delayed-{name}:8000"))
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            let rt = w.runtime_state().unwrap();
+            let old_ms = now_ms().saturating_sub(10_000).max(1);
+            rt.note_tracked_started_at(old_ms);
+            rt.set_progress_stamps_for_test(old_ms);
+            w.engine_activity().unwrap().note_engine_progress_at(old_ms);
+
+            match mode {
+                WedgeMode::PushedEngineSilence => {
+                    on_load_report_on(
+                        &w,
+                        Some(&rt),
+                        1,
+                        Silence::Reported(Some(Duration::from_secs(5))),
+                        true,
+                        None,
+                        wedge,
+                    );
+                    assert!(rt.engine_stalled());
+                }
+                WedgeMode::PolledQueue => {
+                    on_load_report_on(&w, Some(&rt), 1, Silence::Poll, false, None, wedge);
+                    on_load_report_on(&w, Some(&rt), 1, Silence::Poll, false, None, wedge);
+                }
+                WedgeMode::SweepPile => {
+                    w.increment_load();
+                    rt.set_progress_stamps_for_test(old_ms);
+                    sweep_with(&w, DEFAULT_STALL, wedge, DEFAULT_STALE);
+                    w.increment_load();
+                    sweep_with(&w, DEFAULT_STALL, wedge, DEFAULT_STALE);
+                }
+            }
+            assert_eq!(
+                w.stall_reason(),
+                Some(StallReason::Wedged),
+                "{name}: wedged"
+            );
+
+            on_token_contact_on(&rt, &w, old_ms);
+            assert_eq!(
+                w.stall_reason(),
+                Some(StallReason::Wedged),
+                "{name}: delayed token stamped before the stall must not clear Wedged"
+            );
+            if mode == WedgeMode::PushedEngineSilence {
+                assert!(
+                    rt.engine_stalled(),
+                    "{name}: delayed token must not erase engine_stalled"
+                );
+            }
+
+            let fresh_ms = now_ms();
+            w.engine_activity()
+                .unwrap()
+                .note_engine_progress_at(fresh_ms);
+            on_token_contact_on(&rt, &w, fresh_ms);
+            assert_eq!(
+                w.stall_reason(),
+                None,
+                "{name}: fresh token stamped after the stall must clear Wedged"
+            );
+            assert!(!rt.engine_stalled());
+        }
+    }
+
+    #[test]
+    fn fresh_token_after_silence_sample_prevents_provisional_wedged() {
+        use std::sync::atomic::AtomicBool;
+
+        let wedge = Duration::from_secs(1);
+        for mode in ["sweep_pile", "polled_queue"] {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://w-provisional-{mode}:8000"))
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            let rt = w.runtime_state().unwrap();
+            let old_ms = now_ms().saturating_sub(10_000).max(1);
+            rt.note_tracked_started_at(old_ms);
+
+            if mode == "sweep_pile" {
+                w.increment_load();
+                let _ = rt.swap_load_sample(0);
+                w.increment_load();
+            } else {
+                let _ = rt.swap_waiting_reqs(1);
+            }
+            rt.set_progress_stamps_for_test(old_ms);
+
+            let hook_fired = Arc::new(AtomicBool::new(false));
+            let hook_fired_clone = Arc::clone(&hook_fired);
+            let w_tok = Arc::clone(&w);
+            let rt_tok = Arc::clone(&rt);
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::AfterSilenceSample {
+                        hook_fired_clone.store(true, Ordering::SeqCst);
+                        let fresh = now_ms();
+                        w_tok
+                            .engine_activity()
+                            .unwrap()
+                            .note_engine_progress_at(fresh);
+                        assert!(
+                            !rt_tok.has_stall_or_provisional(),
+                            "{mode}: token landed before provisional bit was set"
+                        );
+                    }
+                }));
+            });
+
+            if mode == "sweep_pile" {
+                sweep_with(&w, DEFAULT_STALL, wedge, DEFAULT_STALE);
+            } else {
+                on_load_report_on(&w, Some(&rt), 1, Silence::Poll, false, None, wedge);
+            }
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+
+            assert!(hook_fired.load(Ordering::SeqCst), "{mode}: hook must fire");
+            assert_eq!(
+                w.stall_reason(),
+                None,
+                "{mode}: fresh token stamped after the silence sample must prevent Wedged"
+            );
+        }
     }
 }
