@@ -1,6 +1,9 @@
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -5041,6 +5044,1226 @@ async fn get_loads_preserves_optional_queued_tokens_across_permuted_ranks() {
     assert_eq!(pinned0.loads[0].num_waiting_uncached_tokens, 777);
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+fn request_timing_ready(disaggregation_mode: Option<&str>) -> EngineCoreReadyResponse {
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG,
+    };
+    let mut columns: Vec<String> = BASE_COLUMN_NAMES.iter().map(ToString::to_string).collect();
+    columns.push("request_timing".to_string());
+    EngineCoreReadyResponse {
+        disaggregation_mode: disaggregation_mode.map(ToString::to_string),
+        positional_layouts: BTreeMap::from([(BATCH_TOKEN_ID_OUT_SLIM_TAG.to_string(), columns)]),
+        ..default_ready_response()
+    }
+}
+
+fn wire_timing_entry(
+    role: &str,
+    accepted_ns: Option<&str>,
+    kv_ready_ns: Option<&str>,
+    finished_ns: Option<&str>,
+) -> serde_json::Value {
+    let stamp = |mono: Option<&str>| {
+        serde_json::json!({
+            "ts_unix_ns": "1700000000000000000",
+            "ts_mono_ns": mono,
+        })
+    };
+    serde_json::json!({
+        "role": role,
+        "dp_rank": 0,
+        "tp_rank": 0,
+        "clock": {
+            "host_id": "worker-0",
+            "process_instance_id": "proc-0",
+            "clock_sync": "unknown",
+            "clock_uncertainty_ns": null,
+        },
+        "events": {
+            "accepted": accepted_ns.map(|ns| stamp(Some(ns))),
+            "kv_ready": kv_ready_ns.map(|ns| stamp(Some(ns))),
+            "finished": stamp(finished_ns),
+        },
+        "kv_output_tokens": 1,
+        "e2e_latency_s": 0.2,
+    })
+}
+
+type RawTimingRow<'a> = (&'a str, Vec<u32>, &'a str, u32, u32, u32);
+
+fn encode_raw_timing_batch(rows: &[RawTimingRow<'_>], timings: serde_json::Value) -> Bytes {
+    use engine_zmq_client::protocol::tokenspeed::output::BATCH_TOKEN_ID_OUT_SLIM_TAG;
+    let rids: Vec<&str> = rows.iter().map(|r| r.0).collect();
+    let output_ids: Vec<&Vec<u32>> = rows.iter().map(|r| &r.1).collect();
+    let finished_reasons: Vec<&str> = rows.iter().map(|r| r.2).collect();
+    let prompt_tokens: Vec<u32> = rows.iter().map(|r| r.3).collect();
+    let completion_tokens: Vec<u32> = rows.iter().map(|r| r.4).collect();
+    let cached_tokens: Vec<u32> = rows.iter().map(|r| r.5).collect();
+    let empty_lp = vec![Vec::<f64>::new(); rows.len()];
+    let empty_idx = vec![Vec::<u32>::new(); rows.len()];
+    let frame = serde_json::json!([
+        BATCH_TOKEN_ID_OUT_SLIM_TAG,
+        rids,
+        output_ids,
+        finished_reasons,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        empty_lp,
+        empty_idx,
+        0,
+        0,
+        0,
+        0,
+        100,
+        timings,
+    ]);
+    Bytes::from(rmp_serde::to_vec(&frame).unwrap())
+}
+
+async fn send_raw_timing_batch(
+    engine_out: &mut MockEngineOutput,
+    rows: &[RawTimingRow<'_>],
+    timings: serde_json::Value,
+) {
+    engine_out
+        .send_frames(vec![encode_raw_timing_batch(rows, timings)])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn request_timing_samples_engine_prefill_duration_instead_of_servicer_wall_clock() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    for (id, accepted, kv_ready, finished) in [
+        ("t1", "10000000000", "10020000000", "10300000000"),
+        ("t2", "20000000000", "20020000000", "20300000000"),
+    ] {
+        let mut stream = h
+            .client
+            .generate(generate_request(id, true, Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        recv_add(&mut h.engine_in).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        send_raw_timing_batch(
+            &mut h.engine_out,
+            &[(id, vec![10], "", 300, 1, 100)],
+            serde_json::json!([]),
+        )
+        .await;
+        stream.message().bounded().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        send_raw_timing_batch(
+            &mut h.engine_out,
+            &[(id, vec![11], "stop", 300, 2, 100)],
+            serde_json::json!([wire_timing_entry(
+                "plain",
+                Some(accepted),
+                Some(kv_ready),
+                Some(finished),
+            )]),
+        )
+        .await;
+        while stream.message().bounded().await.unwrap().is_some() {}
+    }
+    assert_eq!(loads.prefill_samples(0), 2);
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("engine timing calibrates the rank");
+    assert!(
+        (rate - 10_000.0).abs() < 1.0,
+        "expected 200 tok / 20 ms = 10000 tok/s from engine request_timing, got {rate}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn request_timing_edge_cases_do_not_corrupt_prefill_throughput() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    let mut s_good = h
+        .client
+        .generate(generate_request("good", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let mut s_missing = h
+        .client
+        .generate(generate_request("missing", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[
+            ("good", vec![10], "stop", 200, 1, 0),
+            ("missing", vec![11], "stop", 200, 1, 0),
+        ],
+        serde_json::json!([
+            wire_timing_entry(
+                "plain",
+                Some("1000000000"),
+                Some("1050000000"),
+                Some("1250000000")
+            ),
+            null,
+        ]),
+    )
+    .await;
+    while s_good.message().bounded().await.unwrap().is_some() {}
+    while s_missing.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(loads.prefill_samples(0), 1);
+
+    for (id, accepted, kv_ready) in [
+        ("equal", "5000000000", "5000000000"),
+        ("reversed", "6000000000", "5900000000"),
+        ("bad_str", "not-a-number", "7000000000"),
+        ("overflow", "999999999999999999999999999", "7000000000"),
+    ] {
+        let mut s = h
+            .client
+            .generate(generate_request(id, true, Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        recv_add(&mut h.engine_in).await;
+        send_raw_timing_batch(
+            &mut h.engine_out,
+            &[(id, vec![10], "stop", 200, 1, 0)],
+            serde_json::json!([wire_timing_entry(
+                "plain",
+                Some(accepted),
+                Some(kv_ready),
+                Some("8000000000"),
+            )]),
+        )
+        .await;
+        while s.message().bounded().await.unwrap().is_some() {}
+    }
+    assert_eq!(loads.prefill_samples(0), 1);
+
+    let mut s_multi = h
+        .client
+        .generate(generate_request("multi", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("multi", vec![10], "", 200, 1, 0)],
+        serde_json::json!([wire_timing_entry(
+            "plain",
+            Some("9000000000"),
+            Some("9050000000"),
+            Some("9100000000"),
+        )]),
+    )
+    .await;
+    s_multi.message().bounded().await.unwrap().unwrap();
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("multi", vec![11], "stop", 200, 2, 0)],
+        serde_json::json!([wire_timing_entry(
+            "plain",
+            Some("9000000000"),
+            Some("9900000000"),
+            Some("9950000000"),
+        )]),
+    )
+    .await;
+    while s_multi.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(loads.prefill_samples(0), 2);
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("two valid samples");
+    assert!(
+        (rate - 4_000.0).abs() < 1.0,
+        "expected 4000 tok/s, got {rate}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn prefill_role_falls_back_when_kv_ready_absent_and_uses_engine_timing_when_present() {
+    let mut h_absent =
+        harness_with_ready(model_info(), None, request_timing_ready(Some("prefill"))).await;
+    for id in ["p1", "p2"] {
+        let mut s = h_absent
+            .client
+            .generate(generate_request(id, false, Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        recv_add(&mut h_absent.engine_in).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        send_raw_timing_batch(
+            &mut h_absent.engine_out,
+            &[(id, vec![10], "length", 100, 1, 0)],
+            serde_json::json!([wire_timing_entry(
+                "prefill",
+                Some("1000000000"),
+                None,
+                Some("1020000000"),
+            )]),
+        )
+        .await;
+        while s.message().bounded().await.unwrap().is_some() {}
+    }
+    let fallback = h_absent
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = fallback.loads[0]
+        .prefill_throughput
+        .expect("prefill role with kv_ready=None must fall back to servicer wall clock");
+    assert!(rate <= 5_000.0, "expected a wall-clock rate, got {rate}");
+    h_absent
+        .server
+        .stop(Duration::from_secs(5))
+        .expect("clean stop");
+
+    let mut h_present =
+        harness_with_ready(model_info(), None, request_timing_ready(Some("prefill"))).await;
+    let loads = &h_present.server.state.shared.loads;
+    for (id, accepted, kv_ready, finished) in [
+        ("k1", "10000000000", "10020000000", "10300000000"),
+        ("k2", "20000000000", "20020000000", "20300000000"),
+    ] {
+        let mut s = h_present
+            .client
+            .generate(generate_request(id, false, Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        recv_add(&mut h_present.engine_in).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        send_raw_timing_batch(
+            &mut h_present.engine_out,
+            &[(id, vec![10], "length", 200, 1, 0)],
+            serde_json::json!([wire_timing_entry(
+                "prefill",
+                Some(accepted),
+                Some(kv_ready),
+                Some(finished),
+            )]),
+        )
+        .await;
+        while s.message().bounded().await.unwrap().is_some() {}
+    }
+    assert_eq!(loads.prefill_samples(0), 2);
+    let polled = h_present
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0].prefill_throughput.expect("calibrated");
+    assert!(
+        (rate - 10_000.0).abs() < 1.0,
+        "expected 10000 tok/s, got {rate}"
+    );
+    h_present
+        .server
+        .stop(Duration::from_secs(5))
+        .expect("clean stop");
+}
+
+#[tokio::test]
+async fn health_probe_request_timing_never_samples_prefill_throughput() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    let mut client = h.client.clone();
+    let (probe, ()) = tokio::join!(
+        client.health_check(ts::HealthCheckRequest::default()),
+        async {
+            let add = recv_add(&mut h.engine_in).await;
+            send_raw_timing_batch(
+                &mut h.engine_out,
+                &[(&add.rid, vec![10], "length", 1, 1, 0)],
+                serde_json::json!([wire_timing_entry(
+                    "plain",
+                    Some("1000000000"),
+                    Some("1050000000"),
+                    Some("1060000000"),
+                )]),
+            )
+            .await;
+        }
+    );
+    assert!(probe.unwrap().into_inner().healthy);
+    assert_eq!(loads.prefill_samples(0), 0);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn multichunk_prefill_role_with_terminal_request_timing_samples_once() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(Some("prefill"))).await;
+    let loads = &h.server.state.shared.loads;
+    let mut stream = h
+        .client
+        .generate(generate_request("mc1", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("mc1", vec![10], "", 200, 1, 0)],
+        serde_json::json!([]),
+    )
+    .await;
+    stream.message().bounded().await.unwrap().unwrap();
+    assert_eq!(loads.prefill_samples(0), 1);
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("mc1", vec![11], "stop", 200, 2, 0)],
+        serde_json::json!([wire_timing_entry(
+            "prefill",
+            Some("10000000000"),
+            Some("10020000000"),
+            Some("10050000000"),
+        )]),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(loads.prefill_samples(0), 1);
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(polled.loads[0].prefill_throughput, None);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn prefill_role_mixed_engine_timing_and_fallback_share_one_clock_axis() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(Some("prefill"))).await;
+    let loads = &h.server.state.shared.loads;
+    let mut s_engine = h
+        .client
+        .generate(generate_request("mix_eng", false, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let mut s_fallback = h
+        .client
+        .generate(generate_request("mix_fb", false, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[
+            ("mix_eng", vec![10], "length", 200, 1, 0),
+            ("mix_fb", vec![11], "length", 200, 1, 0),
+        ],
+        serde_json::json!([
+            wire_timing_entry(
+                "prefill",
+                Some("10000000000"),
+                Some("10500000000"),
+                Some("10500000000"),
+            ),
+            wire_timing_entry("prefill", Some("10000000000"), None, Some("10500000000")),
+        ]),
+    )
+    .await;
+    while s_engine.message().bounded().await.unwrap().is_some() {}
+    while s_fallback.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(loads.prefill_samples(0), 2);
+    assert_eq!(
+        loads.prefill_entries(0),
+        1,
+        "concurrent engine-timed and fallback prefills must overlap on one clock axis"
+    );
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("mixed prefill throughput calibrated");
+    assert!(
+        rate > 750.0,
+        "overlapping prefills must not double-count busy seconds, got {rate}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn expired_prefill_after_long_decode_is_not_published_as_fresh() {
+    for role in [None, Some("prefill")] {
+        let mut h = harness_with_ready(model_info(), None, request_timing_ready(role)).await;
+        let loads = &h.server.state.shared.loads;
+        for id in ["stale1", "stale2"] {
+            let mut s = h
+                .client
+                .generate(generate_request(id, false, Vec::new()))
+                .await
+                .unwrap()
+                .into_inner();
+            recv_add(&mut h.engine_in).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            send_raw_timing_batch(
+                &mut h.engine_out,
+                &[(id, vec![10], "stop", 200, 1, 0)],
+                serde_json::json!([wire_timing_entry(
+                    role.unwrap_or("plain"),
+                    Some("10000000000"),
+                    Some("10020000000"),
+                    Some("100020000000"),
+                )]),
+            )
+            .await;
+            while s.message().bounded().await.unwrap().is_some() {}
+        }
+        assert_eq!(
+            loads.prefill_samples(0),
+            0,
+            "expired engine timing must not record a fallback sample for role {role:?}"
+        );
+        let polled = h
+            .client
+            .get_loads(ts::GetLoadsRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(polled.loads[0].prefill_throughput, None);
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
+}
+
+#[tokio::test]
+async fn string_stop_keeps_fallback_probe_armed_on_request_timing_connection() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let mut h = harness_with_ready(model_info(), Some(tokenizer), request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    let mut stream = h
+        .client
+        .generate(generate_request(
+            "stop_fb",
+            true,
+            vec!["Hello world".to_string()],
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("stop_fb", vec![1], "", 200, 1, 0)],
+        serde_json::json!([]),
+    )
+    .await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("stop_fb", vec![2], "", 200, 2, 0)],
+        serde_json::json!([]),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(
+        recv_abort(&mut h.engine_in).await,
+        vec!["stop_fb".to_string()]
+    );
+    assert_eq!(loads.prefill_samples(0), 1);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn batched_prefills_polled_apart_keep_engine_concurrency() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    let mut s1 = generate::generate(
+        &h.server.state,
+        generate_request("bat1", false, Vec::new()),
+        servicer::RequestOrigin::Client,
+    )
+    .await
+    .unwrap();
+    recv_add(&mut h.engine_in).await;
+    let mut s2 = generate::generate(
+        &h.server.state,
+        generate_request("bat2", false, Vec::new()),
+        servicer::RequestOrigin::Client,
+    )
+    .await
+    .unwrap();
+    recv_add(&mut h.engine_in).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[
+            ("bat1", vec![10], "stop", 200, 1, 0),
+            ("bat2", vec![11], "stop", 200, 1, 0),
+        ],
+        serde_json::json!([
+            wire_timing_entry(
+                "plain",
+                Some("10000000000"),
+                Some("10020000000"),
+                Some("10020000000"),
+            ),
+            wire_timing_entry(
+                "plain",
+                Some("10000000000"),
+                Some("10020000000"),
+                Some("10020000000"),
+            ),
+        ]),
+    )
+    .await;
+    while s1.next().bounded().await.is_some() {}
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    while s2.next().bounded().await.is_some() {}
+    assert_eq!(loads.prefill_samples(0), 2);
+    assert_eq!(
+        loads.prefill_entries(0),
+        1,
+        "rows from one batch polled 35 ms apart must anchor to the common batch receipt"
+    );
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("batched prefill throughput");
+    assert!(
+        (rate - 20_000.0).abs() < 1e-6,
+        "expected 20000 tok/s from concurrent 20 ms prefills, got {rate}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn unmatched_string_stop_records_engine_timing_not_provisional_fallback() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let mut h = harness_with_ready(model_info(), Some(tokenizer), request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    for (idx, id) in ["unm1", "unm2"].into_iter().enumerate() {
+        let mut stream = h
+            .client
+            .generate(generate_request(id, true, vec!["Hello world".to_string()]))
+            .await
+            .unwrap()
+            .into_inner();
+        recv_add(&mut h.engine_in).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_raw_timing_batch(
+            &mut h.engine_out,
+            &[(id, vec![1], "", 200, 1, 0)],
+            serde_json::json!([]),
+        )
+        .await;
+        stream.message().bounded().await.unwrap().unwrap();
+        assert_eq!(
+            loads.prefill_samples(0),
+            idx,
+            "first chunk with configured string stop must stay provisional"
+        );
+        send_raw_timing_batch(
+            &mut h.engine_out,
+            &[(id, vec![3], "stop", 200, 2, 0)],
+            serde_json::json!([wire_timing_entry(
+                "plain",
+                Some("10000000000"),
+                Some("10020000000"),
+                Some("10020000000"),
+            )]),
+        )
+        .await;
+        while stream.message().bounded().await.unwrap().is_some() {}
+    }
+    assert_eq!(loads.prefill_samples(0), 2);
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("engine timing after unmatched string stop");
+    assert!(
+        (rate - 10_000.0).abs() < 1.0,
+        "expected 10000 tok/s from 20 ms engine timing, got {rate}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn delayed_polling_of_mixed_batch_uses_batch_receipt_for_fallback_rows() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(Some("prefill"))).await;
+    let loads = &h.server.state.shared.loads;
+    let before_submit = Instant::now();
+    let mut s_engine = generate::generate(
+        &h.server.state,
+        generate_request("mix_d_eng", false, Vec::new()),
+        servicer::RequestOrigin::Client,
+    )
+    .await
+    .unwrap();
+    recv_add(&mut h.engine_in).await;
+    let mut s_chunk = generate::generate(
+        &h.server.state,
+        generate_request("mix_d_chunk", false, Vec::new()),
+        servicer::RequestOrigin::Client,
+    )
+    .await
+    .unwrap();
+    recv_add(&mut h.engine_in).await;
+    let mut s_complete = generate::generate(
+        &h.server.state,
+        generate_request("mix_d_done", false, Vec::new()),
+        servicer::RequestOrigin::Client,
+    )
+    .await
+    .unwrap();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[
+            ("mix_d_eng", vec![10], "length", 200, 1, 0),
+            ("mix_d_chunk", vec![11], "length", 200, 1, 0),
+            ("mix_d_done", vec![], "length", 200, 0, 0),
+        ],
+        serde_json::json!([
+            wire_timing_entry(
+                "prefill",
+                Some("10000000000"),
+                Some("10500000000"),
+                Some("10500000000"),
+            ),
+            wire_timing_entry("prefill", Some("10000000000"), None, Some("10500000000")),
+            wire_timing_entry("prefill", Some("10000000000"), None, Some("10500000000")),
+        ]),
+    )
+    .await;
+    while s_engine.next().bounded().await.is_some() {}
+    let receipt_window = before_submit.elapsed();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while s_chunk.next().bounded().await.is_some() {}
+    while s_complete.next().bounded().await.is_some() {}
+    assert_eq!(loads.prefill_samples(0), 3);
+    assert_eq!(loads.prefill_entries(0), 1);
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("mixed batch delayed polling throughput");
+    let max_busy = 0.5_f64.max(receipt_window.as_secs_f64());
+    assert!(
+        rate >= 600.0 / max_busy - 1e-3 && rate <= 600.0 / 0.5 + 1e-3,
+        "delayed polling must not add poll delay to fallback busy time: rate={rate}, receipt_window={receipt_window:?}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn rejected_engine_timing_on_matching_string_stop_commits_provisional_fallback() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let mut h = harness_with_ready(model_info(), Some(tokenizer), request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    let mut stream = h
+        .client
+        .generate(generate_request(
+            "stop_rej",
+            true,
+            vec!["Hello world".to_string()],
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("stop_rej", vec![1], "", 200, 1, 0)],
+        serde_json::json!([]),
+    )
+    .await;
+    stream.message().bounded().await.unwrap().unwrap();
+    assert_eq!(loads.prefill_samples(0), 0);
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[("stop_rej", vec![2], "", 200, 2, 0)],
+        serde_json::json!([wire_timing_entry(
+            "plain",
+            Some("10000000000"),
+            Some("10000200000"),
+            Some("10000200000"),
+        )]),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(
+        recv_abort(&mut h.engine_in).await,
+        vec!["stop_rej".to_string()]
+    );
+    assert_eq!(
+        loads.prefill_samples(0),
+        1,
+        "rejected 200 us engine sample on matching stop chunk must commit provisional fallback"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn accepted_engine_timing_on_matching_string_stop_discards_provisional_fallback() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let mut h = harness_with_ready(model_info(), Some(tokenizer), request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    for (idx, id) in ["stop_acc_1", "stop_acc_2"].into_iter().enumerate() {
+        let mut stream = h
+            .client
+            .generate(generate_request(id, true, vec!["Hello world".to_string()]))
+            .await
+            .unwrap()
+            .into_inner();
+        recv_add(&mut h.engine_in).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_raw_timing_batch(
+            &mut h.engine_out,
+            &[(id, vec![1], "", 200, 1, 0)],
+            serde_json::json!([]),
+        )
+        .await;
+        stream.message().bounded().await.unwrap().unwrap();
+        assert_eq!(loads.prefill_samples(0), idx);
+        send_raw_timing_batch(
+            &mut h.engine_out,
+            &[(id, vec![2], "", 200, 2, 0)],
+            serde_json::json!([wire_timing_entry(
+                "plain",
+                Some("10000000000"),
+                Some("10020000000"),
+                Some("10020000000"),
+            )]),
+        )
+        .await;
+        while stream.message().bounded().await.unwrap().is_some() {}
+        assert_eq!(recv_abort(&mut h.engine_in).await, vec![id.to_string()]);
+    }
+    assert_eq!(loads.prefill_samples(0), 2);
+    let rate = loads.estimate(0, 0).prefill_throughput.expect("rate");
+    assert!(
+        (rate - 10_000.0).abs() < 1.0,
+        "accepted 20 ms engine timing must discard provisional fallback: got {rate}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+struct ProxiedPrefillServicer {
+    _dir: tempfile::TempDir,
+    server: TokenSpeedServicerServer,
+    engine_in: zeromq::DealerSocket,
+    engine_out: zeromq::PushSocket,
+    budget: Arc<AtomicUsize>,
+    resume: Arc<tokio::sync::Notify>,
+    proxy_task: tokio::task::JoinHandle<()>,
+}
+
+async fn start_proxied_prefill_servicer() -> ProxiedPrefillServicer {
+    use engine_zmq_client::protocol::handshake::{HandshakeInitMessage, ReadyMessage};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{UnixListener, UnixStream},
+        sync::Notify,
+    };
+    use zeromq::{
+        prelude::{Socket, SocketRecv, SocketSend},
+        util::PeerIdentity,
+        DealerSocket, PushSocket, SocketOptions, ZmqMessage,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let handshake_addr = handshake_address(dir.path());
+    let info = TokenSpeedModelInfo {
+        supported_modalities: vec![1],
+        ..model_info()
+    };
+    let server = TokenSpeedServicerServer::start(config(dir.path(), &handshake_addr, info))
+        .expect("servicer starts");
+    let wait_ipc = |addr: &str| {
+        let path = addr.trim_start_matches("ipc://").to_string();
+        async move {
+            for _ in 0..250 {
+                if std::fs::metadata(&path).is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("ipc endpoint did not appear: {path}");
+        }
+    };
+    wait_ipc(&handshake_addr).await;
+
+    let identity = PeerIdentity::try_from(EngineId::from_engine_index(0).to_frame().as_ref())
+        .expect("engine identity");
+    let mut hs_opts = SocketOptions::default();
+    hs_opts.peer_identity(identity.clone());
+    let mut hs = DealerSocket::with_options(hs_opts);
+    hs.connect(&handshake_addr).bounded().await.unwrap();
+    hs.send(ZmqMessage::from(
+        encode_msgpack(&ReadyMessage {
+            status: Some("HELLO".to_string()),
+            local: Some(true),
+            headless: Some(false),
+            ..Default::default()
+        })
+        .unwrap(),
+    ))
+    .bounded()
+    .await
+    .unwrap();
+    let init_frame = hs.recv().bounded().await.unwrap().into_vec();
+    let init: HandshakeInitMessage = decode_msgpack(init_frame[0].as_ref()).unwrap();
+    hs.send(ZmqMessage::from(
+        encode_msgpack(&ReadyMessage {
+            status: Some("READY".to_string()),
+            local: Some(true),
+            headless: Some(false),
+            ..Default::default()
+        })
+        .unwrap(),
+    ))
+    .bounded()
+    .await
+    .unwrap();
+
+    let input_addr = init.addresses.inputs[0].clone();
+    let output_addr = init.addresses.outputs[0].clone();
+    wait_ipc(&input_addr).await;
+    wait_ipc(&output_addr).await;
+
+    let proxy_path = dir.path().join("proxy-in.sock");
+    let listener = UnixListener::bind(&proxy_path).unwrap();
+    let budget = Arc::new(AtomicUsize::new(usize::MAX));
+    let resume = Arc::new(Notify::new());
+    let proxy_budget = Arc::clone(&budget);
+    let proxy_resume = Arc::clone(&resume);
+    let upstream_path = input_addr.trim_start_matches("ipc://").to_string();
+    #[expect(clippy::disallowed_methods, reason = "aborted at the end of the test")]
+    let proxy_task = tokio::spawn(async move {
+        let (engine_stream, _) = listener.accept().bounded().await.unwrap();
+        let servicer_stream = UnixStream::connect(&upstream_path).bounded().await.unwrap();
+        let (mut eng_r, mut eng_w) = engine_stream.into_split();
+        let (mut srv_r, mut srv_w) = servicer_stream.into_split();
+        #[expect(clippy::disallowed_methods, reason = "aborted when proxy task ends")]
+        let up = tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut eng_r, &mut srv_w).await;
+        });
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let notified = proxy_resume.notified();
+            let rem = proxy_budget.load(Ordering::Acquire);
+            if rem == 0 {
+                notified.await;
+                continue;
+            }
+            let cap = buf.len().min(rem);
+            let n = match srv_r.read(&mut buf[..cap]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let _ = proxy_budget.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(if cur == usize::MAX {
+                    cur
+                } else {
+                    cur.saturating_sub(n)
+                })
+            });
+            if eng_w.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        up.abort();
+    });
+
+    let mut in_opts = SocketOptions::default();
+    in_opts.peer_identity(identity);
+    let mut engine_in = DealerSocket::with_options(in_opts);
+    engine_in
+        .connect(&format!("ipc://{}", proxy_path.display()))
+        .bounded()
+        .await
+        .unwrap();
+    engine_in
+        .send(ZmqMessage::from(
+            encode_msgpack(&request_timing_ready(Some("prefill"))).unwrap(),
+        ))
+        .bounded()
+        .await
+        .unwrap();
+    let mut engine_out = PushSocket::new();
+    engine_out.connect(&output_addr).bounded().await.unwrap();
+    wait_until(|| server.engine_ready()).await;
+
+    ProxiedPrefillServicer {
+        _dir: dir,
+        server,
+        engine_in,
+        engine_out,
+        budget,
+        resume,
+        proxy_task,
+    }
+}
+
+fn inline_mm_inputs(payload_bytes: usize) -> ts::MultimodalInputs {
+    ts::MultimodalInputs {
+        items: vec![ts::MultimodalItem {
+            modality: common::Modality::Image as i32,
+            content_hash: 1u64.to_le_bytes().to_vec(),
+            encoder_input: Some(ts::TensorData {
+                shape: vec![1, (payload_bytes / 2) as u32],
+                dtype: "bfloat16".to_string(),
+                payload: Some(ts::tensor_data::Payload::Inline(
+                    vec![0u8; payload_bytes].into(),
+                )),
+            }),
+            model_specific_tensors: Default::default(),
+            placeholders: vec![ts::PlaceholderRange {
+                offset: 0,
+                length: 1,
+            }],
+            placeholder_token_id: None,
+        }],
+    }
+}
+
+async fn recv_frame_with_task<T>(
+    engine_in: &mut zeromq::DealerSocket,
+    task: &mut Option<tokio::task::JoinHandle<Result<T, tonic::Status>>>,
+    finished: &mut Option<T>,
+    label: &str,
+) -> Vec<Bytes> {
+    use zeromq::prelude::SocketRecv;
+
+    loop {
+        if let Some(handle) = task.as_mut() {
+            tokio::select! {
+                frame = engine_in.recv().bounded() => return frame.unwrap().into_vec(),
+                done = handle => {
+                    *task = None;
+                    match done {
+                        Ok(Ok(stream)) => *finished = Some(stream),
+                        Ok(Err(status)) => panic!("generate failed before {label}: {status}"),
+                        Err(join) => panic!("generate panicked before {label}: {join}"),
+                    }
+                }
+            }
+        } else {
+            return engine_in.recv().bounded().await.unwrap().into_vec();
+        }
+    }
+}
+
+#[tokio::test]
+async fn fan_out_early_choice_response_keeps_fallback_sample_when_later_choice_blocks() {
+    use zeromq::{
+        prelude::{SocketRecv, SocketSend},
+        ZmqMessage,
+    };
+
+    let mut p = start_proxied_prefill_servicer().await;
+    let loads = &p.server.state.shared.loads;
+    let mut s_sync = generate::generate(
+        &p.server.state,
+        generate_request("fan_sync", false, Vec::new()),
+        servicer::RequestOrigin::HealthProbe,
+    )
+    .bounded()
+    .await
+    .unwrap();
+    let sync_frames = p.engine_in.recv().bounded().await.unwrap().into_vec();
+    let sync_add: TokenizedGenerateReqInput = decode_msgpack(sync_frames[1].as_ref()).unwrap();
+    assert_eq!(sync_add.rid, "fan_sync");
+
+    const PAYLOAD_BYTES: usize = 18 << 20;
+    p.budget
+        .store(PAYLOAD_BYTES + (64 << 10), Ordering::Release);
+
+    let mut fan_req = generate_request("fan", false, Vec::new());
+    fan_req.sampling_params.as_mut().unwrap().n = 4;
+    fan_req.mm_inputs = Some(inline_mm_inputs(PAYLOAD_BYTES));
+    let state = Arc::clone(&p.server.state);
+    #[expect(clippy::disallowed_methods, reason = "awaited by the test")]
+    let mut gen_task = Some(tokio::spawn(async move {
+        generate::generate(&state, fan_req, servicer::RequestOrigin::Client).await
+    }));
+    let mut stream = None;
+
+    let first_frames =
+        recv_frame_with_task(&mut p.engine_in, &mut gen_task, &mut stream, "fan-0").await;
+    let first_add: TokenizedGenerateReqInput = decode_msgpack(first_frames[1].as_ref()).unwrap();
+    assert_eq!(first_add.rid, "fan-0");
+    let first_wire_bytes: usize = first_frames.iter().map(|f| f.len()).sum();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        gen_task
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished()),
+        "fan-out finished early: first_wire_bytes={first_wire_bytes}, rem_budget={}",
+        p.budget.load(Ordering::Acquire)
+    );
+    p.engine_out
+        .send(ZmqMessage::from(encode_raw_timing_batch(
+            &[
+                ("fan-0", vec![10], "length", 200, 1, 0),
+                ("fan_sync", vec![11], "length", 1, 1, 0),
+            ],
+            serde_json::json!([]),
+        )))
+        .bounded()
+        .await
+        .unwrap();
+    while s_sync.next().bounded().await.is_some() {}
+    assert!(
+        gen_task
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished()),
+        "choice 0 batch receipt must precede fan-out completion"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    p.budget.store(usize::MAX, Ordering::Release);
+    p.resume.notify_one();
+
+    for expected_rid in ["fan-1", "fan-2", "fan-3"] {
+        let frames =
+            recv_frame_with_task(&mut p.engine_in, &mut gen_task, &mut stream, expected_rid).await;
+        let add: TokenizedGenerateReqInput = decode_msgpack(frames[1].as_ref()).unwrap();
+        assert_eq!(add.rid, expected_rid);
+    }
+
+    let mut stream = match stream {
+        Some(s) => s,
+        None => gen_task.take().unwrap().bounded().await.unwrap().unwrap(),
+    };
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    p.engine_out
+        .send(ZmqMessage::from(encode_raw_timing_batch(
+            &[
+                ("fan-1", vec![12], "length", 200, 1, 0),
+                ("fan-2", vec![13], "length", 200, 1, 0),
+                ("fan-3", vec![14], "length", 200, 1, 0),
+            ],
+            serde_json::json!([]),
+        )))
+        .bounded()
+        .await
+        .unwrap();
+    while stream.next().bounded().await.is_some() {}
+    assert_eq!(
+        loads.prefill_samples(0),
+        4,
+        "early choice 0 response before fan-out finishes must retain its fallback sample"
+    );
+    p.proxy_task.abort();
+    p.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn fallback_prefill_excludes_shared_input_writer_stall() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(Some("prefill"))).await;
+    let loads = &h.server.state.shared.loads;
+    let held = h
+        .server
+        .state
+        .shared
+        .engine()
+        .unwrap()
+        .hold_tokenspeed_input_credit()
+        .await
+        .expect("TokenSpeed backend");
+
+    let state = Arc::clone(&h.server.state);
+    let mut measured_req = generate_request("stall_measured", false, Vec::new());
+    measured_req.sampling_params.as_mut().unwrap().n = 2;
+    #[expect(clippy::disallowed_methods, reason = "awaited by the test")]
+    let measured_task = tokio::spawn(async move {
+        generate::generate(&state, measured_req, servicer::RequestOrigin::Client).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if measured_task.is_finished() {
+        let res = measured_task.bounded().await.unwrap().map(|_| "Ok(stream)");
+        panic!("measured request did not stall in reserve_input: res={res:?}");
+    }
+
+    let before_release = Instant::now();
+    drop(held);
+
+    let mut s_measured = measured_task.bounded().await.unwrap().unwrap();
+    for expected_rid in ["stall_measured-0", "stall_measured-1"] {
+        assert_eq!(recv_add(&mut h.engine_in).bounded().await.rid, expected_rid);
+    }
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[
+            ("stall_measured-0", vec![10], "length", 200, 1, 0),
+            ("stall_measured-1", vec![11], "length", 200, 1, 0),
+        ],
+        serde_json::json!([]),
+    )
+    .bounded()
+    .await;
+    while s_measured.next().bounded().await.is_some() {}
+    let after_receipt = Instant::now();
+
+    assert_eq!(loads.prefill_samples(0), 2);
+    let rate = loads
+        .estimate(0, 0)
+        .prefill_throughput
+        .expect("fallback rate");
+    let post_release_floor = 400.0 / after_receipt.duration_since(before_release).as_secs_f64();
+    assert!(
+        rate >= post_release_floor * 0.99,
+        "shared input-writer stall must not deflate fallback prefill throughput: \
+         got {rate}, expected >= {post_release_floor}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
 #[tokio::test]

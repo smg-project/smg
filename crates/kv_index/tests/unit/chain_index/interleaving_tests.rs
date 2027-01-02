@@ -1112,12 +1112,12 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
         let hash_calls = AtomicUsize::new(0);
         let deepest_calls = AtomicUsize::new(0);
 
-        let (score_out, deepest_out) = thread::scope(|scope| {
+        let ((score_out, score_walked), (deepest_out, deepest_walked)) = thread::scope(|scope| {
             let _gates = AbortUnfinishedGatesOnDrop(&[&reader_paused, &reuse_done]);
             let r_score = scope.spawn(|| {
                 let _g = AbortUnfinishedGatesOnDrop(&[&reader_paused, &reuse_done]);
                 let mut out = Vec::new();
-                if window_between_hops {
+                let walked = if window_between_hops {
                     // `report(w_partial, 1)` runs on hop 0 AFTER `next = Some((child_run, gen))`.
                     index.score_into(
                         &query,
@@ -1130,7 +1130,7 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
                                 reuse_done.wait();
                             }
                         },
-                    );
+                    )
                 } else {
                     // Pause inside hop-1 `matched_blocks` (`call == 4`: 1 head + 2 hop0 + 1 child_key).
                     index.score_into(
@@ -1145,13 +1145,13 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
                         },
                         false,
                         |w, s| out.push((w, s)),
-                    );
-                }
+                    )
+                };
                 assert!(
                     score_paused.load(Ordering::Acquire),
                     "score_into did not pause"
                 );
-                out
+                (out, walked)
             });
 
             let r_deepest = scope.spawn(|| {
@@ -1159,7 +1159,7 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
                 let mut kept = Vec::new();
                 let within = [u64::MAX];
                 // Pause `deepest_into` inside hop-1 `matched_blocks` across the exact same reuse.
-                index.deepest_into(
+                let walked = index.deepest_into(
                     &query,
                     |c| {
                         let call = deepest_calls.fetch_add(1, Ordering::AcqRel);
@@ -1178,7 +1178,7 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
                     deepest_paused.load(Ordering::Acquire),
                     "deepest_into did not pause at call == 4"
                 );
-                kept
+                (kept, walked)
             });
 
             assert!(reader_paused.wait());
@@ -1217,6 +1217,14 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
 
         assert!(score_paused.load(Ordering::Acquire));
         assert!(deepest_paused.load(Ordering::Acquire));
+        assert_eq!(
+            score_walked, 1,
+            "window_between_hops={window_between_hops}: score_into must reject reincarnated child run on generation mismatch without walking hop 1"
+        );
+        assert_eq!(
+            deepest_walked, 1,
+            "window_between_hops={window_between_hops}: deepest_into must reject reincarnated child run on generation mismatch without walking hop 1"
+        );
         assert_live_scores_valid(
             &score_out,
             query.len(),

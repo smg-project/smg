@@ -580,10 +580,20 @@ fn token_tree_split_boundary_three_thread_match_insert_purge_and_evict_idle() {
                 forbid_empty_nodes: true,
             },
         );
+        let long_hit = tree.match_prefix_with_counts(&long_path);
+        assert_eq!(long_hit.matched_token_count, 3 * PAGE_SIZE);
+        assert!(
+            long_hit
+                .matched_tenants
+                .iter()
+                .any(|t| t.as_ref() == t_split.as_ref()),
+            "t_split must own long_path after replay across concurrent split: {:?}",
+            long_hit.matched_tenants
+        );
         assert_eq!(
-            tree.match_prefix_with_counts(&long_path)
-                .matched_token_count,
-            3 * PAGE_SIZE
+            tree.tenant_token_count.get(&t_split).map(|v| *v),
+            Some(4 * PAGE_SIZE),
+            "t_split must hold all 4 pages across long_path and fork_path"
         );
         assert_eq!(
             tree.match_prefix_with_counts(&fork_path)

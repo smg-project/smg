@@ -89,6 +89,7 @@ impl Drop for ClearInterleaveHooksOnDrop {
         AFTER_EVICT_LEAF_CHECK_HOOK.with(|c| *c.borrow_mut() = None);
         MERGE_AFTER_CLONE_HOOK.with(|c| *c.borrow_mut() = None);
         hit_state_tests::HIT_GAPS.with(|c| *c.borrow_mut() = (0, None));
+        hit_state_tests::FALLBACK_STEPS.with(|c| *c.borrow_mut() = (0, None));
     }
 }
 
@@ -415,6 +416,7 @@ fn string_tree_split_hooks_pinned_beside_reader_evict_idle_and_size_sweep() {
         let at_split_attach = Arc::new(SyncGate::new(2));
         let release_split_attach = Arc::new(SyncGate::new(2));
         let reader_hook_fired = Arc::new(AtomicBool::new(false));
+        let fallback_steps = Arc::new(AtomicUsize::new(0));
         let hook_hits = Arc::new(AtomicUsize::new(0));
 
         thread::scope(|scope| {
@@ -436,6 +438,7 @@ fn string_tree_split_hooks_pinned_beside_reader_evict_idle_and_size_sweep() {
                 let r_in = Arc::clone(&reader_in_hit);
                 let r_rel = Arc::clone(&release_reader);
                 let r_fired = Arc::clone(&reader_hook_fired);
+                let fb_steps = Arc::clone(&fallback_steps);
                 hit_state_tests::HIT_GAPS.with(|c| {
                     *c.borrow_mut() = (
                         0,
@@ -443,6 +446,14 @@ fn string_tree_split_hooks_pinned_beside_reader_evict_idle_and_size_sweep() {
                             r_fired.store(true, Ordering::Release);
                             r_in.wait();
                             r_rel.wait();
+                        })),
+                    );
+                });
+                hit_state_tests::FALLBACK_STEPS.with(|c| {
+                    *c.borrow_mut() = (
+                        0,
+                        Some(Box::new(move || {
+                            fb_steps.fetch_add(1, Ordering::AcqRel);
                         })),
                     );
                 });
@@ -544,6 +555,17 @@ fn string_tree_split_hooks_pinned_beside_reader_evict_idle_and_size_sweep() {
 
             let hit = reader.join().expect("reader thread");
             assert_eq!(hit.matched_char_count, "shared_prefix_".len());
+            assert!(
+                hit.matched_tenants
+                    .iter()
+                    .any(|t| t.as_ref() == t_new.as_ref()),
+                "use_size_sweep={use_size_sweep}: fallback hit must read replacement prefix owning t_new: {:?}",
+                hit.matched_tenants
+            );
+            assert!(
+                fallback_steps.load(Ordering::Acquire) > 0,
+                "use_size_sweep={use_size_sweep}: stale partial_parent must force match_prefix_held fallback"
+            );
             splitter.join().expect("splitter thread");
             evictor.join().expect("evictor thread");
         });
@@ -632,14 +654,12 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
     let aborted = AtomicBool::new(false);
     let at_evict_leaf = Arc::new(SyncGate::new(2));
     let release_evict = Arc::new(SyncGate::new(2));
-    let extend_contended = Arc::new(SyncGate::new(2));
     let evict_hook_fired = Arc::new(AtomicBool::new(false));
     let contend_hook_fired = Arc::new(AtomicBool::new(false));
 
     thread::scope(|scope| {
         let _abort = AbortOnPanic(&aborted);
-        let _gates =
-            AbortUnfinishedGatesOnDrop(&[&at_evict_leaf, &release_evict, &extend_contended]);
+        let _gates = AbortUnfinishedGatesOnDrop(&[&at_evict_leaf, &release_evict]);
         let evictor = scope.spawn(|| {
             let _guard = AbortOnPanic(&aborted);
             let _g = AbortUnfinishedGatesOnDrop(&[&at_evict_leaf, &release_evict]);
@@ -670,14 +690,11 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
 
         let extender = scope.spawn(|| {
             let _guard = AbortOnPanic(&aborted);
-            let _g = AbortUnfinishedGatesOnDrop(&[&extend_contended]);
             let _clear = ClearInterleaveHooksOnDrop;
-            let c_gate = Arc::clone(&extend_contended);
             let c_fired = Arc::clone(&contend_hook_fired);
             ON_EXTEND_CONTEND_HOOK.with(|c| {
                 *c.borrow_mut() = Some(Box::new(move || {
                     c_fired.store(true, Ordering::Release);
-                    c_gate.wait();
                 }));
             });
             let _ = tree.match_and_insert("base_extended", t0.as_ref());
@@ -691,14 +708,18 @@ fn string_tree_evict_leaf_hook_pinned_beside_extend_publish_and_reader() {
             tree.match_prefix_with_counts("base_extended")
         });
 
-        // Release evictor only after `extender` proves it contended on `base_node.leaf_state`.
-        assert!(extend_contended.wait());
+        // Bounded spin avoids hanging if the hook never fires; always release evictor first.
+        let contended = wait_until(&aborted, || contend_hook_fired.load(Ordering::Acquire));
         release_evict.wait();
 
         let hit = reader.join().expect("reader thread");
         assert!(hit.matched_char_count <= "base_extended".len());
         extender.join().expect("extender thread");
         evictor.join().expect("evictor thread");
+        assert!(
+            contended,
+            "extender did not hit ON_EXTEND_CONTEND_HOOK while evictor held EvictGuard"
+        );
     });
 
     assert!(evict_hook_fired.load(Ordering::Acquire));
