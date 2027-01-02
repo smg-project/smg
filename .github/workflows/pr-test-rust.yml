@@ -751,7 +751,9 @@ jobs:
           SMG_REQUIRE_TURBOJPEG: '1'
         run: |
           source "$HOME/.cargo/env"
-          cargo test -p llm-multimodal -p kv-index
+          cargo test --locked \
+            --config 'profile.dev.package.llm-multimodal.opt-level=1' \
+            -p llm-multimodal -p kv-index
 
   # --- Benchmarks (standalone) ---
 
@@ -2581,9 +2583,15 @@ jobs:
         timeout-minutes: 40
         run: |
           source "$HOME/.cargo/env"
-          cargo build --locked -p smg -p mock-worker -p gateway-e2e \
+          dev_opt0=(
+            --config 'profile.dev.package."*".opt-level=0'
+            --config 'profile.dev.build-override.opt-level=0'
+          )
+          cargo build --locked "${dev_opt0[@]}" \
+            -p smg -p mock-worker -p gateway-e2e \
             --bin smg --bin mock-worker --bin gateway-e2e
-          cargo build --locked -p smg-grand-central --features controller,discovery \
+          cargo build --locked "${dev_opt0[@]}" \
+            -p smg-grand-central --features controller,discovery \
             --bin smg-grand-central
 
       # A failed cell fails the step on a pull request only: outside one the
