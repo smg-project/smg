@@ -266,7 +266,7 @@ The controller tells the gateway when a request's turn has come, and the gateway
 | The controller answers `Busy` | The gateway keeps a held request waiting, and asks again. |
 | Asking again would not help: for example, the controller's version cannot read a part of the request, or the gateway cannot read the controller's answer | It drops the ticket, and decides the request by itself. |
 | The ticket's wait runs out | The request gets 429 with the code `policy_hold_timeout`, and a `Retry-After` header. |
-| The hold is full, or a queue has as many requests as its `size` allows | The next request that would wait, or that queue's next, gets 429 with the code `policy_hold_full`. |
+| The hold is full, or a queue has as many requests as its `size` allows | The next new request that would wait, or that queue's next, gets 429 with the code `policy_hold_full`. Put-backs and returning sized turns still wait. |
 
 - A controller ticket extends the wait for an answer if the ticket has more time left.
 - Where the gateway reaches its workers over gRPC, `--queue-timeout-secs` also bounds the request's whole wait for a worker: 60 seconds by default, counted from the request queue's permit.
@@ -276,11 +276,13 @@ The controller tells the gateway when a request's turn has come, and the gateway
 - A pick that comes more than 5 seconds after its ask is not used, and the gateway's own engine decides that request.
 - Those 5 seconds are the time for which the controller keeps a pick that is not reported as sent: [A gateway stops](#a-gateway-stops) has that rule.
 - Those 5 seconds are separate from the gateway's `--grand-central-answer-wait-ms`.
-- The hold's cap is the most requests that it keeps: the admission's `scheduler.size`, or the sum of its queues' sizes where the spec writes none.
+- The hold's cap is the most new requests that it keeps: the admission's `scheduler.size`, or the sum of its queues' sizes where the spec writes none.
+  Put-backs and returning `first-fit` or `best-fit` turns that are not aged bypasses can wait past that cap and count in `smg_policy_admission_held`.
 - Under a controller, that number counts the held requests of all its gateways together.
 - Each gateway also counts the requests that wait on tickets of its own, separately and up to the same number: its `smg_policy_admission_held` can read up to twice that cap.
 - When an explicit positive `--max-concurrent-requests` is set, each held request uses one of those places; default `-1` disables that outer bound while an active `scheduler` holds requests.
-- Under a controller with an explicit positive `--max-concurrent-requests`, a gateway keeps at most one request fewer than that limit waiting: the next one gets 429 `policy_hold_full`, with `Retry-After: 1`.
+- With an explicit positive bound, every gateway, standalone or under a controller, keeps at most one request fewer than that limit waiting or returning.
+  The next one gets 429 `policy_hold_full`, with `Retry-After: 1`.
 
 ## A worker fails
 

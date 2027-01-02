@@ -10424,6 +10424,11 @@ async fn requeue_wake_defers_reentrant_load_panic_destructor_past_file_lock() {
         }
     });
     let res = place(-100, Some(t_low)).map(|_| ());
+    assert!(
+        !dropped_unlocked.load(Ordering::SeqCst),
+        "waits_again must defer sized wake off the returning request thread"
+    );
+    engine.wake_tickets(Instant::now());
     drop(_hook);
 
     assert!(

@@ -645,6 +645,9 @@ With an explicit positive `--max-concurrent-requests`, a gateway alone refuses a
 Under a controller a scheduler's cap is fleet-wide, so no gateway refuses a spec by it.
 With an explicit positive bound there, each gateway keeps fewer held requests than that limit, refusing the next with 429 `policy_hold_full` and `Retry-After: 1`.
 
+A standalone gateway keeps that same per-gateway limit on held and returning requests with an explicit positive `--max-concurrent-requests`.
+Each held request keeps its permit across its turn until placement, so a returning `first-fit` or `best-fit` turn waits past `size` without exhausting in-flight slots.
+
 Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
 It refuses them under a controller too, where the gateway states `--policy-spec`.
 In the spec, write the cap as a load limit of the `prefill` role on `candidate.in_flight`, and the wait as a queue of that admission's scheduler.
@@ -693,7 +696,7 @@ The gateway's metrics endpoint shows these series, and a controller shows the sa
 | `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` | Its workers' summed load over their summed ceilings. It judges no request. A load limit that counts no worker reads 1; an `encode` load limit that knows none reads 0. |
 | `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` | The workers a load limit counts; 0 means that it counts none, as when no worker is ready. An `encode` load limit also reads 0 while it knows none. |
 | `smg_policy_admission_load_limit_workers_without_window{admission,model,role,load_limit}` | The counted workers that state no running window under `limit: load.max_running`. Such a worker always has capacity, and is in neither sum of the ratio. |
-| `smg_policy_admission_held{admission}` | The tickets that wait now. Under a controller, a gateway's own can read up to twice the scheduler's cap: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
+| `smg_policy_admission_held{admission}` | The tickets that wait now. Can exceed the cap on put-back or returning sized turns, or up to twice under a controller: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 | `smg_policy_admission_wait_seconds{admission}` | How long each held request waited. |
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets that ended, by how the wait ended. |
 | `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests put out, by their band and the band that put them out. No label tells one put back from one that ended. Written under `can_preempt`. |

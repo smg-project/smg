@@ -568,6 +568,9 @@ pub(crate) enum Wait {
     Closed {
         retry_after_secs: u16,
     },
+    Expired {
+        retry_after_secs: u16,
+    },
     /// Its longest wait passed.
     Late,
 }
@@ -580,8 +583,9 @@ pub(crate) enum Waited {
 }
 
 const NOW: u32 = 1;
-/// Waiter state: the close ended the wait; the retry hint is stored above the low byte.
+/// Waiter state: close or deferred expiry ended the wait; the retry hint sits above the low byte.
 const CLOSED: u32 = 2;
+const EXPIRED: u32 = 3;
 
 #[derive(Debug)]
 pub(crate) struct Waiter {
@@ -634,12 +638,13 @@ impl Waiter {
     }
 
     fn read(&self) -> Option<Wait> {
-        match self.end.load(Ordering::Acquire) {
+        let word = self.end.load(Ordering::Acquire);
+        let retry_after_secs = u16::try_from(word >> 8).unwrap_or(u16::MAX);
+        match word & 0xff {
             0 => None,
             NOW => Some(Wait::Now),
-            closed => Some(Wait::Closed {
-                retry_after_secs: u16::try_from(closed >> 8).unwrap_or(u16::MAX),
-            }),
+            CLOSED => Some(Wait::Closed { retry_after_secs }),
+            _ => Some(Wait::Expired { retry_after_secs }),
         }
     }
 
@@ -2703,6 +2708,11 @@ impl File {
         (end, until): (TicketEnd, Instant),
         (rooms, defer): (&'a R, bool),
     ) -> Option<R::Room<'a>> {
+        if ticket.stands == Stands::Closed
+            && (!emptied || matches!(ticket.waiter.read(), Some(Wait::Expired { .. })))
+        {
+            return None;
+        }
         let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
         // A turn survives a push even if its admission does not.
         if let Some(on) = ticket.booked_room() {
@@ -2730,7 +2740,7 @@ impl File {
             (emptied && under == file.under).then(|| room.waits(false));
             return None;
         }
-        if defer && room.entries().sizes(ticket.band) {
+        if defer && room.entries().sizes_tickets() {
             unbook.then(|| room.unbook_quiet(ticket.part, ticket.pools));
             (!emptied && under == file.under).then(|| file.turned.defer_ticket(ticket));
             (emptied && under == file.under).then(|| room.waits(false));
@@ -2901,6 +2911,50 @@ impl File {
         });
     }
 
+    #[cold]
+    #[inline(never)]
+    fn expire_local_waiting(
+        tickets: &mut FxHashMap<u64, Ticket>,
+        told: &mut Told,
+        (order, waiting): (&mut Order, &mut u32),
+        room: &dyn Room,
+        now: Instant,
+    ) {
+        let mut expired = Vec::new();
+        for &(_, id) in order.range(..) {
+            if let Some(ticket) = tickets.get(&id) {
+                if ticket.gateway == GatewayId::LOCAL
+                    && ticket.stands == Stands::Waiting
+                    && now >= ticket.waiter.deadline
+                {
+                    expired.push(id);
+                }
+            }
+        }
+        if expired.is_empty() {
+            return;
+        }
+        let terms = room.terms();
+        for id in expired {
+            let Some(ticket) = tickets.get_mut(&id) else {
+                continue;
+            };
+            order.leave(&(Reverse(ticket.band), id), ticket);
+            *waiting = waiting.saturating_sub(1);
+            ticket.ended(room, TicketEnd::Waited, ticket.waiter.deadline);
+            ticket.counts = Counts::Nothing;
+            ticket.stands = Stands::Closed;
+            let hint = u32::from(terms.hint(ticket.waiter.seed));
+            ticket.waiter.mark(EXPIRED | hint << 8);
+            if Arc::strong_count(&ticket.waiter) > 1 {
+                told.wakes.push(WakeOne::Waiter(Arc::clone(&ticket.waiter)));
+            }
+        }
+        if order.is_empty() {
+            room.waits(false);
+        }
+    }
+
     fn wake_all<'a, R: Rooms>(
         locked: &mut FileLock<'_>,
         rooms: &'a R,
@@ -2918,20 +2972,30 @@ impl File {
             Some(StaleRooms::default())
         };
         let stale_all = stale.is_none();
-        let only = if wake == WakeOrders::Deferred {
+        let (only, expire) = if wake == WakeOrders::Deferred {
             let only = locked.turned.take_deferred();
             if only.as_ref().is_some_and(FxHashSet::is_empty)
                 && stale.as_ref().is_some_and(FxHashSet::is_empty)
             {
                 return deferred;
             }
-            only
+            (only, Some(None))
+        } else if wake.off_path() {
+            let taken = locked.turned.take_deferred();
+            let expire = match taken {
+                None => Some(None),
+                Some(set) if !set.is_empty() => Some(Some(set)),
+                Some(_) => None,
+            };
+            (None, expire)
         } else {
             // A report can run inline. Leave pending scans for the notified upkeep task.
-            if wake.off_path() {
-                let _ = locked.turned.take_deferred();
-            }
-            None
+            (None, None)
+        };
+        let should_expire = |adm: &str, model: &str| match &expire {
+            None => false,
+            Some(None) => true,
+            Some(Some(set)) => set.iter().any(|(a, m)| &**a == adm && &**m == model),
         };
         let under = locked.under;
         let mut emptied = false;
@@ -2944,6 +3008,14 @@ impl File {
                         to_refresh.push((Arc::clone(&t.admission), Arc::clone(&t.model), room));
                     }
                     return;
+                }
+                if expire.is_some()
+                    && order
+                        .first()
+                        .and_then(|(_, id)| tickets.get(id))
+                        .is_some_and(|t| should_expire(&t.admission, &t.model))
+                {
+                    Self::expire_local_waiting(tickets, told, (order, waiting), &room, now);
                 }
                 Self::hand_owed_of(&room, |handed, passes| {
                     let prev = order.first().copied();
@@ -3013,6 +3085,25 @@ impl File {
                 });
             }
             for (adm, model, room) in to_refresh {
+                if should_expire(&adm, &model) {
+                    let file = &mut **locked;
+                    let mut emptied = false;
+                    if let Some(held) = file.held.get_mut(&adm) {
+                        if let Some(order) = held.orders.get_mut(&model) {
+                            Self::expire_local_waiting(
+                                &mut file.tickets,
+                                &mut file.turned,
+                                (order, &mut held.waiting),
+                                &room,
+                                now,
+                            );
+                            emptied = order.is_empty();
+                        }
+                    }
+                    if emptied {
+                        file.drop_empty(&adm, &model, Some(now));
+                    }
+                }
                 let owed = |h: &Handed<'_>, a| {
                     let prev = locked.head_of(&adm, &model);
                     locked.wake(&adm, &model, h, a, under, now);
@@ -3104,7 +3195,7 @@ impl File {
             return None;
         }
         room.unbook_quiet(part, pools);
-        if room.entries().sizes(band) {
+        if room.entries().sizes_tickets() {
             locked.turned.defer_key(&admission, &model);
             return None;
         }
@@ -3426,7 +3517,8 @@ impl Tickets {
                             if max_wait_micros != 0 {
                                 let terms = room.terms();
                                 let entries = room.entries();
-                                let (full, band_alone) = if put_back(id) {
+                                let by_size = !aged && entries.sizes(ticket.band);
+                                let (full, band_alone) = if put_back(id) || by_size {
                                     (false, false)
                                 } else {
                                     let held = locked.held.get(&*ticket.admission);
@@ -4350,10 +4442,14 @@ impl Tickets {
     /// Returns `false` if lent a spec older than the spec in force so the caller can retry under
     /// the active spec; removes nothing then.
     pub(crate) fn give_up(&self, id: u64, rooms: &impl Rooms, now: Instant) -> bool {
-        Self::with_load_defer(rooms, || self.give_up_inner(id, rooms, now))
+        Self::with_load_defer(rooms, || self.give_up_in(id, rooms, now, false))
     }
 
-    fn give_up_inner(&self, id: u64, rooms: &impl Rooms, now: Instant) -> bool {
+    pub(crate) fn give_up_deferred(&self, id: u64, rooms: &impl Rooms, now: Instant) -> bool {
+        Self::with_load_defer(rooms, || self.give_up_in(id, rooms, now, true))
+    }
+
+    fn give_up_in(&self, id: u64, rooms: &impl Rooms, now: Instant, defer: bool) -> bool {
         #[cfg(test)]
         tests::run_at_the_file();
         let deferred = {
@@ -4363,7 +4459,12 @@ impl Tickets {
             }
             if let Some((ticket, emptied)) = file.leave(id) {
                 let ended = (TicketEnd::Client, now);
-                let deferred = File::left((self, &mut file), (&ticket, emptied), ended, rooms, now);
+                let deferred = File::left_in(
+                    (self, &mut file),
+                    (&ticket, emptied),
+                    ended,
+                    (rooms, now, defer),
+                );
                 file.spare_waiters.keep(ticket.waiter);
                 deferred
             } else {
@@ -4557,12 +4658,15 @@ impl Tickets {
             if rooms.number() < file.under {
                 return Waited::Earlier;
             }
-            if file
-                .tickets
-                .get(&id)
-                .is_none_or(|ticket| ticket.stands != Stands::Waiting)
-            {
-                return Waited::Gone;
+            match file.tickets.get(&id).map(|t| (t.stands, t.waiter.read())) {
+                Some((Stands::Waiting, _)) => {}
+                Some((Stands::Closed, Some(Wait::Expired { retry_after_secs }))) => {
+                    if let Some((ticket, _)) = file.leave(id) {
+                        file.spare_waiters.keep(ticket.waiter);
+                    }
+                    return Waited::Hint(retry_after_secs);
+                }
+                _ => return Waited::Gone,
             }
             let Some((ticket, emptied)) = file.leave(id) else {
                 return Waited::Gone;
@@ -5117,6 +5221,10 @@ impl InProcess {
                     self.given_up(id);
                     Turn::Closed { retry_after_secs }
                 }
+                Wait::Expired { retry_after_secs } => {
+                    self.given_up(id);
+                    Turn::Waited { retry_after_secs }
+                }
                 Wait::Late => match self.waited(id) {
                     Some(retry_after_secs) => Turn::Waited { retry_after_secs },
                     None => match waiter.read() {
@@ -5128,6 +5236,10 @@ impl InProcess {
                         Some(Wait::Closed { retry_after_secs }) => {
                             self.given_up(id);
                             Turn::Closed { retry_after_secs }
+                        }
+                        Some(Wait::Expired { retry_after_secs }) => {
+                            self.given_up(id);
+                            Turn::Waited { retry_after_secs }
                         }
                         None | Some(Wait::Late) => Turn::Waited {
                             retry_after_secs: waiter.hint(),
@@ -5156,6 +5268,15 @@ impl InProcess {
         }
         let now = Instant::now();
         until_taken(|| self.tickets.give_up(id, &*self.in_force(), now));
+    }
+
+    pub(super) fn given_up_deferred(&self, id: u64) {
+        #[cfg(feature = "follower")]
+        if self.asked_ended(id, Some(ReleaseReason::Abandoned)) {
+            return;
+        }
+        let now = Instant::now();
+        until_taken(|| self.tickets.give_up_deferred(id, &*self.in_force(), now));
     }
 
     /// Gives up ticket `id` for `gateway`, by `reason`: `Expired` counts `waited`, any other

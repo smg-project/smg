@@ -1460,3 +1460,147 @@ fn woken_without_refresh_preserves_deferred_orders_and_cap_overflow_for_wake_def
         }
     }
 }
+
+#[test]
+fn deferred_wake_unobservable_refresh_expires_last_local_waiter_and_drops_empty_order() {
+    struct OpeningUnobservable {
+        spec: Spec,
+        refreshes: Cell<u32>,
+    }
+
+    impl Rooms for OpeningUnobservable {
+        type Room<'a>
+            = &'a Pool
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
+            self.spec.room(admission, model, pools)
+        }
+
+        fn needs_unobservable_refresh(&self, _room: &Self::Room<'_>) -> bool {
+            true
+        }
+
+        fn refresh_unobservable(&self, room: &Self::Room<'_>) {
+            self.refreshes.set(self.refreshes.get() + 1);
+            room.free.set(2);
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let band = BandTerms {
+        bands: (-100, -100),
+        queue_size: 4,
+        queue_timeout_ms: 10,
+        starvation_threshold_ms: 8,
+        limit_percent: 50,
+        queue_order: QueueOrder::BestFit,
+    };
+    let make_spec = || OpeningUnobservable {
+        spec: Spec::default().with(
+            ADMISSION,
+            MODEL,
+            Pool {
+                terms: Terms {
+                    queue_size: 4,
+                    queue_timeout: Duration::from_millis(10),
+                    retry_after: (7, 7),
+                },
+                entries: BandEntries::of([band]).over([-100]),
+                ..Pool::with_room(0)
+            },
+        ),
+        refreshes: Cell::new(0),
+    };
+
+    for via_sweep in [false, true] {
+        let now = Instant::now();
+        let spec = make_spec();
+        let tickets = Tickets::default();
+        let expired_consumed = held(tickets.admit(&asked(-100, 1), spec.spec.pool(), &spec, now));
+        let expired_unconsumed = held(tickets.admit(&asked(-100, 2), spec.spec.pool(), &spec, now));
+        let rejected = held(tickets.admit(
+            &asked(-100, 3),
+            spec.spec.pool(),
+            &spec,
+            now + Duration::from_millis(7),
+        ));
+        assert!(tickets.give_up_deferred(rejected, &spec, now + Duration::from_millis(7)));
+        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
+
+        let expired_at = now + Duration::from_millis(11);
+        if via_sweep {
+            tickets.sweep(&spec, expired_at);
+        } else {
+            tickets.wake_deferred_orders(&spec, expired_at);
+        }
+
+        assert_eq!(
+            spec.refreshes.get(),
+            1,
+            "via_sweep={via_sweep}: unobservable room must refresh before post-relock expiry"
+        );
+        for id in [expired_consumed, expired_unconsumed] {
+            assert_eq!(
+                stands(&tickets, id),
+                Some(Wait::Expired {
+                    retry_after_secs: 7
+                }),
+                "via_sweep={via_sweep}: post-refresh expiry must mark local waiter timed out"
+            );
+        }
+        assert_eq!(spec.spec.pool().booked.get(), 0);
+        assert!(!spec.spec.pool().waits.get());
+        assert!(tickets.waiting().is_empty());
+        assert!(
+            tickets.file.lock().held.is_empty(),
+            "via_sweep={via_sweep}: drop_empty_order and drop_empty_held must remove empty held entry"
+        );
+        assert_eq!(
+            spec.spec
+                .pool()
+                .ended
+                .borrow()
+                .iter()
+                .filter(|entry| **entry == (-100, TicketEnd::Waited, Duration::from_millis(10)))
+                .count(),
+            2,
+            "via_sweep={via_sweep}: expired waiters must record TicketEnd::Waited at deadline"
+        );
+        assert_eq!(
+            tickets.waited(expired_consumed, &spec, expired_at),
+            Waited::Hint(7)
+        );
+        assert!(tickets.waiter(expired_consumed).is_none());
+
+        tickets.sweep(&spec, now + Duration::from_millis(10) + DISPATCH_TTL);
+        assert!(
+            tickets.waiter(expired_unconsumed).is_none(),
+            "via_sweep={via_sweep}: sweep must drop unconsumed expired ticket after DISPATCH_TTL"
+        );
+        assert_eq!(
+            spec.refreshes.get(),
+            1,
+            "via_sweep={via_sweep}: sweeping an unconsumed timeout must not refresh the unobservable room again"
+        );
+        assert_eq!(
+            spec.spec
+                .pool()
+                .ended
+                .borrow()
+                .iter()
+                .filter(|entry| **entry == (-100, TicketEnd::Waited, Duration::from_millis(10)))
+                .count(),
+            2,
+            "via_sweep={via_sweep}: sweeping an unconsumed timeout must not recount TicketEnd::Waited"
+        );
+    }
+}

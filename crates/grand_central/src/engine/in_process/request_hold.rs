@@ -11,7 +11,6 @@ use super::{
     unplaced::{Turn, Unplaced},
     InProcess,
 };
-use crate::tracking::lease::ReleaseReason;
 
 /// A host using `StageRegistry::holding_requests` starts each request that may wait with an empty
 /// hold.
@@ -30,7 +29,7 @@ struct Kept(&'static InProcess, Ticket);
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        self.0.give_up(self.1, ReleaseReason::Abandoned);
+        self.0.given_up_deferred(self.1.id);
     }
 }
 
@@ -74,7 +73,7 @@ impl RequestHold {
                 let parts = hold.parts.get_or_init(Box::default);
                 drop(parts.answer.set(Kept(engine, ticket)));
             }
-            None => engine.give_up(ticket, ReleaseReason::Abandoned),
+            None => engine.given_up_deferred(ticket.id),
         }
     }
 

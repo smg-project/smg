@@ -395,11 +395,9 @@ pub struct EngineHost {
     rings: SyncArc<Arc<KeptRings>>,
     labels: SyncArc<labels::Labels>,
     callers: SyncArc<Arc<Callers>>,
-    /// The room of the requests this gateway holds on a ticket under a
-    /// controller's address ([`Self::wait_place`]): fewer than its bound
-    /// on requests in flight (`RouterConfig::hold_room`). `None` where
-    /// nothing bounds them here: with that bound off, and with no
-    /// controller; bypassed in `wait_place()` while `outer_limiter.is_bypassed()`.
+    /// Held and returning ticket permits for this gateway ([`Self::wait_place`]):
+    /// one fewer than `max_concurrent_requests` (`RouterConfig::hold_room`), `None` when off,
+    /// and bypassed in `wait_place()` while `outer_limiter.is_bypassed()`.
     hold_room: Option<Arc<Semaphore>>,
     /// Outer concurrency limiter checked by `wait_place` to skip `hold_room` while bypassed.
     outer_limiter: Option<Arc<TokenBucket>>,

@@ -1931,6 +1931,547 @@ fn requeuing_stale_turn_enforces_admission_and_band_caps_but_exempts_put_back() 
 }
 
 #[test]
+fn returning_sized_turn_waits_past_full_queue_while_new_arrivals_and_aged_turns_shed() {
+    let now = Instant::now();
+    for order in [QueueOrder::FirstFit, QueueOrder::BestFit] {
+        let sized = BandTerms {
+            bands: (-100, -100),
+            queue_size: 1,
+            queue_timeout_ms: 60_000,
+            queue_order: order,
+            ..Default::default()
+        };
+        let spec = Spec::default().with(
+            ADMISSION,
+            MODEL,
+            Pool {
+                terms: Terms {
+                    queue_size: 1,
+                    queue_timeout: Duration::from_secs(60),
+                    ..TERMS
+                },
+                entries: BandEntries::of([sized]).over([-100]),
+                ..Pool::with_room(0)
+            },
+        );
+        let tickets = Tickets::default();
+        let wake_orders = tickets.orders_wake();
+        let id_a = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        spec.pool().free.set(1);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        spec.pool().free.set(0);
+        let id_b = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+        let _ = take_wake(&wake_orders);
+        spec.pool().measures.set(0);
+
+        let returned = tickets.admit(
+            &Asked {
+                ticket: Some(id_a),
+                ..asked(-100, 1)
+            },
+            spec.pool(),
+            &spec,
+            now + Duration::from_millis(5),
+        );
+        assert_eq!(
+            returned,
+            Admitted::Held {
+                id: id_a,
+                max_wait_micros: 59_995_000,
+                filed: false,
+            },
+            "{order:?}: returning sized turn must wait past full admission cap"
+        );
+        assert_eq!(spec.pool().booked.get(), 0, "{order:?}: booking released");
+        assert!(spec.pool().waits.get(), "{order:?}: WAITS flag stays set");
+        assert_eq!(
+            spec.pool().measures.get(),
+            0,
+            "{order:?}: waits_again must defer sized wake off the request path"
+        );
+        assert!(
+            take_wake(&wake_orders),
+            "{order:?}: deferred off-path wake must be notified"
+        );
+        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
+
+        let newcomer = tickets.admit(
+            &asked(-100, 3),
+            spec.pool(),
+            &spec,
+            now + Duration::from_millis(6),
+        );
+        assert!(
+            matches!(
+                newcomer,
+                Admitted::Full {
+                    band_alone: false,
+                    returned: false,
+                    ..
+                }
+            ),
+            "{order:?}: brand-new arrival must still shed while full: {newcomer:?}"
+        );
+
+        spec.pool().free.set(1);
+        tickets.wake_deferred_orders(&spec, now + Duration::from_millis(10));
+        assert_eq!(
+            stands(&tickets, id_a),
+            Some(Wait::Now),
+            "{order:?}: older id_a wakes first"
+        );
+        assert_eq!(stands(&tickets, id_b), None, "{order:?}: id_b waits on");
+        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 1)]);
+
+        spec.pool().free.set(0);
+        let again = tickets.admit(
+            &Asked {
+                ticket: Some(id_a),
+                ..asked(-100, 1)
+            },
+            spec.pool(),
+            &spec,
+            now + Duration::from_millis(15),
+        );
+        assert_eq!(
+            again,
+            Admitted::Held {
+                id: id_a,
+                max_wait_micros: 59_985_000,
+                filed: false,
+            },
+            "{order:?}: repeated return must preserve original deadline"
+        );
+        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
+        assert!(tickets.give_up(id_a, &spec, now + Duration::from_millis(20)));
+        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 1)]);
+        assert!(matches!(
+            tickets.waited(id_b, &spec, now + Duration::from_secs(61)),
+            Waited::Hint(_)
+        ));
+        assert!(
+            tickets.waiting().is_empty(),
+            "{order:?}: timeout/drop cleanup drains queue"
+        );
+
+        let low = BandTerms {
+            bands: (-100, -100),
+            queue_size: 1,
+            queue_timeout_ms: 60_000,
+            queue_order: order,
+            ..Default::default()
+        };
+        let high = BandTerms {
+            bands: (-10, -10),
+            queue_size: 3,
+            queue_timeout_ms: 60_000,
+            ..Default::default()
+        };
+        let spec = Spec::default().with(
+            ADMISSION,
+            MODEL,
+            Pool {
+                terms: Terms {
+                    queue_size: 4,
+                    queue_timeout: Duration::from_secs(60),
+                    ..TERMS
+                },
+                entries: BandEntries::of([low, high]).over([-100, -10]),
+                ..Pool::with_room(0)
+            },
+        );
+        let tickets = Tickets::default();
+        let id_low_a = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        spec.pool().free.set(1);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        let id_low_b = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+        spec.pool().free.set(2);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        spec.pool().free.set(0);
+        let _id_fill = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+        for (id, seed) in [(id_low_a, 1), (id_low_b, 2)] {
+            let band_ret = tickets.admit(
+                &Asked {
+                    ticket: Some(id),
+                    ..asked(-100, seed)
+                },
+                spec.pool(),
+                &spec,
+                now + Duration::from_millis(5),
+            );
+            assert!(
+                matches!(band_ret, Admitted::Held { id: got, filed: false, .. } if got == id),
+                "{order:?}: returning sized turn must wait past full band cap: {band_ret:?}"
+            );
+        }
+        let band_new = tickets.admit(&asked(-100, 4), spec.pool(), &spec, now);
+        assert!(
+            matches!(
+                band_new,
+                Admitted::Full {
+                    band_alone: true,
+                    returned: false,
+                    ..
+                }
+            ),
+            "{order:?}: brand-new arrival in full band must shed band_alone: {band_new:?}"
+        );
+        let _id_high = held(tickets.admit(&asked(-10, 5), spec.pool(), &spec, now));
+        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 4)]);
+        let high_over_cap = tickets.admit(&asked(-10, 6), spec.pool(), &spec, now);
+        assert!(
+            matches!(
+                high_over_cap,
+                Admitted::Full {
+                    band_alone: false,
+                    returned: false,
+                    ..
+                }
+            ),
+            "{order:?}: over-cap low returners count toward admission cap: {high_over_cap:?}"
+        );
+        assert_eq!(
+            tickets.close(&spec, now + Duration::from_millis(20)),
+            Some(4)
+        );
+        assert!(tickets.waiting().is_empty());
+
+        let ageing = BandTerms {
+            bands: (-100, -100),
+            queue_size: 1,
+            queue_timeout_ms: 60_000,
+            starvation_threshold_ms: 5_000,
+            queue_order: order,
+            limit_percent: 50,
+        };
+        let spec = Spec::default().with(
+            ADMISSION,
+            MODEL,
+            Pool {
+                terms: Terms {
+                    queue_size: 1,
+                    queue_timeout: Duration::from_secs(60),
+                    ..TERMS
+                },
+                entries: BandEntries::of([ageing]).over([-100]),
+                ..Pool::with_room(0)
+            },
+        );
+        let tickets = Tickets::default();
+        let id_aged = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        let past = now + Duration::from_secs(6);
+        spec.pool().booked.set(1);
+        spec.pool().free.set(2);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), past);
+        assert_eq!(tickets.turn_is_aged(id_aged), Some(true));
+        spec.pool().free.set(0);
+        let _id_fill = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, past));
+        let aged_ret = tickets.admit(
+            &Asked {
+                ticket: Some(id_aged),
+                ..asked(-100, 1)
+            },
+            spec.pool(),
+            &spec,
+            past + Duration::from_millis(5),
+        );
+        assert!(
+            matches!(
+                aged_ret,
+                Admitted::Full {
+                    band_alone: false,
+                    returned: true,
+                    ..
+                }
+            ),
+            "{order:?}: returning aged turn must still respect queue cap: {aged_ret:?}"
+        );
+
+        spec.pool().booked.set(0);
+        spec.pool().free.set(0);
+        let tickets = Tickets::default();
+        let id_starved = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        spec.pool().free.set(2);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), past);
+        assert_eq!(tickets.turn_is_aged(id_starved), Some(false));
+        spec.pool().free.set(0);
+        let _id_fill = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, past));
+        let starved_ret = tickets.admit(
+            &Asked {
+                ticket: Some(id_starved),
+                ..asked(-100, 1)
+            },
+            spec.pool(),
+            &spec,
+            past + Duration::from_millis(5),
+        );
+        assert!(
+            matches!(
+                starved_ret,
+                Admitted::Held {
+                    id,
+                    max_wait_micros: 53_995_000,
+                    filed: false,
+                } if id == id_starved
+            ),
+            "{order:?}: starved turn booked normally must wait past full cap: {starved_ret:?}"
+        );
+
+        let bounded = BandTerms {
+            bands: (-100, -100),
+            queue_size: 1,
+            queue_timeout_ms: 60_000,
+            queue_order: order,
+            ..Default::default()
+        };
+        let spec = Spec::default().with(
+            ADMISSION,
+            MODEL,
+            Pool {
+                terms: Terms {
+                    queue_size: 1,
+                    queue_timeout: Duration::from_secs(60),
+                    ..TERMS
+                },
+                entries: BandEntries::of([bounded]).over([-100]),
+                ..Pool::with_room(0)
+            },
+        );
+        let tickets = Tickets::default();
+        let t1 = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        spec.pool().free.set(1);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        let t2 = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+        spec.pool().free.set(2);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        let _t3 = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+        spec.pool().free.set(0);
+        for (id, seed) in [(t1, 1), (t2, 2)] {
+            let ret = tickets.admit(
+                &Asked {
+                    ticket: Some(id),
+                    ..asked(-100, seed)
+                },
+                spec.pool(),
+                &spec,
+                now + Duration::from_millis(5),
+            );
+            assert!(matches!(ret, Admitted::Held { id: got, filed: false, .. } if got == id));
+        }
+        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 3)]);
+        spec.pool().free.set(2);
+        tickets.wake_deferred_orders(&spec, now + Duration::from_millis(10));
+        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 1)]);
+        let shed = tickets.admit(
+            &asked(-100, 4),
+            spec.pool(),
+            &spec,
+            now + Duration::from_millis(11),
+        );
+        assert!(matches!(
+            shed,
+            Admitted::Full {
+                returned: false,
+                ..
+            }
+        ));
+        spec.pool().free.set(0);
+        for (id, seed) in [(t1, 1), (t2, 2)] {
+            let ret = tickets.admit(
+                &Asked {
+                    ticket: Some(id),
+                    ..asked(-100, seed)
+                },
+                spec.pool(),
+                &spec,
+                now + Duration::from_millis(12),
+            );
+            assert!(matches!(ret, Admitted::Held { id: got, filed: false, .. } if got == id));
+        }
+        assert_eq!(
+            tickets.waiting(),
+            vec![(Arc::from(ADMISSION), 3)],
+            "{order:?}: repeated return cycles stay bounded at size + W"
+        );
+    }
+
+    for order in [QueueOrder::SmallestFirst, QueueOrder::TenantFair] {
+        let plain_band = BandTerms {
+            bands: (-100, -100),
+            queue_size: 1,
+            queue_timeout_ms: 60_000,
+            queue_order: order,
+            ..Default::default()
+        };
+        let spec = Spec::default().with(
+            ADMISSION,
+            MODEL,
+            Pool {
+                terms: Terms {
+                    queue_size: 1,
+                    queue_timeout: Duration::from_secs(60),
+                    ..TERMS
+                },
+                entries: BandEntries::of([plain_band]).over([-100]),
+                ..Pool::with_room(0)
+            },
+        );
+        let tickets = Tickets::default();
+        let id_a = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        spec.pool().free.set(1);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        spec.pool().free.set(0);
+        let _id_b = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+        let res = tickets.admit(
+            &Asked {
+                ticket: Some(id_a),
+                ..asked(-100, 1)
+            },
+            spec.pool(),
+            &spec,
+            now + Duration::from_millis(5),
+        );
+        assert!(
+            matches!(res, Admitted::Full { returned: true, .. }),
+            "{order:?}: non-sized returning turn must still shed at full queue: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn deferred_wake_excludes_expired_local_waiters_and_preserves_already_granted_turns() {
+    let now = Instant::now();
+    let band = BandTerms {
+        bands: (-100, -100),
+        queue_size: 4,
+        queue_timeout_ms: 10,
+        starvation_threshold_ms: 8,
+        limit_percent: 50,
+        queue_order: QueueOrder::BestFit,
+    };
+    let make_spec = || {
+        Spec::default().with(
+            ADMISSION,
+            MODEL,
+            Pool {
+                terms: Terms {
+                    queue_size: 4,
+                    queue_timeout: Duration::from_millis(10),
+                    ..TERMS
+                },
+                entries: BandEntries::of([band]).over([-100]),
+                ..Pool::with_room(0)
+            },
+        )
+    };
+
+    let spec = make_spec();
+    let tickets = Tickets::default();
+    let pre_granted = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(
+        stands(&tickets, pre_granted),
+        Some(Wait::Now),
+        "turn granted before expiry stands"
+    );
+    assert_eq!(spec.pool().booked.get(), 1);
+
+    let expired_head = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let live_second = held(tickets.admit(
+        &asked(-100, 3),
+        spec.pool(),
+        &spec,
+        now + Duration::from_millis(2),
+    ));
+    let rejected = held(tickets.admit(
+        &asked(-100, 4),
+        spec.pool(),
+        &spec,
+        now + Duration::from_millis(7),
+    ));
+    assert!(tickets.give_up_deferred(rejected, &spec, now + Duration::from_millis(7)));
+    assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
+
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(11));
+    assert_eq!(
+        stands(&tickets, expired_head),
+        Some(Wait::Expired {
+            retry_after_secs: TERMS.hint(2)
+        }),
+        "deferred wake must mark expired local waiter timed out instead of removing or turning it"
+    );
+    assert_eq!(
+        stands(&tickets, live_second),
+        Some(Wait::Now),
+        "non-expired local waiter behind expired head must still receive its aged turn"
+    );
+    assert_eq!(
+        stands(&tickets, pre_granted),
+        Some(Wait::Now),
+        "turn already granted before expiry must stay preserved"
+    );
+    let waited_count = || {
+        spec.pool()
+            .ended
+            .borrow()
+            .iter()
+            .filter(|entry| **entry == (-100, TicketEnd::Waited, Duration::from_millis(10)))
+            .count()
+    };
+    assert_eq!(
+        waited_count(),
+        1,
+        "expired local waiter must record TicketEnd::Waited once at its deadline"
+    );
+    assert!(tickets.waiting().is_empty());
+    tickets.sweep(&spec, now + Duration::from_millis(10) + DISPATCH_TTL);
+    assert!(
+        tickets.waiter(expired_head).is_none(),
+        "unconsumed expired local waiter is swept after DISPATCH_TTL"
+    );
+    assert_eq!(
+        waited_count(),
+        1,
+        "sweeping expired waiter must not double-count"
+    );
+
+    let remote_spec = make_spec();
+    let remote_tickets = Tickets::default();
+    let blocker =
+        held(remote_tickets.admit(&asked(-100, 10), remote_spec.pool(), &remote_spec, now));
+    remote_spec.pool().free.set(2);
+    wake(&remote_tickets, ADMISSION, MODEL, remote_spec.pool(), now);
+    assert_eq!(stands(&remote_tickets, blocker), Some(Wait::Now));
+    let remote_ticket = held(remote_tickets.admit(
+        &Asked {
+            gateway: GatewayId(7),
+            ..asked(-100, 11)
+        },
+        remote_spec.pool(),
+        &remote_spec,
+        now,
+    ));
+    let rejected_local = held(remote_tickets.admit(
+        &asked(-100, 12),
+        remote_spec.pool(),
+        &remote_spec,
+        now + Duration::from_millis(7),
+    ));
+    assert!(remote_tickets.give_up_deferred(
+        rejected_local,
+        &remote_spec,
+        now + Duration::from_millis(7),
+    ));
+    remote_tickets.wake_deferred_orders(&remote_spec, now + Duration::from_millis(11));
+    assert_eq!(
+        stands(&remote_tickets, remote_ticket),
+        Some(Wait::Now),
+        "remote gateway waiter keeps controller clock-skew grace window"
+    );
+}
+
+#[test]
 fn ordinary_requeue_reuses_cached_room_without_rooms_lookup() {
     struct CountingRooms {
         spec: Spec,

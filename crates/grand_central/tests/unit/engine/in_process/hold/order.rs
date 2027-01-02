@@ -1014,25 +1014,46 @@ async fn returning_first_fit_and_best_fit_turns_revalidate_size_while_aged_skips
         let fdoc = full_engine.in_force();
         let fadm = fdoc.spec.engine().admitted().expect("admitted");
         let _ = fadm.takes_owed();
-        match full_place(-100, 50, Some(fbig)).map(|_| ()) {
-            Err(Unplaced::Shed { reason, .. }) => assert_eq!(reason, ShedReason::FlowLimit),
-            other => panic!("{order}: full queue must shed returning turn, got {other:?}"),
-        }
+        let fbig_again = waits(full_place(-100, 50, Some(fbig)));
+        assert_eq!(
+            fbig_again.id, fbig.id,
+            "{order}: returning sized turn must wait past full queue"
+        );
+        assert_eq!(
+            full_engine.tickets.waiting(),
+            vec![(Arc::from("batch"), 2)],
+            "{order}: returning sized turn waits past size-1 queue"
+        );
         assert!(
             !fadm.takes_owed(),
-            "{order}: shed sized return must unbook quietly"
+            "{order}: requeued sized return must unbook quietly"
         );
         assert!(
             !full_engine.tickets.turned_for(fsmall.id, MODEL, FIRST),
             "{order}: smaller waiter must wait for deferred wake"
         );
+        match full_place(-100, 10, None).map(|_| ()) {
+            Err(Unplaced::Shed { reason, .. }) => assert_eq!(reason, ShedReason::FlowLimit),
+            other => {
+                panic!("{order}: brand-new arrival must shed while queue is full, got {other:?}")
+            }
+        }
         full_engine.wake_tickets(Instant::now());
         assert!(
             full_engine.tickets.turned_for(fsmall.id, MODEL, FIRST),
             "{order}: deferred wake must turn smaller waiter"
         );
+        assert!(
+            !full_engine.tickets.turned_for(fbig_again.id, MODEL, FIRST),
+            "{order}: non-fitting big waiter stays queued at 70/100"
+        );
         let fplaced = full_place(-100, 20, Some(fsmall)).expect("20 fits at 70/100");
-        drop((fplaced, fbase, fbump));
+        drop((fplaced, fbase));
+        full_engine.wake_tickets(Instant::now());
+        assert_eq!(full_engine.turn(fbig_again).await, Turn::Now);
+        let fbig_placed = full_place(-100, 50, Some(fbig_again)).expect("50 fits at 30/100");
+        assert!(full_engine.tickets.waiting().is_empty());
+        drop((fbig_placed, fbump));
 
         let aged_queues = json!([{
             "priority": -100,

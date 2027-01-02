@@ -595,7 +595,10 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
   On return, a `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
   An aged bypass skips that recheck, while a starved turn booked under its band's mark takes it too.
-  An oversized part under `share` below 1 skips that recheck; a refused return waits again or is refused if the queue is full.
+  An oversized part under `share` below 1 skips that recheck.
+  A refused `first-fit` or `best-fit` return that is not an aged bypass waits again past the queue's and scheduler's `size`, keeping its deadline and order.
+  It releases its turn quietly and wakes the order off the request path.
+  Any other refused return waits again or is refused if the queue is full.
 
 - A turn puts nothing on a worker and names no worker.
 
@@ -1783,6 +1786,9 @@ Under `--grand-central on`, a spec that holds meets them so:
 
 - Under a controller a scheduler's cap is the fleet's, so the gateway refuses no spec by it.
   With an explicit positive `--max-concurrent-requests`, it keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
+
+- A standalone gateway keeps that same per-gateway limit on held and returning requests with an explicit positive `--max-concurrent-requests`.
+  Each held request keeps its permit across its turn until placement, so returning `first-fit` and `best-fit` turns never fill every in-flight slot.
 
 - The gateway states the tenant and passes the request's headers to the engine.
   Its engine reads the priority header named by the spec.
