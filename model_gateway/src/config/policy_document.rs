@@ -288,7 +288,7 @@ impl RouterConfig {
             stages
                 .counting_no_worker_load()
                 .asking_controller()
-                .naming_no_peers()
+                .naming_peers()
         };
         let stages = if scheduler.is_none() {
             stages.holding_requests()

@@ -10,7 +10,7 @@ use super::{
     peer_groups::{is_up, key_of},
     InProcess,
 };
-use crate::{engine::HashSeeds, fresh_seed, Draw};
+use crate::{document::spec::AppliedSpec, engine::HashSeeds, fresh_seed, Draw};
 
 /// Where a worker may read the part of a cached prefix it does not hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +132,8 @@ impl Drop for KeptBuf {
     }
 }
 
+type PeerInput<'a> = Result<(&'a [u64], u32, u32), (&'a [u32], HashSeeds)>;
+
 impl InProcess {
     /// The peer for `reader`, the worker that computes the prompt `tokens` of a request for `model`:
     /// of `reader`'s group, the worker that holds the most of it past `reader`'s own share.
@@ -144,9 +146,20 @@ impl InProcess {
         seeds: HashSeeds,
         worker_at: impl Fn(&str) -> Option<Arc<dyn Worker>>,
     ) -> Option<PeerSource> {
-        let document = self.in_force();
+        let doc = self.in_force();
+        self.peer_source_in(&doc.spec, reader, model, Err((tokens, seeds)), worker_at)
+    }
+
+    pub(crate) fn peer_source_in(
+        &self,
+        spec: &AppliedSpec,
+        reader: &dyn Worker,
+        model: &str,
+        input: PeerInput<'_>,
+        worker_at: impl Fn(&str) -> Option<Arc<dyn Worker>>,
+    ) -> Option<PeerSource> {
         // The settings are the model's that the request names, and the index is its workers' own.
-        let (spec, registered) = (&document.spec, reader.model_id());
+        let registered = reader.model_id();
         let named = if model == registered {
             None
         } else {
@@ -154,7 +167,10 @@ impl InProcess {
         };
         let reads = spec.peer_reads_for(named.as_deref().unwrap_or(registered));
         let least = reads.min_tokens;
-        if tokens.len() < least as usize {
+        if match input {
+            Err((tokens, _)) => tokens.len() < least as usize,
+            Ok((_, _, pt)) => pt != 0 && pt < least,
+        } {
             return None;
         }
         let mut group = key_of(reads, reader, None)?;
@@ -178,20 +194,31 @@ impl InProcess {
 
         let size = self.affinity.block_size_under(spec, registered);
         let size = size.unwrap_or_else(|| spec.block_size()).max(1);
-        let end = spec.max_block_hashes().saturating_mul(size as usize);
-        let hashes = &tokens[..tokens.len().min(end)];
-        let hashes = SmallU64::<STACK_HASHES>::from_iter(
-            hashes
-                .chunks_exact(size as usize)
-                .map(|block| content_hash_with_seed(block, seeds.event).0),
-        );
+        let buf;
+        let hashes: &[u64] = match input {
+            Err((tokens, seeds)) => {
+                let end = spec.max_block_hashes().saturating_mul(size as usize);
+                let chunks = tokens[..tokens.len().min(end)].chunks_exact(size as usize);
+                buf = SmallU64::<STACK_HASHES>::from_iter(
+                    chunks.map(|b| content_hash_with_seed(b, seeds.event).0),
+                );
+                buf.as_slice()
+            }
+            Ok((blocks, bs, pt)) => {
+                let stated = if bs > 0 { bs } else { spec.block_size() }.max(1);
+                if stated != size || (blocks.len() == 1 && pt != 0 && pt < size) {
+                    return None;
+                }
+                &blocks[..blocks.len().min(spec.max_block_hashes())]
+            }
+        };
         let mut draw = Draw::new(fresh_seed());
         let mut kept = KeptBuf(KEPT.try_with(Cell::take).unwrap_or_default());
         // Of equally deep holders the index draws one, so that they share the reads.
         let mut deepest = |within: &[u64]| {
             kept.0.clear();
             let mut below = |under: u32| draw.below(under as usize) as u32;
-            index.deepest_into(hashes.as_slice(), size, within, 1, &mut below, &mut kept.0);
+            index.deepest_into(hashes, size, within, 1, &mut below, &mut kept.0);
             kept.0.first().copied()
         };
 
@@ -201,7 +228,7 @@ impl InProcess {
             held = deepest(alone.as_slice()).map_or(0, |(_, depth)| depth);
         }
         let past = |depth: u32| depth.saturating_sub(held).saturating_mul(size);
-        if past(hashes.as_slice().len() as u32) < least {
+        if past(hashes.len() as u32) < least {
             return None;
         }
 

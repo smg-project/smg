@@ -1525,3 +1525,29 @@ fn the_decision_refusal_block_fields_are_pinned() {
         "RefusalHeader fields moved"
     );
 }
+
+#[test]
+fn the_decision_peer_source_fields_are_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let plugin = file(&set, PLUGIN_PROTO).expect("the plugin file is in the descriptor set");
+    let decision = message(plugin, "Decision").expect("Decision is in the plugin file");
+    let peer = decision
+        .field
+        .iter()
+        .find(|f| f.name() == "peer_source")
+        .expect("Decision.peer_source exists");
+    assert_eq!(
+        (peer.number(), peer.type_name(), peer.label()),
+        (8, ".smg.policy.v1.PeerSource", Label::Optional),
+        "Decision.peer_source moved"
+    );
+    let source = message(plugin, "PeerSource").expect("PeerSource is in the plugin file");
+    assert_eq!(
+        fields(source),
+        [
+            ("endpoint".to_owned(), 1, Type::String, false, false),
+            ("tokens".to_owned(), 2, Type::Uint32, false, false),
+        ],
+        "PeerSource fields moved"
+    );
+}

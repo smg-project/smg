@@ -164,3 +164,75 @@ fn a_pairs_prefill_reads_from_a_decode_worker_and_a_zmq_worker_from_none() {
         assert_eq!(named(&mut plan), [peer], "over {wire:?}");
     }
 }
+
+#[test]
+fn a_controller_peer_source_attaches_hint_on_single_pd_and_batch_and_ignores_self_or_absent() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_grand_central::{engine::PeerSource, tracking::Placed};
+
+    let reader = worker("reader", WorkerType::Regular, ConnectionMode::Grpc);
+    let prefill = worker("prefill", WorkerType::Prefill, ConnectionMode::Grpc);
+    let decode = worker("decode", WorkerType::Decode, ConnectionMode::Grpc);
+    let registry = Arc::new(WorkerRegistry::new());
+    for w in [&reader, &prefill, &decode] {
+        registry.register(Arc::clone(w)).expect("registered");
+    }
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let stage = WorkerSelectionStage::new(registry, policies, WorkerSelectionMode::Regular, None);
+    let recorder = PrometheusBuilder::new().build_recorder();
+
+    // 1. Single selection with controller PeerSource attaches to prompt 0 only in a batch.
+    let single = WorkerSelection::Single {
+        worker: Placed::from(Arc::clone(&reader))
+            .with_peer_source(Some(PeerSource::new("holder:7100".into(), 2048))),
+    };
+    let mut batch = ExecutionPlan::Batch {
+        kind: ExecutionPlanKind::Single,
+        requests: vec![request(7, LEAST), request(7, LEAST)],
+        shared_request_id: "ctrl-batch".to_owned(),
+    };
+    metrics::with_local_recorder(&recorder, || {
+        stage.name_peers(&mut batch, &single, MODEL, None, Duration::MAX);
+    });
+    assert_eq!(
+        named(&mut batch),
+        [Some(("holder:7100".to_owned(), 2048)), None]
+    );
+
+    // 2. PD pair carries controller PeerSource on decode and attaches to the prefill request.
+    let pair = WorkerSelection::Disaggregated {
+        encode_assignments: None,
+        prefill: Arc::clone(&prefill),
+        decode: Placed::from(Arc::clone(&decode))
+            .with_peer_source(Some(PeerSource::new("decode:7100".into(), 4096))),
+        runtime_type: RuntimeType::TokenSpeed,
+    };
+    let mut pd_plan = ExecutionPlan::PrefillDecode(request(7, LEAST));
+    metrics::with_local_recorder(&recorder, || {
+        stage.name_peers(&mut pd_plan, &pair, MODEL, None, Duration::MAX);
+    });
+    assert_eq!(
+        named(&mut pd_plan),
+        [Some(("decode:7100".to_owned(), 4096))]
+    );
+
+    // 3. Self-endpoint guard and absent peer_source (older controller) attach nothing.
+    for source in [Some(PeerSource::new("reader:7100".into(), 2048)), None] {
+        let sel = WorkerSelection::Single {
+            worker: Placed::from(Arc::clone(&reader)).with_peer_source(source),
+        };
+        let mut plan = ExecutionPlan::Single(ProtoRequest::Generate(request(7, LEAST)));
+        metrics::with_local_recorder(&recorder, || {
+            stage.name_peers(&mut plan, &sel, MODEL, None, Duration::MAX);
+        });
+        assert_eq!(named(&mut plan), [None]);
+    }
+
+    let rendered = recorder.handle().render();
+    assert!(
+        rendered
+            .lines()
+            .any(|l| l == "smg_peer_prefix_sources_total 2"),
+        "{rendered}"
+    );
+}

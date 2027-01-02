@@ -19,6 +19,7 @@ async fn a_decision_is_handed_to_its_stream_as_it_was_made_and_a_busy_as_its_fra
         decision,
         lease: Some(leased),
         encode: None,
+        peer_source: None,
         minted: None,
         would_refuse: None,
         refusal: None,

@@ -1079,6 +1079,9 @@ The call takes no principal.
 - A custom `refusal` block on a rate limit, scheduler or `has-capacity` filter crosses on `Decision.refusal` beside a `Shed` or `Queue`.
   Picks and default refusals omit the field.
 
+- Beside a single or pair pick, the controller can name a peer on `Decision.peer_source` (`endpoint` and `tokens`).
+  Sheds, queues, decode calls, older controllers, and alternate-worker fallbacks omit or drop it.
+
 - The gateway checks the block's status (400 to 599) and header bounds.
   A malformed block, or one on a pick, is dropped with a warning while keeping the decision.
   Missing or dropped blocks use default status and headers, and gateway-reserved headers are stripped.

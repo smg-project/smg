@@ -657,6 +657,12 @@ message RefusalBlock {
   repeated RefusalHeader headers = 2;
 }
 
+// Where a picked worker may read the part of a cached prefix it does not hold.
+message PeerSource {
+  string endpoint = 1;
+  uint32 tokens = 2;
+}
+
 // The leases it books, one outcome, the trace. The record is the outcome
 // enum with the trace inside each variant and no leases (its door files the
 // lease at the issue and hands it beside the record); the wire hoists the
@@ -685,6 +691,9 @@ message Decision {
   // it on picks, on default refusals, from senders that predate the field, and
   // in lifecycle events.
   RefusalBlock refusal = 7;
+  // Peer holding a deeper prefix match for a picked single or prefill worker;
+  // omitted when none qualifies, on non-picks, or on older controllers.
+  PeerSource peer_source = 8;
 }
 
 // --- The lifecycle, for Observe and the decision log ------------------------

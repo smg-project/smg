@@ -397,13 +397,11 @@ fn a_controllers_door_takes_an_admission_with_a_scheduler() {
 }
 
 #[test]
-fn a_controllers_door_refuses_peer_reads_whatever_its_catalog_says() {
-    let served = Controller::served_catalog(StageRegistry::builtin().naming_peers());
+fn a_controllers_door_accepts_peer_reads_whatever_its_catalog_says() {
+    let served = Controller::served_catalog(StageRegistry::builtin().naming_no_peers());
     let door = Generations::new(Arc::new(MemoryStore::new()), Arc::new(served));
     let text = "apiVersion: smg.policy/v1\nindex: {'*': {peer_reads: {}}}\nprofiles: {p: {pick: random}}\n";
-    let refused = yaml(&door, text.to_owned()).expect_err("no answer of its carries a peer");
-    let refused = refused.to_string();
-    assert!(refused.contains("index.*.peer_reads"), "{refused}");
+    yaml(&door, text.to_owned()).expect("the controller names peers");
 }
 
 #[test]

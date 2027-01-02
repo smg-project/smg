@@ -88,6 +88,7 @@ impl WorkerObjects {
         // over it keeps objects that no lease of the store counts on.
         let counts = Arc::clone(&objects);
         let _ = store.counted_by(move |row| counts.count_of(row));
+        objects.set_peer_store(&store);
         let holder = Arc::downgrade(&objects);
         let owner = move |id: &_| holder.upgrade()?.standing(id).map(|at| at.row);
         let _ = objects.idle.owner.set(Box::new(owner));

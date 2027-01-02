@@ -43,6 +43,7 @@ use crate::{
         in_process::{self, Asker},
         selection::{CacheAwareBranch, SelectionClass, SelectionOutcome},
         view::{fingerprint, Phase},
+        PeerSource,
     },
     service::{
         elector::term_said,
@@ -669,6 +670,7 @@ impl DecisionSlots {
         // A replica's shared state gave the store its word already, and the
         // first stays: this gives it for deciders started with no such state.
         lifecycle::tells(&reads.store, &reads.objects, reads.loads.clone());
+        reads.objects.set_peer_store(&reads.store);
         let told = Arc::new(watch::Sender::new(false));
         let shared = Arc::new(Shared::default());
         let queues = (0..deciders)
@@ -968,6 +970,7 @@ impl Deciding {
                 if lease.is_some_and(|leased| past_mark(leased.lease.id) && leased.minted()) {
                     self.marked = Some(term);
                 }
+                let peer_source = peer_source_of(&self.reads, &request, &decision).map(Box::new);
                 let minted = wire::minted(&decision, request.ticket());
                 let (id, encode) = if request.carries_items() {
                     self.frames.answered(request, &decision)
@@ -981,6 +984,7 @@ impl Deciding {
                     decision,
                     lease,
                     encode,
+                    peer_source,
                     minted,
                     would_refuse,
                     refusal,
@@ -1356,6 +1360,24 @@ impl Deciding {
             }
         })
     }
+}
+
+fn peer_source_of(reads: &Reads, req: &Checked, decision: &Decision) -> Option<PeerSource> {
+    let ok = reads.objects.has_peer_prefix()
+        && !req.is_mirror()
+        && matches!(req.phase(), Phase::Single | Phase::Prefill);
+    let hashed = ok.then(|| req.peer_hashed())??;
+    let reader = reads
+        .objects
+        .object_of(decision.pick()?.targets.first()?.id)?;
+    let grpc = *reader.connection_mode() == smg_worker::worker::ConnectionMode::Grpc;
+    let at = |a: &str| reads.objects.registry().get_by_url(a);
+    grpc.then(|| {
+        reads.store.deciding(|w| {
+            w.front()
+                .peer_source_in(w.spec(), &*reader, req.model(), Ok(hashed), at)
+        })
+    })?
 }
 
 impl<'a> DecisionCall<'a, Checked> {

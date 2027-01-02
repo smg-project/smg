@@ -547,6 +547,7 @@ mod linked {
             trace: None,
             would_refuse: 0,
             refusal: None,
+            peer_source: None,
         }
     }
 

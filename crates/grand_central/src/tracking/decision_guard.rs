@@ -14,7 +14,7 @@ use std::{
 };
 
 #[cfg(feature = "follower")]
-use crate::engine::{decision::LimitAmount, RefusalBlock};
+use crate::engine::{decision::LimitAmount, PeerSource, RefusalBlock};
 #[cfg(feature = "in-process")]
 use crate::{
     engine::view::Session,
@@ -82,6 +82,7 @@ struct Linked<D> {
     /// Zero where the answer stated none.
     would_refuse: i32,
     refusal: Option<RefusalBlock>,
+    peer_source: Option<PeerSource>,
     session: u64,
     decode_session: Option<u64>,
     host: Option<D>,
@@ -1096,12 +1097,19 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let read = wire::decided_asking(&told, now, asks).and_then(|(decided, later, refusal)| {
             beside(encode.as_ref(), &decided.decision).map(|()| (decided, later, refusal))
         });
+        let peer_source = told.peer_source.as_deref().and_then(|p| {
+            let ok = matches!(told.outcome, Some(proto::decision::Outcome::Pick(_)))
+                && !p.endpoint.is_empty()
+                && p.tokens > 0;
+            ok.then(|| PeerSource::new(Arc::from(p.endpoint.as_str()), p.tokens))
+        });
         match read {
             Ok((decided, later, refusal)) => Ok(Self::hold(
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
                     would_refuse: told.would_refuse,
                     refusal,
+                    peer_source,
                     session,
                     decode_session: None,
                     host: None,
@@ -1117,6 +1125,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     unread.to_string(),
                 )))
             }
+        }
+    }
+
+    pub(crate) fn take_peer_source(&mut self) -> Option<PeerSource> {
+        match &mut self.arm {
+            Arm::Link(linked) => linked.peer_source.take(),
+            Arm::Engine { .. } => None,
         }
     }
 

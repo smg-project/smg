@@ -230,6 +230,7 @@ fn pick_of(rows: &[WorkerId]) -> Answer {
         trace: None,
         would_refuse: 0,
         refusal: None,
+        peer_source: None,
     })
 }
 
@@ -1436,6 +1437,7 @@ fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
         trace: None,
         would_refuse: 0,
         refusal: None,
+        peer_source: None,
     })
 }
 
@@ -1763,4 +1765,89 @@ async fn place_saying_without_fallback_never_runs_host_fallback() {
     assert_eq!(gave_up, None);
     assert!(matches!(placed, Err(Unplaced::Shed { .. })));
     assert!(silent(&mut peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_controllers_peer_source_reaches_placed_and_drops_on_alternate_or_absent() {
+    use crate::engine::PeerSource;
+
+    let mut peer = Peer::new(8);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+    let wire_peer = |endpoint: &str, tokens: u32| {
+        Some(Box::new(proto::PeerSource {
+            endpoint: endpoint.to_owned(),
+            tokens,
+        }))
+    };
+
+    // 1. Leased single pick carries peer_source through Placed::try_from.
+    let mut told = pick_of(&[host.rows[0], host.rows[1]]);
+    if let Answer::Decision(ref mut dec) = told {
+        dec.peer_source = wire_peer("holder:7100", 2048);
+    }
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    let placement = asked.place(&host.request()).expect("single placed");
+    let placed = Placed::try_from(placement).expect("single Placed");
+    assert_eq!(
+        placed.peer_source(),
+        Some(&PeerSource::new("holder:7100".into(), 2048))
+    );
+
+    // 2. Unleased pick still carries peer_source through Placed::try_from.
+    let mut unleased = pick_of(&[host.rows[0]]);
+    if let Answer::Decision(ref mut dec) = unleased {
+        dec.leases.clear();
+        dec.peer_source = wire_peer("holder:7100", 4096);
+    }
+    let (_, asked) = host.asked(&mut peer, &host.request(), unleased).await;
+    let placement = asked.place(&host.request()).expect("unleased placed");
+    let placed = Placed::try_from(placement).expect("unleased Placed");
+    assert_eq!(
+        placed.peer_source(),
+        Some(&PeerSource::new("holder:7100".into(), 4096))
+    );
+
+    // 3. Alternate target fallback (index 1, different worker id) drops peer_source.
+    let mut alt = pick_of(&[host.rows[0], host.rows[1]]);
+    if let Answer::Decision(ref mut dec) = alt {
+        dec.peer_source = wire_peer("holder:7100", 2048);
+    }
+    let (_, asked) = host.asked(&mut peer, &host.request(), alt).await;
+    let admits = |worker: &dyn Worker| worker.url() != host.workers[0].url();
+    let req = PlaceRequest {
+        admits: Some(&admits),
+        ..host.request()
+    };
+    let placement = asked.place(&req).expect("alternate placed");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+    let placed = Placed::try_from(placement).expect("alternate Placed");
+    assert_eq!(placed.peer_source(), None);
+
+    // 4. Older controller omitting peer_source and malformed hints stay None.
+    for malformed in [None, wire_peer("", 2048), wire_peer("holder:7100", 0)] {
+        let mut bare = pick_of(&[host.rows[0]]);
+        if let Answer::Decision(ref mut dec) = bare {
+            dec.peer_source = malformed;
+        }
+        let (_, asked) = host.asked(&mut peer, &host.request(), bare).await;
+        let placement = asked.place(&host.request()).expect("compat placed");
+        let placed = Placed::try_from(placement).expect("compat Placed");
+        assert_eq!(placed.peer_source(), None);
+    }
+
+    // 5. PD pair carries peer_source onto PlacedPair.decode for WorkerSelection::Disaggregated.
+    let pair_host = PairHost::new(2, &peer);
+    let mut paired = pairs_of(&[pair_host.rows(0)]);
+    if let Answer::Decision(ref mut dec) = paired {
+        dec.peer_source = wire_peer("decode:7100", 3072);
+    }
+    let pair_req = PairHost::request(ID, pair_host.lists(&Open));
+    let (_, asked) = pair_host.host.asked(&mut peer, &pair_req, paired).await;
+    let placement = asked.place(&pair_req).expect("pair placed");
+    let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("PlacedPair");
+    assert_eq!(
+        pair.decode.peer_source(),
+        Some(&PeerSource::new("decode:7100".into(), 3072))
+    );
 }

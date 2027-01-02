@@ -138,6 +138,7 @@ mod match_ratio;
 mod measured;
 mod named;
 mod pair;
+mod peer_source;
 mod records;
 mod reports;
 mod ring;
@@ -723,7 +724,7 @@ impl Bed {
             None,
             None,
             None,
-            None,
+            (None, None),
         )
     }
 }
@@ -938,7 +939,7 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
                 }
                 decision
             });
-            let made = wire::decided(vec![id], 1, &made, None, None, None, None);
+            let made = wire::decided(vec![id], 1, &made, None, None, None, (None, None));
             assert_eq!(said(&served), said(&made), "{name}, request {id}");
         }
     }

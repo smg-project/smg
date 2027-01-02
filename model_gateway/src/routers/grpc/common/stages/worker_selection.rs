@@ -510,6 +510,20 @@ impl WorkerSelectionStage {
         }) else {
             return;
         };
+        if let Some(source) = workers.peer_source() {
+            let own = reader.metadata().peer_prefix.as_ref().map(|p| &p.endpoint);
+            if own != Some(&source.endpoint) {
+                if let Some(req) = plan.generate_requests_mut().next() {
+                    if !req.token_ids().is_empty() && req.set_peer_source(Some(source.clone())) {
+                        Metrics::record_peer_source(source.tokens);
+                    }
+                }
+            }
+            return;
+        }
+        if self.policy_registry.controller().is_some() {
+            return;
+        }
         let Some(engine) = self.policy_registry.engine() else {
             return;
         };

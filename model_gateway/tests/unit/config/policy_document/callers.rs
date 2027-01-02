@@ -590,15 +590,15 @@ fn a_gateway_takes_a_shadow_where_its_http_router_serves_single_workers_and_no_c
 }
 
 #[test]
-fn a_gateway_under_a_controller_takes_peer_reads_from_no_catalog() {
+fn a_gateway_accepts_peer_reads_alone_and_under_a_controller() {
     let text = r#"{"apiVersion":"smg.policy/v1","index":{"*":{"peer_reads":{}}},
                    "profiles":{"p":{"pick":"random"}}}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let mut config = gateway(false, false);
-    for (address, takes) in [(None, true), (Some("http://127.0.0.1:50051"), false)] {
+    for address in [None, Some("http://127.0.0.1:50051")] {
         config.grand_central_address = address.map(str::to_owned);
-        let own = StageRegistry::builtin().naming_peers();
+        let own = StageRegistry::builtin().naming_no_peers();
         let hosted = config.hosted_policy(&document, &config.stage_table(Some(own)));
-        assert_eq!(hosted.is_ok(), takes, "{address:?}");
+        assert!(hosted.is_ok(), "{address:?}: {hosted:?}");
     }
 }

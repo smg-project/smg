@@ -278,13 +278,14 @@ impl<S> Answers<S> {
     /// Recheck the fence and dispatch span at one instant; loss of the deciding term takes
     /// precedence over a lease with less than 1 ms left.
     fn fenced(&self, decided: wire::Decided) -> proto::DecideAnswer {
-        let (id, term, decision, lease, encode, minted, would_refuse, refusal) = match decided {
+        let (id, term, decision, lease, encode, p, minted, would_refuse, refusal) = match decided {
             wire::Decided::Decision {
                 id,
                 term,
                 decision,
                 lease,
                 encode,
+                peer_source,
                 minted,
                 would_refuse,
                 refusal,
@@ -294,6 +295,7 @@ impl<S> Answers<S> {
                 decision,
                 lease,
                 encode,
+                peer_source,
                 minted,
                 would_refuse,
                 refusal,
@@ -311,7 +313,7 @@ impl<S> Answers<S> {
             None
         };
         let Some((reason, release)) = stopped else {
-            let r = refusal.as_ref();
+            let r = (refusal.as_ref(), p);
             return wire::decided(id, term, &decision, lease.as_ref(), encode, would_refuse, r);
         };
         if let Some(leased) = lease {
