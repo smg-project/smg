@@ -21,6 +21,76 @@ fn a_pair_mode_is_the_pair_of_presets_under_its_pairing_rule() {
 }
 
 #[test]
+fn mesh_defaults_unset_disaggregated_prefill_picker_to_power_of_two() {
+    use crate::document::spec::PickSpec;
+
+    let mut mesh_pd = RoutingSettings {
+        mode: pair_mode(None, None),
+        enable_mesh: true,
+        ..config(at_flag_defaults("cache_aware"))
+    };
+    let doc = mesh_pd.policy_document().expect("mesh PD document");
+    let prefill = &doc.profiles["prefill"];
+    assert_eq!(prefill.pick, PickSpec::from("power-of-two"));
+    assert_eq!(
+        prefill.score.iter().map(|s| s.name()).collect::<Vec<_>>(),
+        vec!["prefix-affinity", "kv-pressure", "least-load"]
+    );
+    assert_eq!(
+        doc.profiles["decode"].pick,
+        preset("cache_aware").profiles["cache_aware"].pick
+    );
+    assert!(validated(&doc).is_ok(), "mesh PD document validates");
+
+    // Dynamic worker policy labels rebuild single bindings without losing mesh prefill power-of-two.
+    let mut labels = BTreeMap::new();
+    labels.insert("m-a".to_owned(), "round_robin".to_owned());
+    let labelled = mesh_pd
+        .policy_document_with_labels(&labels)
+        .expect("labelled mesh PD document");
+    assert_eq!(
+        labelled.profiles["prefill"].pick,
+        PickSpec::from("power-of-two")
+    );
+
+    // Explicit prefill policy keeps its own picker verbatim even under mesh.
+    let explicit = RoutingSettings {
+        mode: pair_mode(Some(at_flag_defaults("cache_aware")), None),
+        enable_mesh: true,
+        ..config(at_flag_defaults("cache_aware"))
+    };
+    assert_eq!(
+        explicit
+            .policy_document()
+            .expect("explicit prefill")
+            .profiles["prefill"]
+            .pick,
+        preset("cache_aware").profiles["cache_aware"].pick
+    );
+
+    // Supplied policy_spec overrides flags verbatim with no false disagreement under enable_mesh.
+    let supplied = PolicySpec::pair_presets("cache_aware", "cache_aware").expect("pair preset");
+    let ca_defaults = config(at_flag_defaults("cache_aware"));
+    mesh_pd.policy_spec = Some(supplied.clone());
+    assert_eq!(mesh_pd.policy_document_in_force(&ca_defaults), Ok(supplied));
+
+    // Non-load policies (e.g. round_robin, consistent_hashing) stay unchanged under mesh.
+    for policy_name in ["round_robin", "random", "consistent_hashing", "prefix_hash"] {
+        let non_load = RoutingSettings {
+            mode: pair_mode(None, None),
+            enable_mesh: true,
+            ..config(at_flag_defaults(policy_name))
+        };
+        let built = non_load.policy_document().expect("non-load mesh PD");
+        assert_eq!(
+            built.profiles["prefill"].pick,
+            preset(policy_name).profiles[policy_name].pick,
+            "{policy_name}"
+        );
+    }
+}
+
+#[test]
 fn two_sides_that_name_two_values_of_one_place_are_refused() {
     let sides = RoutingSettings {
         mode: ModeSettings::PrefillDecode {

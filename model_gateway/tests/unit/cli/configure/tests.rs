@@ -1916,3 +1916,131 @@ fn stock_cli_health_defaults_match_worker_crate_and_flags_override() {
         router_config(&argv(&["--disable-health-check"])).expect("disabled health flag parses");
     assert!(disabled.registration_settings().health.disable_health_check);
 }
+
+#[test]
+fn mesh_pd_defaults_prefill_picker_to_power_of_two_without_affecting_overrides_or_standalone() {
+    use smg_grand_central::document::PickSpec;
+
+    let argv = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let doc_of = |flags: &[&str]| {
+        let args = argv(flags);
+        let (cli, prefill_urls, encode_urls) = parsed(&args).expect("CLI flags parse");
+        let routing = cli
+            .routing_config(prefill_urls.clone(), encode_urls.clone())
+            .expect("routing_config succeeds");
+        let full = cli
+            .to_router_config(prefill_urls, encode_urls)
+            .expect("to_router_config succeeds");
+        let routing_doc = routing.policy_document().expect("routing policy_document");
+        let full_doc = full.policy_document().expect("full policy_document");
+        assert_eq!(routing_doc, full_doc, "routing_config matches full config");
+        full_doc
+    };
+    let sampled_16 = PolicySpec::preset("cache_aware")
+        .expect("cache_aware preset")
+        .profiles["cache_aware"]
+        .pick
+        .clone();
+
+    // Mesh-enabled PD default (cache_aware) keeps prefix-affinity scorers and picks power-of-two on prefill.
+    let mesh_pd = doc_of(&[
+        "--pd-disaggregation",
+        "--prefill",
+        "grpc://prefill-a:30001",
+        "--decode",
+        "grpc://decode-a:30002",
+        "--enable-mesh",
+    ]);
+    let prefill = &mesh_pd.profiles["prefill"];
+    assert_eq!(prefill.pick, PickSpec::from("power-of-two"));
+    let scorer_names: Vec<&str> = prefill.score.iter().map(|s| s.name()).collect();
+    assert_eq!(
+        scorer_names,
+        vec!["prefix-affinity", "kv-pressure", "least-load"]
+    );
+    assert_eq!(mesh_pd.profiles["decode"].pick, sampled_16);
+
+    // Mesh-enabled PD under --policy least_load also picks power-of-two on prefill only.
+    let mesh_ll = doc_of(&[
+        "--pd-disaggregation",
+        "--prefill",
+        "grpc://prefill-a:30001",
+        "--decode",
+        "grpc://decode-a:30002",
+        "--policy",
+        "least_load",
+        "--enable-mesh",
+    ]);
+    assert_eq!(
+        mesh_ll.profiles["prefill"].pick,
+        PickSpec::from("power-of-two")
+    );
+    assert_eq!(mesh_ll.profiles["decode"].pick, PickSpec::from("best"));
+
+    // Mesh-enabled EPD switches prefill only, leaving encode and decode untouched.
+    let mesh_epd = doc_of(&[
+        "--epd-disaggregation",
+        "--encode",
+        "grpc://encode-a:30000",
+        "--prefill",
+        "grpc://prefill-a:30001",
+        "--decode",
+        "grpc://decode-a:30002",
+        "--enable-mesh",
+    ]);
+    assert_eq!(
+        mesh_epd.profiles["prefill"].pick,
+        PickSpec::from("power-of-two")
+    );
+    assert_eq!(mesh_epd.profiles["decode"].pick, sampled_16);
+    assert_eq!(mesh_epd.profiles["encode"].pick, PickSpec::from("best"));
+
+    // Standalone 1-GW (non-mesh) keeps exact existing default.
+    let solo_pd = doc_of(&[
+        "--pd-disaggregation",
+        "--prefill",
+        "grpc://prefill-a:30001",
+        "--decode",
+        "grpc://decode-a:30002",
+    ]);
+    assert_eq!(solo_pd.profiles["prefill"].pick, sampled_16);
+    assert_eq!(solo_pd.profiles["decode"].pick, sampled_16);
+
+    // Explicit --prefill-policy overrides mesh default verbatim.
+    let explicit_ca = doc_of(&[
+        "--pd-disaggregation",
+        "--prefill",
+        "grpc://prefill-a:30001",
+        "--decode",
+        "grpc://decode-a:30002",
+        "--enable-mesh",
+        "--prefill-policy",
+        "cache_aware",
+    ]);
+    assert_eq!(explicit_ca.profiles["prefill"].pick, sampled_16);
+
+    let explicit_ll = doc_of(&[
+        "--pd-disaggregation",
+        "--prefill",
+        "grpc://prefill-a:30001",
+        "--decode",
+        "grpc://decode-a:30002",
+        "--enable-mesh",
+        "--prefill-policy",
+        "least_load",
+    ]);
+    assert_eq!(explicit_ll.profiles["prefill"].pick, PickSpec::from("best"));
+
+    // Controller-following keeps exact existing default.
+    let controller_pd = doc_of(&[
+        "--pd-disaggregation",
+        "--grand-central-address",
+        "127.0.0.1:30100",
+    ]);
+    assert_eq!(controller_pd.profiles["prefill"].pick, sampled_16);
+}

@@ -367,6 +367,12 @@ In a network partition, the mesh alone counts only its own side, so the parts su
 The Ready pods are counted alike on both sides, since every gateway reads the one Kubernetes API.
 A gateway cut off from that API keeps its last count, so its part can be stale.
 
+### Default prefill picker under the mesh
+
+Under `--enable-mesh` with no standalone controller, `--policy-spec`, or `--prefill-policy`, disaggregated `prefill` profiles under `cache_aware` or `least_load` use `power-of-two` as their picker.
+Under `cache_aware`, `prefix-affinity` and `kv-pressure` still select the top affinity tier first, and `power-of-two` draws two workers from that tier for `least-load`.
+Standalone gateways, controller-following gateways, explicit `--prefill-policy` settings, and explicit `--policy-spec` files keep their existing defaults.
+
 ### What a mesh shares of cached prompts
 
 Under `--enable-mesh`, gateways tell each other once a second which worker they sent a prompt to.

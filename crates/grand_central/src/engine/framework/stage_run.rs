@@ -277,7 +277,7 @@ pub(super) fn combine_stages(
     clippy::too_many_arguments,
     reason = "remaining scorers, precomputed shares, decision view and scratch buffers"
 )]
-fn combine_rest(
+pub(super) fn combine_rest(
     rest: &[WeightedScorer],
     shares: &[f32],
     facts: &RequestFacts<'_>,

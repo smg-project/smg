@@ -46,7 +46,7 @@ use crate::{
     stages::{
         filters::{retain_has_room_with_healthy, Healthy, NotTried, RowTests},
         lifecycle::{sized_plugins_of, Lifecycle},
-        pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
+        pickers::{below_band, draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
     },
     tracking::{
@@ -751,8 +751,9 @@ impl Profile {
         let filters = self.filters.iter().map(|f| f.needs());
         let scorers = self.scorers.iter().map(|w| w.scorer.needs());
         let needs = filters.chain(scorers).fold(self.picker.needs(), Needs::or);
+        let draw = needs.sample != 0 && draws_first(self);
         Needs {
-            sample: if draws_first(self) { needs.sample } else { 0 },
+            sample: if draw { needs.sample } else { 0 },
             ..needs
         }
     }
@@ -2196,8 +2197,12 @@ fn score_and(
     targets: &mut Targets,
     pick: impl FnOnce(&[u32], &[f32], TieBand, &mut Targets),
 ) {
-    let (compared, alternates) = buf.narrow(&*profile.picker, facts, candidates);
-    let band = buf.combine_compared(profile, facts, candidates, compared);
+    let (compared, alternates, band) = if profile.affinity_tier_len() != 0 {
+        score_affinity_tier(profile, facts, candidates, buf)
+    } else {
+        let (c, a) = buf.narrow(&*profile.picker, facts, candidates);
+        (c, a, buf.combine_compared(profile, facts, candidates, c))
+    };
     let before = targets.len();
     pick(buf.compared(compared), buf.scores(), band, targets);
     if targets.len() == before {
@@ -2210,6 +2215,60 @@ fn score_and(
     {
         targets.push(target_of(&candidates[i as usize]));
     }
+}
+
+#[cold]
+#[inline(never)]
+fn score_affinity_tier(
+    profile: Planned<'_>,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    buf: &mut Buffers,
+) -> (usize, usize, TieBand) {
+    let (stages, shares, len) = (&profile.scorers[..], profile.shares(), buf.kept.len());
+    let tier = profile.affinity_tier_len();
+    if len == 0 {
+        return (0, 0, TieBand::NORMALIZED);
+    }
+    let mut run = |r: Range<usize>, kept: &[u32], scores: &mut [f32], b| {
+        let (s, k) = (&stages[r.clone()], &shares[r]);
+        stage_run::combine_rest(s, k, facts, candidates, kept, scores, &mut buf.stage, b)
+    };
+    buf.scores.clear();
+    buf.scores.resize(len, 0.0);
+    let mut band = run(0..tier, &buf.kept, &mut buf.scores, 0.0);
+    let mut top = buf.scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut top_count = 0usize;
+    if top.is_finite() {
+        for i in 0..len {
+            if !below_band(buf.scores[i], top, band) {
+                buf.kept.swap(top_count, i);
+                buf.scores.swap(top_count, i);
+                top_count += 1;
+            }
+        }
+    }
+    if top_count == 0 {
+        (top_count, top) = (len, 0.0);
+    }
+    let narrowed = profile
+        .picker
+        .narrow(facts, candidates, &mut buf.kept[..top_count]);
+    let compared = narrowed.compared.min(top_count);
+    let alternates = usize::from(compared == 1 && len > 1);
+    if alternates == 1 {
+        let mut draw = Draw::new(facts.seed);
+        let (a, b) = (1 + draw.below(len - 1), 1 + draw.below(len - 1));
+        buf.kept
+            .swap(1, if buf.scores[b] > buf.scores[a] { b } else { a });
+    }
+    buf.scores.truncate(compared);
+    buf.scores.fill(top);
+    if tier < stages.len() {
+        let rest = tier..stages.len();
+        band = run(rest, &buf.kept[..compared], &mut buf.scores, band.0);
+    }
+    (compared, alternates, band)
 }
 
 fn bandless(weighted: &WeightedScorer, band: TieBand) -> bool {
@@ -4217,12 +4276,16 @@ fn open_held(
     buf.open(set.candidates.len(), cx);
     false
 }
-
 fn draws_first(profile: &Profile) -> bool {
+    let affinity_tier = || {
+        profile.scorers.iter().any(|w| w.scorer.needs().affinity)
+            && DRAWS_TWO.contains(&profile.picker.name())
+    };
     let plain = profile.picker.draws_first()
         && profile.filters.iter().all(|f| f.row_wise())
         && profile.scorers.iter().all(|w| w.scorer.row_wise())
-        && (profile.picker.joined_by_named() || !profile.weighs_every_holder());
+        && (profile.picker.joined_by_named()
+            || (!profile.weighs_every_holder() && !affinity_tier()));
     plain
         || (profile.filters.is_empty()
             && profile.scorers.is_empty()
@@ -4671,7 +4734,6 @@ const SCORES_BY_ITS_BOOK: &str = "bucket";
 
 const PICKS_THE_BEST_SCORE: &str = "best";
 
-#[cfg(feature = "in-process")]
 const DRAWS_TWO: [&str; 2] = ["power-of-two", "power-of-two-count-first"];
 
 #[cfg(feature = "in-process")]
@@ -7105,8 +7167,9 @@ impl Engine {
         #[cfg(feature = "in-process")]
         let sides_by_rows: Box<[[bool; 2]]> = profiles
             .iter()
-            .map(|profile| {
-                let draws_two = DRAWS_TWO.contains(&profile.picker.name());
+            .zip(&profile_needs)
+            .map(|(profile, needs)| {
+                let draws_two = !needs.affinity && DRAWS_TWO.contains(&profile.picker.name());
                 [Phase::Prefill, Phase::Decode].map(|side| {
                     let by_rows = |stage: &WeightedScorer| stage.scorer.orders_by_its_rows_at(side);
                     !draws_two && profile.scorers.iter().any(by_rows)
@@ -7397,7 +7460,11 @@ impl Engine {
             let needs = shadow.and_then(|shadow| profile_needs.get(shadow));
             needs.is_some_and(|needs| needs.ring)
         });
-        let plans = profiles.iter().map(StagePlan::of).collect();
+        let plans = profiles
+            .iter()
+            .zip(&profile_needs)
+            .map(|(p, n)| StagePlan::of_affinity(p, n.affinity))
+            .collect();
         #[cfg(feature = "in-process")]
         let window = (profiles.iter().flat_map(|p| &p.filters)).any(|f| reads_running_window(&**f));
         Self {

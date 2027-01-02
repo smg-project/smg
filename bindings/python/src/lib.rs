@@ -1341,6 +1341,7 @@ impl Router {
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .maybe_discovery(discovery)
             .igw(self.enable_igw)
+            .enable_mesh(self.enable_mesh)
             .dp_aware(self.dp_aware)
             .worker_warmup(
                 self.worker_warmup_secs,

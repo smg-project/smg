@@ -1065,6 +1065,7 @@ impl CliArgs {
             .cache_boundaries(self.routing.cache_boundaries.clone())
             .maybe_discovery(self.discovery_config()?)
             .igw(enable_igw)
+            .enable_mesh(self.integrations.enable_mesh)
             .dp_aware(self.routing.dp_aware)
             .worker_warmup(
                 self.routing.worker_warmup_secs,

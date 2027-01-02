@@ -1,14 +1,19 @@
 use std::{ops::Deref, slice::Iter};
 
-use super::{vetoed::is_limits, Engine, Filter, Profile};
+use super::{vetoed::is_limits, Engine, Filter, Profile, ScoreSpread, DRAWS_TWO};
 
 /// Per-profile stage metadata: `(hard_count, filter_count, interleaved_indices, non_unit_shares)`.
 /// The fifth field says whether a filter states its own capacity limits.
 #[derive(Debug)]
-pub(super) struct StagePlan(u32, u32, Option<Box<[u32]>>, Option<Box<[f32]>>, bool);
+pub(super) struct StagePlan(u32, u32, Option<Box<[u32]>>, Option<Box<[f32]>>, bool, u8);
 
 impl StagePlan {
+    #[cfg(test)]
     pub(super) fn of(profile: &Profile) -> Self {
+        Self::of_affinity(profile, profile.needs().affinity)
+    }
+
+    pub(super) fn of_affinity(profile: &Profile, affinity: bool) -> Self {
         let len = profile.filters.len();
         assert!(len <= u32::MAX as usize);
         let (mut hard, mut split, mut soft) = (len, Vec::new(), Vec::new());
@@ -38,14 +43,27 @@ impl StagePlan {
             s.iter().map(|w| w.weight * n).collect()
         });
         let limits = profile.filters.iter().any(|f| is_limits(&**f));
-        Self(hard as u32, len as u32, split, shares, limits)
+        let tier = if affinity && DRAWS_TWO.contains(&profile.picker.name()) {
+            s.iter()
+                .rposition(|w| w.scorer.needs().affinity)
+                .map_or(0, |last| {
+                    let tail = s[last + 1..]
+                        .iter()
+                        .take_while(|w| w.scorer.spread() != ScoreSpread::Any)
+                        .count();
+                    u8::try_from(last + 1 + tail).unwrap_or(0)
+                })
+        } else {
+            0
+        };
+        Self(hard as u32, len as u32, split, shares, limits, tier)
     }
 
     #[cfg(feature = "in-process")]
     pub(super) fn same_as(&self, o: &Self) -> bool {
         let a = self.3.as_deref().unwrap_or(&[]);
         let b = o.3.as_deref().unwrap_or(&[]);
-        (self.0, self.1, &self.2, self.3.is_some()) == (o.0, o.1, &o.2, o.3.is_some())
+        (self.0, self.1, &self.2, self.3.is_some(), self.5) == (o.0, o.1, &o.2, o.3.is_some(), o.5)
             && a.len() == b.len()
             && a.iter().zip(b).all(|(&x, &y)| x.to_bits() == y.to_bits())
     }
@@ -82,6 +100,10 @@ impl<'a> Planned<'a> {
     }
     pub(super) const fn has_capacity_limits(self) -> bool {
         self.1 .4
+    }
+    #[inline(always)]
+    pub(super) const fn affinity_tier_len(self) -> usize {
+        self.1 .5 as usize
     }
     #[inline(always)]
     pub(super) fn filter_parts(self) -> FilterParts<'a> {
