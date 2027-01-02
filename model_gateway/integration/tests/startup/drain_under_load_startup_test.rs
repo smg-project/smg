@@ -14,7 +14,9 @@
 
 use std::{
     convert::Infallible,
+    fmt::Debug,
     fs::{self, File},
+    future::Future,
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -39,6 +41,7 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use smg::middleware::shutdown_notice::SERVER_SHUTTING_DOWN_CODE;
+use smg_external_router::sse::{SseDecoder, SseFrame};
 use tokio::{
     net::TcpListener,
     sync::{oneshot, Notify, Semaphore},
@@ -67,7 +70,9 @@ const SHUTDOWN_SETTLE_SECS: u64 = 2;
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const LISTENER_CLOSE_TIMEOUT: Duration = Duration::from_secs(SHUTDOWN_SETTLE_SECS + 3);
 const LONG_STREAM_MIN_SURVIVAL: Duration = Duration::from_secs(SHUTDOWN_GRACE_SECS - 2);
-const LONG_STREAM_MAX_REMAINING: Duration = Duration::from_secs(SHUTDOWN_GRACE_SECS);
+// The shutdown notice answers held requests 250 ms before grace ends; one second covers scheduling.
+const HELD_NOTICE_EARLIEST: Duration = Duration::from_secs(SHUTDOWN_GRACE_SECS - 1);
+const GRACE_EXPIRY_SLACK: Duration = Duration::from_secs(SHUTDOWN_GRACE_SECS);
 
 struct Gate {
     open: AtomicBool,
@@ -127,7 +132,8 @@ impl GatewayProcess {
         let file = File::create(log).expect("create gateway log file");
         let child = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
             .args(args)
-            .env_remove("RUST_LOG")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .stdin(Stdio::null())
             .stdout(Stdio::from(
                 file.try_clone().expect("clone gateway log handle"),
@@ -180,6 +186,7 @@ impl Drop for GatewayProcess {
     }
 }
 
+#[derive(Debug)]
 struct UnaryOutcome {
     status: u16,
     error_code_header: Option<String>,
@@ -190,12 +197,9 @@ struct UnaryOutcome {
 struct StreamOutcome {
     status: u16,
     body: String,
+    frames: Vec<SseFrame<'static>>,
+    unterminated_bytes: usize,
     transport_error: Option<String>,
-}
-
-struct SseEvent {
-    event_type: Option<String>,
-    data: String,
 }
 
 struct LogCounts {
@@ -396,17 +400,22 @@ fn spawn_unary(
     url: String,
     payload: Value,
     anthropic_version: bool,
-) -> tokio::task::JoinHandle<Result<UnaryOutcome, String>> {
+) -> (
+    oneshot::Receiver<()>,
+    tokio::task::JoinHandle<Result<UnaryOutcome, String>>,
+) {
+    let (head_tx, head_rx) = oneshot::channel();
     #[expect(
         clippy::disallowed_methods,
         reason = "in-flight load task awaited before test exit"
     )]
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let mut req = client.post(&url).json(&payload);
         if anthropic_version {
             req = req.header("anthropic-version", "2023-06-01");
         }
         let resp = req.send().await.map_err(|e| format!("send {url}: {e}"))?;
+        let _ = head_tx.send(());
         let status = resp.status().as_u16();
         let error_code_header = resp
             .headers()
@@ -424,7 +433,8 @@ fn spawn_unary(
             error_code_header,
             body,
         })
-    })
+    });
+    (head_rx, handle)
 }
 
 fn spawn_stream(
@@ -452,18 +462,26 @@ fn spawn_stream(
         let status = resp.status().as_u16();
         let mut stream = resp.bytes_stream();
         let mut collected = Vec::new();
+        let mut decoder = SseDecoder::new();
+        let mut frames = Vec::new();
         let mut transport_error = None;
         while let Some(item) = stream.next().await {
             match item {
                 Ok(chunk) => {
                     collected.extend_from_slice(&chunk);
-                    if seen_tx.is_some()
-                        && String::from_utf8_lossy(&collected).contains(first_marker)
-                    {
-                        if let Some(tx) = seen_tx.take() {
-                            let _ = tx.send(());
+                    decoder
+                        .push(&chunk)
+                        .map_err(|e| format!("stream {tag} SSE push: {e}"))?;
+                    while let Some(frame) = decoder.next_frame() {
+                        let frame = frame.map_err(|e| format!("stream {tag} SSE frame: {e}"))?;
+                        if frame.data.contains(first_marker) {
+                            if let Some(tx) = seen_tx.take() {
+                                let _ = tx.send(());
+                            }
                         }
+                        frames.push(frame);
                     }
+                    decoder.compact();
                 }
                 Err(e) => {
                     if e.is_timeout() {
@@ -477,6 +495,8 @@ fn spawn_stream(
         Ok(StreamOutcome {
             status,
             body: String::from_utf8_lossy(&collected).into_owned(),
+            frames,
+            unterminated_bytes: decoder.buffered_len(),
             transport_error,
         })
     });
@@ -535,32 +555,6 @@ fn assert_draining_probes(addr: SocketAddr, label: &str, gateway: &GatewayProces
     );
 }
 
-fn parse_sse_events(body: &str) -> Vec<SseEvent> {
-    let normalized = body.replace("\r\n", "\n");
-    let mut events = Vec::new();
-    for block in normalized.split("\n\n") {
-        let mut event_type = None;
-        let mut data_lines = Vec::new();
-        for line in block.lines() {
-            if line.is_empty() || line.starts_with(':') {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("event:") {
-                event_type = Some(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-            }
-        }
-        if event_type.is_some() || !data_lines.is_empty() {
-            events.push(SseEvent {
-                event_type,
-                data: data_lines.join("\n"),
-            });
-        }
-    }
-    events
-}
-
 fn assert_clean_short_stream(out: &StreamOutcome, gateway: &GatewayProcess) {
     assert_eq!(
         out.status,
@@ -574,7 +568,14 @@ fn assert_clean_short_stream(out: &StreamOutcome, gateway: &GatewayProcess) {
         out.transport_error,
         gateway.log_for_failure()
     );
-    let events = parse_sse_events(&out.body);
+    assert_eq!(
+        out.unterminated_bytes,
+        0,
+        "short stream must not end inside an unterminated SSE frame: {}\n{}",
+        out.body,
+        gateway.log_for_failure()
+    );
+    let events = &out.frames;
     assert_eq!(
         events.len(),
         3,
@@ -583,7 +584,7 @@ fn assert_clean_short_stream(out: &StreamOutcome, gateway: &GatewayProcess) {
         out.body,
         gateway.log_for_failure()
     );
-    for event in &events {
+    for event in events {
         assert_ne!(
             event.event_type.as_deref(),
             Some("error"),
@@ -592,9 +593,8 @@ fn assert_clean_short_stream(out: &StreamOutcome, gateway: &GatewayProcess) {
             gateway.log_for_failure()
         );
     }
-    assert_eq!(
-        events[2].data,
-        "[DONE]",
+    assert!(
+        events[2].is_done(),
         "short stream must end with [DONE]: {}\n{}",
         out.body,
         gateway.log_for_failure()
@@ -602,14 +602,13 @@ fn assert_clean_short_stream(out: &StreamOutcome, gateway: &GatewayProcess) {
     let mut contents = Vec::with_capacity(2);
     let mut finish_reasons = Vec::with_capacity(2);
     for event in &events[..2] {
-        assert_ne!(
-            event.data,
-            "[DONE]",
+        assert!(
+            !event.is_done(),
             "unexpected early [DONE] in short stream: {}\n{}",
             out.body,
             gateway.log_for_failure()
         );
-        let parsed: Value = serde_json::from_str(&event.data).unwrap_or_else(|e| {
+        let parsed: Value = event.decode_data().unwrap_or_else(|e| {
             panic!(
                 "short stream event data is not valid JSON ({e}): {}\n{}",
                 event.data,
@@ -700,6 +699,77 @@ fn metric_sum(scrape: &str, name: &str, required_labels: &[&str]) -> u64 {
         .sum()
 }
 
+/// Whether the scrape holds every drained response as a clean 200, and its counts and series.
+fn drained_response_counts(scrape: &str) -> (bool, String) {
+    let completed_200_expected =
+        (DRAINABLE_CHAT_COUNT + DRAINABLE_MESSAGES_COUNT + SHORT_STREAM_COUNT) as u64;
+    let metric_requests = metric_sum(
+        scrape,
+        "smg_http_requests_total{",
+        &["path=\"/v1/chat/completions\""],
+    ) + metric_sum(
+        scrape,
+        "smg_http_requests_total{",
+        &["path=\"/v1/messages\""],
+    );
+    let clean_responses_200 = metric_sum(
+        scrape,
+        "smg_http_responses_total{",
+        &[
+            "path=\"/v1/chat/completions\"",
+            "status_code=\"200\"",
+            "error_code=\"\"",
+        ],
+    ) + metric_sum(
+        scrape,
+        "smg_http_responses_total{",
+        &[
+            "path=\"/v1/messages\"",
+            "status_code=\"200\"",
+            "error_code=\"\"",
+        ],
+    );
+    let all_responses_200 = metric_sum(
+        scrape,
+        "smg_http_responses_total{",
+        &["path=\"/v1/chat/completions\"", "status_code=\"200\""],
+    ) + metric_sum(
+        scrape,
+        "smg_http_responses_total{",
+        &["path=\"/v1/messages\"", "status_code=\"200\""],
+    );
+    let stream_error_responses = metric_sum(
+        scrape,
+        "smg_http_responses_total{",
+        &[
+            "path=\"/v1/chat/completions\"",
+            "error_code=\"stream_error\"",
+        ],
+    ) + metric_sum(
+        scrape,
+        "smg_http_responses_total{",
+        &["path=\"/v1/messages\"", "error_code=\"stream_error\""],
+    );
+    let series: Vec<&str> = scrape
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_http_re")
+                && (line.contains("/v1/chat/completions") || line.contains("/v1/messages"))
+        })
+        .collect();
+    let summary = format!(
+        "requests={metric_requests} (want {TOTAL_LOAD_REQUESTS}), clean 200={clean_responses_200} \
+         (want {completed_200_expected}), all 200={all_responses_200} \
+         (want {completed_200_expected}), stream_error={stream_error_responses} (want 0)\n{}",
+        series.join("\n")
+    );
+    let drained = metric_requests == TOTAL_LOAD_REQUESTS as u64
+        && clean_responses_200 == completed_200_expected
+        && all_responses_200 == completed_200_expected
+        && stream_error_responses == 0;
+    (drained, summary)
+}
+
 async fn wait_ready(gateway: &mut GatewayProcess, http_addr: SocketAddr, probe_addr: SocketAddr) {
     wait_until("gateway readiness before SIGTERM", EXIT_TIMEOUT, || {
         if let Some(status) = gateway.child.try_wait().expect("poll gateway startup") {
@@ -741,29 +811,68 @@ async fn await_stream(
         .unwrap_or_else(|e| panic!("{label} request failed: {e}\n{}", gateway.log_for_failure()))
 }
 
-async fn await_long_stream_at_grace_deadline(
-    mut handle: tokio::task::JoinHandle<Result<StreamOutcome, String>>,
+async fn await_near_grace_expiry<F>(
+    mut pending: F,
+    label: &str,
+    earliest: Duration,
     gateway: &GatewayProcess,
-) -> StreamOutcome {
-    // Anchored at SIGTERM: reject termination during settle or early drain, then require forced
-    // close within the remaining grace budget well before the client timeout.
-    if let Ok(early) = tokio::time::timeout(LONG_STREAM_MIN_SURVIVAL, &mut handle).await {
+) -> F::Output
+where
+    F: Future + Unpin,
+    F::Output: Debug,
+{
+    // Anchored at SIGTERM: reject an end during settle or early drain, then require it within
+    // the remaining grace budget, well before the client timeout.
+    if let Ok(early) = tokio::time::timeout(earliest, &mut pending).await {
         panic!(
-            "long stream ended before {LONG_STREAM_MIN_SURVIVAL:?} of {SHUTDOWN_GRACE_SECS}s grace: {early:?}\n{}",
+            "{label} ended before {earliest:?} of {SHUTDOWN_GRACE_SECS}s grace: {early:?}\n{}",
             gateway.log_for_failure()
         );
     }
-    tokio::time::timeout(LONG_STREAM_MAX_REMAINING, handle)
+    tokio::time::timeout(GRACE_EXPIRY_SLACK, pending)
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "long stream did not truncate within {:?} of SIGTERM (grace {SHUTDOWN_GRACE_SECS}s)\n{}",
-                LONG_STREAM_MIN_SURVIVAL + LONG_STREAM_MAX_REMAINING,
+                "{label} did not end within {:?} of SIGTERM (grace {SHUTDOWN_GRACE_SECS}s)\n{}",
+                earliest + GRACE_EXPIRY_SLACK,
                 gateway.log_for_failure()
             )
         })
-        .unwrap_or_else(|e| panic!("long stream task panicked: {e}\n{}", gateway.log_for_failure()))
-        .unwrap_or_else(|e| panic!("long stream request failed: {e}\n{}", gateway.log_for_failure()))
+}
+
+async fn await_long_stream_at_grace_deadline(
+    handle: tokio::task::JoinHandle<Result<StreamOutcome, String>>,
+    gateway: &GatewayProcess,
+) -> StreamOutcome {
+    await_near_grace_expiry(handle, "long stream", LONG_STREAM_MIN_SURVIVAL, gateway)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "long stream task panicked: {e}\n{}",
+                gateway.log_for_failure()
+            )
+        })
+        .unwrap_or_else(|e| {
+            panic!(
+                "long stream request failed: {e}\n{}",
+                gateway.log_for_failure()
+            )
+        })
+}
+
+async fn await_held_head_at_grace_deadline(
+    head_seen: oneshot::Receiver<()>,
+    label: &str,
+    gateway: &GatewayProcess,
+) {
+    await_near_grace_expiry(head_seen, label, HELD_NOTICE_EARLIEST, gateway)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{label}: request ended without a response head: {e}\n{}",
+                gateway.log_for_failure()
+            )
+        });
 }
 
 async fn run_drain_under_load() {
@@ -802,21 +911,23 @@ async fn run_drain_under_load() {
 
     let mut drainable_chat = Vec::with_capacity(DRAINABLE_CHAT_COUNT);
     for _ in 0..DRAINABLE_CHAT_COUNT {
-        drainable_chat.push(spawn_unary(
+        let (_, handle) = spawn_unary(
             client.clone(),
             chat_url.clone(),
             chat_payload("drain-ok", false),
             false,
-        ));
+        );
+        drainable_chat.push(handle);
     }
     let mut drainable_messages = Vec::with_capacity(DRAINABLE_MESSAGES_COUNT);
     for _ in 0..DRAINABLE_MESSAGES_COUNT {
-        drainable_messages.push(spawn_unary(
+        let (_, handle) = spawn_unary(
             client.clone(),
             messages_url.clone(),
             messages_payload("drain-ok"),
             true,
-        ));
+        );
+        drainable_messages.push(handle);
     }
     let mut short_seen = Vec::with_capacity(SHORT_STREAM_COUNT);
     let mut short_streams = Vec::with_capacity(SHORT_STREAM_COUNT);
@@ -836,13 +947,13 @@ async fn run_drain_under_load() {
         "long-stream",
         "long-first",
     );
-    let held_chat = spawn_unary(
+    let (held_chat_head, held_chat) = spawn_unary(
         client.clone(),
         chat_url,
         chat_payload("hold-past-grace", false),
         false,
     );
-    let held_messages = spawn_unary(
+    let (held_messages_head, held_messages) = spawn_unary(
         client.clone(),
         messages_url,
         messages_payload("hold-past-grace"),
@@ -953,132 +1064,98 @@ async fn run_drain_under_load() {
             assert_clean_short_stream(&out, &gateway);
         }
 
-        let completed_200_expected =
-            (DRAINABLE_CHAT_COUNT + DRAINABLE_MESSAGES_COUNT + SHORT_STREAM_COUNT) as u64;
-        wait_until(
-            "clean Prometheus drained response counts",
+        let mut last_scrape = String::from("no /metrics answer");
+        // The outer timeout ends first, so the last scrape's counts reach the failure message.
+        let counted = tokio::time::timeout(
             IO_TIMEOUT,
-            || {
-                let Some((_, metrics_body)) = request(metrics_addr, "GET", "/metrics", None, None)
-                else {
-                    return false;
-                };
-                let metric_requests = metric_sum(
-                    &metrics_body,
-                    "smg_http_requests_total{",
-                    &["path=\"/v1/chat/completions\""],
-                ) + metric_sum(
-                    &metrics_body,
-                    "smg_http_requests_total{",
-                    &["path=\"/v1/messages\""],
-                );
-                let clean_responses_200 = metric_sum(
-                    &metrics_body,
-                    "smg_http_responses_total{",
-                    &[
-                        "path=\"/v1/chat/completions\"",
-                        "status_code=\"200\"",
-                        "error_code=\"\"",
-                    ],
-                ) + metric_sum(
-                    &metrics_body,
-                    "smg_http_responses_total{",
-                    &[
-                        "path=\"/v1/messages\"",
-                        "status_code=\"200\"",
-                        "error_code=\"\"",
-                    ],
-                );
-                let all_responses_200 = metric_sum(
-                    &metrics_body,
-                    "smg_http_responses_total{",
-                    &["path=\"/v1/chat/completions\"", "status_code=\"200\""],
-                ) + metric_sum(
-                    &metrics_body,
-                    "smg_http_responses_total{",
-                    &["path=\"/v1/messages\"", "status_code=\"200\""],
-                );
-                let stream_error_responses = metric_sum(
-                    &metrics_body,
-                    "smg_http_responses_total{",
-                    &[
-                        "path=\"/v1/chat/completions\"",
-                        "error_code=\"stream_error\"",
-                    ],
-                ) + metric_sum(
-                    &metrics_body,
-                    "smg_http_responses_total{",
-                    &["path=\"/v1/messages\"", "error_code=\"stream_error\""],
-                );
-                metric_requests == TOTAL_LOAD_REQUESTS as u64
-                    && clean_responses_200 == completed_200_expected
-                    && all_responses_200 == completed_200_expected
-                    && stream_error_responses == 0
-            },
+            wait_until(
+                "clean Prometheus drained response counts",
+                IO_TIMEOUT * 2,
+                || {
+                    let Some((_, scrape)) = request(metrics_addr, "GET", "/metrics", None, None)
+                    else {
+                        return false;
+                    };
+                    let (drained, summary) = drained_response_counts(&scrape);
+                    last_scrape = summary;
+                    drained
+                },
+            ),
         )
         .await;
-
-        let held_chat_out = await_unary(held_chat, "held chat 503", &gateway).await;
-        assert_eq!(
-            held_chat_out.status,
-            503,
-            "held OpenAI request must answer 503: {}\n{}",
-            held_chat_out.body,
-            gateway.log_for_failure()
-        );
-        assert_eq!(
-            held_chat_out.error_code_header.as_deref(),
-            Some(SERVER_SHUTTING_DOWN_CODE),
-            "held OpenAI response missing x-smg-error-code\n{}",
-            gateway.log_for_failure()
-        );
-        assert_eq!(
-            held_chat_out.body["error"]["code"],
-            SERVER_SHUTTING_DOWN_CODE,
-            "held OpenAI body must carry server_shutting_down: {}\n{}",
-            held_chat_out.body,
-            gateway.log_for_failure()
-        );
-
-        let held_messages_out = await_unary(held_messages, "held messages 503", &gateway).await;
-        assert_eq!(
-            held_messages_out.status,
-            503,
-            "held Messages request must answer 503: {}\n{}",
-            held_messages_out.body,
-            gateway.log_for_failure()
-        );
-        assert_eq!(
-            held_messages_out.error_code_header.as_deref(),
-            Some(SERVER_SHUTTING_DOWN_CODE),
-            "held Messages response missing x-smg-error-code\n{}",
-            gateway.log_for_failure()
-        );
-        assert_eq!(
-            held_messages_out.body["type"],
-            "error",
-            "held Messages body must use Anthropic error envelope: {}\n{}",
-            held_messages_out.body,
-            gateway.log_for_failure()
-        );
-        assert_eq!(
-            held_messages_out.body["error"]["type"],
-            "overloaded_error",
-            "held Messages 503 must map to overloaded_error: {}\n{}",
-            held_messages_out.body,
-            gateway.log_for_failure()
-        );
         assert!(
-            held_messages_out.body["error"].get("code").is_none(),
-            "held Messages envelope must not expose OpenAI error.code: {}\n{}",
-            held_messages_out.body,
+            counted.is_ok(),
+            "clean Prometheus drained response counts not within {IO_TIMEOUT:?}; last scrape: \
+             {last_scrape}\n{}",
             gateway.log_for_failure()
         );
     };
 
-    let (long_out, ()) = tokio::join!(
+    let (long_out, (), (), ()) = tokio::join!(
         await_long_stream_at_grace_deadline(long_stream, &gateway),
+        await_held_head_at_grace_deadline(held_chat_head, "held chat response head", &gateway),
+        await_held_head_at_grace_deadline(
+            held_messages_head,
+            "held messages response head",
+            &gateway
+        ),
         drain_phase
+    );
+    let held_chat_out = await_unary(held_chat, "held chat 503", &gateway).await;
+    assert_eq!(
+        held_chat_out.status,
+        503,
+        "held OpenAI request must answer 503: {}\n{}",
+        held_chat_out.body,
+        gateway.log_for_failure()
+    );
+    assert_eq!(
+        held_chat_out.error_code_header.as_deref(),
+        Some(SERVER_SHUTTING_DOWN_CODE),
+        "held OpenAI response missing x-smg-error-code\n{}",
+        gateway.log_for_failure()
+    );
+    assert_eq!(
+        held_chat_out.body["error"]["code"],
+        SERVER_SHUTTING_DOWN_CODE,
+        "held OpenAI body must carry server_shutting_down: {}\n{}",
+        held_chat_out.body,
+        gateway.log_for_failure()
+    );
+
+    let held_messages_out = await_unary(held_messages, "held messages 503", &gateway).await;
+    assert_eq!(
+        held_messages_out.status,
+        503,
+        "held Messages request must answer 503: {}\n{}",
+        held_messages_out.body,
+        gateway.log_for_failure()
+    );
+    assert_eq!(
+        held_messages_out.error_code_header.as_deref(),
+        Some(SERVER_SHUTTING_DOWN_CODE),
+        "held Messages response missing x-smg-error-code\n{}",
+        gateway.log_for_failure()
+    );
+    assert_eq!(
+        held_messages_out.body["type"],
+        "error",
+        "held Messages body must use Anthropic error envelope: {}\n{}",
+        held_messages_out.body,
+        gateway.log_for_failure()
+    );
+    assert_eq!(
+        held_messages_out.body["error"]["type"],
+        "overloaded_error",
+        "held Messages 503 must map to overloaded_error: {}\n{}",
+        held_messages_out.body,
+        gateway.log_for_failure()
+    );
+    assert!(
+        held_messages_out.body["error"].get("code").is_none(),
+        "held Messages envelope must not expose OpenAI error.code: {}\n{}",
+        held_messages_out.body,
+        gateway.log_for_failure()
     );
     assert_eq!(
         long_out.status,
