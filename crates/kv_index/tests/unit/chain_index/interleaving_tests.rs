@@ -1252,13 +1252,19 @@ fn walk_readers_pinned_across_run_id_reuse_generation_bump() {
             3,
             "reuse/deepest",
         );
-        assert!(
-            !score_out.iter().any(|&(w, _)| w == w_intruder),
-            "reused run fabricated unrelated worker w_intruder: {score_out:?}"
+        let mut expected_reuse = vec![(w0, 2), (w1, 2), (w_partial, 1)];
+        expected_reuse.sort_unstable();
+        let mut score_sorted = score_out;
+        score_sorted.sort_unstable();
+        assert_eq!(
+            score_sorted, expected_reuse,
+            "generation mismatch must stop score_into at exact parent prefix"
         );
-        assert!(
-            score_out.contains(&(w0, 2)) && score_out.contains(&(w1, 2)),
-            "generation mismatch must stop cleanly at parent prefix (score 2), got {score_out:?}"
+        let mut deepest_sorted = deepest_out;
+        deepest_sorted.sort_unstable();
+        assert_eq!(
+            deepest_sorted, expected_reuse,
+            "generation mismatch must stop deepest_into at exact parent prefix"
         );
 
         query.push(content(50_003, 0));

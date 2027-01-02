@@ -375,6 +375,11 @@ fn token_tree_publish_before_credit_pinned_beside_evict_idle_and_size_sweep() {
                 forbid_empty_nodes: true,
             },
         );
+        assert_eq!(tree.tenant_token_size(&tenant(t_ins.as_ref())), 0);
+        assert_eq!(
+            tree.tenant_token_size(&tenant(t_other.as_ref())),
+            if use_size_sweep { 0 } else { PAGE_SIZE }
+        );
         tree.remove_tenant_all(&tenant(t_ins.as_ref()));
         tree.remove_tenant_all(&tenant(t_other.as_ref()));
         assert_token_tree_invariants(

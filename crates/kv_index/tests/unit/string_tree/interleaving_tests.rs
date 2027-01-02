@@ -541,7 +541,14 @@ fn string_tree_split_hooks_pinned_beside_reader_evict_idle_and_size_sweep() {
 
             assert!(at_split_attach.wait());
             // `target.text` is now truncated and reparented while `root.children` still holds old edge.
-            assert_eq!(target.text.read().as_str(), "tail");
+            {
+                let Some(text_guard) = target.text.try_read() else {
+                    panic!(
+                        "splitter must release target.text write lock before AFTER_SPLIT_ATTACH_HOOK"
+                    );
+                };
+                assert_eq!(text_guard.as_str(), "tail");
+            }
             let evicted_truncated = wait_until(&aborted, || {
                 !target.tenant_last_access_time.contains_key(&t_old)
             });
@@ -806,10 +813,9 @@ fn string_tree_merge_tree_after_clone_hook_pinned_beside_split_and_evict() {
     });
 
     assert!(hook_fired.load(Ordering::Acquire));
-    // Remote-only merged tenants skip `root_tenants` on `main`; verify local bitset + exact counts.
     assert_string_tree_invariants(
         &dest,
-        &[t_dest, t_split],
+        &[t_dest, t_split, t_remote],
         &[],
         RootCheckMode {
             allow_empty_nodes: false,
@@ -908,7 +914,7 @@ fn string_tree_merge_tree_quiesce_waits_for_remote_mutation_without_deadlock() {
     );
     assert_string_tree_invariants(
         &dest,
-        std::slice::from_ref(&t_dest),
+        &[t_dest, t_rem],
         &[],
         RootCheckMode {
             allow_empty_nodes: false,
