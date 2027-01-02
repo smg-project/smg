@@ -4569,6 +4569,129 @@ async fn a_posts_run_that_completes_after_the_waits_last_read_keeps_its_worker()
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_posts_run_that_fails_after_the_waits_last_read_keeps_its_failure() {
+    use axum::routing::get;
+    use http::StatusCode;
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::identity::basic::{Worker, WorkerType};
+    use tokio::sync::watch;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
+        workflow::{
+            steps::local::test_support::{json_router, serve_router},
+            WorkflowEngines,
+        },
+    };
+
+    let (open, gate) = watch::channel(false);
+    let health = move || {
+        let mut gate = gate.clone();
+        async move {
+            let _ = gate.wait_for(|opened| *opened).await;
+            (StatusCode::OK, axum::Json(serde_json::json!({})))
+        }
+    };
+    let router = json_router(vec![
+        (
+            "/get_server_info",
+            StatusCode::OK,
+            serde_json::json!({"model_path": "org/model"}),
+        ),
+        (
+            "/v1/models",
+            StatusCode::OK,
+            serde_json::json!({"data": [{"id": "served"}]}),
+        ),
+    ])
+    .route("/health", get(health));
+    let url = serve_router(router).await;
+    // With a 21-second startup timeout the job waits 51 seconds, between the wait's reads at
+    // seconds 50 and 52; the classification probes health for 2 seconds from second 0, and
+    // detection's attempts run from seconds 2, 25 and 48.
+    let router_config = RouterConfig {
+        worker_startup_timeout_secs: 21,
+        worker_startup_check_interval_secs: 2,
+        worker_startup_delay_secs: 0,
+        ..RouterConfig::default()
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    let existing: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("served"))
+            .build(),
+    );
+    registry
+        .register(existing)
+        .expect("the pre-existing worker registers");
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    assert!(
+        context
+            .workflow_engines
+            .set(WorkflowEngines::new(&router_config))
+            .is_ok(),
+        "the engines are set once"
+    );
+    let mut spec = WorkerSpec::new(url.as_str());
+    spec.health.timeout_secs = Some(30);
+    spec.http_pool.connect_timeout_secs = Some(30);
+    let job = Job::AddWorker {
+        asker: WorkerJobAsker::Api,
+        config: Box::new(spec),
+        registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
+    };
+
+    let marks = DashSet::new();
+    let ended_by_delete = AtomicBool::new(false);
+    let run = JobRun {
+        cancelled_before_start: &marks,
+        own_id: None,
+        ended_by_delete: &ended_by_delete,
+    };
+    let (job_end, ()) = tokio::join!(context.execute(&job, &run), async {
+        tokio::time::sleep(Duration::from_millis(50_500)).await;
+        open.send_replace(true);
+        // Yielding keeps the paused clock still while detection's third attempt finishes and
+        // CreateLocalWorkerStep refuses the occupied CreateOnly URL at second 50.5.
+        let engine = &workflow_engines(&context)
+            .expect("set above")
+            .worker_registration;
+        for _ in 0..1_000_000 {
+            let runs = engine
+                .state_store()
+                .list_all()
+                .await
+                .expect("the store lists its states");
+            if runs
+                .first()
+                .is_some_and(|run| run.status == WorkflowStatus::Failed)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the run did not fail while the clock stood");
+    });
+    let failure = job_end.expect_err("a CreateOnly registration at an occupied URL fails");
+    let was_ended_by_delete = ended_by_delete.load(Ordering::Relaxed);
+    assert!(
+        failure.contains("already exists")
+            && !failure.contains("Workflow timeout")
+            && !failure.contains("its run was cancelled")
+            && !was_ended_by_delete,
+        "a POST whose run failed before its deadline: ended_by_delete={was_ended_by_delete}, failure={failure:?}"
+    );
+    assert_eq!(
+        standing_at(&context, &url).len(),
+        1,
+        "the pre-existing worker stays registered"
+    );
+}
+
 type DeleteSetting = (
     Arc<AppContext>,
     Arc<JobQueue>,
