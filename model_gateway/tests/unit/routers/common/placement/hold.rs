@@ -12,8 +12,8 @@ use super::{
 };
 use crate::{
     config::types::{PolicyConfig, RouterConfig},
+    engine_host::lent_trees::EngineCaches,
     middleware::{shutdown_notice::SERVER_SHUTTING_DOWN_CODE, test_support::json_of},
-    policies::EngineCaches,
     routers::common::{place_request::callers::asking, retry::is_retryable_response},
 };
 

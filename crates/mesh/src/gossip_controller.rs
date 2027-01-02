@@ -97,7 +97,7 @@ impl DialTarget {
 pub(crate) const ROUND_PERIOD: Duration = Duration::from_secs(1);
 /// A common resolver asks its second server only after 5 s.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
-/// End-to-end bound on each named ping and default status broadcast.
+/// End-to-end bound on join pings, probes during initial peer search, and status broadcasts.
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 /// How many addresses of one name are dialed at a time, so that a dead one delays few others.
 const NAME_DIALS: usize = 8;
@@ -122,6 +122,7 @@ pub struct GossipController {
     look_up: Box<LookUp>,
     dialer: Arc<Dialer>,
     peers_sought: Arc<AtomicBool>,
+    all_peers_sought: Arc<AtomicBool>,
     sync_connections: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     current_stream_batch: Arc<RwLock<Arc<RoundBatch>>>,
     mesh_kv: Option<Arc<MeshKV>>,
@@ -150,6 +151,7 @@ impl GossipController {
             self_name: self_name.to_string(),
             self_addr,
             peers_sought,
+            all_peers_sought: Arc::new(AtomicBool::new(false)),
             init_peers,
             init_peer_names: Vec::new(),
             literals_sought,
@@ -171,6 +173,11 @@ impl GossipController {
     pub(crate) fn with_init_peer_names(mut self, names: Vec<String>) -> Self {
         self.names_unsought = AtomicUsize::new(names.len());
         self.init_peer_names = names;
+        self
+    }
+
+    pub(crate) fn with_all_peers_sought(mut self, all_peers_sought: Arc<AtomicBool>) -> Self {
+        self.all_peers_sought = all_peers_sought;
         self
     }
 
@@ -208,7 +215,7 @@ impl GossipController {
         ended
     }
 
-    /// Looks a name up again and again, and pings each address found that no live member holds.
+    /// Looks a name up again and again, and pings each address found that no confirmed member holds.
     async fn seek_name(&self, name: &str) {
         let mut retry = RetryManager::default();
         loop {
@@ -239,7 +246,7 @@ impl GossipController {
         let (probe, state_sync) = {
             let table = self.state.read();
             if self.probe_sockets(&table).any(|(held, address)| {
-                self.is_live_peer(&held.name, held) && address.parse() == Ok(addr)
+                held.name != self.self_name && is_confirmed(held) && address.parse() == Ok(addr)
             }) {
                 return;
             }
@@ -359,8 +366,8 @@ impl GossipController {
     // ---- The round's phases ----
 
     /// `unprobed` tracks each join peer's first dial for `peers_sought`; `unjoined` keeps entries
-    /// that have not answered live (or as this node while another is live), nor held a live member.
-    /// One live member can supply the whole table even before the last join peer answers.
+    /// that have not answered live (or as this node while another is live), nor held a confirmed
+    /// member. One live member can supply the whole table even before the last join peer answers.
     fn seek(&self, join: &mut JoinState, peer: &DialTarget, outcome: &DialOutcome) {
         if let Ok(socket) = peer.node.address.parse::<SocketAddr>() {
             if !matches!(outcome, DialOutcome::BackingOff { .. }) {
@@ -380,21 +387,24 @@ impl GossipController {
     fn end_seeking(&self) {
         let all_sought = self.literals_sought.load(Ordering::SeqCst)
             && self.names_unsought.load(Ordering::SeqCst) == 0;
-        if (all_sought || self.has_another_member())
-            && !self.peers_sought.swap(true, Ordering::AcqRel)
-        {
+        let first = (all_sought || self.has_another_member())
+            && !self.peers_sought.swap(true, Ordering::AcqRel);
+        let all = all_sought && !self.all_peers_sought.swap(true, Ordering::AcqRel);
+        if first || all {
             self.notify_membership_change();
         }
     }
 
-    /// No join dial for an entry at a live member's probe socket, the table's or a ready pod's.
+    /// No join dial for an entry at a confirmed member's probe socket, the table's or a ready pod's.
     /// Returns the round's targets, read under the same guard.
     fn round_targets(&self, join: &mut JoinState) -> BTreeMap<String, NodeState> {
         let table = self.state.read();
         let is_held = |index: usize| {
             let peer = self.init_peers.get(index);
             self.probe_sockets(&table).any(|(held, address)| {
-                self.is_live_peer(&held.name, held) && address.parse().ok().as_ref() == peer
+                held.name != self.self_name
+                    && is_confirmed(held)
+                    && address.parse().ok().as_ref() == peer
             })
         };
         join.unjoined.retain(|&index| !is_held(index));
@@ -749,6 +759,25 @@ impl GossipController {
         Some(verdict)
     }
 
+    async fn bounded_ping(
+        &self,
+        peer: &NodeState,
+        payload: Option<gossip_message::Payload>,
+        bound: bool,
+    ) -> Result<NodeUpdate, tonic::Status> {
+        let ping = self.dialer.ping(peer, payload);
+        if bound {
+            match tokio::time::timeout(PING_TIMEOUT, ping).await {
+                Ok(result) => result,
+                Err(_) => Err(tonic::Status::deadline_exceeded(format!(
+                    "no answer within {PING_TIMEOUT:?}"
+                ))),
+            }
+        } else {
+            ping.await
+        }
+    }
+
     async fn connect_to_peer(&self, target: &DialTarget) -> Result<DialResult> {
         let peer = &target.node;
         log::debug!("Connecting to peer {} at {}", peer.name, peer.address);
@@ -764,16 +793,13 @@ impl GossipController {
         };
         let peer_addr = &peer.address;
         let peer_name = &peer.name;
-        let result = match self
-            .dialer
-            .ping(
-                peer,
-                Some(gossip_message::Payload::Ping(Ping {
-                    state_sync: Some(state_sync),
-                })),
-            )
-            .await
-        {
+        let payload = Some(gossip_message::Payload::Ping(Ping {
+            state_sync: Some(state_sync),
+        }));
+        let bound =
+            matches!(target.key, PeerKey::Join(_)) || !self.literals_sought.load(Ordering::Acquire);
+        let ping = self.bounded_ping(peer, payload, bound).await;
+        let result = match ping {
             Ok(node_update) => {
                 let answered = node_update.name.clone();
                 let status = node_update.status();
@@ -813,8 +839,7 @@ impl GossipController {
                     );
                     let relay_probe = target.probe(&read_state.read(), &self.self_name);
                     let relayed = self
-                        .dialer
-                        .ping(node, Some(relay_probe.relay_request()))
+                        .bounded_ping(node, Some(relay_probe.relay_request()), bound)
                         .await;
                     if let Ok(node_update) = relayed {
                         let Some(result) = Self::record_relayed_answer_with(

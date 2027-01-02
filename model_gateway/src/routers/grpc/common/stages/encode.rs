@@ -36,6 +36,7 @@ use tracing::error;
 use uuid::Uuid;
 
 use super::{
+    super::runtime_caps::GrpcRuntimeCaps,
     helpers::{bootstrap_rendezvous, mint_room},
     pd_protocol::{DpPlacement, EncodeHandoff},
     PipelineStage,
@@ -509,16 +510,7 @@ fn prepare_tokenspeed_items(
 }
 
 fn backend_name(client: &BackendClient) -> &'static str {
-    match client.runtime_type() {
-        RuntimeType::Sglang => "SGLang",
-        RuntimeType::Vllm => "vLLM",
-        RuntimeType::Trtllm => "TRT-LLM",
-        RuntimeType::Mlx => "MLX",
-        RuntimeType::TokenSpeed => "TokenSpeed",
-        // A gRPC/ZMQ worker is always a local runtime; External, Generic and Unspecified never
-        // reach here.
-        RuntimeType::External | RuntimeType::Generic | RuntimeType::Unspecified => "unknown",
-    }
+    GrpcRuntimeCaps::of(client.runtime_type()).display_name()
 }
 
 /// Grand Central's `tracking::lease::REMEMBERED_FOR` follows this budget: raise the two together.

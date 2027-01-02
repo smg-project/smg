@@ -122,7 +122,7 @@ impl UpdatePoliciesStep {
         worker: &Arc<dyn Worker>,
     ) {
         let copies = app_context.policy_registry.copies.get();
-        if copies.is_none_or(|copies| !copies.to_named_sets) {
+        if copies.is_none_or(|copies| !copies.to_named_sets()) {
             warn!(
                 "Worker {} has the label {SHADOW_LABEL}, so it gets copies alone, and the \
                  policy spec has no `shadow` without `labels` to send any",

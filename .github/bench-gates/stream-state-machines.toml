@@ -1,5 +1,5 @@
 # Regression gate for `cargo bench -p smg-gateway-benches --features test-util --bench stream_state_machines`, run by
-# .github/workflows/benchmark-stream-state-machines.yml on pull requests through scripts/bench_gate.py.
+# .github/workflows/benchmark-gateway-pr.yml on pull requests through scripts/bench_gate.py.
 #
 # The four rows each drive one stream of 300 single-token chunks and a completion through a stream state
 # machine (a chat under a Symphony table, a completion, a generate

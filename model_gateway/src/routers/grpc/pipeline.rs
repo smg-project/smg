@@ -200,7 +200,7 @@ struct PipelineStages {
 #[derive(Clone)]
 pub(crate) struct RequestPipeline {
     prepared_input: bool,
-    stages: Arc<PipelineStages>,
+    stages: crate::sync_barrier::SyncArc<PipelineStages>,
     backend_type: &'static str,
     mode: Mode,
     worker_registry: Arc<WorkerRegistry>,
@@ -345,7 +345,7 @@ impl RequestPipeline {
 
         Some(Self {
             prepared_input: deps.prepared_input,
-            stages: Arc::new(stages),
+            stages: crate::sync_barrier::SyncArc::new(stages),
             backend_type: backend,
             mode,
             worker_registry: deps.worker_registry.clone(),

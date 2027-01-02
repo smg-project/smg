@@ -441,15 +441,13 @@ async fn a_retry_the_host_skips_ends_the_subscription_and_says_the_place_again()
         host.sink.holds(&next)
     })
     .await;
-    let mut ended = false;
-    for _ in 0..200 {
-        ended = collector.task_ended(skipped.url()).await;
-        if ended {
-            break;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !collector.task_ended(skipped.url()).await {
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(ended, "the skipped retry ends the worker's subscription");
+    })
+    .await
+    .expect("the skipped retry ends the worker's subscription");
     collector.stop().await;
 }
 

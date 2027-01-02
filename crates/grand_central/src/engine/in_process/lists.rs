@@ -16,6 +16,7 @@ use super::{InProcess, PoolMembers};
 use crate::engine::view::WorkerId;
 use crate::engine::view::{FixedFacts, Phase};
 
+#[derive(Clone)]
 enum ListMeta {
     Summary(Arc<PoolRoutingSummary>),
     Members(Box<DecodeMembers>),
@@ -35,10 +36,10 @@ pub struct ListCell(
 impl fmt::Debug for ListCell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut under = Vec::new();
-        let mut cell = self;
-        while let Some(made) = cell.0.get() {
+        let mut next = self.0.get().map(Box::as_ref);
+        while let Some(made) = next {
             under.push(made.under);
-            cell = &made.next;
+            next = made.next.get().map(|n| &**n);
         }
         let mut shown = f.debug_struct("ListCell");
         shown.field("values", &under.len()).field("under", &under);
@@ -49,9 +50,11 @@ impl fmt::Debug for ListCell {
 impl Drop for ListCell {
     /// The values fall one behind the other, not nested, so a long chain takes no deeper a stack.
     fn drop(&mut self) {
-        let mut next = self.0.take();
-        while let Some(mut made) = next {
-            next = made.next.0.take();
+        if let Some(mut first) = self.0.take() {
+            let mut next = first.next.take();
+            while let Some(mut made) = next {
+                next = made.next.take();
+            }
         }
     }
 }
@@ -111,6 +114,20 @@ impl ListCell {
         }
     }
 
+    /// Same list metadata and member index with an empty policy cell.
+    #[must_use]
+    pub fn again(&self) -> Self {
+        Self(
+            OnceLock::new(),
+            self.1.clone(),
+            #[cfg(feature = "follower")]
+            self.2
+                .get()
+                .cloned()
+                .map_or_else(OnceLock::new, OnceLock::from),
+        )
+    }
+
     #[inline]
     pub(super) fn first_under(&self, number: u64) -> Option<&PoolMembers> {
         match self.0.get() {
@@ -126,38 +143,52 @@ impl ListCell {
         workers: &Arc<[Arc<dyn Worker>]>,
         make: impl Fn(Option<&OnceLock<Arc<()>>>) -> PoolMembers,
     ) -> &'a PoolMembers {
-        let mut cell = self;
-        let mut live: Option<&OnceLock<Arc<()>>> = None;
-        let mut older = 0usize;
-        let mut warned = false;
+        let first = self.0.get_or_init(|| {
+            Box::new(Made {
+                under: number,
+                warned: false,
+                members: make(None),
+                next: OnceLock::new(),
+            })
+        });
+        if first.under == number {
+            return &first.members;
+        }
+        debug_assert!(
+            Arc::ptr_eq(first.members.workers(), workers),
+            "a cell is lent with the list it stands beside"
+        );
+        let live = Some(&first.members.live);
+        let mut older = usize::from(first.under < base);
+        let mut warned = first.warned;
+        let mut made: &Made = first;
         loop {
             let mut filled = false;
             let warn = !warned && older >= CHAIN_WARN_DEPTH;
-            let made = cell.0.get_or_init(|| {
+            let next = made.next.get_or_init(|| {
                 filled = true;
-                Box::new(Made {
+                crate::sync_barrier::SyncBox::new(Made {
                     under: number,
                     warned: warn,
                     members: make(live),
-                    next: Self::default(),
+                    next: OnceLock::new(),
                 })
             });
             if filled && warn {
                 warn_chain_growth(older);
             }
-            if made.under == number {
-                return &made.members;
+            if next.under == number {
+                return &next.members;
             }
             debug_assert!(
-                Arc::ptr_eq(made.members.workers(), workers),
+                Arc::ptr_eq(next.members.workers(), workers),
                 "a cell is lent with the list it stands beside"
             );
-            live.get_or_insert(&made.members.live);
-            warned |= made.warned;
-            if made.under < base {
+            warned |= next.warned;
+            if next.under < base {
                 older += 1;
             }
-            cell = &made.next;
+            made = next;
         }
     }
 }
@@ -240,7 +271,7 @@ struct Made {
     under: u64,
     warned: bool,
     members: PoolMembers,
-    next: ListCell,
+    next: OnceLock<crate::sync_barrier::SyncBox<Made>>,
 }
 
 #[cfg(feature = "follower")]
@@ -315,12 +346,37 @@ pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u3
     (runtime << 8) | connection
 }
 
+#[derive(Debug)]
+enum StatedFacts {
+    None,
+    Owned(Box<[FixedFacts]>),
+    Shared(Arc<[FixedFacts]>),
+}
+
+impl StatedFacts {
+    fn as_deref(&self) -> Option<&[FixedFacts]> {
+        match self {
+            Self::None => None,
+            Self::Owned(facts) => Some(facts),
+            Self::Shared(facts) => Some(facts),
+        }
+    }
+
+    fn again(&self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Owned(facts) => Self::Owned(facts.clone()),
+            Self::Shared(facts) => Self::Shared(Arc::clone(facts)),
+        }
+    }
+}
+
 /// [`Self::new`] reads no worker and takes no lock, so it fits under a registry's guard; a list
 /// with facts reads its workers, so build it outside that guard.
 #[derive(Debug)]
 pub struct PublishedList {
     workers: Arc<[Arc<dyn Worker>]>,
-    facts: Option<Box<[FixedFacts]>>,
+    facts: StatedFacts,
     cell: ListCell,
 }
 
@@ -346,7 +402,7 @@ impl PublishedList {
         let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
-            facts: None,
+            facts: StatedFacts::None,
             cell,
         }
     }
@@ -358,7 +414,7 @@ impl PublishedList {
         facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> Self {
         let facts = workers.iter().map(facts_of).collect();
-        Self::stating(workers, facts)
+        Self::stating_shared(workers, facts, None)
     }
 
     /// Workers with `facts` and no summary (nonempty lists never stand); panics if counts differ.
@@ -374,8 +430,26 @@ impl PublishedList {
         facts: Box<[FixedFacts]>,
         summary: Option<Arc<PoolRoutingSummary>>,
     ) -> Self {
+        Self::from_stated(workers, StatedFacts::Owned(facts), summary)
+    }
+
+    /// [`Self::stating_with_summary`] over shared `facts` that [`Self::again`] keeps without copying.
+    #[must_use]
+    pub fn stating_shared(
+        workers: Arc<[Arc<dyn Worker>]>,
+        facts: Arc<[FixedFacts]>,
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
+        Self::from_stated(workers, StatedFacts::Shared(facts), summary)
+    }
+
+    fn from_stated(
+        workers: Arc<[Arc<dyn Worker>]>,
+        facts: StatedFacts,
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
         assert_eq!(
-            facts.len(),
+            facts.as_deref().map_or(0, <[FixedFacts]>::len),
             workers.len(),
             "a list is published with one fact a worker"
         );
@@ -388,8 +462,18 @@ impl PublishedList {
         let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
-            facts: Some(facts),
+            facts,
             cell,
+        }
+    }
+
+    /// Same workers and fixed facts with a fresh [`ListCell`].
+    #[must_use]
+    pub fn again(&self) -> Self {
+        Self {
+            workers: Arc::clone(&self.workers),
+            facts: self.facts.again(),
+            cell: self.cell.again(),
         }
     }
 
@@ -483,12 +567,13 @@ impl InProcess {
     #[doc(hidden)]
     #[must_use]
     pub fn conversions(&self, lent: LentList<'_>) -> u64 {
-        let (number, mut cell) = (self.applied(), lent.cell);
-        while let Some(made) = cell.0.get() {
+        let number = self.applied();
+        let mut next = lent.cell.0.get().map(Box::as_ref);
+        while let Some(made) = next {
             if made.under == number {
                 return made.members.conversions();
             }
-            cell = &made.next;
+            next = made.next.get().map(|n| &**n);
         }
         0
     }

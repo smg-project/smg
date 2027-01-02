@@ -2,6 +2,7 @@
 //! sent without the Router carrying the pixels.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -780,6 +781,7 @@ impl WorkerMediaPipeline {
                 device_normalizes: settings.pixel_format == PixelFormat::RawU8,
                 shm_enabled: false,
                 shm_min_bytes: usize::MAX,
+                mm_hash_salt: processor_kwargs_hash(&settings.processor_kwargs).map(Cow::Owned),
             },
             spec_name,
             pixel_format: settings.pixel_format,
@@ -1163,6 +1165,18 @@ fn synthesize_anchor_token_ids(
         token_ids.push(token_id);
     }
     Ok(token_ids)
+}
+
+fn processor_kwargs_hash(kwargs: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    if kwargs.is_empty() {
+        return None;
+    }
+    let mut canonical = serde_json::Value::Object(kwargs.clone());
+    canonical.sort_all_objects();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"smg.vllm.processor_kwargs.v1\0");
+    hasher.update(canonical.to_string().as_bytes());
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 fn apply_processor_kwargs(
@@ -3015,6 +3029,58 @@ mod processor_kwargs_tests {
         let message = error.to_string();
         assert!(message.contains(r#"["fps", "num_frames"]"#), "{message}");
         assert!(message.contains("--mm-processor inprocess"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn processor_kwargs_partition_vllm_mm_hashes_from_default() {
+        use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+        use llm_tokenizer::MockTokenizer;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "deepseek_v41", "image_token_id": 129264}"#,
+        )
+        .unwrap();
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(256, 256)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(png));
+        let tokenizer: Arc<dyn TokenizerTrait> =
+            Arc::new(MockTokenizer::new().with_tokens(&[("<｜deepseek_image｜>", 129264)]));
+
+        let mut overridden_settings = tests::pipeline_settings(dir.path().to_str().unwrap());
+        overridden_settings.model_id = "DeepSeek-V4.1-Flash-1214".to_string();
+        overridden_settings.processor_kwargs = kwargs(serde_json::json!({"min_pixels": 65536}));
+        let overridden = WorkerMediaPipeline::new(overridden_settings, Arc::clone(&tokenizer))
+            .await
+            .expect("overridden deepseek pipeline");
+
+        let mut default_settings = tests::pipeline_settings(dir.path().to_str().unwrap());
+        default_settings.model_id = "DeepSeek-V4.1-Flash-1214".to_string();
+        let default = WorkerMediaPipeline::new(default_settings, tokenizer)
+            .await
+            .expect("default deepseek pipeline");
+
+        let item = WorkerMediaItem::new(Modality::Image, url);
+        let out_overridden = overridden
+            .process(vec![1, 129264, 2], vec![item.clone()], false)
+            .await
+            .expect("process with min_pixels=65536");
+        let out_default = default
+            .process(vec![1, 129264, 2], vec![item], false)
+            .await
+            .expect("process with default min_pixels");
+
+        assert_ne!(
+            out_overridden.prompt_token_ids.len(),
+            out_default.prompt_token_ids.len()
+        );
+        assert_ne!(
+            out_overridden.batches[0].mm_hashes, out_default.batches[0].mm_hashes,
+            "processor_kwargs overrides must partition vLLM mm_hashes from default preprocessing"
+        );
     }
 }
 

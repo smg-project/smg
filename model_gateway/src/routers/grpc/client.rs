@@ -21,6 +21,7 @@ use smg_worker::{
 use crate::{
     observability::otel_trace::OtelTraceInjector,
     routers::grpc::{
+        common::runtime_caps::GrpcRuntimeCaps,
         proto_wrapper::{
             cleanup_generate_request_shm, collect_tokenspeed_generate_request_shm_handles,
             collect_vllm_generate_request_shm_handles, finish_tokenspeed_request,
@@ -103,14 +104,7 @@ impl GrpcClient {
 
     /// Whether the client has a wire for `runtime`: [`Self::connect`] takes its name.
     pub fn has_wire(runtime: RuntimeType) -> bool {
-        match runtime {
-            RuntimeType::Sglang
-            | RuntimeType::Vllm
-            | RuntimeType::Trtllm
-            | RuntimeType::Mlx
-            | RuntimeType::TokenSpeed => true,
-            RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => false,
-        }
+        GrpcRuntimeCaps::of(runtime).has_grpc_wire()
     }
 
     pub async fn connect(

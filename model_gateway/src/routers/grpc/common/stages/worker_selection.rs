@@ -274,7 +274,7 @@ impl WorkerSelectionStage {
                         return false;
                     }
                     if engine && w.worker_type() == &WorkerType::Decode {
-                        states_runtime(w) && prepared_decode_is_served(serving, w)
+                        states_runtime(w) && snapshot.routing().prepared_decode_is_served(w)
                     } else {
                         encoders.iter().any(|e| encoder_feeds(*e, w))
                     }
@@ -3623,6 +3623,8 @@ impl WorkerSelectionStage {
     ) -> Result<PlacedPdPair, PdSelectionFailure> {
         // Both pools come from one membership snapshot: separate lookups could straddle a
         // concurrent replacement and pair workers that never coexisted.
+        let _pool_hold =
+            placement::arm_pair_hold(inputs.hold, &self.policy_registry, model_id, PdWire::Grpc);
         let snapshot = self.canonical_snapshot(model_id);
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         let (prefill_pool, decode_pool) = PdWire::Grpc.pools();
@@ -3784,6 +3786,8 @@ impl WorkerSelectionStage {
         stated: impl FnOnce() -> EncodeStated<'p>,
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
+        let _pool_hold =
+            placement::arm_pair_hold(inputs.hold, &self.policy_registry, model_id, PdWire::Grpc);
         let snapshot = self.canonical_snapshot(model_id);
         self.encode_selection_over(
             snapshot,
@@ -3821,17 +3825,12 @@ impl WorkerSelectionStage {
             missed: Some(inputs.missed.unwrap_or(&local)),
             ..inputs
         };
-        let serving = snapshot.pool(RoutingPool::GrpcEncode);
         let partition = demand.partition;
         // Its word is kept a generation and a partition demand
         // (`encode_rule` below): every clause reads a worker's
-        // construction, this generation and `partition` alone. A clause
-        // that reads anything else needs a cell of its own, or none.
-        let ruled = |worker: &dyn Worker| {
-            states_runtime(worker)
-                && prepared_decode_is_served(serving, worker)
-                && partition.met_by(worker)
-        };
+        // construction and `partition` alone. A clause that reads
+        // anything else needs a cell of its own, or none.
+        let ruled = |worker: &dyn Worker| states_runtime(worker) && partition.met_by(worker);
         let mut kept = EncodeKeys::default();
         let encode = Self::encode_ask(&snapshot, encode_item_hashes, demand, stated, &mut kept);
         // A controller's refusal is read ahead of the placing, which takes the answer whole.
@@ -3881,9 +3880,9 @@ impl WorkerSelectionStage {
         let ask = |rule: CandidateFilter<'_>| {
             ask_with(rule, encode, true).map_err(|miss| miss.into_failure(model_id))
         };
-        // The three rules read what a worker holds from its construction,
-        // the generation's encoders and the request's partition demand: the
-        // generation keeps their word of its two lists a demand.
+        // The two rules read what a worker holds from its construction and
+        // the request's partition demand: the generation keeps their word of
+        // its two lists a demand.
         if let Some([prefill, decode]) = stated.retained {
             let position = |pool, worker: &Arc<dyn Worker>| {
                 let index = snapshot.routing().pool_member_index(pool)?;
@@ -4591,15 +4590,6 @@ fn states_runtime(worker: &dyn Worker) -> bool {
         || worker.metadata().spec.runtime_type.is_specified()
 }
 
-fn prepared_decode_is_served(encoders: &[Arc<dyn Worker>], worker: &dyn Worker) -> bool {
-    worker.worker_type() != &WorkerType::Decode
-        || PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
-            != Some(EncodeHandoff::PreparedInput)
-        || encoders
-            .iter()
-            .any(|encoder| prepared_input::compatible(encoder.as_ref(), worker))
-}
-
 fn prepared_contract(worker: &dyn Worker) -> Option<String> {
     let stated = worker.prepared_input()?;
     encode::prepared_contract(stated, *worker.worker_type())
@@ -4912,10 +4902,10 @@ mod tests {
     use super::*;
     use crate::{
         config::types::{GroupedDpSticky, PolicyConfig},
-        mesh::adapters::tree_sync::RepairEntry,
+        mesh::adapters::tree_sync::{RepairEntry, TreeHandle, TreeKind},
         middleware::{ReportedRefusal, TenantRequestMeta},
         observability::logging::test_support::{test_subscriber, RefusalLineCounter},
-        policies::{CacheAwareConfig, CacheAwarePolicy, PolicyFactory, TreeHandle, TreeKind},
+        policies::{CacheAwareConfig, CacheAwarePolicy, PolicyFactory},
         routers::{
             common::{
                 attempt_ledger::{mark_upstream_answer, AttemptLedger},
@@ -24366,7 +24356,7 @@ mod tests {
         let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
         let engine = engine_under(&registry, &holding_spec(60_000, false));
         policies.set_engine(engine);
-        policies.single_pool_holds().set_enabled(true);
+        policies.single_pool_holds().set_enabled(true, false);
 
         let stage = WorkerSelectionStage::new(
             Arc::clone(&registry),
@@ -24424,6 +24414,124 @@ mod tests {
 
         let wait = placement::turn(hold, &policies).expect("ticket turn");
         drop((wait, full));
+        assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pd_and_epd_selection_arm_grpc_pair_hold_while_ticket_waits() {
+        use openai_protocol::worker::WorkerStatus;
+
+        use crate::routers::common::placement::hold::{engine_under, holding_spec};
+
+        const MODEL: &str = "m";
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = BasicWorkerBuilder::new("grpc://127.0.0.1:29711")
+            .connection_mode(ConnectionMode::Grpc)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Sglang)
+            .models(vec![ModelCard::new(MODEL)])
+            .status(WorkerStatus::Ready)
+            .health_config(no_health_check())
+            .build();
+        let decode = BasicWorkerBuilder::new("grpc://127.0.0.1:29712")
+            .connection_mode(ConnectionMode::Grpc)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Sglang)
+            .models(vec![ModelCard::new(MODEL)])
+            .status(WorkerStatus::Ready)
+            .health_config(no_health_check())
+            .build();
+        let prefill_id = registry.register(Arc::new(prefill)).expect("prefill");
+        registry.register(Arc::new(decode)).expect("decode");
+
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let engine = engine_under(&registry, &holding_spec(60_000, true));
+        policies.set_engine(engine);
+        policies.single_pool_holds().set_enabled(false, true);
+
+        let pd = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        let full = pd
+            .placed_pd_pair(
+                MODEL,
+                PlacementInputs::default(),
+                None,
+                None,
+                PairDemands::default(),
+                placement::Stated::nothing,
+            )
+            .expect("first gRPC PD pair fills prefill");
+        let full_guards = (full.0.into_guard(None), full.1.into_guard(None));
+        assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
+
+        let pd_hold = placement::RequestHold::default();
+        assert!(pd
+            .placed_pd_pair(
+                MODEL,
+                PlacementInputs {
+                    hold: Some(&pd_hold),
+                    ..Default::default()
+                },
+                None,
+                None,
+                PairDemands::default(),
+                placement::Stated::nothing,
+            )
+            .is_err());
+        assert!(pd_hold.waits());
+        assert_eq!(policies.single_pool_holds().tracked(), (1, 1));
+        assert!(policies
+            .single_pool_holds()
+            .has_other_pair(MODEL, PdWire::Http));
+        assert!(!policies
+            .single_pool_holds()
+            .has_other_pair(MODEL, PdWire::Grpc));
+        let pd_wait = placement::turn(pd_hold, &policies).expect("pd wait");
+        drop(pd_wait);
+        assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
+
+        let epd = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let epd_hold = placement::RequestHold::default();
+        assert!(epd
+            .placed_encode_prefill_decode_workers(
+                MODEL,
+                PlacementInputs {
+                    hold: Some(&epd_hold),
+                    ..Default::default()
+                },
+                &[],
+                EpdDemands {
+                    wire: None,
+                    encode: MediaDemands::NONE,
+                    decode_vision: false,
+                    image_fanout: false,
+                    partition: CachePartitionDemand::default(),
+                },
+                None,
+                EncodeStated::default,
+                None,
+            )
+            .is_err());
+        assert!(epd_hold.waits());
+        assert_eq!(policies.single_pool_holds().tracked(), (1, 1));
+        assert!(policies
+            .single_pool_holds()
+            .has_other_pair(MODEL, PdWire::Http));
+        registry.remove(&prefill_id).expect("remove prefill");
+        assert!(policies
+            .single_pool_holds()
+            .has_other_pair(MODEL, PdWire::Http));
+        let epd_wait = placement::turn(epd_hold, &policies).expect("epd wait");
+        drop((epd_wait, full_guards));
         assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
     }
 }

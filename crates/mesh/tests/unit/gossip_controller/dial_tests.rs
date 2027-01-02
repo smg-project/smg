@@ -1522,6 +1522,370 @@ fn a_node_has_sought_its_peers_once_its_join_peers_are_dialled_or_a_member_is_kn
     assert!(!joining.build().1.peers_sought(), "a join peer not dialled");
 }
 
+#[test]
+fn bootstrap_fleet_size_deduplicates_self_duplicates_and_peer_names() {
+    use std::{
+        net::{Ipv6Addr, SocketAddrV6},
+        num::NonZeroU32,
+    };
+
+    use crate::MeshServerBuilder;
+
+    let bind: SocketAddr = "0.0.0.0:39527".parse().unwrap();
+    let adv: SocketAddr = "10.0.0.1:39527".parse().unwrap();
+    let alone = MeshServerBuilder::new("gw-1".into(), bind, adv, Vec::new()).build();
+    assert_eq!(alone.1.bootstrap_fleet_size(), None);
+
+    let self_only = MeshServerBuilder::new(
+        "gw-1".into(),
+        bind,
+        adv,
+        vec![
+            adv,
+            bind,
+            "127.0.0.1:39527".parse().unwrap(),
+            "[::ffff:10.0.0.1]:39527".parse().unwrap(),
+        ],
+    )
+    .build();
+    assert_eq!(self_only.1.bootstrap_fleet_size(), None);
+
+    let v4_keeps_v6_loopback =
+        MeshServerBuilder::new("gw".into(), bind, adv, vec!["[::1]:39527".parse().unwrap()])
+            .build();
+    assert_eq!(
+        v4_keeps_v6_loopback
+            .1
+            .bootstrap_fleet_size()
+            .map(NonZeroU32::get),
+        Some(2),
+        "IPv4-only 0.0.0.0 bind does not serve [::1]"
+    );
+
+    let v6_bind: SocketAddr = "[::]:39527".parse().unwrap();
+    let v6_ip: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let v6_adv = SocketAddr::V6(SocketAddrV6::new(v6_ip, 39527, 7, 0));
+    let v6_self_only = MeshServerBuilder::new(
+        "gw".into(),
+        v6_bind,
+        v6_adv,
+        vec![v6_adv, "[::1]:39527".parse().unwrap()],
+    )
+    .build();
+    assert_eq!(
+        v6_self_only.1.bootstrap_fleet_size(),
+        None,
+        "IPv6 adv flowinfo is cleared before self comparison and [::1] matches [::]"
+    );
+
+    let v6_keeps_v4_loopback = MeshServerBuilder::new(
+        "gw".into(),
+        v6_bind,
+        v6_adv,
+        vec!["127.0.0.1:39527".parse().unwrap()],
+    )
+    .build();
+    assert_eq!(
+        v6_keeps_v4_loopback
+            .1
+            .bootstrap_fleet_size()
+            .map(NonZeroU32::get),
+        Some(2),
+        "IPv6 [::] bind keeps IPv4 loopback peer"
+    );
+
+    let mixed = MeshServerBuilder::new(
+        "gw".into(),
+        bind,
+        adv,
+        vec![
+            adv,
+            "10.0.0.2:39527".parse().unwrap(),
+            "10.0.0.2:39527".parse().unwrap(),
+            "[::ffff:10.0.0.2]:39527".parse().unwrap(),
+        ],
+    )
+    .with_init_peer_names(vec![
+        "gw.east:39527".into(),
+        "GW.EAST.:39527".into(),
+        "gw.west:39527".into(),
+        "gw:39527".into(),
+        "10.0.0.2:39527".into(),
+    ])
+    .build();
+    assert_eq!(
+        mixed.1.bootstrap_fleet_size().map(NonZeroU32::get),
+        Some(5),
+        "self + 10.0.0.2 + gw.east + gw.west + gw"
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_literal_join_ping_times_out_and_sets_all_peers_sought() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let stalled_addr = listener.local_addr().expect("bound");
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let (b, _, _) = serving_member("B", vec![a_addr, stalled_addr]).await;
+    let all_sought = Arc::new(AtomicBool::new(false));
+    let (membership_tx, mut membership_rx) = watch::channel(0u64);
+    let b = b
+        .with_all_peers_sought(Arc::clone(&all_sought))
+        .with_membership_watch(Arc::new(membership_tx));
+    let sought = Arc::clone(&b.peers_sought);
+    let (headers_tx, headers_rx) = oneshot::channel();
+    let (cancelled_tx, cancelled_rx) = oneshot::channel();
+    run_beside(b, async {
+        tokio::select! {
+            ended = serve_headers_then_stall(listener, headers_tx, cancelled_tx) => {
+                panic!("stalled peer stopped unexpectedly: {ended:?}");
+            }
+            () = async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !sought.load(Ordering::Acquire) {
+                        membership_rx.changed().await.expect("watch open");
+                    }
+                })
+                .await
+                .expect("B joined A");
+                assert!(!all_sought.load(Ordering::Acquire));
+
+                tokio::time::timeout(Duration::from_secs(5), headers_rx)
+                    .await
+                    .expect("stalled join peer sent headers")
+                    .expect("headers signal");
+                let cancel_deadline = tokio::time::Instant::now()
+                    + super::PING_TIMEOUT
+                    + Duration::from_secs(2);
+                tokio::time::timeout_at(cancel_deadline, cancelled_rx)
+                    .await
+                    .expect("stalled literal join ping cancelled within PING_TIMEOUT")
+                    .expect("cancel signal");
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !all_sought.load(Ordering::Acquire) {
+                        membership_rx.changed().await.expect("watch open");
+                    }
+                })
+                .await
+                .expect("all_peers_sought set after stalled join peer timed out");
+            } => {}
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stalled_restart_probe_during_initial_sweep_times_out_and_sets_all_peers_sought() {
+    use crate::membership::{write_member, Write, DISCOVERED};
+
+    let dead = non_listening_socket();
+    let dead_addr = dead.local_addr().expect("dead join peer");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let stalled_addr = listener.local_addr().expect("bound");
+    let (b, b_table, _) = serving_member("B", vec![dead_addr, stalled_addr]).await;
+    let d_down = NodeState {
+        name: "D".into(),
+        address: stalled_addr.to_string(),
+        status: NodeStatus::Down as i32,
+        version: 2,
+        metadata: HashMap::from([(DISCOVERED.into(), Vec::new())]),
+    };
+    let d_stale_alive = NodeState {
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        metadata: HashMap::new(),
+        ..d_down.clone()
+    };
+    {
+        let mut table = b_table.write();
+        table.insert("D".into(), d_down);
+        write_member(&mut table, "B", Write::Peer(d_stale_alive));
+    }
+    assert!(
+        super::restart_targets(&b_table.read(), "B")
+            .next()
+            .is_some(),
+        "D must be a non-live restart target"
+    );
+    let all_sought = Arc::new(AtomicBool::new(false));
+    let (membership_tx, mut membership_rx) = watch::channel(0u64);
+    let b = b
+        .with_all_peers_sought(Arc::clone(&all_sought))
+        .with_membership_watch(Arc::new(membership_tx));
+    let sought = Arc::clone(&b.peers_sought);
+    let (headers_tx, headers_rx) = oneshot::channel();
+    let (cancelled_tx, cancelled_rx) = oneshot::channel();
+    run_beside(b, async {
+        tokio::select! {
+            ended = serve_headers_then_stall(listener, headers_tx, cancelled_tx) => {
+                panic!("stalled peer stopped unexpectedly: {ended:?}");
+            }
+            () = async {
+                tokio::time::timeout(Duration::from_secs(5), headers_rx)
+                    .await
+                    .expect("stalled restart target sent headers on odd round")
+                    .expect("headers signal");
+                assert!(!all_sought.load(Ordering::Acquire));
+                let cancel_deadline = tokio::time::Instant::now()
+                    + super::PING_TIMEOUT
+                    + Duration::from_secs(2);
+                tokio::time::timeout_at(cancel_deadline, cancelled_rx)
+                    .await
+                    .expect("stalled restart probe cancelled within PING_TIMEOUT")
+                    .expect("cancel signal");
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !all_sought.load(Ordering::Acquire) {
+                        membership_rx.changed().await.expect("watch open");
+                    }
+                })
+                .await
+                .expect("all_peers_sought set after stalled restart probe timed out");
+                assert!(sought.load(Ordering::Acquire));
+                assert!(
+                    super::restart_targets(&b_table.read(), "B")
+                        .next()
+                        .is_none(),
+                    "timed-out restart hint must be retired"
+                );
+            } => {}
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stalled_join_retry_after_the_initial_sweep_still_times_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let stalled_addr = listener.local_addr().expect("bound");
+    let (b, _, _) = serving_member("B", vec![stalled_addr]).await;
+    let no_retries = HashMap::new();
+    let join = round_peer(&b, 0, &mut JoinState::new(1), &no_retries).expect("B's join peer");
+    assert!(matches!(join.key, PeerKey::Join(_)));
+    b.literals_sought.store(true, Ordering::SeqCst);
+
+    let (headers_tx, headers_rx) = oneshot::channel();
+    let (cancelled_tx, cancelled_rx) = oneshot::channel();
+    tokio::select! {
+        ended = serve_headers_then_stall(listener, headers_tx, cancelled_tx) => {
+            panic!("stalled peer stopped unexpectedly: {ended:?}");
+        }
+        () = async {
+            let err = tokio::time::timeout(
+                super::PING_TIMEOUT + Duration::from_secs(2),
+                b.connect_to_peer(&join),
+            )
+            .await
+            .expect("stalled join retry timed out within PING_TIMEOUT")
+            .expect_err("stalled join retry must return Err");
+            assert!(
+                err.to_string().contains("no answer within"),
+                "expected deadline timeout error, got: {err}"
+            );
+            tokio::time::timeout(Duration::from_secs(2), headers_rx)
+                .await
+                .expect("stalled peer sent headers before timeout")
+                .expect("headers signal");
+            tokio::time::timeout(Duration::from_secs(2), cancelled_rx)
+                .await
+                .expect("stalled join stream cancelled within slack")
+                .expect("cancel signal");
+        } => {}
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_discovery_does_not_retire_join_peer_in_round_targets_or_introduce() {
+    use crate::{is_discovered, membership::DISCOVERED};
+
+    let (_, _, d_addr) = serving_member("D", Vec::new()).await;
+    let a_addr: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+    let mut d_discovered = NodeState {
+        name: "D".into(),
+        address: d_addr.to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        metadata: HashMap::new(),
+    };
+    d_discovered.metadata.insert(DISCOVERED.into(), Vec::new());
+
+    let (b, b_table, _) = serving_member("B", vec![a_addr, d_addr]).await;
+    {
+        let mut table = b_table.write();
+        table.insert("A".into(), at("A", a_addr.port()));
+        table.insert("D".into(), d_discovered);
+    }
+
+    let mut join = JoinState::new(2);
+    let _targets = b.round_targets(&mut join);
+    assert_eq!(
+        join.unprobed,
+        HashSet::from([1]),
+        "unconfirmed discovered pod must stay unprobed"
+    );
+    assert_eq!(
+        join.unjoined,
+        HashSet::from([1]),
+        "unconfirmed discovered pod must stay unjoined"
+    );
+
+    b.introduce("d:39527", d_addr).await;
+    assert!(
+        !is_discovered(&b_table.read()["D"]),
+        "introduce must probe and confirm a discovered entry instead of skipping it"
+    );
+}
+
+#[test]
+fn all_peers_sought_waits_for_every_join_peer_after_a_live_member_joins() {
+    let table = BTreeMap::from([("peer-a".to_string(), node("peer-a"))]);
+    let seeds = vec![
+        SocketAddr::from(([127, 0, 0, 1], 1)),
+        SocketAddr::from(([127, 0, 0, 1], 2)),
+    ];
+    let sought = Arc::new(AtomicBool::new(false));
+    let all_sought = Arc::new(AtomicBool::new(false));
+    let (membership_tx, membership_rx) = watch::channel(0u64);
+    let controller = GossipController::new(
+        Arc::new(RwLock::new(table)),
+        "127.0.0.1:9".parse().unwrap(),
+        "self",
+        seeds,
+        Dialer::new(None),
+        Arc::clone(&sought),
+    )
+    .with_all_peers_sought(Arc::clone(&all_sought))
+    .with_membership_watch(Arc::new(membership_tx));
+    let mut join = JoinState::new(2);
+    let refused = DialOutcome::Failed {
+        error: anyhow::anyhow!("refused"),
+        attempt: 1,
+        next_delay: Duration::from_secs(1),
+    };
+
+    let first = DialTarget {
+        key: PeerKey::Join(0),
+        node: at("dialed", 1),
+    };
+    controller.seek(&mut join, &first, &DialOutcome::Connected { live: true });
+    assert!(sought.load(Ordering::Acquire));
+    assert!(!all_sought.load(Ordering::Acquire));
+    let version_after_first = *membership_rx.borrow();
+    assert!(version_after_first > 0);
+
+    let second = DialTarget {
+        key: PeerKey::Join(1),
+        node: at("dialed", 2),
+    };
+    controller.seek(&mut join, &second, &refused);
+    assert!(all_sought.load(Ordering::Acquire));
+    assert!(*membership_rx.borrow() > version_after_first);
+}
+
 #[tokio::test]
 async fn repeated_failures_lengthen_the_wait_per_peer() {
     let mut retry_managers = HashMap::new();

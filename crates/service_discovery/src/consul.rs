@@ -335,6 +335,23 @@ impl ConsulProviderConfig {
         address.set_path("");
         format!("Consul service {} at {address}", self.service)
     }
+
+    fn log_startup(&self) {
+        info!(
+            "Starting Consul service discovery | {}{} | apply changes as Consul reports them, \
+             reconcile every {}s",
+            self.describe(),
+            self.datacenter
+                .as_ref()
+                .map(|datacenter| format!(" | datacenter: {datacenter}"))
+                .unwrap_or_default(),
+            self.check_interval.as_secs_f64()
+        );
+    }
+
+    fn is_tokenless_default_deny(&self, answer: &Answer) -> bool {
+        answer.entries.is_empty() && answer.default_deny && self.token.is_none()
+    }
 }
 
 fn parse_address(address: &str, https: bool) -> Result<Url, String> {
@@ -690,17 +707,7 @@ pub(super) fn start_consul_discovery(
     host: Arc<dyn DiscoveryHost>,
 ) -> Result<task::JoinHandle<()>, String> {
     let client = config.client()?;
-    info!(
-        "Starting Consul service discovery | {}{} | apply changes as Consul reports them, \
-         reconcile every {}s",
-        config.describe(),
-        config
-            .datacenter
-            .as_ref()
-            .map(|datacenter| format!(" | datacenter: {datacenter}"))
-            .unwrap_or_default(),
-        config.check_interval.as_secs_f64()
-    );
+    config.log_startup();
 
     #[expect(
         clippy::disallowed_methods,
@@ -780,8 +787,7 @@ impl ConsulDiscovery {
     fn take(&mut self, answer: Result<Answer, ConsulError>) -> Duration {
         let read = answer.and_then(|answer| {
             let index = answer.index;
-            let tokenless_deny =
-                answer.entries.is_empty() && answer.default_deny && self.config.token.is_none();
+            let tokenless_deny = self.config.is_tokenless_default_deny(&answer);
             read(answer, &self.config).map(|outcome| (index, tokenless_deny, outcome))
         });
         match read {

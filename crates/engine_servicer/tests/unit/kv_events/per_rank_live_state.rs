@@ -935,7 +935,7 @@ async fn pending_copy_abandon_and_lose_range_and_restart_rank_are_per_rank() {
     }
 
     // `restart_rank` clears only rank 1's LiveState, leaving rank 2 intact.
-    let generation = relay.shared.restart_rank(1, Some(1));
+    let generation = relay.shared.restart_rank(&relay.live, 1, Some(1));
     assert_eq!(generation, 1);
     {
         let all = relay.shared.lock_all();

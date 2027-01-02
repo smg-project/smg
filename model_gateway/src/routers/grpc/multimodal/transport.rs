@@ -21,6 +21,7 @@ use crate::routers::{
     common::snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
     grpc::{
         backend_client::{connected_backend_client, BackendClient},
+        common::runtime_caps::{GrpcPixelTransport, GrpcRuntimeCaps, ImageWireDtypePolicy},
         context::WorkerSelection,
         proto_wrapper::mm_shm_dev_writable,
     },
@@ -454,7 +455,7 @@ fn encoder_dtype_label_with_backend<'a>(
     {
         return Some(dtype.as_str());
     }
-    if spec.runtime_type != RuntimeType::Sglang {
+    if !GrpcRuntimeCaps::of(spec.runtime_type).reads_zmq_ready_encoder_dtype() {
         return None;
     }
     let BackendClient::Zmq(client) = backend? else {
@@ -591,26 +592,23 @@ fn pixels_ride_in_the_message(
     if spec.connection_mode != ConnectionMode::Grpc {
         return false;
     }
-    match spec.runtime_type {
-        RuntimeType::Sglang => true,
-        RuntimeType::TokenSpeed if rdma_lane_stages() => false,
-        RuntimeType::Vllm | RuntimeType::TokenSpeed => match spec
-            .multimodal_tensor_transport
-            .unwrap_or_else(|| mm_transport_defaults().mode)
-        {
-            TransportMode::Inline | TransportMode::Rdma => true,
-            TransportMode::Shm => !mm_shm_dev_writable(),
-            TransportMode::Auto => {
-                !(mm_shm_dev_writable()
-                    && local_shm_namespace_id()
-                        .is_some_and(|local| worker_matches_shm_namespace(worker, local)))
-            }
-        },
-        RuntimeType::Trtllm
-        | RuntimeType::Mlx
-        | RuntimeType::External
-        | RuntimeType::Generic
-        | RuntimeType::Unspecified => false,
+    match GrpcRuntimeCaps::of(spec.runtime_type).grpc_pixel_transport() {
+        GrpcPixelTransport::NotInMessage => return false,
+        GrpcPixelTransport::AlwaysInline => return true,
+        GrpcPixelTransport::TransportModeOrRdma if rdma_lane_stages() => return false,
+        GrpcPixelTransport::TransportMode | GrpcPixelTransport::TransportModeOrRdma => {}
+    }
+    match spec
+        .multimodal_tensor_transport
+        .unwrap_or_else(|| mm_transport_defaults().mode)
+    {
+        TransportMode::Inline | TransportMode::Rdma => true,
+        TransportMode::Shm => !mm_shm_dev_writable(),
+        TransportMode::Auto => {
+            !(mm_shm_dev_writable()
+                && local_shm_namespace_id()
+                    .is_some_and(|local| worker_matches_shm_namespace(worker, local)))
+        }
     }
 }
 
@@ -623,7 +621,7 @@ fn image_wire_dtype_with_backend(
 ) -> Option<EncoderDtype> {
     let label = encoder_dtype_label_with_backend(worker, backend);
     let spec = &worker.metadata().spec;
-    if spec.runtime_type == RuntimeType::Sglang
+    if GrpcRuntimeCaps::of(spec.runtime_type).reads_zmq_ready_encoder_dtype()
         && spec.connection_mode == ConnectionMode::Zmq
         && label.is_none()
         && backend.is_none()
@@ -644,22 +642,18 @@ fn image_wire_dtype(
     device_normalizes: bool,
     overrides: &DtypeOverrides,
 ) -> Option<EncoderDtype> {
-    let dtype = match runtime {
-        RuntimeType::Sglang => sglang_wire_dtype(label),
-        RuntimeType::Vllm if device_normalizes => return None,
-        RuntimeType::Vllm => wire_dtype(
+    let dtype = match GrpcRuntimeCaps::of(runtime).image_wire_dtype_policy() {
+        ImageWireDtypePolicy::Unsupported => return None,
+        ImageWireDtypePolicy::WorkerLabelFloat => sglang_wire_dtype(label),
+        ImageWireDtypePolicy::DeviceNormalizeAwareFloat if device_normalizes => return None,
+        ImageWireDtypePolicy::DeviceNormalizeAwareFloat => wire_dtype(
             resolve_mm_vllm_encoder_input_dtype(overrides.vllm, label).as_str(),
             true,
         ),
-        RuntimeType::TokenSpeed => wire_dtype(
+        ImageWireDtypePolicy::ModalityOverrideFloat => wire_dtype(
             resolve_mm_encoder_input_dtype(overrides.image, overrides.default, label).as_str(),
             false,
         ),
-        RuntimeType::Trtllm
-        | RuntimeType::Mlx
-        | RuntimeType::Generic
-        | RuntimeType::External
-        | RuntimeType::Unspecified => return None,
     };
     (dtype != EncoderDtype::Uint8).then_some(dtype)
 }
