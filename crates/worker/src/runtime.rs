@@ -502,6 +502,7 @@ pub struct PoolRoutingSummary {
     len: usize,
     counts: [AtomicUsize; SUMMARY_BUCKETS],
     seq: AtomicU64,
+    unread_workers: AtomicUsize,
     pending_init: AtomicUsize,
     decode_members: DecodeMembers,
 }
@@ -512,9 +513,16 @@ impl PoolRoutingSummary {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
+            unread_workers: AtomicUsize::new(0),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
             decode_members,
         })
+    }
+
+    /// Whether any member currently holds gateway-local unread prompt-token credit.
+    #[inline(always)]
+    pub fn has_unread(&self) -> bool {
+        self.unread_workers.load(Ordering::Acquire) != 0
     }
 
     /// Precomputed membership signature over the worker handle incarnations in this published pool,
@@ -700,6 +708,7 @@ struct RoutingSummaries {
     inline: [Option<(Weak<PoolRoutingSummary>, usize)>; 4],
     overflow: Vec<(Weak<PoolRoutingSummary>, usize)>,
     published_ready: Option<bool>,
+    unread_active: bool,
 }
 
 impl RoutingSummaries {
@@ -827,6 +836,28 @@ impl RoutingSummaries {
             s.seq.fetch_sub(1, Ordering::Release);
             summary_hook(12);
         }
+    }
+
+    fn note_unread(&mut self, active: bool) {
+        self.unread_active = active;
+        let step = |p: &PoolRoutingSummary, wt: usize| {
+            if active {
+                p.unread_workers.fetch_add(wt, Ordering::Release);
+            } else {
+                p.unread_workers.fetch_sub(wt, Ordering::Release);
+            }
+        };
+        for slot in &mut self.inline {
+            if let Some((w, wt)) = slot.as_ref() {
+                if let Some(s) = w.upgrade() {
+                    step(&s, *wt);
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+        self.overflow
+            .retain(|(w, wt)| w.upgrade().inspect(|s| step(s, *wt)).is_some());
     }
 }
 
@@ -974,6 +1005,7 @@ pub struct WorkerRuntime {
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
+    unread_tokens: AtomicU64,
     load_key: LoadKey,
     load_timeline_enabled: AtomicBool,
     load_timeline: Mutex<LoadTimeline>,
@@ -1672,6 +1704,7 @@ impl WorkerRuntime {
             consecutive_successes: AtomicUsize::new(0),
             total_pending_probes: AtomicUsize::new(0),
             load_counter: AtomicUsize::new(0),
+            unread_tokens: AtomicU64::new(0),
             load_key: LoadKey::for_url(url),
             load_timeline_enabled: AtomicBool::new(false),
             load_timeline: Mutex::new(LoadTimeline::default()),
@@ -2019,9 +2052,13 @@ impl WorkerRuntime {
             return;
         };
         let state = classify_summary_bucket(self.published_state.load(Ordering::Relaxed));
+        let unread = summaries.unread_active;
         loop {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
+                if unread {
+                    summary.unread_workers.fetch_add(1, Ordering::Release);
+                }
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
                 summary.complete_init_step();
             }
@@ -2052,6 +2089,9 @@ impl WorkerRuntime {
     fn attach_routing_summary(&self, summary: &Arc<PoolRoutingSummary>) -> Option<u8> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
             let replaced = guard.push(summary);
+            if guard.unread_active {
+                summary.unread_workers.fetch_add(1, Ordering::Release);
+            }
             let code = self.published_state.load(Ordering::Relaxed);
             self.unlock_and_drain(guard);
             drop(replaced);
@@ -2660,6 +2700,60 @@ impl WorkerRuntime {
         self.load_counter.load(Ordering::Acquire)
     }
 
+    pub fn unread_tokens(&self) -> u32 {
+        u32::try_from(self.unread_tokens.load(Ordering::Acquire)).unwrap_or(u32::MAX)
+    }
+
+    pub fn hold_unread_tokens(self: &Arc<Self>, tokens: u32) -> Option<UnreadTokensGuard> {
+        let n = u64::from(tokens);
+        if n == 0 {
+            return None;
+        }
+        let mut cur = self.unread_tokens.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.unread_tokens.compare_exchange_weak(
+                cur,
+                cur + n,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(UnreadTokensGuard(Arc::clone(self), AtomicU64::new(n))),
+                Err(actual) => cur = actual,
+            }
+        }
+        let mut summaries = self.routing_summaries.lock();
+        self.drain_pending(&mut summaries);
+        if self.unread_tokens.load(Ordering::Relaxed) == 0 {
+            summaries.note_unread(true);
+            self.unread_tokens.store(n, Ordering::Release);
+        } else {
+            self.unread_tokens.fetch_add(n, Ordering::AcqRel);
+        }
+        self.unlock_and_drain(summaries);
+        Some(UnreadTokensGuard(Arc::clone(self), AtomicU64::new(n)))
+    }
+
+    fn release_unread_tokens(&self, n: u64) {
+        let mut cur = self.unread_tokens.load(Ordering::Relaxed);
+        while cur > n {
+            match self.unread_tokens.compare_exchange_weak(
+                cur,
+                cur - n,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+        let mut summaries = self.routing_summaries.lock();
+        self.drain_pending(&mut summaries);
+        if self.unread_tokens.fetch_sub(n, Ordering::AcqRel) == n {
+            summaries.note_unread(false);
+        }
+        self.unlock_and_drain(summaries);
+    }
+
     /// Synchronizes with `load_counter` RMWs via `SeqCst` (flag published under the lock before
     /// reading the counter; each RMW precedes its read of the flag) so no racing update is missed.
     pub fn enable_load_timeline(&self) {
@@ -3241,18 +3335,26 @@ impl WorkerRuntime {
         let mut s = self.routing_summaries.lock();
         self.drain_pending(&mut s);
         s.pending_mutations = s.pending_mutations.wrapping_add_signed(i64::from(delta));
-        let step = |p: &PoolRoutingSummary| match (delta, detach) {
-            (_, true) => _ = p.seq.fetch_or(INVALIDATED_BIT, Ordering::Release),
+        let drop_unread = detach && s.unread_active;
+        let step = |p: &PoolRoutingSummary, wt: usize| match (delta, detach) {
+            (_, true) => {
+                if drop_unread {
+                    p.unread_workers.fetch_sub(wt, Ordering::Release);
+                }
+                _ = p.seq.fetch_or(INVALIDATED_BIT, Ordering::Release);
+            }
             (1, _) => _ = p.seq.fetch_add(EPOCH_STEP + 1, Ordering::Relaxed),
             _ => _ = p.seq.fetch_sub(1, Ordering::Release),
         };
-        let hit = |w: &Weak<PoolRoutingSummary>| w.upgrade().inspect(|p| step(p)).is_some();
+        let hit = |(w, wt): &(Weak<PoolRoutingSummary>, usize)| {
+            w.upgrade().inspect(|p| step(p, *wt)).is_some()
+        };
         for slot in &mut s.inline {
-            if slot.as_ref().is_some_and(|(w, _)| !hit(w)) {
+            if slot.as_ref().is_some_and(|e| !hit(e)) {
                 *slot = None;
             }
         }
-        s.overflow.retain(|(w, _)| hit(w));
+        s.overflow.retain(|e| hit(e));
         if detach {
             s.inline = [const { None }; 4];
             s.overflow.clear();
@@ -3284,6 +3386,28 @@ pub(crate) struct RoutingMutationGuard(Arc<WorkerRuntime>);
 impl Drop for RoutingMutationGuard {
     fn drop(&mut self) {
         self.0.touch_summaries(-1, false);
+    }
+}
+
+/// Releases one request's gateway-local unread prompt-token credit on first byte or drop.
+#[derive(Debug)]
+pub struct UnreadTokensGuard(Arc<WorkerRuntime>, AtomicU64);
+
+impl UnreadTokensGuard {
+    #[inline]
+    pub fn release(&self) {
+        if self.1.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let n @ 1.. = self.1.swap(0, Ordering::AcqRel) {
+            self.0.release_unread_tokens(n);
+        }
+    }
+}
+
+impl Drop for UnreadTokensGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -5626,5 +5750,48 @@ pub(crate) mod tests {
         );
         assert_eq!(runtime.load_at_window(t1, t1), Some(1));
         assert_eq!(runtime.load_at_window(t0, t1), None);
+    }
+
+    #[test]
+    fn pool_summary_tracks_unread_tokens_isolated_and_across_late_or_deferred_attach() {
+        let rt_a = Arc::new(WorkerRuntime::new("http://u-a:8000", WorkerStatus::Ready));
+        let rt_b = Arc::new(WorkerRuntime::new("http://u-b:8000", WorkerStatus::Ready));
+        let sum_a = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt_a)]);
+        let sum_b = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt_b)]);
+        let sum_dup = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt_a), Arc::clone(&rt_a)]);
+        assert!(!sum_a.has_unread());
+        assert!(!sum_b.has_unread());
+        assert!(rt_a.hold_unread_tokens(0).is_none());
+
+        let g1 = rt_a.hold_unread_tokens(12_000).expect("g1");
+        let g2 = rt_a.hold_unread_tokens(u32::MAX).expect("g2");
+        assert_eq!(rt_a.unread_tokens(), u32::MAX);
+        assert!(sum_a.has_unread());
+        assert!(sum_dup.has_unread());
+        assert!(!sum_b.has_unread());
+
+        let late = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt_a)]);
+        assert!(late.has_unread());
+
+        let deferred = {
+            let _held = rt_a.lock_routing_summaries_for_test();
+            PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt_a)])
+        };
+        assert!(deferred.has_unread());
+
+        g1.release();
+        g1.release();
+        assert_eq!(rt_a.unread_tokens(), u32::MAX);
+        assert!(sum_a.has_unread());
+        assert!(late.has_unread());
+        assert!(deferred.has_unread());
+
+        drop(g2);
+        assert_eq!(rt_a.unread_tokens(), 0);
+        assert!(!sum_a.has_unread());
+        assert!(!sum_dup.has_unread());
+        assert!(!late.has_unread());
+        assert!(!deferred.has_unread());
+        assert!(!sum_b.has_unread());
     }
 }

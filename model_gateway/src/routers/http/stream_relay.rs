@@ -120,6 +120,7 @@ where
     let end = if good_head {
         end
     } else {
+        source.release_unread_credit();
         source.end_mirror("error");
         drop(end);
         RequestEnd::default()
@@ -153,6 +154,7 @@ where
                                 mode.arm(&mut flush, timer.as_mut());
                             }
                             Some(Ok(mut bytes)) => {
+                                source.release_unread_credit();
                                 if upstream_sse {
                                     if let Some(times) = source.times.as_mut() {
                                         times.read(&bytes);

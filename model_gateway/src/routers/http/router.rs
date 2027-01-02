@@ -1341,6 +1341,12 @@ impl Router {
                     let worker = worker.as_ref();
                     self.copy_attempt(copies, attempt, served, worker, &body, &mut source);
                 }
+                if outbound.is_ok() && self.policy_registry.engine().is_some() {
+                    let tokens = lease.with_view(|v| {
+                        stream_failure::prompt_unread_tokens(v.tokens, v.text, body.len())
+                    });
+                    source.hold_unread(tokens);
+                }
                 lease.release_dispatch();
                 if let Some(adapter) = decision_adapter.as_mut() {
                     adapter.release_request();
@@ -2428,6 +2434,9 @@ impl Router {
             mark_upstream_answer(&mut response);
             response
         } else {
+            if !status.is_success() {
+                source.release_unread_credit();
+            }
             let response_headers = header_utils::preserve_response_headers(res.headers());
 
             let mut seen = 0u64;
@@ -2440,6 +2449,9 @@ impl Router {
             });
             let stream = stream.inspect(|item| {
                 if let Some(chunk) = item.as_ref().ok().filter(|_| status.is_success()) {
+                    if !chunk.is_empty() {
+                        source.release_unread_credit();
+                    }
                     seen = seen.saturating_add(chunk.len() as u64);
                     oversized |= exceeds_collected(seen);
                 }
@@ -3685,13 +3697,22 @@ impl Router {
         let mut headers_with_trace = parts.headers;
         inject_trace_context_http(&mut headers_with_trace);
 
+        let mut source = RelaySource::new(model_id, route, Arc::clone(worker));
+        if self.policy_registry.engine().is_some() {
+            let len = header_utils::content_length(Some(&headers_with_trace)).unwrap_or(0);
+            source.hold_unread(stream_failure::prompt_unread_tokens(
+                hinted_tokens.as_deref(),
+                None,
+                len,
+            ));
+        }
         let mut response = self
             .send_streamed_request(
                 &headers_with_trace,
                 body,
                 route,
                 usage_target,
-                RelaySource::new(model_id, route, Arc::clone(worker)),
+                source,
                 (&mut g, placed.take_count()),
                 scope,
             )
@@ -4404,6 +4425,10 @@ mod answer_times;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/usage_frame.rs"]
 pub(super) mod usage_frame;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/unread_credit.rs"]
+mod unread_credit;
 
 #[cfg(test)]
 mod tests {
