@@ -6,7 +6,7 @@ use std::{
 use async_trait::async_trait;
 use futures::future::join_all;
 use smg_grpc_client::tokenspeed_encoder::TokenSpeedEncoderClient;
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, workflow::RemovalSelection};
 use tokio::sync::Semaphore;
 use tracing::{debug, error};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
@@ -16,7 +16,10 @@ use crate::{
     app_context::AppContext,
     policies::PolicyRegistry,
     routers::common::snapshot::WorkerRegistry,
-    workflow::data::{require_app_context, WorkerRemovalWorkflowData},
+    workflow::{
+        data::{require_app_context, WorkerRemovalWorkflowData},
+        steps::shared::let_go_unserved,
+    },
 };
 
 /// The worker has already left the routing registry before any task waits here.
@@ -26,22 +29,14 @@ static CACHE_REMOVAL_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_CA
 pub struct RemoveFromPolicyRegistryStep;
 
 impl RemoveFromPolicyRegistryStep {
-    async fn remove_cache_state(
-        policy_registry: Arc<PolicyRegistry>,
-        removals: HashMap<String, HashSet<String>>,
-    ) {
-        if removals.is_empty() {
-            return;
-        }
+    async fn remove_cache_state(remove: impl FnOnce() + Send + 'static) {
         let Ok(permit) = CACHE_REMOVAL_PERMITS.acquire().await else {
             error!("Cache-removal semaphore closed");
             return;
         };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            for (model_id, worker_urls) in removals {
-                policy_registry.remove_workers_from_cache_aware(&model_id, &worker_urls);
-            }
+            remove();
         })
         .await;
 
@@ -56,6 +51,40 @@ impl RemoveFromPolicyRegistryStep {
             TokenSpeedEncoderClient::forget_cached(url);
         }
     }
+
+    fn retire_labels(registry: &WorkerRegistry, policies: &PolicyRegistry, models: Vec<String>) {
+        for model in models {
+            policies.on_model_unserved_if(&model, || !registry.serves_model_locally(&model));
+        }
+    }
+
+    async fn forget_registration(app: &AppContext, worker: &Arc<dyn Worker>) {
+        // The monitor checks the current stream owner under its slot lock.
+        // Retire a stale stream, but never a same-URL successor's subscription.
+        forget_cache_events(app, worker.url()).await;
+        let models = WorkerRegistry::policy_model_ids(worker);
+        if !app.policy_registry.keeps_classic_policies() {
+            Self::retire_labels(&app.worker_registry, &app.policy_registry, models);
+            return;
+        }
+
+        // Recheck URL ownership separately when blocking policy eviction starts.
+        let registry = Arc::clone(&app.worker_registry);
+        let policies = Arc::clone(&app.policy_registry);
+        let worker = Arc::clone(worker);
+        Self::remove_cache_state(move || {
+            let url = worker.url();
+            if let Some(_claim) = registry.claim_url_cleanup(url) {
+                policies.remove_worker_from_policies(url);
+                let urls = HashSet::from([url.to_owned()]);
+                for model in &models {
+                    policies.remove_workers_from_cache_aware(model, &urls);
+                }
+            }
+            Self::retire_labels(&registry, &policies, models);
+        })
+        .await;
+    }
 }
 
 #[async_trait]
@@ -65,6 +94,12 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
         context: &mut WorkflowContext<WorkerRemovalWorkflowData>,
     ) -> WorkflowResult<StepResult> {
         let app_context = require_app_context(context.data.host.as_ref())?;
+        if matches!(context.data.config.selection, RemovalSelection::Exact(_)) {
+            for removed in &context.data.removed_workers {
+                Self::forget_registration(app_context, removed).await;
+            }
+            return Ok(StepResult::Success);
+        }
         let workers_to_remove = context
             .data
             .actual_workers_to_remove
@@ -124,18 +159,22 @@ impl RemoveFromPolicyRegistryStep {
                     .insert(worker.url().to_string());
             }
         }
-        Self::remove_cache_state(Arc::clone(&app_context.policy_registry), cache_removals).await;
+        if !cache_removals.is_empty() {
+            let policies = Arc::clone(&app_context.policy_registry);
+            Self::remove_cache_state(move || {
+                for (model, urls) in cache_removals {
+                    policies.remove_workers_from_cache_aware(&model, &urls);
+                }
+            })
+            .await;
+        }
 
         let models: HashSet<String> = workers_to_remove
             .iter()
             .chain(removed_workers)
             .flat_map(WorkerRegistry::policy_model_ids)
             .collect();
-        for model_id in &models {
-            if !app_context.worker_registry.serves_model_locally(model_id) {
-                app_context.policy_registry.on_model_unserved(model_id);
-            }
-        }
+        let_go_unserved(app_context, models);
 
         debug!(
             "Removed {} worker(s) from policy registry",

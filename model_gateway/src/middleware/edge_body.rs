@@ -1,6 +1,6 @@
 //! The one body wrapper of the HTTP edge; inner layers hand it their duties through the response's
-//! extensions (`BodyDuties`). A layer that rebuilds a response without its extensions drops them:
-//! the permit and keep-alive end with the head, and the span closes unpolled.
+//! extensions (`BodyDuties`). Keep the parts when rebuilding the same answer. For a different
+//! answer use `BodyDuties::replace`: only the delivery lifetime follows the replacement.
 
 use std::{
     pin::Pin,
@@ -17,6 +17,7 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use smg_worker::dispatch::Delivery;
 
 use super::{
     logging::SpanDuty,
@@ -38,6 +39,7 @@ pub(crate) trait Permit: Send {
 
 #[derive(Default)]
 pub(crate) struct BodyDuties {
+    delivery: Option<Delivery>,
     pub(crate) permit: Option<Box<dyn Permit>>,
     pub(crate) keep_alive: Option<KeepAlive>,
     pub(crate) head_at: Option<Instant>,
@@ -71,6 +73,28 @@ impl BodyDuties {
             .extensions_mut()
             .get_or_insert_default::<DutySlot>();
         fill(&mut slot.0.duties.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    pub(crate) fn hold_for_delivery(response: &mut Response, delivery: Delivery) {
+        Self::hand(response, |duties| duties.delivery = Some(delivery));
+    }
+
+    /// Discard the old head and its body-specific duties. Never carry the old producer's
+    /// failure cell, admission decision, timers or span into the new response.
+    pub(crate) fn replace(parts: http::response::Parts, mut replacement: Response) -> Response {
+        if let Some(slot) = parts.extensions.get::<DutySlot>() {
+            let delivery = slot
+                .0
+                .duties
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .delivery
+                .take();
+            if let Some(delivery) = delivery {
+                Self::hold_for_delivery(&mut replacement, delivery);
+            }
+        }
+        replacement
     }
 
     pub(crate) fn take(response: &mut Response) -> Self {
@@ -135,7 +159,8 @@ impl Drop for BodyDuties {
 }
 
 pub(crate) struct EdgeBody {
-    inner: Body,
+    inner: Option<Body>,
+    delivery: Option<Delivery>,
     guard: Option<InFlightGuard>,
     tracker: Arc<InFlightRequestTracker>,
     outcome: ResponseOutcome,
@@ -148,7 +173,6 @@ pub(crate) struct EdgeBody {
     /// be sent (the answer to a HEAD request), not cut short by the client.
     polled: bool,
     first_data_out: bool,
-    ended: bool,
 }
 
 impl EdgeBody {
@@ -161,7 +185,8 @@ impl EdgeBody {
         mut duties: BodyDuties,
     ) -> Self {
         let mut body = Self {
-            inner,
+            inner: Some(inner),
+            delivery: duties.delivery.take(),
             guard: Some(guard),
             tracker,
             outcome,
@@ -172,16 +197,16 @@ impl EdgeBody {
             failure: duties.failure.take(),
             polled: false,
             first_data_out: false,
-            ended: false,
         };
         // An already-complete body (an empty unary response) may never be polled: finish it now.
-        if body.inner.is_end_stream() {
+        if body.is_end_stream() {
             body.finished_unpolled();
         }
         body
     }
 
     fn release(&mut self) {
+        self.delivery = None;
         if let Some(guard) = self.guard.take() {
             // Drop before reading len() so the gauge reflects the decrement.
             drop(guard);
@@ -238,7 +263,8 @@ impl EdgeBody {
     }
 
     fn end_before_first_byte(&mut self) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        self.ended = true;
+        // Close the relay receiver now, even if the consumer retains this ended wrapper.
+        self.inner = None;
         self.finished();
         Poll::Ready(None)
     }
@@ -256,10 +282,10 @@ impl HttpBody for EdgeBody {
         // `get_mut` is sound.
         let this = self.get_mut();
         this.polled = true;
-        if this.ended {
+        let Some(inner) = &mut this.inner else {
             return Poll::Ready(None);
-        }
-        match Pin::new(&mut this.inner).poll_frame(cx) {
+        };
+        match Pin::new(inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     if !this.data_frame_allowed() {
@@ -271,7 +297,7 @@ impl HttpBody for EdgeBody {
                 }
                 // At its end a consumer may stop polling and never ask for the None, under the
                 // http_body contract (an HTTP/1.1 server stops at the declared length).
-                if this.progress.frame_out(&frame, this.inner.is_end_stream()) {
+                if this.progress.frame_out(&frame, this.is_end_stream()) {
                     this.finished();
                 }
                 Poll::Ready(Some(Ok(frame)))
@@ -302,11 +328,13 @@ impl HttpBody for EdgeBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.ended || self.inner.is_end_stream()
+        self.inner.as_ref().is_none_or(HttpBody::is_end_stream)
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        self.inner
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), HttpBody::size_hint)
     }
 }
 
@@ -341,6 +369,9 @@ pub(crate) fn at_the_edge(mut response: Response) -> Response {
         ))
     })
 }
+
+#[cfg(test)]
+pub(crate) use tests::{attach_worker_drain, fenced_response_permit, read_buffered_at_edge};
 
 #[cfg(test)]
 #[path = "../../tests/unit/middleware/edge_body/tests.rs"]

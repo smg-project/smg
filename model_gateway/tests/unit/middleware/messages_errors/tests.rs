@@ -105,6 +105,46 @@ fn assert_envelope(json: &Value, error_type: &str, message: &str) {
 }
 
 #[tokio::test]
+async fn messages_error_rewrite_keeps_the_answer_until_delivery() {
+    use http_body_util::BodyExt;
+    use smg_worker::dispatch::DrainState::{Drained, Stopped};
+
+    use crate::{
+        middleware::{edge_body::attach_worker_drain, HttpMetricsLayer},
+        observability::inflight_tracker::InFlightRequestTracker,
+    };
+
+    let cut = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+        std::io::Error::other("cut"),
+    )]));
+    for (body, message) in [
+        (Body::from(r#"{"error":{"message":"no"}}"#), "no"),
+        (cut, "Bad Request"),
+    ] {
+        let mut answer = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(body)
+            .unwrap();
+        let gate = attach_worker_drain(&mut answer);
+        let mut slot = Some(answer);
+        let inner = tower::service_fn(move |_: Request| {
+            std::future::ready(Ok::<_, Infallible>(slot.take().unwrap()))
+        });
+        let service = HttpMetricsLayer::new(InFlightRequestTracker::new())
+            .layer(MessagesErrorEnvelopeLayer.layer(inner));
+        let request = Request::post("/v1/messages").body(Body::empty()).unwrap();
+        let response = service.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let mut body = response.into_body();
+        assert_eq!(gate.state(), Stopped);
+        let bytes = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(gate.state(), Drained);
+        let value = serde_json::from_slice(&bytes).unwrap();
+        assert_envelope(&value, "invalid_request_error", message);
+    }
+}
+
+#[tokio::test]
 async fn gateway_envelopes_become_messages_envelopes() {
     let (status, headers, json) = call("POST", "/v1/messages", &[]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

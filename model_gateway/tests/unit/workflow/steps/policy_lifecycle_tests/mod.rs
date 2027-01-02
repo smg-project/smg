@@ -13,7 +13,7 @@ use smg_worker::{
     identity::basic::Worker,
     jobs::WorkerJobAsker,
     kv_events::{SubscriptionKind, MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS},
-    workflow::RemoveFromWorkerRegistryStep,
+    workflow::{RemovalSelection, RemoveFromWorkerRegistryStep},
 };
 use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
 
@@ -125,7 +125,7 @@ fn removal_of(
     let url = worker.url().to_string();
     let mut data = create_worker_removal_workflow_data(
         url.clone(),
-        None,
+        RemovalSelection::ByUrl(None),
         Arc::clone(app_context),
         WorkerJobAsker::Api,
     );
@@ -180,7 +180,7 @@ async fn a_batch_removal_starts_all_its_kv_cleanups_in_one_poll() {
         .expect("the sink-removal semaphore is open");
     let mut data = create_worker_removal_workflow_data(
         workers[0].url().to_string(),
-        None,
+        RemovalSelection::ByUrl(None),
         Arc::clone(&app_context),
         WorkerJobAsker::Api,
     );
@@ -446,6 +446,200 @@ async fn a_removal_takes_the_policy_of_the_worker_a_replacement_put_in_its_place
         .get_by_url("http://w1:8000")
         .is_none());
     assert_eq!(policy_of(&app_context, "qwen"), None);
+}
+
+async fn detach_exact(
+    app: &Arc<AppContext>,
+    url: &str,
+) -> WorkflowContext<WorkerRemovalWorkflowData> {
+    let registry = &app.worker_registry;
+    let id = registry.get_id_by_url(url).unwrap();
+    let mut ctx = removal_of(app, registry.get(&id).unwrap());
+    ctx.data.config.selection =
+        RemovalSelection::Exact(registry.observe_http_drain(&id).unwrap().into_parts().0);
+    RemoveFromWorkerRegistryStep
+        .execute(&mut ctx)
+        .await
+        .unwrap();
+    ctx
+}
+
+#[tokio::test]
+async fn strict_cleanup_republishes_labels_only_after_the_last_worker_leaves() {
+    let app = app_context();
+    assert_eq!(app.worker_registry.url_cleanup_wait(), None);
+    let url = "http://labelled:8000";
+    register(&app, worker(url, "m"), "random").await;
+    assert_eq!(policy_of(&app, "m"), Some("random"));
+
+    for rejoin in [true, false] {
+        let mut ctx = detach_exact(&app, url).await;
+        if rejoin {
+            register(&app, worker(url, "m"), "power_of_two").await;
+        }
+        RemoveFromPolicyRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(policy_of(&app, "m"), rejoin.then_some("random"));
+    }
+    assert_eq!(
+        app.policy_registry.placing_profile("m").as_deref(),
+        Some("round_robin")
+    );
+    register(&app, worker(url, "m"), "power_of_two").await;
+    assert_eq!(policy_of(&app, "m"), Some("power_of_two"));
+}
+
+#[tokio::test]
+async fn strict_cleanup_keeps_a_shadow_successor_but_releases_the_live_models_label() {
+    let app = app_context();
+    assert_eq!(app.worker_registry.url_cleanup_wait(), None);
+    let url = "http://shadow-rejoin:8000";
+    register(&app, worker(url, "m"), "random").await;
+    assert_eq!(policy_of(&app, "m"), Some("random"));
+    let mut ctx = detach_exact(&app, url).await;
+
+    let shadow: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m"))
+            .label(smg_worker::labels::SHADOW_LABEL, "candidate")
+            .build(),
+    );
+    register(&app, Arc::clone(&shadow), "least_load").await;
+    RemoveFromPolicyRegistryStep
+        .execute(&mut ctx)
+        .await
+        .unwrap();
+
+    assert!(Arc::ptr_eq(
+        &app.worker_registry.get_by_url(url).unwrap(),
+        &shadow
+    ));
+    assert!(app.worker_registry.has_shadow_at(url));
+    assert_eq!(policy_of(&app, "m"), None);
+    register(&app, worker("http://live:8000", "m"), "power_of_two").await;
+    assert_eq!(policy_of(&app, "m"), Some("power_of_two"));
+}
+
+#[tokio::test]
+async fn an_engine_retires_labels_without_waiting_for_a_shared_registrys_url_claim() {
+    use std::time::Duration;
+
+    let app = app_context();
+    let registry = &app.worker_registry;
+    // A classic owner sharing this registry still needs publication guards.
+    registry.enable_url_cleanup(Duration::from_secs(300));
+    let url = "http://shared-registry:8000";
+    register(&app, worker(url, "m"), "random").await;
+    assert_eq!(policy_of(&app, "m"), Some("random"));
+    let mut ctx = detach_exact(&app, url).await;
+    let _held = registry.claim_url_cleanup(url).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        RemoveFromPolicyRegistryStep.execute(&mut ctx),
+    )
+    .await
+    .expect("engine label retirement waited on a classic URL purge")
+    .unwrap();
+    assert_eq!(policy_of(&app, "m"), None);
+}
+
+#[tokio::test]
+async fn exact_cleanup_retires_only_a_stream_with_no_current_owner() {
+    for rejoin in [false, true] {
+        let mut app = (*app_context()).clone();
+        let monitor = Arc::new(KvEventMonitor::new());
+        monitor.set_worker_registry(&app.worker_registry);
+        app.kv_event_monitor = Some(monitor.clone());
+        let app = Arc::new(app);
+        let registry = &app.worker_registry;
+        let url = "http://127.0.0.1:8000";
+        let streaming_worker = || -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new("streaming"))
+                    .build(),
+            )
+        };
+        let prior = streaming_worker();
+        let id = registry.register(prior.clone()).unwrap();
+        monitor
+            .on_worker_added(&prior, SubscriptionKind::Events)
+            .await;
+        assert!(registry.replace(&id, worker(url, "m")));
+        let mut ctx = detach_exact(&app, url).await;
+        if rejoin {
+            let next = streaming_worker();
+            registry.register(next.clone()).unwrap();
+            monitor
+                .on_worker_added(&next, SubscriptionKind::Events)
+                .await;
+        }
+        assert!(monitor.get_indexer("streaming").is_some());
+        RemoveFromPolicyRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(monitor.get_indexer("streaming").is_some(), rejoin);
+        monitor.stop().await;
+    }
+}
+
+#[test]
+fn classic_strict_cleanup_rechecks_publication_when_blocking_work_starts() {
+    use tokio::sync::oneshot;
+
+    // Hold only this runtime's blocking thread, not the process-wide cache semaphore.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let url = "http://strict-cleanup:8000";
+        for successor in [Some("m"), Some("other"), None] {
+            let app = classic_app_context(RouterConfig::default());
+            assert_eq!(
+                app.worker_registry.url_cleanup_wait(),
+                Some(std::time::Duration::from_secs(300))
+            );
+            register(&app, worker(url, "m"), "cache_aware").await;
+            let mut ctx = detach_exact(&app, url).await;
+            let policy = app.policy_registry.get_policy("m").unwrap();
+            let tree = policy
+                .as_any()
+                .downcast_ref::<CacheAwarePolicy>()
+                .unwrap()
+                .string_tree("m")
+                .unwrap();
+            let (release, hold) = oneshot::channel();
+            let held = tokio::task::spawn_blocking(move || hold.blocking_recv());
+            let cleanup = RemoveFromPolicyRegistryStep.execute(&mut ctx);
+            tokio::pin!(cleanup);
+            assert!(futures::poll!(&mut cleanup).is_pending());
+            if let Some(model) = successor {
+                register(&app, worker(url, model), "cache_aware").await;
+            }
+            tree.insert_text("a prompt served at this address", url);
+            release.send(()).unwrap();
+            held.await.unwrap().unwrap();
+            cleanup.await.unwrap();
+            assert_eq!(
+                classic::policy_of(&app, "m").is_some(),
+                successor == Some("m")
+            );
+            assert_eq!(
+                tree.get_tenant_char_count().contains_key(url),
+                successor.is_some()
+            );
+            if let Some(model) = successor {
+                assert_eq!(classic::policy_of(&app, model), Some("cache_aware"));
+            }
+        }
+    });
 }
 
 #[tokio::test]

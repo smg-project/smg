@@ -1384,11 +1384,17 @@ impl PolicyRegistry {
     /// Drops `model_id`'s policy once no worker of this node serves the model, so a later
     /// registration builds the policy its own labels name.
     pub fn on_model_unserved(&self, model_id: &str) {
+        self.on_model_unserved_if(model_id, || true);
+    }
+
+    /// Serialize the final membership check with `on_worker_added`, not with
+    /// registry writes: applying a changed label can itself publish the fleet.
+    pub(crate) fn on_model_unserved_if(&self, model_id: &str, unserved: impl FnOnce() -> bool) {
         if !self.classic {
-            self.host.on_model_unserved(model_id);
+            self.host.on_model_unserved_if(model_id, unserved);
             return;
         }
-        if let Some((_, policy)) = self.model_policies.remove(model_id) {
+        if let Some((_, policy)) = self.model_policies.remove_if(model_id, |_, _| unserved()) {
             info!(
                 "Removed policy {} for model {} (no worker of this node serves it)",
                 policy.name(),
@@ -1656,8 +1662,8 @@ impl EngineHost {
         self.relabelled(|labels, engine| labels.registered(engine, model_id, hint));
     }
 
-    pub(crate) fn on_model_unserved(&self, model_id: &str) {
-        self.relabelled(|labels, engine| labels.unserved(engine, model_id));
+    pub(crate) fn on_model_unserved_if(&self, model_id: &str, unserved: impl FnOnce() -> bool) {
+        self.relabelled(|labels, engine| labels.unserved_if(engine, model_id, unserved));
     }
 
     /// `change` says whether a new spec took effect; the maker of that spec has joined its needs.

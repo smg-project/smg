@@ -117,6 +117,10 @@ struct ParameterSchema {
     schema_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     items: Option<Box<ParameterSchema>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'static str>,
+    #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
+    values: Option<&'static [&'static str]>,
 }
 
 impl ParameterSchema {
@@ -124,6 +128,8 @@ impl ParameterSchema {
         Self {
             schema_type: schema_type.to_string(),
             items: None,
+            format: None,
+            values: None,
         }
     }
 
@@ -131,6 +137,8 @@ impl ParameterSchema {
         Self {
             schema_type: "array".to_string(),
             items: Some(Box::new(Self::of(item_type))),
+            format: None,
+            values: None,
         }
     }
 }
@@ -527,6 +535,109 @@ fn refused_with(
     responses
 }
 
+const DRAIN_SCOPE: &str = "For this registration, stopped prevents new regular HTTP serving handoffs by this gateway, not later socket writes by admitted attempts. \
+    drained additionally means all owners of uploads and upstream and downstream responses have finished or been dropped. An idle registration can go directly to drained. \
+    A PATCH, label refresh or replacement can create a new registration at the same URL. Even when the new registration is drained, work admitted under an earlier registration may still be running on the same backend. \
+    Receipts also exclude realtime sessions, /engine_metrics, cache flush, profiling, health probes, other management traffic and detached backend work.";
+
+fn worker_drain_schema(status: bool) -> Value {
+    let mut properties = serde_json::json!({
+        "worker_id": {"type": "string"},
+        "registration_revision": {"type": "integer", "minimum": 0, "maximum": u64::MAX},
+        "gateway_instance_id": {
+            "type": "string", "format": "uuid",
+            "description": "The issuing gateway's instance_id returned by /inflight"
+        },
+        "receipt_id": {"type": "string", "format": "uuid"},
+        "status_url": {"type": "string", "description": "Relative path to poll on the issuing gateway"}
+    });
+    let mut required = vec![
+        "worker_id",
+        "registration_revision",
+        "gateway_instance_id",
+        "receipt_id",
+        "status_url",
+    ];
+    if status {
+        properties["state"] = serde_json::json!({
+            "type": "string",
+            "enum": ["pending", "stopped", "drained", "not_proven"],
+            "description": format!("pending does not prove a fence and can persist after a failed job. {DRAIN_SCOPE} not_proven means this registration was removed or replaced before fencing.")
+        });
+        properties["reason"] = serde_json::json!({
+            "type": "string", "enum": ["registration_changed"],
+            "description": "Present only when state is not_proven"
+        });
+        required.push("state");
+    }
+    serde_json::json!({
+        "type": "object", "additionalProperties": false,
+        "properties": properties, "required": required
+    })
+}
+
+fn plain_text() -> MediaType {
+    MediaType {
+        schema: serde_json::json!({"type": "string"}),
+    }
+}
+
+fn drain_middleware_responses(edge_error: &str) -> BTreeMap<String, Response> {
+    let mut content = json_content(edge_error);
+    content.insert("text/plain".into(), plain_text());
+    let mut responses = status_response(
+        "413",
+        edge_error,
+        "request_body_too_large: declared Content-Length exceeds the gateway limit",
+    );
+    responses.insert("401".into(), Response {
+        description: "Missing or invalid credentials. Control-plane authentication returns plain text; the shared-key fallback returns JSON with error.code invalid_api_key.".into(),
+        content: Some(content),
+    });
+    responses
+}
+
+fn worker_deletion_responses(worker_error: &str, edge_error: &str) -> BTreeMap<String, Response> {
+    let accepted = inline_status_response(
+        "Removal queued or deferred, not necessarily fenced. Losing this response does not cancel an accepted job. \
+         Repeated strict DELETEs for the same registration reuse its receipt without extending its lifetime of up to 48 hours from the original reservation. \
+         At capacity the gateway evicts the oldest eligible terminal receipt (drained or not_proven) at reservation time. \
+         Receipts with submissions in progress and live pending or stopped receipts are not eligible.",
+        serde_json::json!({
+            "type": "object", "additionalProperties": false,
+            "properties": {
+                "status": {"type": "string", "enum": ["accepted"]},
+                "worker_id": {"type": "string"},
+                "message": {"type": "string"},
+                "drain": schema_ref("DrainReceipt")
+            },
+            "required": ["status", "worker_id", "message"]
+        }),
+    );
+    let mut responses = refused_with(drain_middleware_responses(edge_error), worker_error);
+    responses.insert("202".into(), accepted);
+    responses.insert(
+        "403".into(),
+        Response {
+            description: "The control-plane admin role is required to remove a worker.".into(),
+            content: Some(BTreeMap::from([("text/plain".into(), plain_text())])),
+        },
+    );
+    responses.insert("503".into(), inline_status_response(
+        "A top-level code of WORKER_DRAIN_RECEIPTS_FULL means a new receipt was required but none of the gateway's 4,096 slots could be reclaimed. This request submitted no removal. An error.code of server_shutting_down means the gateway stopped waiting for an answer; the removal may still run.",
+        serde_json::json!({"oneOf": [schema_ref(worker_error), schema_ref(edge_error)]}),
+    ));
+    for (code, description) in [
+        ("400", "BAD_REQUEST: invalid worker UUID, unknown query key, or duplicate or invalid drain_mode. Only drain_mode=strict is accepted. Strict removal requires health.drain_settle_secs below 86400 seconds."),
+        ("404", "WORKER_NOT_FOUND: the worker ID is unknown"),
+        ("409", "WORKER_CONTROLLER_OWNED: the controller owns the worker list; WORKER_DRAIN_UNSUPPORTED: strict removal requires one locally managed regular HTTP worker in regular HTTP mode, without IGW, external providers, mesh imports, discovery ownership, DP ranks or Realtime support"),
+        ("500", "INTERNAL_SERVER_ERROR: the removal could not be queued. If an audited mutation task fails to return an answer, the response has no body."),
+    ] {
+        responses.extend(status_response(code, worker_error, description));
+    }
+    responses
+}
+
 fn no_content_response(desc: &str) -> BTreeMap<String, Response> {
     let mut responses = BTreeMap::new();
     responses.insert(
@@ -546,6 +657,12 @@ fn path_param(name: &str) -> Parameter {
         required: true,
         schema: ParameterSchema::of("string"),
     }
+}
+
+fn uuid_path_param(name: &str) -> Parameter {
+    let mut parameter = path_param(name);
+    parameter.schema.format = Some("uuid");
+    parameter
 }
 
 fn optional_query_param(name: &str) -> Parameter {
@@ -633,6 +750,7 @@ pub const CONTROL_PLANE_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/workers/{worker_id}"),
     ("PATCH", "/workers/{worker_id}"),
     ("DELETE", "/workers/{worker_id}"),
+    ("GET", "/worker-drains/{gateway_instance_id}/{receipt_id}"),
 ];
 
 pub const RL_CONTROL_PLANE_ROUTES: &[(&str, &str)] = &[
@@ -755,10 +873,26 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         PathItem {
             post: Some(operation(
                 "cancelResponse",
-                "Cancel an in-progress response",
+                "Cancel an in-progress response. HTTP fan-out skips strictly fenced regular workers. \
+                 Decode workers and exempt workers are unaffected. Drain receipts do not track detached backend work.",
                 Some(response_id_param.clone()),
                 None,
-                json_response(&resp_name, "Cancel an in-progress response"),
+                {
+                    let mut responses = json_response(
+                        &resp_name,
+                        "The first 2xx ends the search. Otherwise a worker refusal takes priority over a transport or body read failure, and either takes priority over a 404. Skipped workers do not count.",
+                    );
+                    for (status, reason) in [
+                        ("404", "A 404 can miss the response holder if that worker was skipped. It does not prove the response is absent or cancelled."),
+                        ("503", "When all targeted branches are strictly fenced, the gateway returns a local error with error.code worker_draining without contacting a worker."),
+                    ] {
+                        responses.insert(status.into(), Response {
+                            description: format!("{reason} Local errors use JSON {error_name}. An attempted worker's failure can instead pass through with its own media type and body, including arbitrary JSON."),
+                            content: Some(BTreeMap::from([("*/*".into(), MediaType { schema: serde_json::json!({}) })])),
+                        });
+                    }
+                    responses
+                },
             )),
             ..PathItem::default()
         },
@@ -845,6 +979,8 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
     let worker_info_name = collect_schema(schema_for!(WorkerInfo), &mut schemas)?;
     let worker_update_name = collect_schema(schema_for!(WorkerUpdateRequest), &mut schemas)?;
     let worker_error_name = collect_schema(schema_for!(WorkerErrorResponse), &mut schemas)?;
+    schemas.insert("DrainReceipt".to_string(), worker_drain_schema(false));
+    schemas.insert("DrainStatus".to_string(), worker_drain_schema(true));
 
     let worker_accepted_schema = serde_json::json!({
         "type": "object",
@@ -968,21 +1104,53 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Update a worker: priority, cost, labels, API key or health checks",
                 Some(worker_id_param.clone()),
                 Some(json_body(&worker_update_name)),
-                refused_with(
-                    worker_accepted_response("Worker update accepted"),
-                    &worker_error_name,
-                ),
+                {
+                    let mut responses = refused_with(
+                        worker_accepted_response("Worker update accepted"),
+                        &worker_error_name,
+                    );
+                    responses.extend(status_response(
+                        "409",
+                        &worker_error_name,
+                        "Worker update conflict. WORKER_ALREADY_EXISTS with Retry-After means this registration is permanently fenced. Do not retry PATCH. Retry DELETE with drain_mode=strict after the indicated delay only if removal failed and the same registration is still current.",
+                    ));
+                    responses
+                },
             )),
             delete: Some(operation(
                 "deleteWorker",
-                "Remove a worker",
-                Some(worker_id_param),
+                &format!("Remove a worker. Omit drain_mode for ordinary removal without a receipt. drain_mode=strict targets only the observed registration and returns a gateway-local receipt. Once applied, its dispatch fence is permanent even if removal fails. A replacement registration is not removed. An unsent request refused by this fence receives 503 worker_draining without retry or reselection. Ordinary removal and replacement do not install this fence. {DRAIN_SCOPE}"),
+                Some({
+                    let mut params = worker_id_param;
+                    params.push(typed_query_param("drain_mode", ParameterSchema {
+                        values: Some(&["strict"]),
+                        ..ParameterSchema::of("string")
+                    }));
+                    params
+                }),
                 None,
-                refused_with(
-                    worker_accepted_response("Worker deletion accepted"),
-                    &worker_error_name,
-                ),
+                worker_deletion_responses(&worker_error_name, &error_name),
             )),
+        },
+    );
+    paths.insert(
+        "/worker-drains/{gateway_instance_id}/{receipt_id}".to_string(),
+        PathItem {
+            get: Some(operation(
+                "getWorkerDrain",
+                "Read a worker drain receipt on the issuing gateway",
+                Some(vec![uuid_path_param("gateway_instance_id"), uuid_path_param("receipt_id")]),
+                None,
+                {
+                    let mut responses = drain_middleware_responses(&error_name);
+                    responses.extend(json_response("DrainStatus", "Current registration status on the issuing gateway. Cache-Control: no-store covers receipt lookup, authentication and UUID validation responses, not errors generated by outer middleware."));
+                    responses.extend(status_response("400", &worker_error_name, "BAD_REQUEST: invalid gateway or receipt UUID"));
+                    responses.extend(status_response("404", &worker_error_name, "WORKER_DRAIN_NOT_FOUND: missing, expired, evicted or foreign receipt; not proof of completion"));
+                    responses.extend(status_response("503", &error_name, "server_shutting_down: the gateway stopped waiting for the lookup"));
+                    responses
+                },
+            )),
+            ..PathItem::default()
         },
     );
 

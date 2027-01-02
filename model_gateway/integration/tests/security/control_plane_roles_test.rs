@@ -37,7 +37,7 @@ const WRITE_ROUTES: &[(&str, &str)] = &[
     ("POST", "/heap_profile"),
 ];
 
-pub(super) fn control_plane_auth() -> ControlPlaneAuthState {
+pub(super) fn control_plane_auth(audit_enabled: bool) -> ControlPlaneAuthState {
     ControlPlaneAuthState::new(
         ControlPlaneAuthConfig {
             jwt: None,
@@ -45,7 +45,7 @@ pub(super) fn control_plane_auth() -> ControlPlaneAuthState {
                 ApiKeyEntry::new("admin", "Admin", ADMIN_KEY, Role::Admin),
                 ApiKeyEntry::new("reader", "Reader", USER_KEY, Role::User),
             ],
-            audit_enabled: false,
+            audit_enabled,
         },
         None,
     )
@@ -85,13 +85,132 @@ fn reached_the_handler(status: StatusCode) -> bool {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test owns both loopback servers and aborts them on completion"
+)]
+async fn control_plane_worker_drain_split_listener() {
+    use std::time::Duration;
+
+    use axum::http::header::CACHE_CONTROL;
+    use serde_json::{json, Value};
+    use tokio::{net::TcpListener, task::JoinHandle};
+
+    async fn serve(app: Router) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, task)
+    }
+
+    const SERVING: &str = "drain-serving-key";
+    let mut config = TestRouterConfig::round_robin(4359);
+    config.api_key = Some(SERVING.into());
+    let ctx = AppTestContext::new_with_config(config, vec![TestWorkerConfig::healthy(20359)]).await;
+    let id = ctx
+        .app_context
+        .worker_registry
+        .get_id_by_url(ctx.worker_url_for(20359))
+        .unwrap();
+    let apps = ctx.create_apps_with_auth(Some(control_plane_auth(false)), true);
+    let (admin, admin_server) = serve(apps.admin.unwrap()).await;
+    let (data, data_server) = serve(apps.data).await;
+    let client = smg::server::http_client_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    let served = client
+        .post(format!("{data}/generate"))
+        .bearer_auth(SERVING)
+        .json(&json!({"text":"hi", "stream":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), StatusCode::OK);
+    let delete = |key| {
+        client
+            .delete(format!("{admin}/workers/{}?drain_mode=strict", id.as_str()))
+            .bearer_auth(key)
+    };
+    let forbidden = delete(USER_KEY).send().await.unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    assert!(forbidden.headers()[CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+    let accepted = delete(ADMIN_KEY).send().await.unwrap();
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let body: Value = accepted.json().await.unwrap();
+    let receipt = &body["drain"];
+    let path = receipt["status_url"].as_str().unwrap();
+    let lookup = |path: &str| client.get(format!("{admin}{path}"));
+    for key in [USER_KEY, ADMIN_KEY] {
+        let response = lookup(path).bearer_auth(key).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        let mut status: Value = response.json().await.unwrap();
+        let state = status.as_object_mut().unwrap().remove("state").unwrap();
+        assert!(matches!(
+            state.as_str(),
+            Some("pending" | "stopped" | "drained")
+        ));
+        assert_eq!(&status, receipt);
+    }
+    for request in [lookup(path), lookup(path).bearer_auth(SERVING)] {
+        let denied = request.send().await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(denied.headers()[CACHE_CONTROL], "no-store");
+        assert!(denied.headers()[CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain"));
+    }
+    let hidden = client
+        .get(format!("{data}{path}"))
+        .bearer_auth(ADMIN_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    let gateway = receipt["gateway_instance_id"].as_str().unwrap();
+    let token = receipt["receipt_id"].as_str().unwrap();
+    for (path, status, code) in [
+        (
+            path.replace(gateway, "bad"),
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        ),
+        (
+            path.replace(token, "bad"),
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        ),
+        (
+            path.replace(token, "00000000-0000-0000-0000-000000000000"),
+            StatusCode::NOT_FOUND,
+            "WORKER_DRAIN_NOT_FOUND",
+        ),
+    ] {
+        let response = lookup(&path).bearer_auth(USER_KEY).send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(response.json::<Value>().await.unwrap()["code"], code);
+    }
+    admin_server.abort();
+    data_server.abort();
+    ctx.shutdown().await;
+}
+
+#[tokio::test]
 async fn control_plane_role_matrix() {
     let config = TestRouterConfig::round_robin(4350);
     let ctx = AppTestContext::new_with_config(config, vec![TestWorkerConfig::healthy(20350)]).await;
     let app = create_test_app_with_context_and_auth(
         ctx.router.clone(),
         ctx.app_context.clone(),
-        Some(control_plane_auth()),
+        Some(control_plane_auth(false)),
     );
 
     for (method, path) in READ_ROUTES.iter().chain(WRITE_ROUTES) {

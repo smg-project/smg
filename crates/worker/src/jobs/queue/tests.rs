@@ -278,7 +278,11 @@ async fn a_job_kept_behind_a_claim_runs_when_the_claimant_leaves_before_its_slot
     let mut script = ScriptQueue::new(false);
     let queue = script.queue.clone();
     let held = queue.tx.reserve().await.unwrap();
-    let mut first = Box::pin(queue.submit_or_defer(Work::Removal("first")));
+    let mut first = Box::pin(
+        queue.submit_or_defer_with_requeue(Work::Removal("first"), || {
+            panic!("a direct claim was never kept")
+        }),
+    );
     assert!(tokio::time::timeout(Duration::from_millis(1), &mut first)
         .await
         .is_err());
@@ -466,14 +470,21 @@ async fn a_kept_job_taken_alone_runs_when_its_taker_leaves_before_its_slot() {
     let y = kept_x_and_hooked_y(&queue, &mut started).await;
     let x = Hooked { name: "x", ..y };
     let held = queue.tx.reserve().await.unwrap();
-    let mut leaves = Box::pin(queue.submit_or_defer(x));
+    let mut notified = 0;
+    let mut leaves = Box::pin(queue.submit_or_defer_with_requeue(x, || notified += 1));
     assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
         .await
         .is_err());
     assert!(!queue.kept.contains_key("one-key"));
     drop(leaves);
+    assert_eq!(notified, 1);
     drop(held);
     assert_eq!(next(&mut started).await.name, "x");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), started.recv())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -486,7 +497,11 @@ async fn a_kept_job_runs_when_the_job_in_flight_ended_before_its_taker_left() {
     } = ScriptQueue::<Hooked>::new(false);
     let y = kept_x_and_hooked_y(&queue, &mut started).await;
     let held = queue.tx.reserve().await.unwrap();
-    let mut leaves = Box::pin(queue.submit_or_defer(y));
+    let mut notified = 0;
+    let mut leaves = Box::pin(queue.submit_or_defer_with_requeue(y, || {
+        assert_eq!(queue.kept.get("one-key").unwrap().removals.len(), 2);
+        notified += 1;
+    }));
     assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
         .await
         .is_err());
@@ -498,9 +513,44 @@ async fn a_kept_job_runs_when_the_job_in_flight_ended_before_its_taker_left() {
         "the holder's end ran a kept job past the claim"
     );
     drop(leaves);
+    assert_eq!(notified, 1);
     assert_eq!(next(&mut started).await.name, "x", "x was answered kept");
     assert_eq!(next(&mut started).await.name, "y");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), started.recv())
+            .await
+            .is_err()
+    );
     drop(held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_reclaimed_job_does_not_notify_requeue() {
+    let mut script = ScriptQueue::<Hooked>::new(false);
+    let queue = &script.queue;
+    let y = kept_x_and_hooked_y(queue, &mut script.started).await;
+    let held = queue.tx.reserve().await.unwrap();
+    let mut submit = Box::pin(queue.submit_or_defer_with_requeue(y.clone(), || panic!("refused")));
+    assert!(futures::poll!(&mut submit).is_pending());
+    queue.concurrency_limit.close();
+    held.send(Queued {
+        job: y,
+        waiter: None,
+        held: uncounted(),
+    });
+    assert!(submit.await.is_err());
+    assert_eq!(
+        queue
+            .kept
+            .get("one-key")
+            .unwrap()
+            .removals
+            .front()
+            .unwrap()
+            .name,
+        "y"
+    );
+    script.release.send(()).unwrap();
 }
 
 #[test]
@@ -542,7 +592,12 @@ async fn a_kept_job_runs_once_when_the_caller_that_took_it_submits_it() {
         release,
     } = ScriptQueue::<Hooked>::new(false);
     let y = kept_x_and_hooked_y(&queue, &mut started).await;
-    assert_eq!(queue.submit_or_defer(y).await, Ok(true));
+    assert_eq!(
+        queue
+            .submit_or_defer_with_requeue(y, || panic!("accepted"))
+            .await,
+        Ok(true)
+    );
     assert_eq!(next(&mut started).await.name, "x");
     assert_eq!(next(&mut started).await.name, "y");
     release.send(()).unwrap();

@@ -16,7 +16,7 @@ use smg_worker::{
     settings::{RegistrationSettings, UnhealthyRemovalScope},
     worker::{HealthCheckConfig, RuntimeType, WorkerSpec, WorkerType},
     workflow::{
-        find_workers_by_url, RegistrationGates, WorkerRegistrationWorkflowData,
+        find_workers_by_url, RegistrationGates, RemovalSelection, WorkerRegistrationWorkflowData,
         WorkerRemovalRequest, WorkerRemovalWorkflowData, WorkflowHost,
     },
 };
@@ -167,7 +167,7 @@ impl Fixture {
             asker,
             config: WorkerRemovalRequest {
                 url: URL.to_owned(),
-                expected_revisions: None,
+                selection: RemovalSelection::ByUrl(None),
             },
             host: Some(Arc::clone(&self.host)),
             workers_to_remove: None,
@@ -1134,7 +1134,7 @@ async fn a_removal_leaves_a_worker_its_pins_do_not_name() {
     let live = f.host.registry.get_by_url(URL).expect("the held worker");
     let row = f.objects.read_row_under(URL);
     let mut cx = f.removal(WorkerJobAsker::Api, vec![live]);
-    cx.data.config.expected_revisions = Some(HashMap::new());
+    cx.data.config.selection = RemovalSelection::ByUrl(Some(HashMap::new()));
     assert_eq!(
         f.drain().execute(&mut cx).await.expect("skipped"),
         StepResult::Success
@@ -1154,7 +1154,8 @@ async fn a_removal_pinned_at_another_revision_of_the_object_leaves_the_row() {
     let old_pin = Some(live.revision() + 1);
     let row = f.objects.read_row_under(URL);
     let mut cx = f.removal(WorkerJobAsker::Api, vec![live]);
-    cx.data.config.expected_revisions = Some([(id.as_str().to_owned(), old_pin)].into());
+    cx.data.config.selection =
+        RemovalSelection::ByUrl(Some([(id.as_str().to_owned(), old_pin)].into()));
     assert_eq!(
         f.drain().execute(&mut cx).await.expect("skipped"),
         StepResult::Success

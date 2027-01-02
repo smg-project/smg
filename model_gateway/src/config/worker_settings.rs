@@ -5,12 +5,32 @@ use smg_worker::{
     health::{
         circuit_breaker::CircuitBreakerConfig, liveness::Budgets, overload::OverloadThresholds,
     },
+    identity::basic::ConnectionMode,
     settings::{RegistrationSettings, RoleDpAwareness},
 };
 
-use super::types::RouterConfig;
+use super::types::{RouterConfig, RoutingMode};
 
 impl RouterConfig {
+    /// A follower reads the controller's list; it does not manage the registrations.
+    pub(crate) fn manages_regular_http_workers(&self) -> bool {
+        self.connection_mode == ConnectionMode::Http
+            && matches!(self.mode, RoutingMode::Regular { .. })
+            && !self.enable_igw
+            && self.grand_central_address.is_none()
+    }
+
+    /// Budget the registration step for the policy owner selected by configuration.
+    pub(crate) fn worker_url_cleanup_wait(&self) -> Option<Duration> {
+        self.worker_url_cleanup_wait_for(!self.engine_decides())
+    }
+
+    /// Only classic policies evict URL-keyed state. An injected policy registry
+    /// can differ from the configured one.
+    pub(crate) fn worker_url_cleanup_wait_for(&self, classic: bool) -> Option<Duration> {
+        (self.manages_regular_http_workers() && classic).then_some(Duration::from_secs(300))
+    }
+
     /// `None` where Grand Central places the requests: the policy's load limits judge overload
     /// there, so a worker's own `overload` block is not read.
     pub fn worker_overload_thresholds(&self) -> Option<OverloadThresholds> {

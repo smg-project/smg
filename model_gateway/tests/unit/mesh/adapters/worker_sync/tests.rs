@@ -169,6 +169,34 @@ async fn start_routes_remote_state_into_registry() {
 }
 
 #[tokio::test]
+async fn mesh_rechecks_the_store_after_cleanup_without_stalling_other_imports() {
+    let mesh = MeshKV::new("node-a".into());
+    let ns = worker_namespace(&mesh);
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.enable_url_cleanup(Duration::from_secs(30));
+    let adapter = adapter(ns.clone(), registry.clone());
+    let url = "http://cleaning:8080";
+    let claim = registry.claim_url_cleanup(url).unwrap();
+    adapter.on_worker_changed("old", &sample_state("old", url));
+    adapter.start();
+    assert!(registry.get_by_url(url).is_none());
+
+    ns.delete("worker:old");
+    adapter.on_worker_changed("new", &sample_state("new", url));
+    let other = "http://other:8080";
+    adapter.on_worker_changed("peer", &sample_state("peer", other));
+    assert!(wait_for(|| registry.get_by_url(other).is_some()).await);
+    assert!(registry.get_by_url(url).is_none());
+    drop(claim);
+    assert!(
+        wait_for(|| registry
+            .get_id_by_url(url)
+            .is_some_and(|id| id.as_str() == "new"))
+        .await
+    );
+}
+
+#[tokio::test]
 async fn a_remote_records_health_is_the_imports_status() {
     let mesh = MeshKV::new("node-a".into());
     let ns = worker_namespace(&mesh);

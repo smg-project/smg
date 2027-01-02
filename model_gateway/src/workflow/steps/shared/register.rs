@@ -1,6 +1,8 @@
 use std::{
     collections::{HashMap, HashSet},
+    pin::pin,
     sync::Arc,
+    task::Poll,
 };
 
 use async_trait::async_trait;
@@ -11,8 +13,9 @@ use smg_worker::{
     identity::basic::{is_tls_policy_current, BasicWorker, Worker},
     jobs::WorkerJobAsker,
     labels::shadow_set,
-    registry::WorkerId,
+    registry::{UrlPublications, WorkerId},
 };
+use tokio::time::{timeout_at, Instant};
 use tracing::debug;
 use wfaas::{
     StepExecutor, StepId, StepResult, StepStatus, WorkflowContext, WorkflowData, WorkflowError,
@@ -22,10 +25,17 @@ use wfaas::{
 use crate::{
     app_context::AppContext,
     routers::{
-        common::{pd_admission, snapshot::WorkerRegistry},
+        common::{
+            pd_admission,
+            snapshot::{ModelWorkerSnapshot, WorkerRegistry},
+        },
         grpc::regular::symphony::telemetry,
     },
-    workflow::data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode},
+    workflow::{
+        data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode},
+        steps::REGISTRATION_COMMIT_TIMEOUT,
+        WorkflowEngines,
+    },
 };
 
 /// Registers workers in the registry, singly or as a batch.
@@ -192,6 +202,39 @@ fn models_left(registry: &WorkerRegistry, workers: &[Arc<dyn Worker>]) -> HashSe
         .collect()
 }
 
+/// Spend only the job's remaining time, reserving the normal commit window.
+/// An uncontended claim needs neither a timer nor a change to startup semantics.
+async fn claim_registration<'a>(
+    registry: &'a WorkerRegistry,
+    workers: &'a [Arc<dyn Worker>],
+    job_deadline: Option<Instant>,
+) -> WorkflowResult<(Option<UrlPublications<'a, ModelWorkerSnapshot>>, bool)> {
+    let Some(mut wait) = registry.url_cleanup_wait() else {
+        return Ok((None, false));
+    };
+    let mut claim = pin!(registry.claim_registration_batch(workers));
+    if let Poll::Ready(publication) = futures::poll!(&mut claim) {
+        return Ok((Some(publication), false));
+    }
+
+    let now = Instant::now();
+    if let Some(end) = job_deadline {
+        wait = wait.min(
+            end.saturating_duration_since(now)
+                .saturating_sub(REGISTRATION_COMMIT_TIMEOUT),
+        );
+    }
+    let deadline = now + wait;
+    match timeout_at(deadline, claim).await {
+        // timeout_at polls the claim first, even if the deadline also elapsed.
+        Ok(publication) if Instant::now() < deadline => Ok((Some(publication), true)),
+        _ => Err(step_failed(
+            "Timed out waiting for same-URL cache cleanup; retry registration after cleanup finishes"
+                .to_string(),
+        )),
+    }
+}
+
 /// Two jobs can hold one address, each under its own spelling. So no batch writes between
 /// another's check and its writes, nor between the two halves of [`let_go_unserved`].
 static WRITES: Mutex<()> = Mutex::new(());
@@ -212,17 +255,51 @@ pub(crate) fn let_go_unserved(app_context: &AppContext, models: impl IntoIterato
     }
 }
 
+#[derive(Default)]
+struct BatchCommit<'a> {
+    deadline: Option<Instant>,
+    cancellation: Option<(
+        &'a wfaas::InMemoryStore<crate::workflow::WorkerWorkflowData>,
+        wfaas::WorkflowInstanceId,
+    )>,
+    registered_ids: Option<&'a Mutex<Vec<WorkerId>>>,
+    notify_admission: Option<(&'a WorkflowEngines, u64)>,
+}
+
 fn write_batch(
-    app_context: &AppContext,
+    registry: &Arc<WorkerRegistry>,
     workers: &[Arc<dyn Worker>],
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
-    symphony_table: Option<&'static str>,
-    registered_ids: Option<&Arc<Mutex<Vec<WorkerId>>>>,
-    notify_admission: Option<u64>,
-) -> WorkflowResult<()> {
-    let _writes = WRITES.lock();
-    let registry = &app_context.worker_registry;
+    commit: BatchCommit<'_>,
+) -> WorkflowResult<HashSet<String>> {
+    let _writes = if let Some(end) = commit.deadline {
+        let remaining = end.saturating_duration_since(Instant::now());
+        #[cfg(test)]
+        let _ = registration_hold::BEFORE_WRITE_LOCK.try_with(|ready| ready.send(()));
+        // A timed lock can still succeed at the deadline. Reject before
+        // validating or publishing any rank, never halfway through a batch.
+        WRITES
+            .try_lock_for(remaining)
+            .filter(|_| Instant::now() < end)
+            .ok_or_else(|| {
+                step_failed("Registration deadline elapsed before batch commit".to_owned())
+            })?
+    } else {
+        WRITES.lock()
+    };
+    // DELETE cancels the run, not the step future. Admit all ranks together
+    // after both waits; cancellation after this point uses the recorded IDs.
+    if let Some((store, id)) = commit.cancellation {
+        if store.is_cancelled_now(id)? {
+            return Err(WorkflowError::Cancelled(id));
+        }
+        if commit.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(step_failed(
+                "Registration deadline elapsed before batch commit".to_owned(),
+            ));
+        }
+    }
     check_batch(
         registry,
         workers,
@@ -230,16 +307,19 @@ fn write_batch(
         expected_pool_tls_digest,
     )?;
 
-    let mut worker_ids = Vec::with_capacity(workers.len());
-    registry.batch_membership(workers.len(), || -> WorkflowResult<()> {
+    // Another batch can publish under the same URL. Capture the workers this
+    // batch replaces under the same lock as its checks and writes.
+    let left_models = match registration_mode {
+        WorkerRegistrationMode::CreateOnly => HashSet::new(),
+        _ => models_left(registry, workers),
+    };
+    registry.batch_membership(workers.len(), || {
         for worker in workers {
             let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
-            if let Some(ids) = registered_ids {
+            if let Some(ids) = commit.registered_ids {
                 ids.lock().push(worker_id.clone());
             }
-            if let (Some(admission), Some(engines)) =
-                (notify_admission, app_context.workflow_engines.get())
-            {
+            if let Some((engines, admission)) = commit.notify_admission {
                 engines.note_acquired(&worker_id, admission);
             }
             #[cfg(test)]
@@ -251,19 +331,9 @@ fn write_batch(
                 worker_id
             );
             pd_admission::announce_decode_window(registry, worker);
-            worker_ids.push(worker_id);
         }
-        Ok(())
-    })?;
-
-    after_write(workers, symphony_table);
-
-    debug!(
-        "Registered {} workers with IDs: {:?}",
-        worker_ids.len(),
-        worker_ids
-    );
-    Ok(())
+        Ok(left_models)
+    })
 }
 
 fn after_write(workers: &[Arc<dyn Worker>], symphony_table: Option<&'static str>) {
@@ -299,30 +369,58 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             }
         }
 
+        // No validation or partial write before a possible wait. A new cleanup
+        // cannot start between this admission and the last registry insertion.
+        let job_deadline = context.data.registration_deadline();
+        let (publication, contended) =
+            claim_registration(&app_context.worker_registry, workers, job_deadline).await?;
         let registration_mode = context.data.registration_mode();
 
-        // Read before the write: only the registry as it is now knows the replaced workers.
-        let left_models = models_left(&app_context.worker_registry, workers);
-
-        let record_ids = matches!(registration_mode, WorkerRegistrationMode::CreateOnly)
-            && context.data.asker() == WorkerJobAsker::Api;
-        let notify_admission = (!matches!(
-            registration_mode,
-            WorkerRegistrationMode::ReplaceById { .. }
-        ))
-        .then(|| context.data.registration_admission())
-        .flatten();
-        write_batch(
-            &app_context,
+        // Only a POST is cancelled when its waiter times out. Other runs can
+        // finish later unless cleanup and commit must share the job's budget.
+        let create_only = matches!(registration_mode, WorkerRegistrationMode::CreateOnly);
+        let commit_deadline = if create_only || contended {
+            job_deadline
+        } else {
+            None
+        };
+        let record_ids = create_only && context.data.asker() == WorkerJobAsker::Api;
+        let engines = app_context.workflow_engines.get();
+        let cancellation = if record_ids && contended && context.attempt() != 0 {
+            let engines = engines
+                .ok_or_else(|| step_failed("Workflow engines not initialized".to_owned()))?;
+            Some((
+                engines.worker_registration.state_store(),
+                context.instance_id,
+            ))
+        } else {
+            None
+        };
+        let notify_admission = match registration_mode {
+            WorkerRegistrationMode::ReplaceById { .. } => None,
+            _ => engines.zip(context.data.registration_admission()),
+        };
+        let left_models = write_batch(
+            &app_context.worker_registry,
             workers,
             &registration_mode,
             context.data.expected_pool_tls_digest(),
-            context.data.symphony_table(),
-            record_ids.then(|| context.data.registered_ids()).flatten(),
-            notify_admission,
+            BatchCommit {
+                deadline: commit_deadline,
+                cancellation,
+                registered_ids: record_ids
+                    .then(|| context.data.registered_ids())
+                    .flatten()
+                    .map(Arc::as_ref),
+                notify_admission,
+            },
         )?;
+        drop(publication);
+        after_write(workers, context.data.symphony_table());
 
-        let_go_unserved(&app_context, left_models);
+        if !left_models.is_empty() {
+            let_go_unserved(&app_context, left_models);
+        }
 
         Ok(StepResult::Success)
     }

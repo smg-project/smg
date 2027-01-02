@@ -6,6 +6,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use super::{
     data::WorkerRemovalWorkflowData,
+    find_workers_to_remove::RemovalSelection,
     host::{require_host, WorkflowHost},
 };
 use crate::{
@@ -96,22 +97,37 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
         context: &mut WorkflowContext<WorkerRemovalWorkflowData<H>>,
     ) -> WorkflowResult<StepResult> {
         let host = require_host(context.data.host.as_ref())?;
+        let registry = host.worker_registry();
+        context.data.drained_workers.clear();
+        let pins = match &context.data.config.selection {
+            RemovalSelection::ByUrl(pins) => pins.as_ref(),
+            RemovalSelection::Exact(target) => {
+                let mut kept = Vec::new();
+                if !context.data.worker_urls.is_empty() {
+                    if let Some((worker, previous)) = registry.fence_registration(target) {
+                        if matches!(previous, WorkerStatus::Ready | WorkerStatus::Draining) {
+                            context.data.drained_workers.push(Arc::clone(&worker));
+                        }
+                        kept.push(worker);
+                    }
+                }
+                context.data.keep_only(kept);
+                settle_drained_workers(&context.data.drained_workers).await;
+                return Ok(StepResult::Success);
+            }
+        };
+
         let workers_to_remove = context
             .data
             .actual_workers_to_remove
-            .clone()
+            .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers_to_remove".to_string()))?;
-
-        context.data.drained_workers.clear();
         if workers_to_remove.is_empty() {
             return Ok(StepResult::Success);
         }
-
-        let registry = host.worker_registry();
-        let pins = context.data.config.expected_revisions.as_ref();
         let mut kept: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers_to_remove.len());
 
-        for snapshot in &workers_to_remove {
+        for snapshot in workers_to_remove {
             // Resolve against the live registry: a worker that became `Ready` after
             // `find_workers_to_remove` ran would otherwise bypass the drain.
             let url = snapshot.url();
@@ -266,7 +282,7 @@ mod tests {
             asker: WorkerJobAsker::Api,
             config: crate::workflow::WorkerRemovalRequest {
                 url: worker_urls.first().cloned().unwrap_or_default(),
-                expected_revisions: None,
+                selection: RemovalSelection::ByUrl(None),
             },
             workers_to_remove: Some(WorkerList::from_workers(&workers)),
             worker_urls,
@@ -516,11 +532,11 @@ mod tests {
             let host = make_host(&[Arc::clone(&worker)]);
             let registry = &host.worker_registry;
             let worker_id = registry.get_id_by_url(url).expect("registered");
-            let mut ctx = make_context(Arc::clone(&host), vec![Arc::clone(&worker)]);
-            ctx.data.config.expected_revisions = Some(HashMap::from([(
-                worker_id.as_str().to_owned(),
-                pinned_revision,
-            )]));
+            let mut ctx = make_pinned_context(
+                Arc::clone(&host),
+                vec![Arc::clone(&worker)],
+                HashMap::from([(worker_id.as_str().to_owned(), pinned_revision)]),
+            );
 
             let result = registry.with_another_write_before_the_lock(
                 |_| {
@@ -585,7 +601,7 @@ mod tests {
         expected_revisions: HashMap<String, Option<u64>>,
     ) -> WorkflowContext<WorkerRemovalWorkflowData> {
         let mut ctx = make_context(host, workers);
-        ctx.data.config.expected_revisions = Some(expected_revisions);
+        ctx.data.config.selection = RemovalSelection::ByUrl(Some(expected_revisions));
         ctx
     }
 
@@ -774,10 +790,10 @@ mod tests {
             let context = |pinned: bool| {
                 let mut ctx = make_context(Arc::clone(&host), vec![Arc::clone(&worker)]);
                 let id = host.worker_registry.get_id_by_url(worker.url()).unwrap();
-                ctx.data.config.expected_revisions = Some(HashMap::from([(
+                ctx.data.config.selection = RemovalSelection::ByUrl(Some(HashMap::from([(
                     id.as_str().to_string(),
                     pinned.then(|| worker.revision()),
-                )]));
+                )])));
                 ctx
             };
             let (mut first, mut second) = (context(first_pinned), context(second_pinned));

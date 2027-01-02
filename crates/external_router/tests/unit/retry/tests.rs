@@ -213,36 +213,40 @@ async fn test_execute_response_with_retry_non_retryable_short_circuit() {
 #[tokio::test]
 async fn test_execute_response_with_retry_exhausted_hooks() {
     let cfg = base_retry_config();
-    let calls = Arc::new(AtomicU32::new(0));
-    let backoffs = Arc::new(AtomicU32::new(0));
-    let exhausted = Arc::new(AtomicU32::new(0));
+    let calls = AtomicU32::new(0);
+    let backoffs = AtomicU32::new(0);
+    let exhausted = AtomicU32::new(0);
+    let owner = Arc::new(());
 
     let response = RetryExecutor::execute_response_with_retry(
         &cfg,
-        {
-            let calls = calls.clone();
-            move |_attempt| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                async move { (StatusCode::SERVICE_UNAVAILABLE, "fail").into_response() }
-            }
+        |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let mut response = (StatusCode::SERVICE_UNAVAILABLE, "fail").into_response();
+            response.extensions_mut().insert(Arc::clone(&owner));
+            std::future::ready(response)
         },
-        |_res, _attempt| true,
-        {
-            let backoffs = backoffs.clone();
-            move |_delay, _next_attempt| {
-                backoffs.fetch_add(1, Ordering::Relaxed);
-            }
+        |response, _| is_retryable_response(response),
+        |_, _| {
+            assert_eq!(
+                Arc::strong_count(&owner),
+                1,
+                "discarded response still live"
+            );
+            backoffs.fetch_add(1, Ordering::Relaxed);
         },
-        {
-            let exhausted = exhausted.clone();
-            move || {
-                exhausted.fetch_add(1, Ordering::Relaxed);
-            }
+        || {
+            assert_eq!(Arc::strong_count(&owner), 2, "exhausted answer discarded");
+            exhausted.fetch_add(1, Ordering::Relaxed);
         },
     )
     .await;
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(Arc::ptr_eq(
+        response.extensions().get::<Arc<()>>().unwrap(),
+        &owner
+    ));
     assert_eq!(calls.load(Ordering::Relaxed), cfg.max_retries);
     assert_eq!(backoffs.load(Ordering::Relaxed), cfg.max_retries - 1);
     assert_eq!(exhausted.load(Ordering::Relaxed), 1);

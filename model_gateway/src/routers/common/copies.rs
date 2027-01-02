@@ -34,7 +34,6 @@ use smg_worker::{identity::basic, load::state::LoadReceiver, metrics::writers};
 use tokio::sync::{watch, OnceCell, Semaphore, SemaphorePermit};
 
 use super::{
-    attach_sized_body,
     header_utils::apply_forwarded_request_headers,
     placement::{self, Placed, PlacementInputs, RequestEnd, Stated, WireConstraint},
     request_lease::RoutingDerivatives,
@@ -49,7 +48,7 @@ use crate::{
     routers::{
         grpc::{self, utils::route_to_endpoint},
         http::{
-            router::untraced,
+            router::{untraced, CopyDispatch},
             usage::{usage_of_whole, StreamUsageObserver},
         },
         inference_pool::Outbound,
@@ -757,18 +756,6 @@ impl Copies {
     }
 }
 
-/// A copy's body. Its bytes count as held until its last holder, the connection, lets go of them.
-struct Held {
-    body: Bytes,
-    _bytes: SemaphorePermit<'static>,
-}
-
-impl AsRef<[u8]> for Held {
-    fn as_ref(&self) -> &[u8] {
-        &self.body
-    }
-}
-
 impl RequestCopy {
     /// The error is the reason the copy is dropped for.
     async fn run(
@@ -867,6 +854,7 @@ impl RequestCopy {
             .map(str::to_owned);
         drop(filter);
         if let Some(mut g) = self.grpc {
+            drop(list);
             g.0.set_request_id(suffixed_id(g.0.request_id(), uuid::Uuid::now_v7()));
             drop((self.model, self.body, self.headers, self.logged_id));
             drop((self.routing, self.rid));
@@ -875,15 +863,15 @@ impl RequestCopy {
                 .send_grpc(&placed, *g, key, bytes, (&pair, cut_rx, changed, at), cfg)
                 .await;
         }
-        drop((self.routing, self.rid));
+        // Resolve the HTTP gate in the very list used for placement, including
+        // named shadow sets. Do not pin the generation through the upload.
+        let dispatch = CopyDispatch::bind(&list, placed)?;
+        drop((list, self.routing, self.rid));
+        let placed = dispatch.placed();
+        let worker = placed.worker();
         let outbound = Outbound::worker(worker.as_ref(), self.route);
         let request = outbound.client().post(outbound.url());
         let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let body = Held {
-            body: self.body,
-            _bytes: bytes,
-        };
-        let request = attach_sized_body(request, Bytes::from_owner(body));
         // The trace is the live request's: strip it only after placement, before forwarding.
         for left_out in ["traceparent", "tracestate"] {
             self.headers.remove(left_out);
@@ -891,6 +879,7 @@ impl RequestCopy {
         let request =
             apply_forwarded_request_headers(request, Some(&self.headers), worker.api_key());
         drop(self.headers);
+        let send = dispatch.prepare(request, self.body, bytes)?;
         let mut _load = None;
         let answered = async {
             if !pair.mark_sent(copies.epoch() == at) {
@@ -900,7 +889,7 @@ impl RequestCopy {
             writers::Metrics::record_worker_request(worker.as_ref());
             placed.take_count().count();
             let mut times = AnswerTimes::sent_now(self.route, self.hides_first_token);
-            let mut answer = untraced(request.send()).await?;
+            let mut answer = send.await?;
             let (status, ok) = (answer.status(), answer.status().is_success());
             let ct = answer
                 .headers()
@@ -954,10 +943,8 @@ impl RequestCopy {
             };
             Ok::<_, reqwest::Error>(Some((status, end, usage)))
         };
-        // Other labels stand on another worker object under the same URL.
         let replaced = async {
-            let now = || copies.workers.get_by_url(worker.url());
-            while now().is_some_and(|now| Arc::ptr_eq(&now, worker)) {
+            while dispatch.is_current(&copies.workers) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
@@ -976,7 +963,7 @@ impl RequestCopy {
             answered.unwrap_or_else(|status| (status, ("error", None), None));
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
         let record = || (copies.epoch() == at).then(|| worker.record_outcome(status.as_u16()));
-        let current = copies.workers.with_current_worker(worker, record);
+        let current = dispatch.with_current(&copies.workers, record);
         current.flatten().ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
         pair.state.lock().shadow = Some(end);

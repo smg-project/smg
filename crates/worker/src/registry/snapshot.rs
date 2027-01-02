@@ -10,7 +10,13 @@ use std::{
 
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
-use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
+use super::{
+    dispatch::{
+        http::{HttpDispatch, MissingHttpDispatch},
+        DispatchGate,
+    },
+    ConnectionMode, Generation, RoutingPool, RuntimeType, Worker, WorkerType,
+};
 use crate::{
     identity::running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
@@ -296,53 +302,6 @@ pub(crate) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) ->
     worker.any_model(&mut |card| pick(&card.id)) || pick(worker.model_id())
 }
 
-/// A routing pool, set by a worker's transport and role, with external providers in a pool apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RoutingPool {
-    HttpRegular,
-    GrpcPipelineRegular,
-    GrpcPrefill,
-    GrpcDecode,
-    GrpcEncode,
-    HttpPrefill,
-    HttpDecode,
-    External,
-}
-
-impl RoutingPool {
-    pub const COUNT: usize = Self::External as usize + 1;
-
-    pub const fn index(self) -> usize {
-        self as usize
-    }
-
-    fn of(worker: &dyn Worker, runtime: RuntimeType) -> Option<Self> {
-        use ConnectionMode::{Grpc, Http, Zmq};
-        use WorkerType::{Decode, Encode, Prefill, Regular};
-
-        Some(match (*worker.worker_type(), *worker.connection_mode()) {
-            (Regular, Http) => Self::HttpRegular,
-            (Regular, Grpc | Zmq) => Self::GrpcPipelineRegular,
-            (Prefill, Http) => Self::HttpPrefill,
-            (Decode, Http) => Self::HttpDecode,
-            (Encode, Http) => return None,
-            // Only TokenSpeed's ZMQ wire carries the disaggregation rendezvous.
-            (_, Zmq) if runtime != RuntimeType::TokenSpeed => return None,
-            (Prefill, Grpc | Zmq) => Self::GrpcPrefill,
-            (Decode, Grpc | Zmq) => Self::GrpcDecode,
-            (Encode, Grpc | Zmq) => Self::GrpcEncode,
-        })
-    }
-
-    pub fn matches(self, worker: &dyn Worker) -> bool {
-        let runtime = worker.metadata().spec.runtime_type;
-        match self {
-            Self::External => runtime == RuntimeType::External,
-            _ => Self::of(worker, runtime) == Some(self),
-        }
-    }
-}
-
 /// Counts of one inference pool's regular HTTP and gRPC workers, and whether the pool shows more
 /// than one model.
 #[derive(Debug, Default)]
@@ -436,7 +395,7 @@ pub fn url_fingerprint(url: &str) -> u64 {
 }
 
 #[inline]
-fn worker_address(worker: &Arc<dyn Worker>) -> usize {
+pub(super) fn worker_address(worker: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(worker).cast::<()>().addr()
 }
 
@@ -581,6 +540,7 @@ pub struct RoutingSnapshot {
     pools: [Workers; RoutingPool::COUNT],
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
     pool_member_indexes: [Option<Arc<PoolMemberIndex>>; RoutingPool::COUNT],
+    http_dispatch: OnceLock<Arc<[HttpDispatch]>>,
     grpc_decode_windows: [Arc<GrpcDecodeWindows>; PdPairingMode::COUNT],
     http_pd_paired: [bool; PdPairingMode::COUNT],
     prepared_decode_served: PreparedDecodeServed,
@@ -736,6 +696,7 @@ impl Generation for RoutingSnapshot {
             pools,
             pool_summaries,
             pool_member_indexes,
+            http_dispatch: OnceLock::new(),
             grpc_decode_windows,
             http_pd_paired,
             prepared_decode_served,
@@ -757,9 +718,84 @@ impl Generation for RoutingSnapshot {
     fn members(&self) -> &Workers {
         &self.members
     }
+
+    fn routing_snapshot(&self) -> Option<&RoutingSnapshot> {
+        Some(self)
+    }
+
+    fn again(&self) -> Self {
+        let members = Arc::clone(&self.members);
+        let next = if self.provider_index.is_some() {
+            Self::of_fleet(members)
+        } else {
+            Self::of(members)
+        };
+        next.inherit_dispatch(self);
+        next
+    }
 }
 
 impl RoutingSnapshot {
+    /// Bind the finished pool before publication. A missing gate invalidates the whole slice.
+    pub(super) fn bind_dispatch(&self, gates: &FxHashMap<usize, Arc<DispatchGate>>) {
+        let workers = self.pool(RoutingPool::HttpRegular);
+        if workers.is_empty() || self.http_dispatch.get().is_some() {
+            return;
+        }
+        let bindings = workers
+            .iter()
+            .map(|worker| {
+                if RoutingPool::External.matches(worker.as_ref()) {
+                    Some(HttpDispatch::Exempt)
+                } else {
+                    gates
+                        .get(&worker_address(worker))
+                        .cloned()
+                        .map(HttpDispatch::Tracked)
+                }
+            })
+            .collect::<Option<Arc<[_]>>>();
+        if let Some(bindings) = bindings {
+            let _ = self.http_dispatch.set(bindings);
+        }
+    }
+
+    /// A refresh must never resolve an old selection against a newer registration.
+    pub(super) fn inherit_dispatch(&self, old: &Self) {
+        let Some(bindings) = old.http_dispatch.get() else {
+            return;
+        };
+        let pool = RoutingPool::HttpRegular;
+        if self.http_dispatch.get().is_none()
+            && old
+                .pool_member_index(pool)
+                .is_some_and(|index| index.covers(self.pool(pool)))
+        {
+            let _ = self.http_dispatch.set(Arc::clone(bindings));
+        }
+    }
+
+    /// Look up a regular HTTP binding by worker object in this generation only.
+    pub fn http_dispatch_for(
+        &self,
+        worker: &Arc<dyn Worker>,
+    ) -> Result<&HttpDispatch, MissingHttpDispatch> {
+        let pool = RoutingPool::HttpRegular;
+        let position = self
+            .pool_member_index(pool)
+            .and_then(|index| index.position_of(self.pool(pool), worker))
+            .ok_or(MissingHttpDispatch)?;
+        self.http_dispatch_at(position)
+    }
+
+    /// Borrow the binding at a position in this generation's regular HTTP pool.
+    pub fn http_dispatch_at(&self, position: usize) -> Result<&HttpDispatch, MissingHttpDispatch> {
+        self.http_dispatch
+            .get()
+            .and_then(|bindings| bindings.get(position))
+            .ok_or(MissingHttpDispatch)
+    }
+
     /// Fleet snapshot with the model/provider eligibility index populated.
     pub fn of_fleet(members: Workers) -> Self {
         let mut snap = Self::of(members);
@@ -1033,9 +1069,13 @@ impl RoutingSnapshot {
 mod tests {
     use super::*;
     use crate::{
-        model_card::ModelCard, registry::WorkerRegistry, test_support::BasicWorkerBuilder,
+        model_card::ModelCard,
+        registry::{Generation, WorkerRegistry},
+        test_support::BasicWorkerBuilder,
         UNKNOWN_MODEL_ID,
     };
+
+    mod dispatch;
 
     #[test]
     fn a_removal_cannot_publish_ahead_of_a_join_already_in_the_map() {

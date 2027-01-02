@@ -23,7 +23,9 @@ use crate::{
         AdminAnswer, EngineConnectError, EngineConnection, EngineConnector, HealthAnswer,
         LoadRecordStream, LoadSource, ZmqLink,
     },
+    dispatch::DispatchGate,
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    http_dispatch::HttpDispatch,
     identity::{
         basic::{ConnectionMode, RoutingState, Worker, WorkerMetadata},
         builder,
@@ -31,8 +33,7 @@ use crate::{
     },
     load::monitor::{self, LoadConsumer},
     model_card::ModelCard,
-    registry,
-    registry::Generation,
+    registry::{self, Generation, RoutingSnapshot},
     runtime::{StallReason, WorkerRuntime},
     worker::{
         EngineDial, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse,
@@ -42,6 +43,8 @@ use crate::{
 
 mod scripted_engine;
 pub use scripted_engine::{Script, ScriptedEngine};
+
+pub use crate::registry::registration::fence_http;
 
 #[derive(Debug)]
 pub struct Members(Arc<[Arc<dyn Worker>]>);
@@ -92,6 +95,20 @@ pub fn ready_worker(url: &str, model: &str) -> Arc<dyn Worker> {
         .build();
     worker.set_status(WorkerStatus::Ready);
     Arc::new(worker)
+}
+
+#[expect(
+    clippy::panic,
+    reason = "a test assertion: the selected worker must have a gate in this snapshot"
+)]
+pub fn tracked_http_gate<'a>(
+    snapshot: &'a RoutingSnapshot,
+    worker: &Arc<dyn Worker>,
+) -> &'a Arc<DispatchGate> {
+    let Ok(HttpDispatch::Tracked(gate)) = snapshot.http_dispatch_for(worker) else {
+        panic!("missing tracked binding for {}", worker.url());
+    };
+    gate
 }
 
 pub fn worker_with_model_aliases(

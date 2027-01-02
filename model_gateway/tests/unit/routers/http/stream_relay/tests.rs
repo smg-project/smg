@@ -16,6 +16,7 @@ use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 use http_body_util::BodyExt;
 use smg_worker::{
+    dispatch::DrainState::{Drained, Stopped},
     health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
     identity::basic::{Worker, WorkerLoadGuard},
     test_support::RefusedAddress,
@@ -27,6 +28,7 @@ use super::{
     relay_streaming_body, ChunkHook, ChunkMode, ChunkStep, Relay, RequestEnd, StreamUsageObserver,
 };
 use crate::{
+    middleware::edge_body::{at_the_edge, fenced_response_permit, BodyDuties},
     observability::metrics::test_support::render_with_recorder,
     policies::PolicyRegistry,
     routers::{
@@ -35,6 +37,7 @@ use crate::{
             placement::tests::{engine_registry, heard_request, placing, Heard},
             sse::SSE_CHANNEL_BUFFER,
             sse_rechunk::{FlushTiming, RechunkPolicy, SseRechunker},
+            stream::GuardedStream,
         },
         grpc::{backend_client::BasicWorkerBuilder, wire::Wire},
         http::{
@@ -87,34 +90,123 @@ async fn an_empty_upstream_chunk_is_no_frame_toward_the_client() {
         ]
     );
 
-    let hook = Box::new(|bytes: Bytes| ChunkStep {
-        last: bytes.as_ref() == b"data: [DONE]\n\n",
-        rest: Vec::new(),
-        bytes,
-    });
-    let hooked = frames_through(chunks, ChunkMode::Hook(hook)).await;
+    let hooked = frames_through(chunks, stop_at_done()).await;
     assert_eq!(hooked, plain);
 }
 
-#[tokio::test]
-async fn the_hooks_last_chunk_ends_the_relay() {
-    let hook = Box::new(|bytes: Bytes| ChunkStep {
+fn stop_at_done() -> ChunkMode {
+    ChunkMode::Hook(Box::new(|bytes: Bytes| ChunkStep {
         last: bytes.as_ref() == b"data: [DONE]\n\n",
         rest: Vec::new(),
         bytes,
-    });
-    let frames = frames_through(
-        vec![b"data: a\n\n", b"data: [DONE]\n\n", b"data: after\n\n"],
-        ChunkMode::Hook(hook),
-    )
-    .await;
-    assert_eq!(
-        frames,
-        [
-            Bytes::from_static(b"data: a\n\n"),
-            Bytes::from_static(b"data: [DONE]\n\n")
-        ]
+    }))
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "report setup separately from frame cost"
+)]
+fn sse_drain_has_no_incremental_frame_allocation() {
+    use futures_util::FutureExt;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    // Exclude scheduling, channel growth and EOF metrics. Only these two layers
+    // carry the drain owners on the plain SSE frame path.
+    let frames = |tracked: bool| {
+        let owners = tracked.then(fenced_response_permit);
+        let relay = owners.as_ref().map(|(_, permit)| permit.fork());
+        let payload = Bytes::from_static(b"data: x\n\n");
+        let input: Vec<_> = (0..273)
+            .map(|_| Ok::<_, std::io::Error>(payload.clone()))
+            .collect();
+        let stream = GuardedStream::new(stream::iter(input), relay);
+        let mut response = http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let gate = owners.map(|(gate, permit)| {
+            BodyDuties::hold_for_delivery(&mut response, permit.into());
+            gate
+        });
+        let mut body = at_the_edge(response).into_body();
+        let mut consume = |count| {
+            for _ in 0..count {
+                let frame = body.frame().now_or_never().unwrap().unwrap().unwrap();
+                let bytes = frame.into_data().unwrap();
+                assert_eq!(bytes.as_ptr(), payload.as_ptr());
+                assert_eq!(bytes, payload);
+            }
+        };
+        consume(16);
+        let allocated = bytes_allocated_during(|| consume(256));
+        if let Some(gate) = &gate {
+            assert_eq!(gate.state(), Stopped);
+        }
+        consume(1);
+        assert!(body.frame().now_or_never().unwrap().is_none());
+        drop(body);
+        if let Some(gate) = gate {
+            assert_eq!(gate.state(), Drained);
+        }
+        allocated
+    };
+    let hand = |occupied| {
+        let (gate, permit) = fenced_response_permit();
+        let mut response = Response::new(Body::empty());
+        if occupied {
+            BodyDuties::hand(&mut response, |_| {});
+        }
+        let allocated = bytes_allocated_during(|| {
+            BodyDuties::hold_for_delivery(&mut response, permit.into());
+        });
+        assert_eq!(gate.state(), Stopped);
+        drop(response);
+        assert_eq!(gate.state(), Drained);
+        allocated
+    };
+    let (control, tracked) = (frames(false), frames(true));
+    assert_eq!(tracked, control);
+    eprintln!(
+        "SSE bytes: 256 frames control={control} tracked={tracked}; duty fresh={} existing={}",
+        hand(false),
+        hand(true)
     );
+}
+
+#[tokio::test]
+async fn the_hooks_last_chunk_ends_the_relay_before_the_edge_drains() {
+    let (gate, permit) = fenced_response_permit();
+    let (sender, rx) = mpsc::channel(3);
+    let expected = [
+        Bytes::from_static(b"data: a\n\n"),
+        Bytes::from_static(b"data: [DONE]\n\n"),
+    ];
+    for frame in &expected {
+        sender.try_send(Ok(frame.clone())).unwrap();
+    }
+    sender
+        .try_send(Ok(Bytes::from_static(b"data: after\n\n")))
+        .unwrap();
+    let upstream = GuardedStream::new(ReceiverStream::new(rx), permit.fork());
+    let mut answer = relay_of(upstream, stop_at_done());
+    BodyDuties::hold_for_delivery(&mut answer, permit.into());
+    let body = at_the_edge(answer).into_body();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        sender.closed().await;
+        assert_eq!(gate.state(), Stopped);
+        assert_eq!(frames_of(body).await, expected);
+        assert_eq!(gate.state(), Drained);
+    })
+    .await
+    .expect("hook must stop the open upstream and deliver the queued tail");
 }
 
 #[tokio::test]

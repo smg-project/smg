@@ -15,7 +15,10 @@ use crate::{
     model_card::ModelCard,
     test_support::WorkerRegistry,
     worker::WorkerSpec,
-    workflow::host::{testing::RegistryHost, WorkflowHost},
+    workflow::{
+        host::{testing::RegistryHost, WorkflowHost},
+        RemovalSelection,
+    },
 };
 
 fn registration() -> WorkerRegistrationWorkflowData<RegistryHost> {
@@ -134,7 +137,7 @@ fn a_saved_removal_reads_back_with_its_asker() {
     let data: WorkerRemovalWorkflowData<RegistryHost> = WorkerRemovalWorkflowData {
         config: WorkerRemovalRequest {
             url: "http://worker-a:8000".to_string(),
-            expected_revisions: Some(HashMap::from([("w-1".to_string(), Some(7))])),
+            selection: RemovalSelection::ByUrl(Some(HashMap::from([("w-1".to_string(), Some(7))]))),
         },
         asker: WorkerJobAsker::Health,
         workers_to_remove: None,
@@ -153,6 +156,37 @@ fn a_saved_removal_reads_back_with_its_asker() {
     assert_eq!(read.asker, WorkerJobAsker::Health);
     assert_eq!(read.clone().asker, WorkerJobAsker::Health);
     assert!(read.host.is_none());
+}
+
+#[test]
+fn http_dispatch_saved_removal_requires_the_complete_registration_identity() {
+    type Removal = WorkerRemovalWorkflowData<RegistryHost>;
+    let mut data: Removal = serde_json::from_str(SAVED_REMOVAL).unwrap();
+    let registry = crate::registry::WorkerRegistry::<crate::registry::RoutingSnapshot>::new();
+    let id = registry
+        .register(crate::test_support::ready_worker(&data.config.url, "m"))
+        .unwrap();
+    let target = registry.observe_http_drain(&id).unwrap().into_parts().0;
+    data.config.selection = RemovalSelection::Exact(target.clone());
+    let mut saved = serde_json::to_value(data).unwrap();
+    let restored: Removal = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(
+        restored.config.selection,
+        RemovalSelection::Exact(target.clone())
+    );
+    // A previously saved exact job may also have URL pins. Never widen its selection.
+    saved["config"]["expected_revisions"] = serde_json::json!({"w-1":7});
+    let restored: Removal = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(restored.config.selection, RemovalSelection::Exact(target));
+    saved["config"]["exact_http_registration"]["registry_instance_id"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Removal>(saved.clone()).is_err());
+    saved["config"]["exact_http_registration"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Removal>(saved.clone()).is_err());
+    saved["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_revisions");
+    assert!(serde_json::from_value::<Removal>(saved).is_err());
 }
 
 #[test]

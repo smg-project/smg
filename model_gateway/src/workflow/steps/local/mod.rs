@@ -24,8 +24,8 @@ pub use remove_from_policy_registry::RemoveFromPolicyRegistryStep;
 use smg_worker::{
     jobs::WorkerJobAsker,
     workflow::{
-        single_attempt, worker_removal_workflow, RemovalOrder, WorkerRemovalRequest,
-        REMOVE_FROM_WORKER_REGISTRY_STEP,
+        single_attempt, worker_removal_workflow, RemovalOrder, RemovalSelection,
+        WorkerRemovalRequest, REMOVE_FROM_WORKER_REGISTRY_STEP,
     },
 };
 pub use submit_tokenizer_job::SubmitTokenizerJobStep;
@@ -120,15 +120,12 @@ pub fn create_worker_update_workflow() -> WorkflowDefinition<WorkerUpdateWorkflo
 /// Returns the data a removal of the workers at `url` starts from, with nothing found yet.
 pub fn create_worker_removal_workflow_data(
     url: String,
-    expected_revisions: Option<std::collections::HashMap<String, Option<u64>>>,
+    selection: RemovalSelection,
     app_context: Arc<AppContext>,
     asker: WorkerJobAsker,
 ) -> WorkerRemovalWorkflowData {
     WorkerRemovalWorkflowData {
-        config: WorkerRemovalRequest {
-            url,
-            expected_revisions,
-        },
+        config: WorkerRemovalRequest { url, selection },
         asker,
         workers_to_remove: None,
         worker_urls: Vec::new(),

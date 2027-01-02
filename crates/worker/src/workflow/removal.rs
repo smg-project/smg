@@ -102,7 +102,7 @@ mod tests {
         jobs::WorkerJobAsker,
         test_support::{BasicWorkerBuilder, WorkerRegistry},
         worker::{HealthCheckConfig, WorkerStatus},
-        workflow::{find_workers_to_remove::WorkerRemovalRequest, host::testing::RegistryHost},
+        workflow::{host::testing::RegistryHost, RemovalSelection, WorkerRemovalRequest},
     };
 
     const HOST_DRAIN: &str = "host_drain";
@@ -230,7 +230,7 @@ mod tests {
         RemovalData {
             config: WorkerRemovalRequest {
                 url: URL.to_string(),
-                expected_revisions: None,
+                selection: RemovalSelection::ByUrl(None),
             },
             asker: WorkerJobAsker::Api,
             workers_to_remove: None,

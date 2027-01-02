@@ -390,17 +390,18 @@ impl<H: JobHost> Drop for HeldCount<H> {
 }
 
 /// Dropped while its caller waits for a slot, the kept job goes back to the front of the kept jobs.
-struct Taken<'a, H: JobHost> {
+struct Taken<'a, H: JobHost, F: FnOnce()> {
     queue: &'a JobQueue<H>,
     url: &'a str,
-    job: Option<H::Job>,
+    restore: Option<(H::Job, F)>,
 }
 
-impl<H: JobHost> Drop for Taken<'_, H> {
+impl<H: JobHost, F: FnOnce()> Drop for Taken<'_, H, F> {
     fn drop(&mut self) {
-        if let Some(job) = self.job.take() {
+        if let Some((job, on_requeue)) = self.restore.take() {
             let url = self.url.to_string();
             self.queue.kept.entry(url).or_default().place(job, false);
+            on_requeue();
         }
     }
 }
@@ -632,11 +633,25 @@ impl<H: JobHost> JobQueue<H> {
     /// Returns `Ok(true)` when it submits from the same group it kept; non-removals share a group
     /// and removals are grouped by asker.
     pub async fn submit_or_defer(&self, job: H::Job) -> Result<bool, String> {
+        self.submit_or_defer_with_requeue(job, || {}).await
+    }
+
+    /// Like [`Self::submit_or_defer`], but notify the caller if it abandons
+    /// the channel wait after reclaiming a kept job. The queue retains the
+    /// submission: `on_requeue` runs synchronously after restoring the front
+    /// job and before releasing its claim, never on direct waits or errors.
+    pub async fn submit_or_defer_with_requeue(
+        &self,
+        job: H::Job,
+        on_requeue: impl FnOnce() + Send,
+    ) -> Result<bool, String> {
         let worker_url = job.key().to_string();
         if self.claim(&worker_url, None, job.job_type()) {
             return self.submit_inner(job, true, None).await.map(|()| true);
         }
         let removal_asker = job.is_removal().then(|| job.asker().cloned());
+        #[cfg(feature = "test-util")]
+        testing::failed_claim();
         Self::keep(&self.kept, &worker_url, job);
         let Some(next) = Self::take_next(&self.kept, &worker_url, &mut None, |next| {
             self.claim(&worker_url, None, next.job_type())
@@ -656,10 +671,10 @@ impl<H: JobHost> JobQueue<H> {
         let mut taken = Taken {
             queue: self,
             url: &worker_url,
-            job: Some(next),
+            restore: Some((next, on_requeue)),
         };
         let submitted = submission.await;
-        taken.job = None;
+        taken.restore = None;
         submitted.map(|()| own)
     }
 

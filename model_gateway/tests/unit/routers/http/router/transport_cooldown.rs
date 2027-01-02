@@ -412,8 +412,7 @@ async fn a_backpressured_transcription_stream_charges_breaker_before_disconnect_
         endpoint: "transcriptions",
     };
     let response = relay_transcription_stream(
-        reqwest::Response::from(upstream),
-        StatusCode::OK,
+        worker_reply(reqwest::Response::from(upstream)),
         &worker,
         placement::RequestEnd::default(),
         (load_guard, None),
@@ -460,7 +459,8 @@ async fn streaming_response_without_load_guard_refuses_in_debug() {
     let mut missing = None;
     let _ = router
         .forward_worker_response(
-            reqwest::Response::from(upstream),
+            worker_reply(reqwest::Response::from(upstream)),
+            None,
             StreamRelayMode {
                 is_stream: true,
                 chat_wire: None,

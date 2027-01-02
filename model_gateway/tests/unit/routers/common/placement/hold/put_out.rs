@@ -13,11 +13,12 @@ use axum::body::Body;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use smg_grand_central::document::QueuePreemptible;
+use smg_worker::dispatch::DrainState::{Drained, Stopped};
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 use super::*;
-use crate::middleware::edge_body::at_the_edge;
+use crate::middleware::edge_body::{at_the_edge, attach_worker_drain};
 
 const UNDER: i32 = -200;
 
@@ -522,10 +523,12 @@ async fn a_stream_put_out_ahead_of_a_ready_first_frame_answers_503() {
 async fn a_stream_skipping_an_empty_frame_still_preempts_with_503_before_real_bytes() {
     let (registry, policies) = with_the_right();
     let worker = RefCell::new(None);
+    let gate = RefCell::new(None);
     let work = async {
         let hold = RequestHold::default();
         let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
-        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        let (frames, mut head) = stream_over(placed.expect("the load limit has room"));
+        *gate.borrow_mut() = Some(attach_worker_drain(&mut head));
         *worker.borrow_mut() = Some(frames);
         head
     };
@@ -542,6 +545,8 @@ async fn a_stream_skipping_an_empty_frame_still_preempts_with_503_before_real_by
         parked.is_pending(),
         "an empty 0-byte frame must not commit the 200 head"
     );
+    let gate = gate.borrow_mut().take().unwrap();
+    assert_eq!(gate.state(), Stopped);
     let turning = arrival(&registry, &policies);
     until("the put-out's own wake", || wake.woken()).await;
     let (answer, _) = poll_noting(victim.as_mut());
@@ -549,6 +554,7 @@ async fn a_stream_skipping_an_empty_frame_still_preempts_with_503_before_real_by
         panic!("a stream preempted after only empty frames must answer 503");
     };
     assert_put_out(&refusal);
+    assert_eq!(gate.state(), Drained);
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
@@ -556,10 +562,12 @@ async fn a_stream_skipping_an_empty_frame_still_preempts_with_503_before_real_by
 async fn a_stream_whose_first_frame_went_is_not_put_out() {
     let (registry, policies) = under_always();
     let worker = RefCell::new(None);
+    let gate = RefCell::new(None);
     let work = async {
         let hold = RequestHold::default();
         let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
-        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        let (frames, mut head) = stream_over(placed.expect("the load limit has room"));
+        *gate.borrow_mut() = Some(attach_worker_drain(&mut head));
         *worker.borrow_mut() = Some(frames);
         head
     };
@@ -575,8 +583,11 @@ async fn a_stream_whose_first_frame_went_is_not_put_out() {
     let head = victim.await;
     assert_eq!(head.status(), StatusCode::OK);
     let mut body = at_the_edge(head).into_body();
+    let gate = gate.borrow_mut().take().unwrap();
+    assert_eq!(gate.state(), Stopped);
     let read = body.frame().await.expect("a frame").expect("no error");
     assert_eq!(read.into_data().ok(), Some(first));
+    assert_eq!(gate.state(), Stopped);
     let mut turning = arrival(&registry, &policies);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let waits = futures::poll!(&mut turning).is_pending();
@@ -588,8 +599,10 @@ async fn a_stream_whose_first_frame_went_is_not_put_out() {
         .expect("the body reads on");
     let read = body.frame().await.expect("a frame").expect("no error");
     assert_eq!(read.into_data().ok(), Some(next));
+    assert_eq!(gate.state(), Stopped);
     assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
     drop(body);
+    assert_eq!(gate.state(), Drained);
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 

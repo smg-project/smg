@@ -9,7 +9,7 @@ use axum::{
 use super::token_estimate::usage_from_body;
 pub(crate) use super::token_estimate::TenantCharge;
 use crate::{
-    middleware::TenantRequestMeta,
+    middleware::{edge_body::BodyDuties, TenantRequestMeta},
     rate_limit::{RateLimitManager, ReservationAttachment},
     routers::{
         common::{
@@ -113,10 +113,11 @@ pub(crate) async fn resolve(
         Ok(bytes) => bytes,
         Err(e) => {
             cell.close_unsettled().await;
-            return error::internal_error(
+            let answer = error::internal_error(
                 "read_response_body_failed",
                 format!("Failed to get response body: {e}"),
             );
+            return BodyDuties::replace(parts, answer);
         }
     };
     match usage_from_body(route, *samples_per_prompt, &bytes) {
@@ -131,3 +132,7 @@ fn hold_in_body(response: Response, attachment: ReservationAttachment) -> Respon
     let body = Body::from_stream(GuardedStream::new(body.into_data_stream(), attachment));
     Response::from_parts(parts, body)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/routers/http/tenant_rate_limit/tests.rs"]
+mod tests;

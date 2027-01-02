@@ -767,6 +767,138 @@ async fn a_placement_handed_back_by_a_second_model_is_reused_without_double_char
 }
 
 #[tokio::test]
+async fn a_held_turn_binds_on_resume_and_keeps_that_registration_through_buffering() {
+    use smg_worker::test_support::tracked_http_gate;
+
+    const CHAT: &str = "/v1/chat/completions";
+    for switch_family in [false, true] {
+        let (url, seen) = capturing_worker(StatusCode::OK).await;
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
+            1 << 20,
+            vec![worker_of(&url, "m")],
+        );
+        holding_rpm_on(&router, 1).await;
+        let registry = &router.worker_registry;
+        let worker = registry.get_by_url(&url).unwrap();
+        let published = || {
+            let snapshot = registry.get_routing_snapshot("m");
+            Arc::clone(tracked_http_gate(snapshot.routing(), &worker))
+        };
+        let before = published();
+        let (caller, body, _) =
+            wait_and_hand_back(&router, streamed_chat(), CHAT, "auth:held", || {
+                worker_drain::rejoin(registry, &url);
+                registry.register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+            })
+            .await;
+        let resumed = published();
+        assert!(!Arc::ptr_eq(&before, &resumed));
+        assert_eq!(counted(&router), (1, 1));
+        let carried = caller.extension::<HandedBack>().expect("a handback");
+        {
+            let state = carried.state.lock();
+            let Some(HandedBackOutcome::Placed(selected, _)) = &state.outcome else {
+                panic!("the resumed ticket must place before handing back");
+            };
+            assert!(Arc::ptr_eq(selected.target().worker(), &worker));
+            assert!(Arc::ptr_eq(selection::gate(selected), &resumed));
+        }
+
+        // The same handle rejoins again, this time after the winner was decided.
+        worker_drain::rejoin(registry, &url);
+        assert!(published().try_reserve().is_some());
+        let clone = caller.clone();
+        let answer = if switch_family {
+            take_handback(registry, None, &caller, "m", CHAT, false)
+                .expect("another router cannot take over the fenced request")
+        } else {
+            let chat = serde_json::from_slice(&body).unwrap();
+            router.route_chat(None, &caller, Arc::new(chat), "m").await
+        };
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(extract_error_code_from_response(&answer), "worker_draining");
+        assert!(!is_retryable_response(&answer));
+        assert!(take_paid_admission(&clone).is_none());
+        assert!(seen.lock().is_empty());
+        until("the unsent booking is released", || {
+            line(&router) == [(0.0, 1.0)]
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_buffered_name_becoming_an_alias_cannot_bypass_its_strict_fence() {
+    use smg_worker::test_support::{fence_http, worker_with_model_aliases};
+
+    for (requested, strict) in [("m", true), ("n", true), ("m", false)] {
+        let (old, old_requests) = capturing_worker(StatusCode::OK).await;
+        let (new, new_requests) = capturing_worker(StatusCode::OK).await;
+        let mut router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
+            1 << 20,
+            vec![worker_of(&old, "m")],
+        );
+        router.retry_config.max_retries = 3;
+        holding_rpm_on(&router, 1).await;
+        let registry = &router.worker_registry;
+        let mut chat = asking("hello", false);
+        chat.model = requested.to_owned();
+        let (caller, body, _) = wait_and_hand_back(
+            &router,
+            streamed(&chat),
+            "/v1/chat/completions",
+            "auth:held",
+            || {
+                registry.register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+            },
+        )
+        .await;
+        assert_eq!(line(&router), [(1.0, 1.0)]);
+        if strict {
+            fence_http(registry, &old);
+        }
+        registry.remove_by_url(&old).unwrap();
+        registry
+            .register(worker_with_model_aliases(
+                &new,
+                "n",
+                &["m"],
+                WorkerType::Regular,
+            ))
+            .unwrap();
+        assert_eq!(registry.resolve_model_alias("m").as_deref(), Some("n"));
+
+        let chat: ChatCompletionRequest = serde_json::from_slice(&body).unwrap();
+        let (answer, retries) = with_rows(
+            "smg_worker_retries_total",
+            router.route_chat(None, &caller, Arc::new(chat), requested),
+        )
+        .await;
+        assert!(retries.is_empty(), "{retries:?}");
+        assert!(old_requests.lock().is_empty());
+        if strict && requested == "m" {
+            assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(extract_error_code_from_response(&answer), "worker_draining");
+            assert!(!is_retryable_response(&answer));
+            assert!(new_requests.lock().is_empty());
+        } else {
+            assert_eq!(answer.status(), StatusCode::OK);
+            let sent = new_requests.lock();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["model"], "n");
+        }
+        drop(answer);
+        assert!(take_paid_admission(&caller).is_none());
+        until("release the booking", || {
+            line(&router).iter().all(|&(used, _)| used == 0.0)
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn a_chat_placed_as_an_alias_appears_is_read_and_sent_under_its_models_name() {
     let (url, seen) = capturing_worker(StatusCode::OK).await;
     let mut router = streaming_router_with_registry(
@@ -3948,7 +4080,16 @@ async fn valid_kimi_thinking_keeps_a_carried_timeout_when_the_pool_empties() {
 
 #[tokio::test(start_paused = true)]
 async fn select_transcription_worker_arms_single_pool_hold_while_ticket_waits() {
-    const MODEL: &str = "transcription-pool-hold";
+    check_single_pool_hold(true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn select_worker_for_model_arms_single_pool_hold_while_ticket_waits() {
+    check_single_pool_hold(false);
+}
+
+fn check_single_pool_hold(transcription: bool) {
+    const MODEL: &str = "http-pool-hold";
     let worker = worker_of("http://127.0.0.1:9721", MODEL);
     let router =
         streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
@@ -3960,29 +4101,34 @@ async fn select_transcription_worker_arms_single_pool_hold_while_ticket_waits() 
         .set_enabled(true, false);
     let own = placement::OwnPlacer(Some(engine));
 
-    let full = router
-        .select_transcription_worker(own, None, MODEL, PlacementInputs::default(), None)
-        .expect("first transcription request fills pool")
-        .into_guard(None);
+    let select = |hold: Option<&placement::RequestHold>| {
+        let inputs = PlacementInputs {
+            hold,
+            ..Default::default()
+        };
+        if transcription {
+            router
+                .select_transcription_worker(own, None, MODEL, inputs, None)
+                .ok()
+        } else {
+            router
+                .select_worker_for_model(own, None, MODEL, inputs, None, placement::Stated::nothing)
+                .ok()
+        }
+    };
+    let full = select(None)
+        .expect("first request fills pool")
+        .target()
+        .guard(None);
     assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
 
     let hold = placement::RequestHold::default();
-    let second = router.select_transcription_worker(
-        own,
-        None,
-        MODEL,
-        PlacementInputs {
-            hold: Some(&hold),
-            ..Default::default()
-        },
-        None,
-    );
-    assert!(second.is_err());
+    assert!(select(Some(&hold)).is_none());
     assert!(hold.waits());
     assert_eq!(
         router.policy_registry.single_pool_holds().tracked(),
         (1, 1),
-        "select_transcription_worker must arm SinglePoolHold while waiting"
+        "the selection must arm SinglePoolHold while waiting"
     );
     assert!(router
         .policy_registry

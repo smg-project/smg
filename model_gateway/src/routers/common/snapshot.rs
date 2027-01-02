@@ -311,6 +311,10 @@ impl Deref for ModelWorkerSnapshot {
 }
 
 impl Generation for ModelWorkerSnapshot {
+    fn routing_snapshot(&self) -> Option<&RoutingSnapshot> {
+        Some(self.routing())
+    }
+
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
         Self::new(members)
     }

@@ -18,7 +18,10 @@ use smg_worker::{
     inference_pool::is_inference_pool_spec,
     registry::{event::WorkerEvent, RemoteWorkerState, WorkerId, WorkerOrigin},
 };
-use tokio::{sync::broadcast, time::Instant};
+use tokio::{
+    sync::{broadcast, Notify},
+    time::Instant,
+};
 use tracing::{debug, info, warn};
 
 use crate::routers::common::snapshot::WorkerRegistry;
@@ -47,6 +50,7 @@ pub struct WorkerSyncAdapter {
     cluster_state: ClusterState,
     down_since: Mutex<HashMap<String, Instant>>,
     retired: Mutex<RetiredEndpoints>,
+    retry_imports: Option<Arc<Notify>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +127,9 @@ impl WorkerSyncAdapter {
             !node_name.is_empty(),
             "WorkerSyncAdapter requires a non-empty node name"
         );
+        let retry_imports = worker_registry
+            .url_cleanup_wait()
+            .map(|_| Arc::new(Notify::new()));
         Arc::new(Self {
             workers,
             worker_registry,
@@ -130,6 +137,7 @@ impl WorkerSyncAdapter {
             cluster_state,
             down_since: Mutex::new(HashMap::new()),
             retired: Mutex::new(RetiredEndpoints::default()),
+            retry_imports,
         })
     }
 
@@ -156,8 +164,15 @@ impl WorkerSyncAdapter {
             // Skip the immediate tick because `start` already backfills.
             interval.tick().await;
             loop {
-                interval.tick().await;
-                reconcile.reconcile_once();
+                if let Some(retry) = &reconcile.retry_imports {
+                    tokio::select! {
+                        _ = interval.tick() => reconcile.reconcile_once(),
+                        () = retry.notified() => reconcile.backfill_existing(),
+                    }
+                } else {
+                    interval.tick().await;
+                    reconcile.reconcile_once();
+                }
             }
         });
 
@@ -468,8 +483,10 @@ impl WorkerSyncAdapter {
                 if self.holds_back(&state) {
                     self.drop_held_back_import(&state);
                 } else {
-                    self.worker_registry
-                        .on_remote_worker_state(&remote_worker_state(state));
+                    self.worker_registry.import_remote_worker(
+                        &remote_worker_state(state),
+                        self.retry_imports.as_ref(),
+                    );
                 }
             }
         }

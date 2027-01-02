@@ -17,7 +17,7 @@ use smg_worker::{
         WorkerJob, WorkerJobAsker,
     },
     registry::WorkerId,
-    workflow::{find_workers_by_url, WorkerRemovalRequest},
+    workflow::{find_workers_by_url, RemovalSelection, WorkerRemovalRequest},
 };
 use tracing::{debug, info, warn};
 use wfaas::{
@@ -65,9 +65,7 @@ pub enum Job {
     },
     RemoveWorker {
         url: String,
-        /// Keyed by registry worker id; an id mapped to `None` is removed at any revision, and
-        /// `None` removes every match unguarded.
-        expected_revisions: Option<HashMap<String, Option<u64>>>,
+        selection: RemovalSelection,
         asker: WorkerJobAsker,
     },
     InitializeWorkersFromConfig {
@@ -172,16 +170,33 @@ impl QueueJob for Job {
     }
 
     fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)> {
+        if let (
+            Self::RemoveWorker {
+                url,
+                selection: RemovalSelection::Exact(target),
+                asker,
+            },
+            Self::RemoveWorker {
+                url: next_url,
+                selection: RemovalSelection::Exact(next),
+                asker: next_asker,
+            },
+        ) = (&held, &newer)
+        {
+            if url == next_url && asker == next_asker && target == next {
+                return Ok(held);
+            }
+        }
         let jobs = (held, newer);
         let (
             Self::RemoveWorker {
                 url,
-                expected_revisions,
+                selection: RemovalSelection::ByUrl(expected_revisions),
                 asker,
             },
             Self::RemoveWorker {
                 url: newer_url,
-                expected_revisions: newer_revisions,
+                selection: RemovalSelection::ByUrl(newer_revisions),
                 asker: newer_asker,
             },
         ) = jobs
@@ -244,7 +259,7 @@ impl From<WorkerJob> for Job {
                 asker,
             } => Self::RemoveWorker {
                 url,
-                expected_revisions,
+                selection: RemovalSelection::ByUrl(expected_revisions),
                 asker,
             },
         }
@@ -402,7 +417,7 @@ async fn queue_removal(
         .ok_or_else(|| "Worker job queue not initialized".to_string())?;
     let job = Job::RemoveWorker {
         url: url.to_string(),
-        expected_revisions: Some(entries),
+        selection: RemovalSelection::ByUrl(Some(entries)),
         asker,
     };
     if queue.claim_if_idle(&job) {
@@ -428,6 +443,49 @@ fn take_mark(marks: &DashSet<WorkerId>, own_id: Option<&WorkerId>) -> bool {
 /// remove the worker.
 fn removal_wait() -> Duration {
     run_bound(&create_worker_removal_workflow())
+}
+
+async fn run_worker_removal(
+    context: &Arc<AppContext>,
+    url: &str,
+    selection: &RemovalSelection,
+    asker: WorkerJobAsker,
+    marks: &DashSet<WorkerId>,
+) -> Result<String, String> {
+    let engine = &workflow_engines(context)?.worker_removal;
+    let data = create_worker_removal_workflow_data(
+        url.to_string(),
+        selection.clone(),
+        Arc::clone(context),
+        asker,
+    );
+    let label = Job::workflow_label(url);
+    let instance_id = start_run(engine, "worker_removal", "worker removal", &label, data).await?;
+    let removed = engine
+        .wait_for_completion(instance_id, &label, removal_wait())
+        .await;
+
+    // Only URL jobs can carry a pending registration's mark or an unused reservation.
+    // The registrations the job waited for have ended, even if the removal failed.
+    if let RemovalSelection::ByUrl(Some(pins)) = selection {
+        if !marks.is_empty() {
+            for (pin, _) in pins.iter().filter(|(_, revision)| revision.is_none()) {
+                let id = WorkerRemovalRequest::reservation_pin_id(pin).unwrap_or(pin);
+                marks.remove(&WorkerId::from_string(id.to_owned()));
+            }
+        }
+        let registry = &context.worker_registry;
+        let named = registry.get_id_by_url_or_reservation(url);
+        let unguarded = |pin: &str| pins.get(pin) == Some(&None);
+        if let Some(id) = named.filter(|id| {
+            unguarded(id.as_str()) || unguarded(&WorkerRemovalRequest::reservation_pin(id))
+        }) {
+            if find_workers_by_url(registry, url).is_empty() {
+                registry.release_reservation_if_id(url, &id);
+            }
+        }
+    }
+    removed
 }
 
 /// A job that gave up earlier would report a failure while its run went on to update the worker.
@@ -590,6 +648,8 @@ impl JobHost for AppContext {
                     asker.clone(),
                 );
                 workflow_data.expected_pool_tls_digest = *expected_pool_tls_digest;
+                workflow_data.host_notes.registration_deadline =
+                    tokio::time::Instant::now().checked_add(timeout_duration);
                 workflow_data.host_notes.registration_admission = admission_id;
                 let instance_id = engines
                     .worker_registration
@@ -768,56 +828,17 @@ impl JobHost for AppContext {
             }
             Job::RemoveWorker {
                 url,
-                expected_revisions,
+                selection,
                 asker,
             } => {
-                let engines = workflow_engines(context)?;
-
-                let workflow_data = create_worker_removal_workflow_data(
-                    url.to_string(),
-                    expected_revisions.clone(),
-                    Arc::clone(context),
+                run_worker_removal(
+                    context,
+                    url,
+                    selection,
                     asker.clone(),
-                );
-
-                let instance_id = engines
-                    .worker_removal
-                    .start_workflow(WorkflowId::new("worker_removal"), workflow_data)
-                    .await
-                    .map_err(|e| format!("Failed to start worker removal workflow: {e:?}"))?;
-
-                debug!(
-                    "Started worker removal workflow for {} (instance: {})",
-                    Endpoint::redacted_str(url),
-                    instance_id
-                );
-
-                let removed = engines
-                    .worker_removal
-                    .wait_for_completion(instance_id, &Job::workflow_label(url), removal_wait())
-                    .await;
-                // The registrations it waited for have ended, so each None-pinned mark goes, bound
-                // or not. With no worker left at the URL, the id names nothing.
-                let registry = &context.worker_registry;
-                let marks = run.cancelled_before_start;
-                let pins = expected_revisions.as_ref().filter(|_| !marks.is_empty());
-                for (pin, _) in pins.into_iter().flatten().filter(|(_, r)| r.is_none()) {
-                    let id = WorkerRemovalRequest::reservation_pin_id(pin).unwrap_or(pin);
-                    marks.remove(&WorkerId::from_string(id.to_owned()));
-                }
-                let unguarded = |pin: &str| {
-                    expected_revisions.as_ref().and_then(|pins| pins.get(pin)) == Some(&None)
-                };
-                let releases = |id: &WorkerId| {
-                    unguarded(id.as_str()) || unguarded(&WorkerRemovalRequest::reservation_pin(id))
-                };
-                let named = registry.get_id_by_url_or_reservation(url);
-                if let Some(id) = named.filter(releases) {
-                    if find_workers_by_url(registry, url).is_empty() {
-                        registry.release_reservation_if_id(url, &id);
-                    }
-                }
-                removed
+                    run.cancelled_before_start,
+                )
+                .await
             }
             Job::AddWasmModule { config } => {
                 let engines = workflow_engines(context)?;

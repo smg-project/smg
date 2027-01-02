@@ -134,7 +134,7 @@ fn chat_request() -> Arc<ChatCompletionRequest> {
 async fn tagged_upstream(tag: &'static str) -> (String, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&hits);
-    let post_handler = post(move || {
+    let handler = move || {
         let seen = Arc::clone(&seen);
         async move {
             seen.fetch_add(1, Ordering::SeqCst);
@@ -144,26 +144,15 @@ async fn tagged_upstream(tag: &'static str) -> (String, Arc<AtomicUsize>) {
                 format!(r#"{{"pool_worker":"{tag}"}}"#),
             )
         }
-    });
-    let seen_get = Arc::clone(&hits);
-    let get_handler = get(move || {
-        let seen = Arc::clone(&seen_get);
-        async move {
-            seen.fetch_add(1, Ordering::SeqCst);
-            (
-                StatusCode::OK,
-                [(CONTENT_TYPE, "application/json")],
-                format!(r#"{{"pool_worker":"{tag}"}}"#),
-            )
-        }
-    });
+    };
+    let post_handler = post(handler.clone());
 
     let app = AxumRouter::new()
         .route("/v1/chat/completions", post_handler.clone())
         .route("/generate", post_handler.clone())
         .route("/v1/audio/transcriptions", post_handler.clone())
         .route("/v1/responses/{id}/cancel", post_handler)
-        .route("/get_server_info", get_handler);
+        .route("/get_server_info", get(handler));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -176,6 +165,41 @@ async fn tagged_upstream(tag: &'static str) -> (String, Arc<AtomicUsize>) {
 async fn body_text(resp: Response) -> String {
     let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[test]
+fn selection_scoped_get_and_cancel_use_the_original_fleet_position() {
+    use smg_worker::{inference_pool::inference_pool_key_of, test_support::tracked_http_gate};
+
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024,
+        vec![
+            pool_worker("http://a:8000", Some("ml/pool-a")),
+            pool_worker("http://b:8000", Some("ml/pool-b")),
+        ],
+    );
+    let fleet = router.worker_registry.global_generation();
+    let regular = fleet.pool(RoutingPool::HttpRegular);
+    let second = &regular[1];
+    let scope = InferencePoolScope::new(inference_pool_key_of(second.as_ref()).unwrap(), None);
+    let get = router.select_first_worker(Some(&scope)).unwrap();
+    let targets = cancellation_targets(&fleet, Some(&scope)).unwrap();
+    let [CancelTarget::Regular(cancel)] = targets.as_slice() else {
+        panic!("only the scoped regular worker should receive cancellation");
+    };
+    for selected in [&get, cancel] {
+        let gate = selection::gate(selected);
+        assert!(Arc::ptr_eq(selected.target(), second));
+        assert!(Arc::ptr_eq(
+            gate,
+            tracked_http_gate(fleet.routing(), second)
+        ));
+        assert!(!Arc::ptr_eq(
+            gate,
+            tracked_http_gate(fleet.routing(), &regular[0])
+        ));
+    }
 }
 
 #[tokio::test]
@@ -418,24 +442,91 @@ async fn a_cancel_asks_each_http_regular_and_decode_worker_and_no_other() {
     ));
     let unscoped = TenantRequestMeta::new(TenantKey::new("tenant-a"));
 
-    for (round, meta) in [unscoped, meta_with_scope(scope)].iter().enumerate() {
+    let scoped = meta_with_scope(scope);
+    let hits = [
+        &hits_a,
+        &hits_b,
+        &hits_prefill,
+        &hits_decode,
+        &hits_grpc,
+        &hits_zmq,
+    ];
+    for (meta, drain_regulars, expected) in [
+        (&unscoped, false, [1, 1, 0, 1, 0, 0]),
+        (&scoped, false, [2, 2, 0, 2, 0, 0]),
+        // Ordinary draining must not suppress cancellation of existing work.
+        (&scoped, true, [3, 3, 0, 3, 0, 0]),
+    ] {
+        if drain_regulars {
+            for url in [&url_a, &url_b] {
+                let id = router.worker_registry.get_id_by_url(url).unwrap();
+                router
+                    .worker_registry
+                    .transition_status(&id, smg_worker::worker::WorkerStatus::Draining)
+                    .unwrap();
+            }
+        }
         let resp = router.cancel_response(None, meta, "resp-123").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let asked = round + 1;
-        let hits = [
-            &hits_a,
-            &hits_b,
-            &hits_prefill,
-            &hits_decode,
-            &hits_grpc,
-            &hits_zmq,
-        ];
         assert_eq!(
             hits.map(|h| h.load(Ordering::SeqCst)),
-            [asked, asked, 0, asked, 0, 0],
-            "round {round}: regular a, regular b, prefill, decode, gRPC regular, ZMQ regular"
+            expected,
+            "regular a, regular b, prefill, decode, gRPC regular, ZMQ regular"
         );
     }
+}
+
+#[tokio::test]
+async fn a_cancel_rechecks_pool_tls_policy_when_a_queued_target_starts() {
+    use std::collections::HashSet;
+
+    use smg_worker::connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard};
+
+    let key = InferencePoolKey::new("ml", "pool-p").unwrap();
+    let policies = Arc::new(PoolBackendTlsRegistry::new());
+    let allow_plaintext =
+        || policies.replace_snapshot(Default::default(), HashSet::from([key.clone()]));
+    allow_plaintext();
+    let (front, misses) =
+        fixed_status_upstream(&["/{slot}/v1/responses/{id}/cancel"], StatusCode::NOT_FOUND).await;
+    let (last, hits) = fixed_status_upstream(&["/v1/responses/{id}/cancel"], StatusCode::OK).await;
+    let mut workers: Vec<_> = (0..32)
+        .map(|slot| pool_worker(&format!("{front}/{slot}"), Some("ml/pool-p")))
+        .collect();
+    workers.push(
+        BasicWorkerBuilder::new(last)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .health_config(no_health_check())
+            .label(INFERENCE_POOL_LABEL, "ml/pool-p")
+            .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
+            .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+                Arc::clone(&policies),
+                key.clone(),
+            ))
+            .build(),
+    );
+    let router = streaming_router(PolicyConfig::RoundRobin, 1024, workers);
+    let caller = meta_with_scope(Arc::new(InferencePoolScope::new(key.clone(), None)));
+
+    // The loopback servers cannot answer in this first poll on the current-thread runtime.
+    // The decode worker is bound but still outside the 32 active branches.
+    let mut cancel = std::pin::pin!(router.cancel_response(None, &caller, "one"));
+    assert!(futures_util::poll!(&mut cancel).is_pending());
+    policies.replace(Default::default());
+    let response = cancel.await;
+    assert_eq!(misses.load(Ordering::SeqCst), 32);
+    assert!(!response.status().is_success());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "plaintext was revoked before refill"
+    );
+
+    allow_plaintext();
+    let response = router.cancel_response(None, &caller, "two").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1080,17 +1171,7 @@ async fn a_scoped_handback_to_another_model_uses_indexed_pool_counts_without_sca
         InferencePoolKey::new("ml", "pool-a").unwrap(),
         None,
     ));
-    let placed = placement::OwnPlacer(router.policy_registry.engine())
-        .select_single(
-            &router.worker_registry,
-            &router.policy_registry,
-            "m",
-            RoutingPool::HttpRegular,
-            None,
-            PlacementInputs::default(),
-            placement::Stated::nothing,
-        )
-        .expect("placed on m");
+    let placed = selection::select(&router, "m", PlacementInputs::default());
     let mut req = streamed_request(&[b"{}"]);
     req.extensions_mut()
         .insert(meta_with_scope(Arc::clone(&scope_a)));

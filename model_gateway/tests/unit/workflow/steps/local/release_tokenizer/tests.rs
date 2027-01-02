@@ -10,7 +10,7 @@ use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker},
     jobs::WorkerJobAsker,
-    workflow::RemoveFromWorkerRegistryStep,
+    workflow::{RemovalSelection, RemoveFromWorkerRegistryStep},
 };
 use tokio::sync::Notify;
 use tracing::Level;
@@ -86,7 +86,7 @@ async fn remove_from_registries(
     let url = worker.url().to_string();
     let mut data = create_worker_removal_workflow_data(
         url.clone(),
-        None,
+        RemovalSelection::ByUrl(None),
         Arc::clone(app_context),
         WorkerJobAsker::Api,
     );
@@ -128,8 +128,75 @@ fn bare_http_worker(app_context: &AppContext, url: &str, model: &str) -> Arc<dyn
             .connection_mode(ConnectionMode::Http)
             .build(),
     );
-    app_context.worker_registry.register(Arc::clone(&worker));
+    let registry = &app_context.worker_registry;
+    let id = registry.register_or_replace(Arc::clone(&worker));
+    assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &worker));
     worker
+}
+
+#[tokio::test]
+async fn strict_release_only_unloads_the_departed_workers_unserved_model() {
+    let url = "http://strict:8000";
+    for (before, after, keep) in [
+        (None, None, false),
+        (None, Some("m"), true),
+        (None, Some("other"), false),
+        // A different model makes the stale selection unserved, but it isn't ours to release.
+        (Some("other"), None, true),
+    ] {
+        let app = app_context();
+        let old = bare_http_worker(&app, url, "m");
+        worker_tokenizer(&app, "m", "/tok/m").await;
+        let id = app.worker_registry.get_id_by_url(url).unwrap();
+        let target = app
+            .worker_registry
+            .observe_http_drain(&id)
+            .unwrap()
+            .into_parts()
+            .0;
+        let mut data = create_worker_removal_workflow_data(
+            url.into(),
+            RemovalSelection::Exact(target),
+            app.clone(),
+            WorkerJobAsker::Api,
+        );
+        data.keep_only(vec![old]);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let successor = before.map(|model| bare_http_worker(&app, url, model));
+        RemoveFromWorkerRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        if let Some(successor) = successor {
+            assert!(Arc::ptr_eq(
+                &app.worker_registry.get_by_url(url).unwrap(),
+                &successor
+            ));
+        }
+        if let Some(model) = after {
+            bare_http_worker(&app, url, model);
+        }
+        ReleaseTokenizerStep.execute(&mut ctx).await.unwrap();
+        assert_eq!(
+            app.tokenizer_registry.contains("m"),
+            keep,
+            "before={before:?} after={after:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_release_checks_both_selected_and_removed_models() {
+    let app = app_context();
+    let url = "http://legacy:8000";
+    let selected = bare_http_worker(&app, url, "m");
+    worker_tokenizer(&app, "m", "/tok/m").await;
+    bare_http_worker(&app, url, "other");
+    worker_tokenizer(&app, "other", "/tok/other").await;
+
+    remove(&app, selected).await;
+    assert!(!app.tokenizer_registry.contains("m"));
+    assert!(!app.tokenizer_registry.contains("other"));
 }
 
 async fn settle() {

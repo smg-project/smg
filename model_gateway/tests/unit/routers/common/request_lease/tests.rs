@@ -12,19 +12,19 @@ fn lease(release: ReleasePoint) -> (RequestLease<Arc<()>>, std::sync::Weak<()>) 
 }
 
 #[test]
-fn after_dispatch_release_frees_request_and_memo() {
+fn after_dispatch_release_frees_request_but_not_the_outgoing_rendering() {
     let (lease, probe) = lease(ReleasePoint::AfterDispatch);
     let body = lease
         .serialize_with(|_| Ok::<_, Infallible>(b"abcd".to_vec()))
         .unwrap();
     assert_eq!(probe.strong_count(), 1);
-    assert_eq!(lease.body(), Some(body.clone()));
+    assert_eq!(lease.lock().body.released_len(), 4);
 
     lease.release_dispatch();
 
     assert_eq!(probe.strong_count(), 0, "release must free the request");
-    assert_eq!(lease.body(), None, "release must drop the memo handle");
-    assert_eq!(body.as_ref(), b"abcd", "caller handles stay valid");
+    assert_eq!(lease.lock().body.released_len(), 0);
+    assert_eq!(body, b"abcd", "the attempt still owns the rendering");
 }
 
 #[test]
@@ -37,22 +37,25 @@ fn at_retry_close_keeps_request_until_drop() {
     lease.release_dispatch();
 
     assert_eq!(probe.strong_count(), 1, "request must survive for replay");
-    assert!(lease.body().is_some());
+    lease.with_view(|view| assert!(Arc::ptr_eq(view.request, &probe.upgrade().unwrap())));
 
     drop(lease);
     assert_eq!(probe.strong_count(), 0, "drop closes the lease");
 }
 
 #[test]
-fn serialize_refreshes_the_memo_per_attempt() {
+fn retry_renders_for_the_new_worker_without_changing_the_first_upload() {
     let (lease, _probe) = lease(ReleasePoint::AtRetryClose);
-    lease
+    let first = lease
         .serialize_with(|_| Ok::<_, Infallible>(b"first".to_vec()))
         .unwrap();
-    lease
+    lease.release_dispatch();
+    let second = lease
         .serialize_with(|_| Ok::<_, Infallible>(b"second".to_vec()))
         .unwrap();
-    assert_eq!(lease.body().as_deref(), Some(b"second".as_slice()));
+    assert_eq!(first, b"first");
+    assert_eq!(second, b"second");
+    assert_eq!(lease.lock().body.released_len(), second.len());
 }
 
 #[test]
@@ -61,7 +64,7 @@ fn sides_serialize_from_one_view_and_release_together() {
     let (prefill, decode) = lease
         .serialize_sides_with(|_| Ok::<_, Infallible>((b"pp".to_vec(), b"dddd".to_vec())))
         .unwrap();
-    assert_eq!(lease.body(), None, "sides are not a single-body memo");
+    assert_eq!(lease.lock().body.released_len(), decode.len());
 
     lease.release_dispatch();
 

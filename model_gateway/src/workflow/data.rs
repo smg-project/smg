@@ -8,6 +8,7 @@ pub use smg_worker::jobs::WorkerRegistrationMode;
 use smg_worker::{
     identity::basic::Worker, jobs::WorkerJobAsker, registry::WorkerId, workflow as worker_workflow,
 };
+use tokio::time::Instant;
 use wfaas::{WorkflowData, WorkflowError, WorkflowResult};
 
 use super::{
@@ -37,6 +38,11 @@ pub trait WorkerRegistrationData: WorkflowData {
     /// The Symphony table whose failure classes exist at zero once the workers are registered, when
     /// the workflow resolved one.
     fn symphony_table(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Absolute job deadline for waiting on URL cleanup and starting the registry write.
+    fn registration_deadline(&self) -> Option<Instant> {
         None
     }
 
@@ -70,6 +76,7 @@ pub trait WorkerRegistrationData: WorkflowData {
 #[derive(Debug, Clone, Default)]
 pub struct RegistrationNotes {
     pub symphony_table: Option<&'static str>,
+    pub(crate) registration_deadline: Option<Instant>,
     pub registered_ids: Arc<Mutex<Vec<WorkerId>>>,
     pub registration_admission: Option<u64>,
 }
@@ -93,6 +100,10 @@ impl WorkerRegistrationData for WorkerWorkflowData {
 
     fn symphony_table(&self) -> Option<&'static str> {
         self.host_notes.symphony_table
+    }
+
+    fn registration_deadline(&self) -> Option<Instant> {
+        self.host_notes.registration_deadline
     }
 
     fn registration_mode(&self) -> WorkerRegistrationMode {

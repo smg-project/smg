@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{cell::RefCell, future::Future, sync::Arc, time::Duration};
 
 use dashmap::{DashMap, DashSet};
 use tokio::sync::{mpsc, Semaphore};
@@ -6,6 +6,16 @@ use tokio::sync::{mpsc, Semaphore};
 pub use super::slots::{Kept, Outcomes, Waiter, WaiterSlot};
 use super::{HeldCount, JobHost, JobQueue, Queued};
 use crate::{registry::WorkerId, worker::JobStatus};
+
+tokio::task_local! {
+    static FAILED_CLAIM: RefCell<Option<Box<dyn FnOnce() + Send>>>;
+}
+
+pub(super) fn failed_claim() {
+    if let Ok(Some(hook)) = FAILED_CLAIM.try_with(RefCell::take) {
+        hook();
+    }
+}
 
 pub struct QueueTest<'a, H: JobHost> {
     pub status_map: &'a Arc<DashMap<String, JobStatus>>,
@@ -16,6 +26,14 @@ pub struct QueueTest<'a, H: JobHost> {
 }
 
 impl<'a, H: JobHost> QueueTest<'a, H> {
+    /// Interrupt the first failed claim immediately before the job is kept.
+    pub fn after_failed_claim<R>(
+        hook: impl FnOnce() + Send + 'static,
+        future: impl Future<Output = R>,
+    ) -> impl Future<Output = R> {
+        FAILED_CLAIM.scope(RefCell::new(Some(Box::new(hook))), future)
+    }
+
     pub fn state(queue: &'a JobQueue<H>) -> Self {
         Self {
             status_map: &queue.status_map,

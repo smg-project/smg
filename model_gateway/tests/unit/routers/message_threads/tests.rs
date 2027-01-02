@@ -3,9 +3,11 @@ use std::{cell::Cell, time::Duration};
 use axum::{body::Bytes, http::header, response::IntoResponse, Json};
 use chrono::Utc;
 use futures::{stream, StreamExt};
+use smg_worker::dispatch::DrainState::{Drained, Stopped};
 use tracing_test::traced_test;
 
 use super::*;
+use crate::middleware::edge_body::{at_the_edge, attach_worker_drain, read_buffered_at_edge};
 
 fn request(body: Value) -> CreateMessageRequest {
     let mut body = body;
@@ -521,6 +523,27 @@ async fn a_reused_root_id_is_refused_not_spliced() {
 }
 
 #[tokio::test]
+async fn thread_read_error_keeps_the_worker_until_delivery() {
+    let threads = MessageThreads::new().limited(1024);
+    let (_, turn) = accepted(threads.resolve(create("hi", false), None).await);
+    let mut reply = answer(
+        "msg_big",
+        json!([{"type": "text", "text": "x".repeat(1024)}]),
+    );
+    let gate = attach_worker_drain(&mut reply);
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        threads.stored(turn.unwrap(), reply),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = read_buffered_at_edge(response, &gate);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["code"], "thread_answer_unreadable");
+}
+
+#[tokio::test]
 async fn a_reissued_answer_drops_the_stale_content_length() {
     let threads = MessageThreads::new();
     let create = || {
@@ -611,14 +634,14 @@ async fn an_answer_under_a_stored_id_leaves_the_first_turn() {
                 .resolve(create(system), Some(tenant.to_string()))
                 .await,
         );
-        let answered = threads.stored(turn.expect("a turn"), reply(system)).await;
+        let mut response = reply(system);
+        let gate = attach_worker_drain(&mut response);
+        let answered = threads.stored(turn.expect("a turn"), response).await;
         assert_eq!(answered.status(), StatusCode::OK);
-        ids.push(
-            body_of(answered).await["id"]
-                .as_str()
-                .expect("an id")
-                .to_string(),
-        );
+        let bytes = read_buffered_at_edge(answered, &gate);
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["content"][0]["text"], system);
+        ids.push(value["id"].as_str().expect("an id").to_string());
     }
     assert_eq!(ids[0], "msg_taken");
     assert_ne!(ids[1], "msg_taken", "the second answer is reissued");
@@ -884,12 +907,13 @@ async fn a_streamed_answer_under_a_stored_id_is_reissued() {
     assert_eq!(body_of(kept).await["id"], "msg_dup");
     let bytes = sse(&text_events("msg_dup", "second answer"));
     let (_, second) = accepted(threads.resolve(create("two", true), None).await);
-    let answered = threads
-        .stored(second.expect("a turn"), streamed(&bytes, &[40]))
-        .await;
-    let read = to_bytes(answered.into_body(), usize::MAX)
-        .await
-        .expect("the stream");
+    let mut answer = streamed(&bytes, &[40]);
+    let gate = attach_worker_drain(&mut answer);
+    let answered = threads.stored(second.expect("a turn"), answer).await;
+    let body = at_the_edge(answered).into_body();
+    assert_eq!(gate.state(), Stopped);
+    let read = to_bytes(body, usize::MAX).await.expect("the stream");
+    assert_eq!(gate.state(), Drained);
     let text = std::str::from_utf8(&read).expect("utf-8");
     let first_event = text.split("\n\n").next().expect("an event");
     let data = first_event
@@ -1154,16 +1178,18 @@ async fn a_dropped_stream_leaves_no_turn() {
     let start = sse(&events[..1]).len();
     let bytes = sse(&events);
     let (_, turn) = accepted(threads.resolve(create("hi", true), None).await);
-    let answered = threads
-        .stored(turn.expect("a turn"), streamed(&bytes, &[start]))
-        .await;
-    let mut data = answered.into_body().into_data_stream();
+    let mut answer = streamed(&bytes, &[start]);
+    let gate = attach_worker_drain(&mut answer);
+    let answered = threads.stored(turn.expect("a turn"), answer).await;
+    let mut data = at_the_edge(answered).into_body().into_data_stream();
+    assert_eq!(gate.state(), Stopped);
     let first = data
         .next()
         .await
         .expect("a frame")
         .expect("the start event");
     assert!(first.starts_with(b"event: message_start"), "{first:?}");
+    assert_eq!(gate.state(), Stopped);
     let reserved = threads
         .store
         .get_response(&ResponseId::from("msg_dropped"))
@@ -1171,6 +1197,7 @@ async fn a_dropped_stream_leaves_no_turn() {
         .expect("the store");
     assert!(reserved.is_some(), "the place is taken at message_start");
     drop(data);
+    assert_eq!(gate.state(), Drained);
     let kept = threads
         .store
         .get_response(&ResponseId::from("msg_dropped"))

@@ -140,6 +140,77 @@ fn a_shadow_worker_is_in_its_set_alone() {
 }
 
 #[test]
+fn replacing_shadow_workers_keeps_the_host_retry_override_until_the_last_live_worker_leaves() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let url = "http://shadow:8000";
+    let shadow = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::<NoConnector>::new(url)
+                .model(ModelCard::new("m"))
+                .label(SHADOW_LABEL, "trial")
+                .build(),
+        )
+    };
+    let retry = RetryConfig {
+        max_retries: 7,
+        ..RetryConfig::default()
+    };
+    registry.set_model_retry_config("m", retry.clone(), true);
+    let id = registry.register(shadow()).unwrap();
+    for _ in 0..2 {
+        let replacement = shadow();
+        assert!(registry.replace(&id, replacement.clone()));
+        let sets = registry.shadow_sets("m").unwrap();
+        let dispatch = sets["trial"].http_dispatch_for(&replacement).unwrap();
+        assert!(registry.is_current_http_dispatch(&replacement, dispatch));
+        assert_eq!(registry.get_retry_config("m").as_ref(), Some(&retry));
+    }
+    assert!(registry.replace(&id, ready_worker(url, "m")));
+    assert_eq!(registry.get_retry_config("m"), Some(retry));
+    assert!(registry.replace(&id, shadow()));
+    assert!(registry.get_retry_config("m").is_none());
+}
+
+#[test]
+fn refreshed_cards_do_not_create_departures_from_unindexed_groups() {
+    for atomic in [false, true] {
+        for remove in [false, true] {
+            let registry = WorkerRegistry::<RoutingSnapshot>::new();
+            let old = ready_worker("http://refresh:8000", "m");
+            let id = registry.register(old.clone()).unwrap();
+            let retry = RetryConfig {
+                max_retries: 7,
+                ..RetryConfig::default()
+            };
+            registry.set_model_retry_config("n", retry.clone(), true);
+            assert!(registry.refresh_models(&old, vec![ModelCard::new("n")]));
+            let next = ready_worker(old.url(), "m");
+            registry.batch_membership_atomic(if atomic { 2 } else { 1 }, || {
+                if atomic {
+                    let temp = ready_worker(old.url(), "p");
+                    assert!(registry.replace(&id, temp.clone()));
+                    assert!(registry.refresh_models(&temp, vec![ModelCard::new("n")]));
+                }
+                if remove {
+                    registry.remove(&id).unwrap();
+                } else {
+                    assert!(registry.replace(&id, next.clone()));
+                }
+            });
+            assert!(registry.generation("n").members().is_empty());
+            assert_eq!(registry.get_retry_config("n"), Some(retry));
+            assert!(registry.generation("p").members().is_empty());
+            let m = registry.generation("m");
+            if remove {
+                assert!(m.members().is_empty());
+            } else {
+                assert!(matches!(m.members().as_ref(), [only] if Arc::ptr_eq(only, &next)));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_batch_publishes_one_fleet_before_releasing_its_events() {
     let registry = WorkerRegistry::<Counted>::new();
     let mut events = registry.subscribe_events();
@@ -303,7 +374,10 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 });
                 registry.remove(&ids[1]).expect("removed");
                 thread::scope(|threads| {
-                    threads.spawn(|| registry.remove_worker_from_model_index("m", &a));
+                    threads.spawn(|| {
+                        let update = registry.global_routing_update.lock();
+                        registry.remove_worker_from_model_index(&update, "m", &a);
+                    });
                 });
             },
             [(2, 1, false), (1, 1, false)],
@@ -1029,7 +1103,11 @@ fn stale_deferred_promotion_does_not_outrank_first_surviving_claimant_in_atomic_
 fn cross_model_handoff_in_batch_waits_for_fleet_publication() {
     use crate::test_support::Members;
 
-    let registry = WorkerRegistry::<Members>::new();
+    check_batched_handoff(&WorkerRegistry::<Members>::new());
+    check_batched_handoff(&WorkerRegistry::<RoutingSnapshot>::new());
+}
+
+fn check_batched_handoff<G: Generation>(registry: &WorkerRegistry<G>) {
     let ext_a: Arc<dyn Worker> = Arc::new(
         crate::test_support::BasicWorkerBuilder::new("https://ext-a.example.com")
             .runtime_type(RuntimeType::External)

@@ -54,6 +54,7 @@ use smg_mesh::{
 use smg_worker::metrics::series as worker_series;
 use tokio::{signal, spawn, sync::watch};
 use tracing::{debug, error, info, warn, Level};
+use uuid::Uuid;
 use wfaas::LoggingSubscriber;
 
 mod responses_ws;
@@ -1073,19 +1074,51 @@ async fn get_worker(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DrainMode {
+    Strict,
+}
+
+// Only omission requests ordinary deletion. Reject unknown keys and modes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteWorkerQuery {
+    drain_mode: Option<DrainMode>,
+}
+
 async fn delete_worker(
     State(state): State<Arc<AppState>>,
     AdminPath(worker_id_raw): AdminPath<String>,
+    AdminQuery(query): AdminQuery<DeleteWorkerQuery>,
 ) -> Response {
-    match state
+    let service = &state.context.worker_service;
+    let removal = match query.drain_mode {
+        Some(DrainMode::Strict) => service.delete_worker_strict(&worker_id_raw).await,
+        None => service.delete_worker(&worker_id_raw).await,
+    };
+    removal.into_response()
+}
+
+async fn get_worker_drain(
+    State(state): State<Arc<AppState>>,
+    AdminPath((gateway_instance_id, receipt_id)): AdminPath<(Uuid, Uuid)>,
+) -> Response {
+    state
         .context
         .worker_service
-        .delete_worker(&worker_id_raw)
-        .await
-    {
-        Ok(result) => result.into_response(),
-        Err(err) => err.into_response(),
-    }
+        .get_worker_drain(gateway_instance_id, receipt_id)
+        .map(Json)
+        .into_response()
+}
+
+// Apply outside authentication and extraction so even a rejected lookup isn't cached.
+async fn no_store_worker_drain(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 async fn update_worker(
@@ -1705,6 +1738,10 @@ pub fn build_apps(
                 .patch(update_worker)
                 .delete(delete_worker),
         );
+    let worker_drain_routes = Router::new().route(
+        "/worker-drains/{gateway_instance_id}/{receipt_id}",
+        get(get_worker_drain),
+    );
     let worker_routes = if app_state.context.follows_controller() {
         worker_routes.route_layer(axum::middleware::from_fn(refuse_worker_writes))
     } else {
@@ -1729,7 +1766,10 @@ pub fn build_apps(
         }
     };
     let admin_routes = apply_control_plane_auth(admin_routes);
-    let worker_routes = apply_control_plane_auth(worker_routes);
+    let worker_routes = apply_control_plane_auth(worker_routes).merge(
+        apply_control_plane_auth(worker_drain_routes)
+            .route_layer(axum::middleware::map_response(no_store_worker_drain)),
+    );
 
     // The gated routes take the control-plane check alone, never the shared-key fallback; without
     // control-plane auth they are not mounted and answer 404.
@@ -1990,12 +2030,13 @@ pub(crate) async fn start_observability_guarded(
     };
 
     if let (Some(handle), Some(prometheus_config)) = (metrics_handle, &config.prometheus_config) {
-        match metrics_server::start_metrics_server(
+        match metrics_server::start_metrics_server_with_receipts(
             handle,
             prometheus_config.host.clone(),
             prometheus_config.port,
             app_context.policy_registry.engine(),
             side_timeouts,
+            Some(app_context.worker_service.drain_receipts()),
         )
         .await
         {
@@ -4182,6 +4223,10 @@ mod body_clock_tests;
 mod flush_cache_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/server/responses_ws_drain.rs"]
+mod responses_ws_drain;
+
+#[cfg(test)]
 mod tests {
     mod connector;
     mod load_source;
@@ -4276,7 +4321,7 @@ mod tests {
         // A port read as free is held by nobody until the start binds it, so another case may take
         // it: a failed start is retried on another port.
         let mut tries = 0;
-        let (port, _probes) = loop {
+        let (port, _probes, app) = loop {
             let free = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
             let port = free.local_addr().expect("the port's address").port();
             drop(free);
@@ -4293,7 +4338,7 @@ mod tests {
                 .await
                 .expect("the gateway starts");
             match start_observability(&config, &app, Some(recorder.handle())).await {
-                Ok(probes) => break (port, probes),
+                Ok(probes) => break (port, probes, app),
                 Err(error) => {
                     tries += 1;
                     assert!(tries < 8, "the metrics endpoint starts: {error}");
@@ -4301,10 +4346,33 @@ mod tests {
             }
         };
 
+        // Issue after startup to distinguish the live gateway store from an empty one.
+        let worker_url = "http://receipt:8000";
+        let id = app
+            .worker_registry
+            .register(smg_worker::test_support::ready_worker(worker_url, "m"))
+            .unwrap();
+        let (queue, _receiver) = smg_worker::jobs::queue::testing::QueueTest::recording(&app);
+        smg_worker::jobs::queue::testing::QueueTest::hold_url_for_tests(
+            &queue,
+            worker_url,
+            "UpdateWorker",
+        );
+        app.worker_job_queue.set(queue).unwrap();
+        app.worker_service
+            .delete_worker_strict(id.as_str())
+            .await
+            .unwrap();
+
         let url = format!("http://127.0.0.1:{port}/metrics");
         let scrape = http_client().get(url).send().await.expect("a scrape");
         let body = scrape.text().await.expect("the scrape's text");
         assert_eq!(shadow_kinds(&body), [Some(0); 4], "{body}");
+        assert!(
+            body.lines()
+                .any(|line| line == "smg_worker_drain_receipts 1"),
+            "{body}"
+        );
     }
 
     /// A gRPC worker imported from a mesh peer runs no registration workflow

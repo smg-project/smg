@@ -1702,8 +1702,7 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
             endpoint: metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
         };
         relay_transcription_stream(
-            res,
-            StatusCode::OK,
+            worker_reply(res),
             &relay_worker,
             end,
             (guard, None),

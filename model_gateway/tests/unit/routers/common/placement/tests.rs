@@ -4534,6 +4534,35 @@ fn preset_on(policies: &PolicyRegistry, preset: &str) {
 }
 
 pub(crate) fn hearing_engine_on(policies: &PolicyRegistry) -> Heard {
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{"score":["hears"],"pick":"best"}}}"#,
+    )
+    .expect("a policy document");
+    let (heard, stages) = hearing_stages();
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    engine_on(policies, spec.expect("the stages hold the scorer"));
+    heard
+}
+
+pub(crate) fn hearing_session_engine() -> (PolicyRegistry, Heard) {
+    let mut document = under_a_rule(PolicySpec::preset("round_robin").expect("a preset"), true);
+    document.generation = 1;
+    for profile in document.profiles.values_mut() {
+        profile.score = vec!["hears".into()];
+        profile.pick = "best".into();
+    }
+    let policies = supplied_with(&document, false);
+    let (heard, stages) = hearing_stages();
+    let settings = RouterConfig::default();
+    let spec = settings.hosted_policy(&document, &settings.stage_table(Some(stages)));
+    engine_on(
+        &policies,
+        spec.expect("the gateway issues the session header"),
+    );
+    (policies, heard)
+}
+
+fn hearing_stages() -> (Heard, StageRegistry) {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
     let mut stages = StageRegistry::builtin();
@@ -4544,13 +4573,7 @@ pub(crate) fn hearing_engine_on(policies: &PolicyRegistry) -> Heard {
     stages
         .scorer("hears", move || Box::new(hears()))
         .expect("a free name");
-    let document: PolicySpec = serde_json::from_str(
-        r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{"score":["hears"],"pick":"best"}}}"#,
-    )
-    .expect("a policy document");
-    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    engine_on(policies, spec.expect("the stages hold the scorer"));
-    heard
+    (heard, stages)
 }
 
 #[derive(Debug)]

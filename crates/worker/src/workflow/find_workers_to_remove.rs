@@ -15,20 +15,61 @@ use crate::{
         basic::{BasicWorker, ZmqRankDiscovery},
         endpoint::Endpoint,
     },
-    registry::WorkerId,
+    registry::{RegistrationTarget, WorkerId},
 };
 
 const GROUP_PIN_PREFIX: &str = "group:";
 const RESERVATION_PIN_PREFIX: &str = "reservation:";
 
+/// The URL always schedules the removal, but only a URL selection follows its current occupants.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(from = "SavedRemovalRequest")]
 pub struct WorkerRemovalRequest {
     pub url: String,
-    /// Revision guards by registry worker id; a worker missing from the map is left alone, an id
-    /// mapped to `None` is removed at any revision, and a `None` map removes every match.
-    /// [`Self::group_pin`] pins a whole group; [`Self::reservation_pin`] marks an unused
-    /// reservation for the host's removal job to release without matching any worker.
-    pub expected_revisions: Option<HashMap<String, Option<u64>>>,
+    #[serde(flatten)]
+    pub selection: RemovalSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum RemovalSelection {
+    /// No map selects every match. Otherwise only listed IDs qualify, at the given runtime
+    /// revision or at any revision for a `None` pin. [`WorkerRemovalRequest::group_pin`]
+    /// pins a whole data-parallel group; [`WorkerRemovalRequest::reservation_pin`] marks an
+    /// unused reservation for the host's removal job to release without matching any worker.
+    #[serde(rename = "expected_revisions")]
+    ByUrl(Option<HashMap<String, Option<u64>>>),
+    /// Only this registration, regardless of its runtime revision.
+    #[serde(rename = "exact_http_registration")]
+    Exact(RegistrationTarget),
+}
+
+// Old workflow states can contain both fields. An exact target always took precedence;
+// a malformed one must never fall back to removing by URL.
+#[derive(serde::Deserialize)]
+struct SavedRemovalRequest {
+    url: String,
+    expected_revisions: Option<HashMap<String, Option<u64>>>,
+    #[serde(default, deserialize_with = "present_target")]
+    exact_http_registration: Option<RegistrationTarget>,
+}
+
+// Legacy URL jobs omit the field. A present null is not permission to delete by URL.
+fn present_target<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RegistrationTarget>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+impl From<SavedRemovalRequest> for WorkerRemovalRequest {
+    fn from(saved: SavedRemovalRequest) -> Self {
+        Self {
+            url: saved.url,
+            selection: match saved.exact_http_registration {
+                Some(target) => RemovalSelection::Exact(target),
+                None => RemovalSelection::ByUrl(saved.expected_revisions),
+            },
+        }
+    }
 }
 
 impl WorkerRemovalRequest {
@@ -63,9 +104,18 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
         let request = &mut context.data.config;
         let registry = require_host(context.data.host.as_ref())?.worker_registry();
 
+        let revisions = match &mut request.selection {
+            RemovalSelection::ByUrl(revisions) => revisions,
+            RemovalSelection::Exact(target) => {
+                let selected = registry.current_registration(target);
+                context.data.keep_only(selected.into_iter().collect());
+                return Ok(StepResult::Success);
+            }
+        };
+
         let mut workers_to_remove = find_workers_by_url(registry, &request.url);
 
-        if let Some(expected_revisions) = &mut request.expected_revisions {
+        if let Some(expected_revisions) = revisions {
             // A DELETE may name a pending ZMQ registration whose handshake already exposed its
             // ranks; translate that pin to its children only.
             for worker in &workers_to_remove {
@@ -183,7 +233,7 @@ mod tests {
         let data = WorkerRemovalWorkflowData {
             config: WorkerRemovalRequest {
                 url: group_url,
-                expected_revisions: Some(pins),
+                selection: RemovalSelection::ByUrl(Some(pins)),
             },
             asker: WorkerJobAsker::Api,
             workers_to_remove: None,
@@ -224,7 +274,7 @@ mod tests {
         let data = WorkerRemovalWorkflowData {
             config: WorkerRemovalRequest {
                 url: "http://group:8000".to_owned(),
-                expected_revisions: Some(pins),
+                selection: RemovalSelection::ByUrl(Some(pins)),
             },
             asker: WorkerJobAsker::Api,
             workers_to_remove: None,

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use smg_worker::{jobs::WorkerJobAsker, test_support::ready_worker};
+use smg_worker::{jobs::WorkerJobAsker, test_support::ready_worker, workflow::RemovalSelection};
 use wfaas::WorkflowInstanceId;
 
 use super::*;
@@ -53,7 +53,7 @@ async fn classic_the_step_routes_the_remaining_workers_through_the_cache_aware_t
 
     let mut data = create_worker_removal_workflow_data(
         "http://w2:8000".to_string(),
-        None,
+        RemovalSelection::ByUrl(None),
         Arc::clone(&app_context),
         WorkerJobAsker::Api,
     );

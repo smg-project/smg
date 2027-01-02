@@ -877,7 +877,7 @@ async fn an_activation_reaches_the_worker_an_update_rebuilt_since() {
 
 #[tokio::test]
 async fn a_registration_over_a_draining_worker_serves_again_and_outlives_the_removal() {
-    use smg_worker::workflow::RemoveFromWorkerRegistryStep;
+    use smg_worker::workflow::{RemovalSelection, RemoveFromWorkerRegistryStep};
 
     use crate::workflow::{
         data::WorkerRegistrationMode,
@@ -922,7 +922,10 @@ async fn a_registration_over_a_draining_worker_serves_again_and_outlives_the_rem
 
     let mut data = create_worker_removal_workflow_data(
         url.to_string(),
-        Some(HashMap::from([(id.as_str().to_string(), Some(pinned))])),
+        RemovalSelection::ByUrl(Some(HashMap::from([(
+            id.as_str().to_string(),
+            Some(pinned),
+        )]))),
         Arc::clone(&app_ctx),
         WorkerJobAsker::Discovery,
     );

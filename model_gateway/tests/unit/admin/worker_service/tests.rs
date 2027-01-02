@@ -1,3 +1,6 @@
+#[path = "drain_receipts.rs"]
+mod drain_receipts;
+
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{identity::basic::WorkerType, jobs::queue::testing::QueueTest};
 
@@ -512,7 +515,10 @@ async fn a_delete_behind_a_removal_in_flight_keeps_its_removal() {
         .expect("the worker registers");
     let cleanup = Job::RemoveWorker {
         url: url.to_string(),
-        expected_revisions: Some(HashMap::from([(id.as_str().to_string(), Some(1))])),
+        selection: RemovalSelection::ByUrl(Some(HashMap::from([(
+            id.as_str().to_string(),
+            Some(1),
+        )]))),
         asker: WorkerJobAsker::Api,
     };
     assert!(queue.claim_if_idle(&cleanup), "the cleanup holds the URL");
@@ -527,8 +533,8 @@ async fn a_delete_behind_a_removal_in_flight_keeps_its_removal() {
     );
 }
 
-async fn answer(err: WorkerServiceError) -> (StatusCode, serde_json::Value, Option<String>) {
-    let response = err.into_response();
+async fn answer(result: impl IntoResponse) -> (StatusCode, serde_json::Value, Option<String>) {
+    let response = result.into_response();
     let status = response.status();
     let retry_after = response
         .headers()
@@ -2299,7 +2305,7 @@ async fn a_delete_during_a_registration_keeps_a_removal_of_its_ids_whole_group()
         );
         let kept = state.kept.get(&url).expect("the removal is kept");
         let Some(Job::RemoveWorker {
-            expected_revisions: Some(pins),
+            selection: RemovalSelection::ByUrl(Some(pins)),
             ..
         }) = kept.removals.front()
         else {

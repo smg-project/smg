@@ -193,6 +193,58 @@ fn step<'a>(
 }
 
 #[test]
+fn only_reporting_gateways_budget_for_url_cleanup() {
+    let timeout = |config: &RouterConfig| {
+        let workflow = create_worker_registration_workflow(config);
+        step(&workflow, REGISTER_WORKERS_STEP).timeout.unwrap()
+    };
+    let mut config = RouterConfig {
+        grand_central: false,
+        ..RouterConfig::default()
+    };
+    assert_eq!(timeout(&config), Duration::from_secs(305));
+    config.grand_central = true;
+    assert_eq!(timeout(&config), Duration::from_secs(5));
+    config.grand_central_address = Some("controller:8080".into());
+    assert_eq!(timeout(&config), REGISTRATION_COMMIT_TIMEOUT);
+    config.grand_central = false;
+    assert_eq!(timeout(&config), REGISTRATION_COMMIT_TIMEOUT);
+    config.grand_central_address = None;
+    config.connection_mode = ConnectionMode::Grpc;
+    assert_eq!(timeout(&config), REGISTRATION_COMMIT_TIMEOUT);
+}
+
+#[tokio::test]
+async fn only_reporting_gateways_budget_for_url_cleanup_with_injected_policy_owners() {
+    use crate::{
+        app_context::testing::app_context_placed_by, policies::PolicyRegistry,
+        routers::common::snapshot::WorkerRegistry,
+    };
+
+    for grand_central in [false, true] {
+        let config = RouterConfig {
+            grand_central,
+            ..RouterConfig::default()
+        };
+        let policies = PolicyRegistry::of_config(&config);
+        let workers = Arc::new(WorkerRegistry::new());
+        // Inject a registry with the opposite policy mode to the configured one.
+        let app = app_context_placed_by(
+            policies,
+            RouterConfig {
+                grand_central: !grand_central,
+                ..config
+            },
+            workers,
+        );
+        assert_eq!(
+            app.worker_registry.url_cleanup_wait(),
+            (!grand_central).then_some(Duration::from_secs(300))
+        );
+    }
+}
+
+#[test]
 fn a_local_workers_steps_write_the_data_one_after_another() {
     let workflow = create_worker_registration_workflow(&config_with(1800, 30));
     let line = [

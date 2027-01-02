@@ -23,9 +23,9 @@ use smg_worker::{
     worker::{ConnectionMode, EngineDial, HealthCheckConfig, WorkerSpec},
     workflow::{
         connect_grpc_for_probe, discover_engine_labels_guarded, find_workers_by_url, require_host,
-        RegistrationGates, WorkerKind, WorkerRegistrationWorkflowData, WorkerRemovalRequest,
-        WorkerRemovalWorkflowData, WorkflowHost, DISCOVER_DP_STEP, WORKER_REGISTRATION_WORKFLOW,
-        WORKER_REMOVAL_WORKFLOW,
+        RegistrationGates, RemovalSelection, WorkerKind, WorkerRegistrationWorkflowData,
+        WorkerRemovalRequest, WorkerRemovalWorkflowData, WorkflowHost, DISCOVER_DP_STEP,
+        WORKER_REGISTRATION_WORKFLOW, WORKER_REMOVAL_WORKFLOW,
     },
 };
 use wfaas::{
@@ -460,7 +460,7 @@ impl JobHost for Jobs {
                 let data = Removal {
                     config: WorkerRemovalRequest {
                         url: url.clone(),
-                        expected_revisions: expected_revisions.clone(),
+                        selection: RemovalSelection::ByUrl(expected_revisions.clone()),
                     },
                     asker: asker.clone(),
                     workers_to_remove: None,

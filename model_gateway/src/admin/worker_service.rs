@@ -14,6 +14,7 @@ use smg_auth::AuditResource;
 use smg_service_discovery::{DISCOVERY_LABEL_PREFIX, DISCOVERY_PROVIDER_LABEL};
 use smg_worker::{
     health::manager::MAX_PROBE_DELAY,
+    http_dispatch::HttpDrainObservationError,
     identity::{
         basic::{merge_labels, worker_to_info, Worker, WorkerType},
         endpoint::Endpoint,
@@ -23,10 +24,12 @@ use smg_worker::{
     labels::{has_control_character, DECLARED_PROVIDER_LABEL, SHADOW_LABEL},
     registry::{WorkerId, WorkerOrigin},
     worker::JobStatus,
-    workflow::{find_workers_by_url, WorkerRemovalRequest},
+    workflow::{find_workers_by_url, RemovalSelection, WorkerRemovalRequest, SETTLE_STEP_TIMEOUT},
 };
 use tracing::warn;
+use uuid::Uuid;
 
+use super::worker_drains::{DrainReceipt, DrainReceiptStore, DrainStatus};
 #[cfg(test)]
 use crate::workflow::steps::shared::registration_hold;
 use crate::{
@@ -390,15 +393,32 @@ fn discovery_provider(worker: &dyn Worker) -> Option<&String> {
 #[derive(Debug)]
 pub enum WorkerServiceError {
     /// Worker with given ID was not found
-    NotFound { worker_id: String },
+    NotFound {
+        worker_id: String,
+    },
+    DrainNotFound,
+    DrainUnsupported,
+    DrainReceiptsFull,
     /// Invalid worker ID format (expected UUID)
-    InvalidId { raw: String, message: String },
+    InvalidId {
+        raw: String,
+        message: String,
+    },
     /// Bad request (e.g., URL mismatch in PUT)
-    BadRequest { message: String },
+    BadRequest {
+        message: String,
+    },
     /// Worker with this URL already exists (duplicate POST)
-    Conflict { url: String, worker_id: WorkerId },
+    Conflict {
+        url: String,
+        worker_id: WorkerId,
+    },
     RemovalInProgress {
         url: String,
+        worker_id: WorkerId,
+        drain_secs: u64,
+    },
+    StrictRemovalFenced {
         worker_id: WorkerId,
         drain_secs: u64,
     },
@@ -409,7 +429,10 @@ pub enum WorkerServiceError {
         worker_id: Option<WorkerId>,
     },
     /// A discovery provider owns the worker (a PUT, or a PATCH of labels, of a discovered worker)
-    DiscoveryOwned { url: String, provider: String },
+    DiscoveryOwned {
+        url: String,
+        provider: String,
+    },
     ProviderNotCompiled {
         url: String,
         family: &'static str,
@@ -418,19 +441,26 @@ pub enum WorkerServiceError {
     /// Job queue not initialized
     QueueNotInitialized,
     /// Failed to submit job to queue
-    QueueSubmitFailed { message: String },
+    QueueSubmitFailed {
+        message: String,
+    },
 }
 
 impl WorkerServiceError {
     pub fn error_code(&self) -> &'static str {
         match self {
             Self::NotFound { .. } => "WORKER_NOT_FOUND",
+            Self::DrainNotFound => "WORKER_DRAIN_NOT_FOUND",
+            Self::DrainUnsupported => "WORKER_DRAIN_UNSUPPORTED",
+            Self::DrainReceiptsFull => "WORKER_DRAIN_RECEIPTS_FULL",
             Self::InvalidId { .. } => "BAD_REQUEST",
             Self::BadRequest { .. } => "BAD_REQUEST",
             Self::Conflict { .. } => "WORKER_ALREADY_EXISTS",
             // The worker is still registered at the URL while it drains: the
             // code the window answered before; the message says what holds.
-            Self::RemovalInProgress { .. } => "WORKER_ALREADY_EXISTS",
+            Self::RemovalInProgress { .. } | Self::StrictRemovalFenced { .. } => {
+                "WORKER_ALREADY_EXISTS"
+            }
             Self::CreateInProgress { .. } => "WORKER_CREATE_IN_PROGRESS",
             Self::DiscoveryOwned { .. } => "WORKER_DISCOVERY_OWNED",
             Self::ProviderNotCompiled { .. } => "PROVIDER_NOT_COMPILED",
@@ -441,11 +471,15 @@ impl WorkerServiceError {
 
     pub fn status_code(&self) -> StatusCode {
         match self {
-            Self::NotFound { .. } => StatusCode::NOT_FOUND,
+            Self::NotFound { .. } | Self::DrainNotFound => StatusCode::NOT_FOUND,
+            Self::DrainUnsupported => StatusCode::CONFLICT,
+            Self::DrainReceiptsFull => StatusCode::SERVICE_UNAVAILABLE,
             Self::InvalidId { .. } => StatusCode::BAD_REQUEST,
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Self::Conflict { .. } => StatusCode::CONFLICT,
-            Self::RemovalInProgress { .. } => StatusCode::CONFLICT,
+            Self::RemovalInProgress { .. } | Self::StrictRemovalFenced { .. } => {
+                StatusCode::CONFLICT
+            }
             Self::CreateInProgress { .. } => StatusCode::CONFLICT,
             Self::DiscoveryOwned { .. } => StatusCode::CONFLICT,
             Self::ProviderNotCompiled { .. } => StatusCode::BAD_REQUEST,
@@ -459,6 +493,11 @@ impl std::fmt::Display for WorkerServiceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound { worker_id } => write!(f, "Worker {worker_id} not found"),
+            Self::DrainNotFound => f.write_str("Worker drain receipt not found"),
+            Self::DrainUnsupported => f.write_str(
+                "Strict removal requires one locally managed regular HTTP worker without Realtime support",
+            ),
+            Self::DrainReceiptsFull => f.write_str("The gateway cannot retain another worker drain receipt"),
             Self::InvalidId { raw, message } => {
                 write!(
                     f,
@@ -474,6 +513,13 @@ impl std::fmt::Display for WorkerServiceError {
                     Use PUT /workers/{id} to replace or PATCH /workers/{id} to update."
                 )
             }
+            Self::StrictRemovalFenced { worker_id, .. } => write!(
+                f,
+                "Worker registration {0} is permanently fenced for removal. PATCH remains blocked \
+                 even if removal fails. Retry DELETE /workers/{0}?drain_mode=strict only if \
+                 removal failed and this registration is still current.",
+                worker_id.as_str()
+            ),
             Self::RemovalInProgress {
                 url,
                 worker_id,
@@ -532,10 +578,12 @@ impl std::error::Error for WorkerServiceError {}
 
 impl IntoResponse for WorkerServiceError {
     fn into_response(self) -> Response {
-        let retry_after = if let Self::RemovalInProgress { drain_secs, .. } = &self {
-            Some(http::HeaderValue::from((*drain_secs).max(1)))
-        } else {
-            None
+        let retry_after = match &self {
+            Self::RemovalInProgress { drain_secs, .. }
+            | Self::StrictRemovalFenced { drain_secs, .. } => {
+                Some(http::HeaderValue::from((*drain_secs).max(1)))
+            }
+            _ => None,
         };
         let error = WorkerErrorResponse {
             error: self.to_string(),
@@ -585,15 +633,19 @@ impl IntoResponse for CreateWorkerResult {
 pub struct DeleteWorkerResult {
     pub worker_id: WorkerId,
     pub url: String,
+    pub drain: Option<DrainReceipt>,
 }
 
 impl IntoResponse for DeleteWorkerResult {
     fn into_response(self) -> Response {
-        let response = json!({
+        let mut response = json!({
             "status": "accepted",
             "worker_id": self.worker_id.as_str(),
             "message": "Worker removal queued for background processing"
         });
+        if let Some(drain) = self.drain {
+            response["drain"] = json!(drain);
+        }
         AuditResource::name(
             (StatusCode::ACCEPTED, Json(response)).into_response(),
             self.worker_id.as_str(),
@@ -673,6 +725,7 @@ pub struct WorkerService {
     worker_registry: Arc<WorkerRegistry>,
     job_queue: Arc<std::sync::OnceLock<Arc<JobQueue>>>,
     router_config: RouterConfig,
+    drain_receipts: Arc<DrainReceiptStore>,
 }
 
 impl WorkerService {
@@ -681,16 +734,26 @@ impl WorkerService {
         job_queue: Arc<std::sync::OnceLock<Arc<JobQueue>>>,
         router_config: RouterConfig,
     ) -> Self {
+        Self::with_gateway_instance(worker_registry, job_queue, router_config, Uuid::now_v7())
+    }
+
+    pub(crate) fn with_gateway_instance(
+        worker_registry: Arc<WorkerRegistry>,
+        job_queue: Arc<std::sync::OnceLock<Arc<JobQueue>>>,
+        router_config: RouterConfig,
+        gateway_instance_id: Uuid,
+    ) -> Self {
         Self {
             worker_registry,
             job_queue,
             router_config,
+            drain_receipts: Arc::new(DrainReceiptStore::new(gateway_instance_id)),
         }
     }
 
     /// The worker id `raw` names; [`WorkerServiceError::InvalidId`] when `raw` is not a UUID.
     pub fn parse_worker_id(raw: &str) -> Result<WorkerId, WorkerServiceError> {
-        uuid::Uuid::parse_str(raw)
+        Uuid::parse_str(raw)
             .map(|_| WorkerId::from_string(raw.to_string()))
             .map_err(|e| WorkerServiceError::InvalidId {
                 raw: raw.to_string(),
@@ -1084,7 +1147,7 @@ impl WorkerService {
         }
         let job = Job::RemoveWorker {
             url: url.clone(),
-            expected_revisions: Some(entries),
+            selection: RemovalSelection::ByUrl(Some(entries)),
             asker: WorkerJobAsker::Api,
         };
         // One removal per URL at a time: a second would find the worker draining and remove it
@@ -1094,7 +1157,76 @@ impl WorkerService {
             .await
             .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
 
-        Ok(DeleteWorkerResult { worker_id, url })
+        Ok(DeleteWorkerResult {
+            worker_id,
+            url,
+            drain: None,
+        })
+    }
+
+    /// Queue removal of the observed registration. Acceptance is not a fence.
+    pub async fn delete_worker_strict(
+        &self,
+        worker_id_raw: &str,
+    ) -> Result<DeleteWorkerResult, WorkerServiceError> {
+        let worker_id = Self::parse_worker_id(worker_id_raw)?;
+        if !self.router_config.manages_regular_http_workers() {
+            return Err(WorkerServiceError::DrainUnsupported);
+        }
+        let observation = self
+            .worker_registry
+            .observe_http_drain(&worker_id)
+            .map_err(|error| match error {
+                HttpDrainObservationError::NotFound => WorkerServiceError::NotFound {
+                    worker_id: worker_id_raw.to_string(),
+                },
+                _ => WorkerServiceError::DrainUnsupported,
+            })?;
+        // Readiness can change in the queue. Don't install a permanent fence
+        // if the settle sleep alone could exhaust the workflow step.
+        if std::time::Duration::from_secs(observation.drain_settle_secs()) >= SETTLE_STEP_TIMEOUT {
+            return Err(WorkerServiceError::BadRequest {
+                message: format!(
+                    "Strict removal requires health.drain_settle_secs below {} seconds",
+                    SETTLE_STEP_TIMEOUT.as_secs()
+                ),
+            });
+        }
+        let job_queue = self.get_job_queue()?;
+        let (target, url, gate) = observation.into_parts();
+        let mut reservation = self
+            .drain_receipts
+            .reserve(&worker_id, gate)
+            .ok_or(WorkerServiceError::DrainReceiptsFull)?;
+        // Reuse evidence, not the submission: an earlier job may have failed.
+        let job = Job::RemoveWorker {
+            url: url.clone(),
+            selection: RemovalSelection::Exact(target),
+            asker: WorkerJobAsker::Api,
+        };
+        job_queue
+            .submit_or_defer_with_requeue(job, || reservation.retain_on_drop())
+            .await
+            .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
+        Ok(DeleteWorkerResult {
+            drain: Some(reservation.commit()),
+            worker_id,
+            url,
+        })
+    }
+
+    pub fn get_worker_drain(
+        &self,
+        gateway_instance_id: Uuid,
+        receipt_id: Uuid,
+    ) -> Result<DrainStatus, WorkerServiceError> {
+        self.drain_receipts
+            .lookup(gateway_instance_id, receipt_id)
+            .ok_or(WorkerServiceError::DrainNotFound)
+    }
+
+    pub(crate) fn drain_receipts(&self) -> Arc<DrainReceiptStore> {
+        Arc::clone(&self.drain_receipts)
     }
 
     fn check_key_for(&self, url: &str, key: Option<&str>) -> Result<(), WorkerServiceError> {
@@ -1127,6 +1259,16 @@ impl WorkerService {
                 worker_id: worker_id_raw.to_string(),
             })?;
         let worker = self.worker_registry.get_by_url(&url);
+        if let Some(worker) = &worker {
+            // An ordinary Draining registration remains patchable. Only a permanent
+            // removal fence prevents replacing this registration.
+            if self.worker_registry.http_registration_fenced(&worker_id) {
+                return Err(WorkerServiceError::StrictRemovalFenced {
+                    worker_id,
+                    drain_secs: worker.metadata().health_config.drain_settle_secs,
+                });
+            }
+        }
         // Decided before the body is validated, as for a PUT, so reserved labels sent to a
         // discovered worker are told where to make the change.
         if let (Some(_), Some(worker)) = (&update.labels, &worker) {

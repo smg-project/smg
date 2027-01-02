@@ -4,4 +4,5 @@
 pub mod document;
 pub(crate) mod json;
 pub(crate) mod params;
+pub mod worker_drains;
 pub mod worker_service;

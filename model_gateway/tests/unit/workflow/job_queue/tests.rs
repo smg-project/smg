@@ -8,6 +8,7 @@ use smg_worker::{
         queue::testing::{Kept, Outcomes, Waiter, WaiterSlot},
         WorkerJobs,
     },
+    registry::RegistrationTarget,
 };
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
@@ -286,7 +287,7 @@ async fn kept_removals_of_one_asker_merge_and_of_two_stay_apart() {
     let url = "http://worker:8000";
     let removal = |asker, id, revision| Job::RemoveWorker {
         url: url.to_string(),
-        expected_revisions: Some(pins(&[(id, Some(revision))])),
+        selection: RemovalSelection::ByUrl(Some(pins(&[(id, Some(revision))]))),
         asker,
     };
     QueueTest::keep(
@@ -308,12 +309,12 @@ async fn kept_removals_of_one_asker_merge_and_of_two_stay_apart() {
         assert_eq!(slots.removals.len(), 2);
         assert!(matches!(
             &slots.removals[0],
-            Job::RemoveWorker { asker: WorkerJobAsker::Health, expected_revisions: Some(guards), .. }
+            Job::RemoveWorker { asker: WorkerJobAsker::Health, selection: RemovalSelection::ByUrl(Some(guards)), .. }
                 if *guards == pins(&[("first", Some(1)), ("third", Some(3))])
         ));
         assert!(matches!(
             &slots.removals[1],
-            Job::RemoveWorker { asker: WorkerJobAsker::Api, expected_revisions: Some(guards), .. }
+            Job::RemoveWorker { asker: WorkerJobAsker::Api, selection: RemovalSelection::ByUrl(Some(guards)), .. }
                 if *guards == pins(&[("second", Some(2)), ("fourth", Some(4))])
         ));
     }
@@ -388,7 +389,7 @@ async fn a_run_reads_its_jobs_asker() {
         (
             Job::RemoveWorker {
                 url: url.to_string(),
-                expected_revisions: None,
+                selection: RemovalSelection::ByUrl(None),
                 asker: WorkerJobAsker::Health,
             },
             WorkerJobAsker::Health,
@@ -535,7 +536,7 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
         assert!(
             matches!(
                 &cleanup,
-                Job::RemoveWorker { asker, expected_revisions: Some(_), .. } if *asker == expected
+                Job::RemoveWorker { asker, selection: RemovalSelection::ByUrl(Some(_)), .. } if *asker == expected
             ),
             "{url}: {cleanup:?}"
         );
@@ -670,7 +671,7 @@ async fn a_worker_jobs_result_names_its_worker_masked() {
         Job::RemoveWorker {
             asker: WorkerJobAsker::Api,
             url: first.clone(),
-            expected_revisions: None,
+            selection: RemovalSelection::ByUrl(None),
         },
     ];
     let done = format!("http://***@{host} completed successfully via workflow");
@@ -2002,7 +2003,7 @@ async fn a_job_kept_behind_the_in_flight_one_runs_when_it_ends() {
     let removal = Job::RemoveWorker {
         asker: WorkerJobAsker::Api,
         url: url.to_string(),
-        expected_revisions: None,
+        selection: RemovalSelection::ByUrl(None),
     };
     assert_eq!(queue.submit_or_defer(removal).await, Ok(false));
     assert!(
@@ -2146,7 +2147,7 @@ async fn a_kept_job_runs_at_the_dispatcher_completion_of_its_holder() {
     let kept = Job::RemoveWorker {
         asker: WorkerJobAsker::Api,
         url: url.to_string(),
-        expected_revisions: None,
+        selection: RemovalSelection::ByUrl(None),
     };
     assert_eq!(queue.submit_or_defer(kept).await, Ok(false));
     assert!(QueueTest::kept_for(&queue, url));
@@ -2201,7 +2202,7 @@ async fn a_refresh_kept_beside_a_kept_removal_runs_after_it() {
     let removal = Job::RemoveWorker {
         asker: WorkerJobAsker::Api,
         url: url.to_string(),
-        expected_revisions: None,
+        selection: RemovalSelection::ByUrl(None),
     };
     assert_eq!(queue.submit_or_defer(removal).await, Ok(false));
     let refresh = Job::RefreshWorkerLabels {
@@ -2256,7 +2257,7 @@ async fn a_removal_kept_beside_a_kept_refresh_runs_first() {
     let removal = Job::RemoveWorker {
         asker: WorkerJobAsker::Api,
         url: url.to_string(),
-        expected_revisions: None,
+        selection: RemovalSelection::ByUrl(None),
     };
     assert_eq!(queue.submit_or_defer(removal).await, Ok(false));
     assert!(QueueTest::kept_for(&queue, url));
@@ -2313,7 +2314,7 @@ async fn a_fresh_workers_refresh_kept_beside_an_old_id_removal_runs_after_it() {
     let old_id_removal = Job::RemoveWorker {
         asker: WorkerJobAsker::Api,
         url: url.to_string(),
-        expected_revisions: Some(HashMap::from([("old-id".to_string(), None)])),
+        selection: RemovalSelection::ByUrl(Some(HashMap::from([("old-id".to_string(), None)]))),
     };
     assert_eq!(queue.submit_or_defer(old_id_removal).await, Ok(false));
     let fresh_workers_refresh = Job::RefreshWorkerLabels {
@@ -2331,7 +2332,7 @@ async fn a_fresh_workers_refresh_kept_beside_an_old_id_removal_runs_after_it() {
         matches!(
             next,
             Job::RemoveWorker {
-                expected_revisions: Some(_),
+                selection: RemovalSelection::ByUrl(Some(_)),
                 ..
             }
         ),
@@ -2374,7 +2375,7 @@ fn a_kept_job_put_back_merges_with_the_removal_kept_meanwhile() {
     let removal = || Job::RemoveWorker {
         asker: WorkerJobAsker::Api,
         url: url.to_string(),
-        expected_revisions: None,
+        selection: RemovalSelection::ByUrl(None),
     };
     let refresh = || Job::RefreshWorkerLabels {
         asker: WorkerJobAsker::Api,
@@ -2403,7 +2404,7 @@ fn a_kept_job_put_back_merges_with_the_removal_kept_meanwhile() {
         Job::RemoveWorker {
             asker: WorkerJobAsker::Api,
             url: url.to_string(),
-            expected_revisions: Some(HashMap::new()),
+            selection: RemovalSelection::ByUrl(Some(HashMap::new())),
         },
     );
     assert_eq!(
@@ -2418,7 +2419,7 @@ fn a_kept_job_put_back_merges_with_the_removal_kept_meanwhile() {
         Job::RemoveWorker {
             asker: WorkerJobAsker::Api,
             url: url.to_string(),
-            expected_revisions: Some(HashMap::new()),
+            selection: RemovalSelection::ByUrl(Some(HashMap::new())),
         },
     );
     QueueTest::put_back(&kept, url, removal());
@@ -2426,7 +2427,7 @@ fn a_kept_job_put_back_merges_with_the_removal_kept_meanwhile() {
         kept.get(url).is_some_and(|slots| matches!(
             slots.removals.front(),
             Some(Job::RemoveWorker {
-                expected_revisions: None,
+                selection: RemovalSelection::ByUrl(None),
                 ..
             })
         )),
@@ -2540,7 +2541,7 @@ async fn a_registrations_cleanup_removal_is_queued_once_per_url() {
         .get(url)
         .expect("a removal kept behind the one in flight");
     let Some(Job::RemoveWorker {
-        expected_revisions: Some(pins),
+        selection: RemovalSelection::ByUrl(Some(pins)),
         ..
     }) = slots.removals.front()
     else {
@@ -2590,7 +2591,7 @@ async fn a_cleanup_behind_a_removal_of_other_workers_keeps_its_own_pins() {
         .get(url)
         .expect("a removal kept behind the one in flight");
     let Some(Job::RemoveWorker {
-        expected_revisions: Some(pins),
+        selection: RemovalSelection::ByUrl(Some(pins)),
         ..
     }) = slots.removals.front()
     else {
@@ -4084,7 +4085,7 @@ async fn a_groups_id_stays_while_a_rank_stands_after_its_removal() {
     let pins = [id.as_str().to_owned(), WorkerRemovalRequest::group_pin(&id)];
     let removal = Job::RemoveWorker {
         url: base.to_string(),
-        expected_revisions: Some(pins.into_iter().map(|pin| (pin, None)).collect()),
+        selection: RemovalSelection::ByUrl(Some(pins.into_iter().map(|pin| (pin, None)).collect())),
         asker: WorkerJobAsker::Api,
     };
     let no_marks = DashSet::new();
@@ -4618,6 +4619,103 @@ fn a_delete_setting(url: &str) -> DeleteSetting {
 }
 
 #[tokio::test]
+async fn kept_removals_merge_only_identical_strict_jobs_in_place() {
+    let url = "http://ordered:8000";
+    let (app, _, registry, _, id) = a_delete_setting(url);
+    let (queue, _next) = QueueTest::recording(&app);
+    QueueTest::hold_url_for_tests(&queue, url, "AddWorker");
+    let a = registry.observe_http_drain(&id).unwrap().into_parts().0;
+    let changed = |field: &str, value: serde_json::Value| -> RegistrationTarget {
+        let mut saved = serde_json::to_value(&a).unwrap();
+        saved[field] = value;
+        serde_json::from_value(saved).unwrap()
+    };
+    let b = changed(
+        "registration_revision",
+        (a.registration_revision() + 1).into(),
+    );
+    let strict = |url: &str, target: &RegistrationTarget| Job::RemoveWorker {
+        url: url.into(),
+        selection: RemovalSelection::Exact(target.clone()),
+        asker: WorkerJobAsker::Api,
+    };
+    let other_id = changed("worker_id", serde_json::json!(WorkerId::new()));
+    let other_registry = changed(
+        "registry_instance_id",
+        serde_json::json!(uuid::Uuid::now_v7()),
+    );
+    for other in [
+        strict("http://other:8000", &a),
+        strict(url, &other_id),
+        strict(url, &other_registry),
+    ] {
+        assert!(Job::merge_removals(strict(url, &a), other).is_err());
+    }
+    let legacy = removal(url, Some(&[("ordinary", None)]));
+    for job in [
+        Job::RefreshWorkerLabels {
+            url: url.into(),
+            asker: WorkerJobAsker::Health,
+        },
+        strict(url, &a),
+        legacy,
+        strict(url, &b),
+        strict(url, &a),
+    ] {
+        assert_eq!(queue.submit_or_defer(job).await, Ok(false));
+    }
+    let next = || QueueTest::take_next(QueueTest::state(&queue).kept, url, |_| true);
+    assert!(
+        matches!(next(), Some(Job::RemoveWorker { selection: RemovalSelection::Exact(target), .. }) if target == a)
+    );
+    assert!(
+        matches!(next(), Some(Job::RemoveWorker { selection: RemovalSelection::ByUrl(Some(p)), .. }) if p == pins(&[("ordinary", None)]))
+    );
+    assert!(
+        matches!(next(), Some(Job::RemoveWorker { selection: RemovalSelection::Exact(target), .. }) if target == b)
+    );
+    assert!(matches!(next(), Some(Job::RefreshWorkerLabels { .. })));
+    assert!(next().is_none());
+}
+
+#[tokio::test]
+async fn strict_job_ignores_same_url_rejoin_and_detaches_with_live_work() {
+    use smg_worker::dispatch::DrainState;
+    let url = "http://rejoined:8000";
+    let (app, _, registry, worker, id) = a_delete_setting(url);
+    let old = registry.observe_http_drain(&id).unwrap();
+    registry.remove(&id).unwrap();
+    let job = |target| Job::RemoveWorker {
+        url: url.into(),
+        selection: RemovalSelection::Exact(target),
+        asker: WorkerJobAsker::Api,
+    };
+    let stale = job(old.into_parts().0);
+    let reserved = registry.reserve_id_for_url(url);
+    let marks = DashSet::new();
+    marks.insert(reserved.clone());
+    execute_job(&stale, &app, &marks, None).await.unwrap();
+    assert!(marks.contains(&reserved));
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(reserved.clone())
+    );
+
+    let current = registry.register(worker).unwrap();
+    assert_eq!(current, reserved);
+    execute_job(&stale, &app, &marks, None).await.unwrap();
+    let (target, _, gate) = registry.observe_http_drain(&current).unwrap().into_parts();
+    let active = gate.clone().try_reserve().unwrap().first_polled();
+    execute_job(&job(target), &app, &DashSet::new(), None)
+        .await
+        .unwrap();
+    assert!(registry.get_by_url(url).is_none());
+    assert_eq!(gate.state(), DrainState::Stopped);
+    drop(active);
+    assert_eq!(gate.state(), DrainState::Drained);
+}
+
+#[tokio::test]
 async fn a_kept_delete_removal_removes_the_worker_the_delete_saw() {
     let url = "http://10.0.0.9:8000";
     let (context, queue, registry, _worker, id) = a_delete_setting(url);
@@ -4776,11 +4874,11 @@ fn removal(url: &str, pins: Option<&[(&str, Option<u64>)]>) -> Job {
     Job::RemoveWorker {
         asker: WorkerJobAsker::Api,
         url: url.to_string(),
-        expected_revisions: pins.map(|pins| {
+        selection: RemovalSelection::ByUrl(pins.map(|pins| {
             pins.iter()
                 .map(|(id, revision)| (id.to_string(), *revision))
                 .collect()
-        }),
+        })),
     }
 }
 
@@ -4796,7 +4894,8 @@ fn kept_removal_pins(
 ) -> Option<HashMap<String, Option<u64>>> {
     let slots = kept.get(url).expect("an entry kept for the URL");
     let Some(Job::RemoveWorker {
-        expected_revisions, ..
+        selection: RemovalSelection::ByUrl(expected_revisions),
+        ..
     }) = slots.removals.front()
     else {
         panic!("a removal kept for the URL");

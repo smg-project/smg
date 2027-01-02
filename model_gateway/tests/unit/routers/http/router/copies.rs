@@ -830,6 +830,52 @@ fn a_copy_is_cut_when_the_client_leaves() {
 }
 
 #[test]
+fn a_shadow_stream_ends_when_its_handle_rejoins_without_cutting_the_live_stream() {
+    use smg_worker::{
+        dispatch::DrainState::{Drained, Stopped},
+        test_support::tracked_http_gate,
+    };
+
+    for named in [false, true] {
+        page_of(async {
+            let (live, trial) = (stub(Does::NeverEnds).await, stub(Does::NeverEnds).await);
+            let router = if named {
+                named_sets(&live, &[("trial", &trial)])
+            } else {
+                two_sets(&live, &trial.url)
+            };
+            let registry = &router.worker_registry;
+            let trial_worker = registry.get_by_url(&trial.url).unwrap();
+            let gate_of_trial = || {
+                let snapshot = if named {
+                    Arc::clone(&registry.shadow_sets("m").unwrap()["trial"])
+                } else {
+                    registry.get_routing_snapshot("m")
+                };
+                Arc::clone(tracked_http_gate(snapshot.routing(), &trial_worker))
+            };
+            let gate = gate_of_trial();
+            let mut body = chat(&router, &HeaderMap::new()).await.into_body();
+            body.frame().await.unwrap().unwrap();
+            until("the shadow send reaches its worker", || trial.seen() == 1).await;
+
+            worker_drain::rejoin(registry, &trial.url);
+            let successor = gate_of_trial();
+            assert_eq!(gate.state(), Stopped);
+            assert!(successor.try_reserve().is_some());
+
+            until("the old registration's shadow is cut", || {
+                gate.state() == Drained && trial.closed.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            assert_eq!(live.closed.load(Ordering::SeqCst), 0);
+            assert_eq!(trial.seen(), 1);
+            drop(body);
+        });
+    }
+}
+
+#[test]
 fn a_copy_is_cut_when_the_client_leaves_before_the_live_head() {
     for (stream, does) in [(true, Does::NeverAnswers), (false, Does::StallsJsonBody)] {
         let urls = parking_lot::Mutex::new((String::new(), String::new()));
@@ -3014,6 +3060,25 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
 }
 
 #[test]
+fn a_fenced_live_send_starts_no_copy() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let router = two_sets(&live, &trial.url);
+        let registry = Arc::clone(&router.worker_registry);
+        let url = live.url.clone();
+        let answer = binding::before_reserve(
+            move || smg_worker::test_support::fence_http(&registry, &url),
+            chat(&router, &HeaderMap::new()),
+        )
+        .await;
+        assert_eq!(extract_error_code_from_response(&answer), "worker_draining");
+        assert_eq!((live.seen(), trial.seen()), (0, 0));
+        assert_eq!(free(copies_of(&router)).0, 1024);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
 fn a_retry_sends_no_second_copy() {
     let page = page_of(async {
         let refuses = stub(Does::Refuses).await;
@@ -3136,30 +3201,36 @@ fn one_failure_opens() -> CircuitBreakerConfig {
 }
 
 #[test]
-fn an_answer_after_its_worker_turned_live_moves_no_breaker() {
-    let written = generation_lines();
-    let page = page_of(async {
-        let (live, trial) = (stub(Does::Answers).await, stub(Does::FailsLate).await);
-        let made = |lane| built(&trial.url, lane).circuit_breaker_config(one_failure_opens());
-        let workers = vec![worker(&live.url, "live"), made("trial").build()];
-        let router = router_under(&document(), workers);
-        let caller = tenant().with_extension(RequestId("request-1".to_owned()));
-        let live_answer = chat_of(&router, &HeaderMap::new(), &caller).await;
-        assert_eq!(live_answer.status(), StatusCode::OK);
-        until("the copy is sent", || trial.seen() == 1).await;
-        // Replace before releasing the trial's 500, ahead of the registry watch's next tick.
-        let workers = &router.worker_registry;
-        workers.register_or_replace(Arc::new(made("live").build()));
-        trial.gate.notify_one();
-        until("the copy has ended", || free(copies_of(&router)).0 == 1024).await;
-        drop(live_answer);
-        let now = workers.get_by_url(&trial.url).expect("the worker");
-        assert!(now.is_available(), "the copy's failure is no live worker's");
-    });
-    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
-    let lines = written.read();
-    let of_the_copy = |line: &Value| line["message"] == "copy finished";
-    assert!(!lines.iter().any(of_the_copy), "{lines:?}");
+fn a_late_shadow_failure_does_not_charge_a_successor_registration() {
+    for reuse_handle in [false, true] {
+        let written = generation_lines();
+        let page = page_of(async {
+            let (live, trial) = (stub(Does::Answers).await, stub(Does::FailsLate).await);
+            let made = |lane| built(&trial.url, lane).circuit_breaker_config(one_failure_opens());
+            let workers = vec![worker(&live.url, "live"), made("trial").build()];
+            let router = router_under(&document(), workers);
+            let caller = tenant().with_extension(RequestId("request-1".to_owned()));
+            let live_answer = chat_of(&router, &HeaderMap::new(), &caller).await;
+            assert_eq!(live_answer.status(), StatusCode::OK);
+            until("the copy is sent", || trial.seen() == 1).await;
+            // Replace before releasing the trial's 500, ahead of the registry watch's next tick.
+            let workers = &router.worker_registry;
+            if reuse_handle {
+                worker_drain::rejoin(workers, &trial.url);
+            } else {
+                workers.register_or_replace(Arc::new(made("live").build()));
+            }
+            trial.gate.notify_one();
+            until("the copy has ended", || free(copies_of(&router)).0 == 1024).await;
+            drop(live_answer);
+            let now = workers.get_by_url(&trial.url).expect("the worker");
+            assert!(now.is_available(), "the copy's failure is no live worker's");
+        });
+        assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+        let lines = written.read();
+        let of_the_copy = |line: &Value| line["message"] == "copy finished";
+        assert!(!lines.iter().any(of_the_copy), "{lines:?}");
+    }
 }
 
 fn shadow_doc(
@@ -4096,9 +4167,14 @@ async fn preempted_provisional_handback_releases_live_guard_before_upload_ends()
                 let live_guard = copies.enter_live();
                 let own = placement::OwnPlacer(router.policy_registry.engine());
                 let placed = router
-                    .select_worker_for_model(own, "m", PlacementInputs::default(), None, || {
-                        placement::Stated::nothing().of_caller(0, 0)
-                    })
+                    .select_worker_for_model(
+                        own,
+                        None,
+                        "m",
+                        PlacementInputs::default(),
+                        None,
+                        || placement::Stated::nothing().of_caller(0, 0),
+                    )
                     .expect("low-priority provisional placement");
                 let mut req = Request::new(Body::empty());
                 req.extensions_mut().insert(tenant());
@@ -4137,6 +4213,7 @@ async fn preempted_provisional_handback_releases_live_guard_before_upload_ends()
     let hold = placement::RequestHold::default();
     let high = router.select_worker_for_model(
         own,
+        None,
         "m",
         PlacementInputs {
             hold: Some(&hold),

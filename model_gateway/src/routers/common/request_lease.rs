@@ -57,7 +57,7 @@ struct Held<T> {
 
 enum SerializedBody {
     None,
-    Single(Bytes),
+    Single(usize),
     Sides(Bytes, Bytes),
 }
 
@@ -66,7 +66,7 @@ impl SerializedBody {
     fn released_len(&self) -> usize {
         match self {
             Self::None => 0,
-            Self::Single(body) => body.len(),
+            Self::Single(len) => *len,
             Self::Sides(prefill, decode) => prefill.len().max(decode.len()),
         }
     }
@@ -93,18 +93,16 @@ impl<T> RequestLease<T> {
         f(Self::view(&inner))
     }
 
-    /// Each successful call refreshes [`Self::body`]. A retry's worker may need different bytes.
+    /// The attempt owns its rendering. Outer retries serialize the original for the new worker.
     pub(crate) fn serialize_with<E>(
         &self,
         f: impl FnOnce(LeaseView<'_, T>) -> Result<Vec<u8>, E>,
-    ) -> Result<Bytes, E> {
+    ) -> Result<Vec<u8>, E> {
         let mut inner = self.lock();
         let mut buf = f(Self::view(&inner))?;
-        // Retry replay can keep these bytes alive past dispatch. Trim spare capacity first.
         trim_serialization_slack(&mut buf);
-        let body = Bytes::from(buf);
-        inner.body = SerializedBody::Single(body.clone());
-        Ok(body)
+        inner.body = SerializedBody::Single(buf.len());
+        Ok(buf)
     }
 
     pub(crate) fn serialize_sides_with<E>(
@@ -118,20 +116,6 @@ impl<T> RequestLease<T> {
         let sides = (Bytes::from(prefill), Bytes::from(decode));
         inner.body = SerializedBody::Sides(sides.0.clone(), sides.1.clone());
         Ok(sides)
-    }
-
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "accessor for dispatch paths that resend an unchanged memoized body"
-        )
-    )]
-    pub(crate) fn body(&self) -> Option<Bytes> {
-        match &self.lock().body {
-            SerializedBody::Single(body) => Some(body.clone()),
-            SerializedBody::None | SerializedBody::Sides(..) => None,
-        }
     }
 
     /// Call once upstream bytes exist; only [`ReleasePoint::AfterDispatch`] releases here.

@@ -19,7 +19,7 @@ mod dp_removal_tests {
         routers::{grpc::backend_client::BasicWorkerBuilder, http::router::Router as HttpRouter},
         workflow::create_worker_removal_workflow_data,
     };
-    use smg_worker::{identity::basic::Worker, jobs::WorkerJobAsker};
+    use smg_worker::{identity::basic::Worker, jobs::WorkerJobAsker, workflow::RemovalSelection};
     use wfaas::WorkflowId;
 
     use super::*;
@@ -140,7 +140,7 @@ mod dp_removal_tests {
         let engine = &context.workflow_engines.get().unwrap().worker_removal;
         let data = create_worker_removal_workflow_data(
             url.to_string(),
-            expected_revisions,
+            RemovalSelection::ByUrl(expected_revisions),
             Arc::clone(context),
             WorkerJobAsker::Api,
         );
@@ -620,7 +620,7 @@ mod discovery_ownership_tests {
     clippy::unwrap_used,
     reason = "test helper: the request is well-formed"
 )]
-async fn send(
+pub(super) async fn send(
     app: &axum::Router,
     method: &str,
     uri: &str,
@@ -646,7 +646,7 @@ async fn send(
 }
 
 #[expect(clippy::unwrap_used, reason = "test helper: the answer is JSON")]
-async fn json_of(app: &axum::Router, uri: &str) -> serde_json::Value {
+pub(super) async fn json_of(app: &axum::Router, uri: &str) -> serde_json::Value {
     let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
@@ -1075,6 +1075,7 @@ mod under_a_controller_tests {
         let id = context.worker_registry.get_id_by_url(FOLLOWED).unwrap();
         let one = format!("/workers/{}", id.as_str());
 
+        let strict = format!("{one}?drain_mode=strict");
         let worker = json!({"url": "http://new:30000"});
         for (method, uri, body) in [
             ("POST", "/workers", Some(worker.clone())),
@@ -1095,6 +1096,8 @@ mod under_a_controller_tests {
             ),
             ("PATCH", one.as_str(), Some(json!({"priority": 7}))),
             ("DELETE", one.as_str(), None),
+            ("DELETE", strict.as_str(), None),
+            ("DELETE", "/workers/bad?drain_mode=bogus", None),
             // A body no handler takes: the refusal comes ahead of it.
             ("POST", "/workers", Some(json!("no worker"))),
         ] {
@@ -1116,7 +1119,16 @@ mod under_a_controller_tests {
         assert_eq!(list["workers"][0]["url"], json!(FOLLOWED), "{list}");
         assert_eq!(json_of(&app, &one).await["url"], json!(FOLLOWED));
 
+        let unknown = "/worker-drains/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002";
+        let (status, answer) = send(&app, "GET", unknown, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(answer["code"], "WORKER_DRAIN_NOT_FOUND");
+
         let (keyed, _context) = under_a_controller(&unserved, Some("admin-key")).await;
+        assert_eq!(
+            send(&keyed, "DELETE", &strict, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
         let (status, answer) = send(&keyed, "POST", "/workers", Some(worker)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "no key: {answer}");
     }

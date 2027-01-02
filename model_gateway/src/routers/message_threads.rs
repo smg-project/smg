@@ -28,6 +28,7 @@ use tracing::{debug, warn};
 
 use crate::{
     middleware::{
+        edge_body::BodyDuties,
         messages_error_type,
         request_id::{is_acceptable_inbound_id, REQUEST_ID},
     },
@@ -466,10 +467,11 @@ impl MessageThreads {
             Err(error) => {
                 warn!(%error, "message thread: the answer could not be read back");
                 Metrics::record_message_thread_turn(op, "unstored");
-                return route_error::internal_error(
+                let answer = route_error::internal_error(
                     "thread_answer_unreadable",
                     "The answer of a thread turn could not be read back",
                 );
+                return BodyDuties::replace(parts, answer);
             }
         };
         let (outcome, bytes) = match serde_json::from_slice::<Value>(&bytes) {

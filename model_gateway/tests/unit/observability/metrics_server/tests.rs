@@ -340,6 +340,88 @@ async fn bind_metrics_listener_error_includes_addr() {
 }
 
 #[tokio::test]
+async fn drain_receipt_scrapes_belong_to_the_issuing_gateway() {
+    use smg_worker::jobs::queue::testing::QueueTest;
+
+    use crate::app_context::testing::create_test_app_context;
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let first = create_test_app_context();
+    let second = create_test_app_context();
+    let start = |store| {
+        start_metrics_server_with_receipts(
+            recorder.handle(),
+            "127.0.0.1".into(),
+            0,
+            None,
+            ConnectionTimeouts::disabled(),
+            Some(store),
+        )
+    };
+    let (a, _a) = start(first.worker_service.drain_receipts()).await.unwrap();
+    let (b, _b) = start(second.worker_service.drain_receipts()).await.unwrap();
+    async fn scrape(addr: SocketAddr, occupied: usize) {
+        let body = http_client()
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let lines: Vec<_> = body
+            .lines()
+            .filter(|line| line.contains("smg_worker_drain_"))
+            .collect();
+        assert_eq!(lines.len(), 15, "{lines:?}");
+        for (name, kind) in [
+            ("smg_worker_drain_receipts", "gauge"),
+            (
+                "smg_worker_drain_receipt_capacity_refusals_total",
+                "counter",
+            ),
+            ("smg_worker_drain_receipt_expirations_total", "counter"),
+            ("smg_worker_drain_receipt_evictions_total", "counter"),
+            ("smg_worker_drain_oldest_pending_age_seconds", "gauge"),
+        ] {
+            assert!(lines
+                .iter()
+                .any(|line| line.starts_with(&format!("# HELP {name} "))));
+            assert!(lines.contains(&format!("# TYPE {name} {kind}").as_str()));
+            let value = lines
+                .iter()
+                .find_map(|line| line.strip_prefix(&format!("{name} ")))
+                .unwrap();
+            match name {
+                "smg_worker_drain_receipts" => {
+                    assert_eq!(value.parse::<usize>().unwrap(), occupied);
+                }
+                "smg_worker_drain_oldest_pending_age_seconds" if occupied != 0 => {
+                    assert!(value.parse::<f64>().unwrap() >= 0.0);
+                }
+                _ => assert_eq!(value, "0", "{name}"),
+            }
+        }
+    }
+    scrape(a, 0).await;
+    let url = "http://receipt:8000";
+    let id = first
+        .worker_registry
+        .register(ready_worker(url, MODEL))
+        .unwrap();
+    let (queue, _receiver) = QueueTest::recording(&first);
+    QueueTest::hold_url_for_tests(&queue, url, "UpdateWorker");
+    first.worker_job_queue.set(queue).unwrap();
+    first
+        .worker_service
+        .delete_worker_strict(id.as_str())
+        .await
+        .unwrap();
+    scrape(a, 1).await;
+    scrape(b, 0).await;
+}
+
+#[tokio::test]
 async fn port_zero_binds_ephemeral_and_serves_metrics() {
     let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
         .build_recorder()

@@ -85,9 +85,23 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
 
     /// Call when the last worker leaves; return whether a new spec took effect.
     pub fn unserved(&self, engine: &InProcess, model: &str) -> bool {
+        self.unserved_if(engine, model, || true)
+    }
+
+    /// Recheck membership under the same lock that decides a registration's label.
+    /// No registry guard may span the spec change: the host can republish workers.
+    pub fn unserved_if(
+        &self,
+        engine: &InProcess,
+        model: &str,
+        unserved: impl FnOnce() -> bool,
+    ) -> bool {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
         let mut decided = self.decided.lock();
+        if !unserved() {
+            return false;
+        }
         match decided.remove(model) {
             Some(was) if was.stands => self.put_in_force(engine, &decided, None).1,
             _ => false,

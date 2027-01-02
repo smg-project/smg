@@ -6,7 +6,20 @@ pub const UNKNOWN_MODEL_ID: &str = "unknown";
 
 #[cfg(feature = "runtime")]
 pub mod connection;
+#[cfg(feature = "runtime")]
+pub mod dispatch {
+    pub use crate::registry::dispatch::{
+        Delivery, DispatchGate, DispatchHandoff, DispatchPermit, DrainState,
+    };
+}
 pub mod health;
+#[cfg(feature = "runtime")]
+pub mod http_dispatch {
+    pub use crate::registry::{
+        dispatch::http::{HttpDispatch, MissingHttpDispatch},
+        registration::{HttpDrainObservation, HttpDrainObservationError},
+    };
+}
 pub mod identity;
 pub mod inference_pool;
 #[cfg(feature = "runtime")]

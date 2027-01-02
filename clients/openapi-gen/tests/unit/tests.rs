@@ -76,6 +76,173 @@ fn the_worker_routes_take_the_types_the_gateway_reads() {
 }
 
 #[test]
+fn worker_drain_contract() {
+    let doc = document_value();
+    let worker = "/workers/{worker_id}";
+    let drain = "/worker-drains/{gateway_instance_id}/{receipt_id}";
+    let delete = &doc["paths"][worker]["delete"];
+    let get = &doc["paths"][drain]["get"];
+    assert_eq!(delete["operationId"], "deleteWorker");
+    assert_eq!(
+        delete["parameters"],
+        json!([
+            {"name":"worker_id", "in":"path", "required":true, "schema":{"type":"string"}},
+            {"name":"drain_mode", "in":"query", "required":false, "schema":{"type":"string","enum":["strict"]}}
+        ])
+    );
+    assert_eq!(get["operationId"], "getWorkerDrain");
+    assert_eq!(
+        get["parameters"],
+        json!([
+            {"name":"gateway_instance_id", "in":"path", "required":true, "schema":{"type":"string","format":"uuid"}},
+            {"name":"receipt_id", "in":"path", "required":true, "schema":{"type":"string","format":"uuid"}}
+        ])
+    );
+
+    let accepted = response_schema(&doc, worker, "delete", "202").expect("accepted removal");
+    assert_eq!(
+        accepted["required"],
+        json!(["status", "worker_id", "message"])
+    );
+    assert_eq!(accepted["properties"]["drain"], schema_ref("DrainReceipt"));
+    for (path, method) in [("/workers", "post"), (worker, "put"), (worker, "patch")] {
+        let schema = response_schema(&doc, path, method, "202").expect("accepted worker write");
+        assert!(schema["properties"].get("drain").is_none());
+    }
+
+    assert_eq!(
+        response_schema(&doc, drain, "get", "200").expect("status"),
+        &schema_ref("DrainStatus")
+    );
+    let receipt = &doc["components"]["schemas"]["DrainReceipt"];
+    let status = &doc["components"]["schemas"]["DrainStatus"];
+    let summary = delete["summary"].as_str().expect("scope");
+    for claim in [
+        "regular HTTP",
+        "worker_draining",
+        "without retry",
+        "realtime sessions",
+    ] {
+        assert!(summary.contains(claim), "missing {claim}: {summary}");
+    }
+    let state = status["properties"]["state"]["description"]
+        .as_str()
+        .expect("drain state scope");
+    for scope in [summary, state] {
+        assert!(scope.contains("earlier registration") && scope.contains("same backend"));
+    }
+    let retention = delete["responses"]["202"]["description"]
+        .as_str()
+        .expect("retention");
+    for claim in [
+        "up to 48 hours",
+        "without extending",
+        "oldest eligible terminal",
+    ] {
+        assert!(retention.contains(claim), "missing {claim}: {retention}");
+    }
+    let mut fields = vec![
+        "worker_id",
+        "registration_revision",
+        "gateway_instance_id",
+        "receipt_id",
+        "status_url",
+    ];
+    assert_eq!(receipt["required"], json!(fields));
+    for field in &fields {
+        let property = &receipt["properties"][*field];
+        assert_eq!(property, &status["properties"][*field]);
+        assert_eq!(
+            property["type"],
+            if *field == "registration_revision" {
+                "integer"
+            } else {
+                "string"
+            }
+        );
+    }
+    assert_eq!(
+        receipt["properties"]["registration_revision"]["maximum"],
+        json!(u64::MAX)
+    );
+    fields.push("state");
+    assert_eq!(status["required"], json!(fields));
+    assert_eq!(
+        status["properties"]["state"]["enum"],
+        json!(["pending", "stopped", "drained", "not_proven"])
+    );
+    assert_eq!(
+        status["properties"]["reason"]["enum"],
+        json!(["registration_changed"])
+    );
+    for (path, method, codes) in [
+        (worker, "patch", &["409"][..]),
+        (worker, "delete", &["400", "404", "409", "500"][..]),
+        (drain, "get", &["400", "404"][..]),
+    ] {
+        for code in codes {
+            assert_eq!(
+                response_schema(&doc, path, method, code).expect("refusal"),
+                &schema_ref("WorkerErrorResponse")
+            );
+        }
+    }
+}
+
+#[test]
+fn worker_drain_cancellation_distinguishes_skipped_holders_from_attempted_failures() {
+    let doc = document_value();
+    let path = "/v1/responses/{response_id}/cancel";
+    let cancel = &doc["paths"][path]["post"];
+    assert_eq!(cancel["operationId"], "cancelResponse");
+    assert_eq!(
+        response_schema(&doc, path, "post", "200").expect("success"),
+        &schema_ref("ResponsesResponse")
+    );
+    let responses = &cancel["responses"];
+    assert!(responses["503"]["description"]
+        .as_str()
+        .expect("all skipped")
+        .contains("worker_draining"));
+    for code in ["404", "503"] {
+        let error = &responses[code];
+        assert_eq!(error["content"]["*/*"]["schema"], json!({}));
+        assert!(error["content"].get("application/json").is_none());
+    }
+}
+
+#[test]
+fn worker_drain_middleware_errors_use_their_own_wire_formats() {
+    let doc = document_value();
+    let worker = "/workers/{worker_id}";
+    let drain = "/worker-drains/{gateway_instance_id}/{receipt_id}";
+    let edge_error = schema_ref("ErrorResponse");
+    for (path, method) in [(worker, "delete"), (drain, "get")] {
+        let unauthorized = &doc["paths"][path][method]["responses"]["401"]["content"];
+        assert_eq!(unauthorized["text/plain"]["schema"]["type"], "string");
+        assert_eq!(unauthorized["application/json"]["schema"], edge_error);
+        assert_eq!(
+            response_schema(&doc, path, method, "413").expect("body limit"),
+            &edge_error
+        );
+    }
+    let delete = &doc["paths"][worker]["delete"]["responses"];
+    assert_eq!(
+        delete["403"]["content"],
+        json!({"text/plain": {"schema": {"type": "string"}}})
+    );
+    assert_eq!(
+        response_schema(&doc, drain, "get", "503").expect("shutdown"),
+        &edge_error
+    );
+    let unavailable = response_schema(&doc, worker, "delete", "503").expect("capacity or shutdown");
+    assert_eq!(
+        unavailable["oneOf"],
+        json!([schema_ref("WorkerErrorResponse"), edge_error])
+    );
+}
+
+#[test]
 fn the_input_items_list_names_its_paging_parameters() {
     let doc = document_value();
     let parameters: Vec<_> = doc["paths"]["/v1/responses/{response_id}/input_items"]["get"]
