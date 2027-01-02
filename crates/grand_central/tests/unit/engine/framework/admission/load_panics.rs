@@ -4431,7 +4431,9 @@ fn reopens_rejects_worker_retired_between_over_and_load_reads() {
             member_cb.gone();
         }
     });
-    let outcome = room.load_limits.put_out_checked((-10, false), None, true);
+    let outcome = room
+        .load_limits
+        .put_out_checked((-10, false), FIRST, None, true);
 
     assert_eq!(
         calls.load(SeqCst),
@@ -4702,7 +4704,12 @@ fn pd_preemption_aborts_decode_eviction_when_prefill_load_panic_exhausts_prefill
     let outcome = {
         let mut payloads = DeferredPayloads::default();
         let _defer = LoadDefer::enter(&mut payloads);
-        limits.put_out_checked((-10, false), Some((Part::default(), FIRST | DECODES)), true)
+        limits.put_out_checked(
+            (-10, false),
+            FIRST | DECODES,
+            Some((Part::default(), FIRST | DECODES)),
+            true,
+        )
     };
 
     assert_eq!(p0_calls.load(SeqCst), 4);
@@ -4853,7 +4860,12 @@ fn pd_preemption_aborts_decode_eviction_when_pick_consumes_prefill_room_between_
         }
     });
 
-    let outcome = limits.put_out_checked((-10, false), Some((part(3), FIRST | DECODES)), true);
+    let outcome = limits.put_out_checked(
+        (-10, false),
+        FIRST | DECODES,
+        Some((part(3), FIRST | DECODES)),
+        true,
+    );
     drop(_hook);
     assert!(look_ran.load(SeqCst), "between-look callback must run");
     assert!(
@@ -4874,7 +4886,12 @@ fn pd_preemption_aborts_decode_eviction_when_pick_consumes_prefill_room_between_
     // Healthy case: once p1 opens and no turn is out, a 3-token PD arrival evicts the decode victim.
     admitted.unbook(Key::Seed(3), FIRST);
     limits.unbook(FIRST);
-    let healthy = limits.put_out_checked((-10, false), Some((part(3), FIRST | DECODES)), true);
+    let healthy = limits.put_out_checked(
+        (-10, false),
+        FIRST | DECODES,
+        Some((part(3), FIRST | DECODES)),
+        true,
+    );
     assert!(
         matches!(healthy, PutOut::Evicted(-100)),
         "healthy PD preemption must evict decode victim when prefill has room: {healthy:?}"
@@ -5657,7 +5674,7 @@ fn reopens_closes_finite_in_flight_rule_on_pd_load_panic() {
             .expect("pair victim listed");
         listed.guard_added();
         assert_eq!(p0_member.load.over.load(SeqCst), 0);
-        assert_eq!(limits.lacking_checked(0), (DECODES, false));
+        assert_eq!(limits.lacking_checked(0, FIRST | DECODES), (DECODES, false));
 
         let armed = Arc::new(AtomicBool::new(true));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -5670,7 +5687,12 @@ fn reopens_closes_finite_in_flight_rule_on_pd_load_panic() {
         });
         let mut outcome = PutOut::OffPath;
         let output = logged(|| {
-            outcome = limits.put_out_checked((-10, false), Some((part(5), FIRST | DECODES)), true);
+            outcome = limits.put_out_checked(
+                (-10, false),
+                FIRST | DECODES,
+                Some((part(5), FIRST | DECODES)),
+                true,
+            );
         });
         assert_eq!(calls.load(SeqCst), panic_call + 1);
         assert!(
@@ -5684,7 +5706,7 @@ fn reopens_closes_finite_in_flight_rule_on_pd_load_panic() {
             "call={panic_call}, mixed={mixed_request}: finite candidate.in_flight rule must close"
         );
         assert_eq!(
-            limits.lacking_checked(0),
+            limits.lacking_checked(0, FIRST | DECODES),
             (FIRST | DECODES, false),
             "call={panic_call}, mixed={mixed_request}: prefill pool must close immediately"
         );
@@ -5709,7 +5731,7 @@ fn reopens_closes_finite_in_flight_rule_on_pd_load_panic() {
         admitted.swept(&clock, start + Duration::from_secs(1));
         assert_eq!(p0_member.load.over.load(SeqCst), 0);
         assert!(!p0_member.load.load_panicked.load(SeqCst));
-        assert_eq!(limits.lacking_checked(0), (DECODES, false));
+        assert_eq!(limits.lacking_checked(0, FIRST | DECODES), (DECODES, false));
         if mixed_request {
             assert!(p0_member.load.stated[1].room(0).is_finite());
         }
@@ -5826,7 +5848,12 @@ fn reopens_aborts_pd_eviction_when_serves_panic_exhausts_prefill_room() {
             panic_any("p0 panics in serves while p1 stays healthy");
         }
     });
-    let aborted = limits.put_out_checked((-10, false), Some((part(5), FIRST | DECODES)), true);
+    let aborted = limits.put_out_checked(
+        (-10, false),
+        FIRST | DECODES,
+        Some((part(5), FIRST | DECODES)),
+        true,
+    );
     assert!(
         matches!(aborted, PutOut::None),
         "closing p0 in serves must exhaust prefill free <= turns_out and abort eviction: {aborted:?}"
@@ -5835,7 +5862,12 @@ fn reopens_aborts_pd_eviction_when_serves_panic_exhausts_prefill_room() {
     drop(_hook);
     limits.unbook(FIRST);
     admitted.swept(&clock, start + Duration::from_secs(1));
-    let healthy = limits.put_out_checked((-10, false), Some((part(5), FIRST | DECODES)), true);
+    let healthy = limits.put_out_checked(
+        (-10, false),
+        FIRST | DECODES,
+        Some((part(5), FIRST | DECODES)),
+        true,
+    );
     assert!(
         matches!(healthy, PutOut::Evicted(-100)),
         "healthy reopens must still evict once capacity recovers: {healthy:?}"
@@ -5878,7 +5910,9 @@ fn reopens_panic_on_unbounded_only_in_flight_rule_leaves_rule_unmarked() {
     listed.guard_added();
     let armed = Arc::new(AtomicBool::new(true));
     let _hook = panic_load_while(&armed);
-    let outcome = room.load_limits.put_out_checked((-10, false), None, true);
+    let outcome = room
+        .load_limits
+        .put_out_checked((-10, false), FIRST, None, true);
     assert!(matches!(outcome, PutOut::None));
     assert!(member.load.load_panicked.load(SeqCst));
     assert_eq!(
@@ -5921,7 +5955,9 @@ fn reopens_panic_on_lower_band_closes_open_higher_band() {
 
     let armed = Arc::new(AtomicBool::new(true));
     let _hook = panic_load_while(&armed);
-    let outcome = room.load_limits.put_out_checked((-20, false), None, true);
+    let outcome = room
+        .load_limits
+        .put_out_checked((-20, false), FIRST, None, true);
     assert!(matches!(outcome, PutOut::None));
     assert!(member.load.load_panicked.load(SeqCst));
     let all_levels = over_bit(0, 0) | over_bit(0, 1);
@@ -6021,7 +6057,7 @@ fn reopens_load_panic_defers_reentrant_shard_drop_past_listed_lock() {
         });
         let outcome = room_bg
             .load_limits
-            .put_out_checked((-20, false), None, true);
+            .put_out_checked((-20, false), FIRST, None, true);
         let _ = done_tx.send(outcome);
     });
     let outcome = done_rx
@@ -6137,8 +6173,8 @@ fn reopens_panic_during_release_deferred_seek_closes_open_higher_band() {
         let limits = admitted.load_limits(0, MODEL).expect("load limits");
         (admitted, limits)
     });
-    assert_eq!(limits.lacking_checked(0), (0, false));
-    assert_eq!(limits.lacking_checked(1), (FIRST, false));
+    assert_eq!(limits.lacking_checked(0, FIRST), (0, false));
+    assert_eq!(limits.lacking_checked(1, FIRST), (FIRST, false));
 
     let mut cx = Context::from_waker(Waker::noop());
     let evicted_idx = victims
@@ -6181,7 +6217,7 @@ fn reopens_panic_during_release_deferred_seek_closes_open_higher_band() {
         all_levels,
         "release-triggered deferred seek panic in reopens must close higher band level 0"
     );
-    assert_eq!(limits.lacking_checked(0), (FIRST, false));
+    assert_eq!(limits.lacking_checked(0, FIRST), (FIRST, false));
     assert_eq!(
         admitted
             .verdicts(&limits, Some(-10))

@@ -9,6 +9,7 @@ use super::{
     order::{Asks, Chooses, Key, Look, Order, Starved, REACH},
     Measure, Room, Ticket,
 };
+use crate::engine::framework::admission::booked::{DECODES, FIRST, PREFILL_ONLY};
 
 pub(super) struct FirstFit {
     reach: [u64; REACH],
@@ -16,22 +17,26 @@ pub(super) struct FirstFit {
     walked: usize,
     starved: Option<Starved>,
     measure: Kept,
+    /// A pair of this pass did not take its turn: a count behind it is measured like a pair.
+    blocked_pair: bool,
+    taking_pair: bool,
 }
 
 enum Kept {
     Unread,
     Moved,
-    Read(Measure),
+    Read(Measure, bool),
 }
 
 impl FirstFit {
     #[cold]
     #[inline(never)]
-    fn measured<'m>(kept: &'m mut Kept, room: &dyn Room, band: i32) -> (&'m Measure, bool) {
+    fn measured<'m>(kept: &'m mut Kept, r: &dyn Room, band: i32, pf: bool) -> (&'m Measure, bool) {
         let moved = matches!(kept, Kept::Moved);
-        *kept = Kept::Read(room.measure(band));
+        let pools = [FIRST | DECODES, FIRST | PREFILL_ONLY][usize::from(pf)];
+        *kept = Kept::Read(r.measure(band, pools), pf);
         match kept {
-            Kept::Read(measure) => (measure, moved),
+            Kept::Read(measure, _) => (measure, moved),
             // Not reached: `kept` was written above. `Measure::NONE` turns no part away.
             Kept::Unread | Kept::Moved => (&Measure::NONE, moved),
         }
@@ -58,6 +63,8 @@ impl Chooses for FirstFit {
             walked: 0,
             starved: None,
             measure: Kept::Unread,
+            blocked_pair: false,
+            taking_pair: false,
         }
     }
 
@@ -88,31 +95,41 @@ impl Chooses for FirstFit {
         if starved.at(ticket.ordered) {
             return Look::End;
         }
+        let is_pair = ticket.pools & PREFILL_ONLY == 0;
+        let prefill_only = !self.blocked_pair && !is_pair;
         if !first {
-            let (measure, moved) = if let Kept::Read(measure) = &self.measure {
-                (measure, false)
-            } else {
-                Self::measured(&mut self.measure, room, band)
+            let (measure, moved) = match &self.measure {
+                Kept::Read(measure, cached) if *cached == prefill_only => (measure, false),
+                _ => Self::measured(&mut self.measure, room, band, prefill_only),
             };
             if measure.full() {
-                if moved && room.candidate(ticket.part, ticket.pools, band) {
+                if moved
+                    && (is_pair || !self.blocked_pair)
+                    && room.candidate(ticket.part, ticket.pools, band)
+                {
+                    self.taking_pair = is_pair;
                     return Look::Take(at, ticket);
                 }
                 return Look::End;
             }
             if measure.left_by(ticket.part, ticket.pools).is_none() {
+                self.blocked_pair |= is_pair;
                 return Look::Past;
             }
         }
         if room.candidate(ticket.part, ticket.pools, band) {
+            self.taking_pair = is_pair;
             Look::Take(at, ticket)
         } else {
+            self.blocked_pair |= is_pair;
             Look::Past
         }
     }
 
     #[inline(always)]
-    fn went(&mut self, _: &mut Order, _: Key, _: bool) {
+    fn went(&mut self, _: &mut Order, _: Key, booked: bool) {
+        self.blocked_pair |= !booked && self.taking_pair;
+        self.taking_pair = false;
         self.measure = Kept::Moved;
     }
 }

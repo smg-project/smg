@@ -46,7 +46,7 @@ pub struct RoutingSettings {
     pub worker_warmup_divert_every: u64,
     pub routing_key_override: RoutingKeyOverrideSettings,
     /// Writes each threshold as a load limit (plain `single` needs stated or off-default; non-IGW
-    /// HTTP PD keeps defaults for prefill token counts). With no limits, disables controller defaults.
+    /// HTTP PD keeps defaults on `single`, IGW uses `prefill`). With no limits, disables defaults.
     pub worker_overload_protection: bool,
     /// None writes no limit of waiting requests.
     pub worker_overload_waiting_requests: Option<usize>,

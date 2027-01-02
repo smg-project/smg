@@ -177,7 +177,7 @@ impl InProcess {
             return Unplaced::Queued;
         }
         let phase = match request.lists {
-            WorkerLists::Single(_) => Phase::Single,
+            WorkerLists::Single(_) if !request.prefill_only => Phase::Single,
             _ => Phase::Prefill,
         };
         let named = engine.admission_for(request.model, phase);
@@ -389,7 +389,7 @@ impl InProcess {
             return None;
         }
         let phase = match request.lists {
-            WorkerLists::Single(_) => Phase::Single,
+            WorkerLists::Single(_) if !request.prefill_only => Phase::Single,
             _ => Phase::Prefill,
         };
         let (admission, every, ..) = engine.admission_for(request.model, phase)?;

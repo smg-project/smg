@@ -11,9 +11,13 @@ use super::{
     *,
 };
 use crate::{
-    routers::common::placement::{
-        hold::{engine_under, holding_engine, in_flight_spec, until},
-        HOLD_TIMEOUT_CODE,
+    config::RouterConfig,
+    routers::{
+        common::placement::{
+            hold::{engine_under, holding_engine, in_flight_spec, until},
+            HOLD_TIMEOUT_CODE,
+        },
+        gateway::Gateway,
     },
     tenant::TenantKey,
 };
@@ -1143,4 +1147,245 @@ async fn standalone_http_count_tokens_charges_warmed_pair_prefill_bucket() {
         (2, 1),
         "large unhinted count_tokens must book into the warmed prefill bucket so the second pair spills to the lighter worker"
     );
+}
+
+async fn igw_gateway_with_loads(
+    config: &RouterConfig,
+    workers: &[(&str, &str, WorkerType, i32)],
+) -> Arc<Gateway> {
+    use openai_protocol::model_card::ModelCard;
+    use smg_grand_central::engine::{InProcess, WorkerData};
+    use smg_worker::{
+        identity::basic::ConnectionMode,
+        load::state::{one_rank_load_reqs_only, LoadSnapshot},
+        test_support::no_health_check,
+    };
+    use tokio::sync::watch;
+
+    use crate::{
+        app_context::testing::app_context_placed_by,
+        routers::grpc::backend_client::BasicWorkerBuilder, server::ServerConfig,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut queued = Vec::with_capacity(workers.len());
+    for &(url, model, role, waiting) in workers {
+        let worker = BasicWorkerBuilder::new(url.to_owned())
+            .worker_type(role)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(model))
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        registry.register_or_replace(Arc::new(worker));
+        queued.push((url.to_owned(), one_rank_load_reqs_only(waiting, 0.0, 0.0)));
+    }
+    let document = config.policy_document().expect("igw flag policy");
+    let spec = config
+        .hosted_policy(&document, &config.stage_table(None))
+        .expect("valid igw spec");
+    let (feed, loads) = watch::channel(LoadSnapshot::from_loads_for_test(queued));
+    let members = Arc::clone(&registry);
+    let (engine, task) = InProcess::start(spec, WorkerData::of(members, Some(loads), None));
+    let mut task = Box::pin(task);
+    assert!(futures::poll!(&mut task).is_pending());
+    let policies =
+        PolicyRegistry::for_engine(config.policy.clone(), config.routing_key_override.clone());
+    policies.set_engine(engine);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test engine upkeep task lives for the duration of the case"
+    )]
+    let _upkeep = tokio::spawn(async move {
+        let _feed = feed;
+        task.await;
+    });
+    let app = app_context_placed_by(policies, config.clone(), registry);
+    let server = ServerConfig::minimal(config.clone());
+    Box::pin(Gateway::from_config(&server, &app))
+        .await
+        .expect("igw gateway")
+}
+
+async fn count_for(gateway: &Gateway, model: &str) -> Response {
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body: CountMessageTokensRequest = serde_json::from_value(json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+    .expect("a count request");
+    gateway
+        .route_messages_count_tokens(None, &tenant, body, model)
+        .await
+}
+
+#[tokio::test]
+async fn igw_http_pd_count_tokens_sheds_under_prefill_overload_while_regular_stays_unprotected() {
+    let base_igw = RouterConfig {
+        grand_central: true,
+        enable_igw: true,
+        worker_overload_shed: true,
+        ..RouterConfig::default()
+    };
+
+    // 1) Steers around an overloaded prefill to an idle prefill even with zero decode workers.
+    let (over_url, over_seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
+    let (free_url, free_seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
+    let gateway = Box::pin(igw_gateway_with_loads(
+        &base_igw,
+        &[
+            (&over_url, "pd-m", WorkerType::Prefill, 12),
+            (&free_url, "pd-m", WorkerType::Prefill, 0),
+        ],
+    ))
+    .await;
+    for _ in 0..4 {
+        let res = count_for(&gateway, "pd-m").await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        (seen_by(&over_seen), seen_by(&free_seen)),
+        (0, 4),
+        "IGW HTTP PD count_tokens must steer around an overloaded prefill worker"
+    );
+
+    // 2) Sheds when all prefills are overloaded, while an equally overloaded regular worker is
+    //    still served because plain single workers omit default overload limits.
+    let (pd_url, pd_seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
+    let (reg_url, reg_seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
+    let gateway = Box::pin(igw_gateway_with_loads(
+        &base_igw,
+        &[
+            (&pd_url, "pd-m", WorkerType::Prefill, 12),
+            (&reg_url, "reg-m", WorkerType::Regular, 12),
+        ],
+    ))
+    .await;
+    let pd_res = count_for(&gateway, "pd-m").await;
+    assert_eq!(
+        pd_res.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "IGW HTTP PD count_tokens must shed under default prefill overload limits"
+    );
+    assert_eq!(
+        error::extract_error_code_from_response(&pd_res),
+        "no_prefill_servers"
+    );
+    assert_eq!(seen_by(&pd_seen), 0);
+
+    let reg_res = count_for(&gateway, "reg-m").await;
+    assert_eq!(
+        reg_res.status(),
+        StatusCode::OK,
+        "IGW regular single HTTP workers must stay unprotected until overload flags are stated"
+    );
+    assert_eq!(seen_by(&reg_seen), 1);
+
+    // 3) Stating --worker-overload-protection sheds both prefill and regular workers.
+    let (pd_url2, pd_seen2) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
+    let (reg_url2, reg_seen2) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
+    let protected_igw = RouterConfig {
+        worker_overload_stated: (true, true),
+        ..base_igw
+    };
+    let gateway = Box::pin(igw_gateway_with_loads(
+        &protected_igw,
+        &[
+            (&pd_url2, "pd-m", WorkerType::Prefill, 12),
+            (&reg_url2, "reg-m", WorkerType::Regular, 12),
+        ],
+    ))
+    .await;
+    assert_eq!(
+        count_for(&gateway, "pd-m").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        count_for(&gateway, "reg-m").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!((seen_by(&pd_seen2), seen_by(&reg_seen2)), (0, 0));
+}
+
+#[tokio::test]
+async fn igw_http_pd_count_tokens_holds_on_prefill_scheduler_without_decode_workers() {
+    use smg_grand_central::document::PolicySpec;
+
+    use crate::{
+        app_context::testing::app_context_placed_by,
+        config::types::{PolicyConfig, RoutingKeyOverrideConfig},
+        routers::grpc::backend_client::BasicWorkerBuilder,
+    };
+
+    let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "admissions":{"gate":{
+            "load_limits":{
+                "prefill":[{"limit":1,"metrics":[{"name":"sent.requests"}]}],
+                "decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]
+            },
+            "scheduler":{"retry_after_s":{"min":1,"max":5},
+                "queues":[{"size":4,"timeout_ms":60000}]}}},
+        "bindings":[
+            {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+            {"match":{"model":"*"},"profile":"p"}
+        ]}"#;
+    let document: PolicySpec = serde_json::from_str(spec_json).expect("a policy spec");
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill = GatedChats::start(r#"{"input_tokens":16}"#).await;
+    let worker = BasicWorkerBuilder::new(prefill.url.clone())
+        .worker_type(WorkerType::Prefill)
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    registry.register_or_replace(Arc::new(worker));
+
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    let engine = engine_under(&registry, &document);
+    policies.set_engine(engine);
+    tokio::task::yield_now().await;
+
+    let config = RouterConfig {
+        grand_central: true,
+        enable_igw: true,
+        ..RouterConfig::default()
+    };
+    let app = app_context_placed_by(policies, config, registry);
+    let router = PDRouter::new(&app).await.expect("igw pd router");
+
+    let (first_reached, first_release) = prefill.hold("first");
+    let (p1, _) = tagged_prompt("first", 4, false);
+    let fut_first = send_count_tokens(&router, p1, None);
+    tokio::pin!(fut_first);
+    tokio::select! {
+        biased;
+        waited = tokio::time::timeout(Duration::from_secs(5), first_reached.notified()) => {
+            waited.expect("first count reached prefill even with zero decode workers");
+        }
+        res = &mut fut_first => panic!("first count finished early: {}", res.status()),
+    }
+
+    let (p2, _) = tagged_prompt("second", 4, false);
+    let fut_second = send_count_tokens(&router, p2, None);
+    tokio::pin!(fut_second);
+    tokio::select! {
+        biased;
+        () = wait_held(&router, 1) => {}
+        res = &mut fut_first => panic!("first count finished early: {}", res.status()),
+        res = &mut fut_second => panic!(
+            "second count must hold under pd-pair prefill load limit, got {}",
+            res.status()
+        ),
+    }
+    assert_eq!(counted(&router, "held", ""), 1);
+    assert_eq!(prefill.seen(), vec!["first"]);
+
+    first_release.notify_one();
+    let (r1, r2) = tokio::join!(fut_first, fut_second);
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(prefill.seen(), vec!["first", "second"]);
 }

@@ -217,6 +217,7 @@ impl RequestMaker for Made<'_, '_> {
         Self::canary_ring(self, spec, canary)
     }
 
+    #[inline(always)]
     fn plain(&self) -> Option<Plain> {
         plain_of(self.request, self.missed, self.places)
     }
@@ -767,6 +768,9 @@ fn first_ahead<'a>(
     if word < key {
         return target::single(engine, request, list);
     }
+    if request.prefill_only {
+        return single_prefill(engine, request, list);
+    }
     if word != key {
         if word == SingleFirst::Drawn as u8 {
             return drawn_ahead(engine, request, list);
@@ -774,6 +778,16 @@ fn first_ahead<'a>(
         return owing_ahead(engine, request, list);
     }
     key_ahead(engine, request, list)
+}
+
+#[cold]
+#[inline(never)]
+fn single_prefill<'a>(
+    e: Loaded<'static, '_>,
+    r: &PlaceRequest<'a>,
+    l: LentList<'_>,
+) -> Result<Placement<'a>, Unplaced> {
+    single(e, r, Some(l), &mut Call::default())
 }
 
 const fn asked_out_of_line(first: SingleFirst) -> bool {
@@ -937,7 +951,7 @@ fn placed_under<'a>(
         WorkerLists::Pair(ref lists) => pair::place(own, request, lists, &mut Call::default()),
         WorkerLists::Single(list) => match own.document.single_first {
             SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
-            SingleFirst::Place if request.admits.is_some() => {
+            SingleFirst::Place if request.admits.is_some() || request.prefill_only => {
                 single(own, request, Some(list), &mut Call::default())
             }
             SingleFirst::Place => place_ahead(own, request, list),

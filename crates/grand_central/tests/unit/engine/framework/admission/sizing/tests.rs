@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    ptr,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst},
         Arc,
@@ -7,6 +8,7 @@ use std::{
 };
 
 use parking_lot::ReentrantMutex;
+use rustc_hash::FxHashMap;
 
 use super::{
     super::{LoadLimits, Tally, WorkerLoad, UNCOUNTED, UNREPORTED},
@@ -172,6 +174,20 @@ pub(crate) fn refresh_slot(limits: &LoadLimits, pool: usize, slot: u32) {
 
 pub(crate) fn summary_evals(limits: &LoadLimits, pool: usize) -> u64 {
     limits.sizing(pool).expect("sized pool").evals.load(SeqCst)
+}
+
+thread_local! {
+    static MEMBER_SCANS: RefCell<FxHashMap<usize, u64>> = RefCell::new(FxHashMap::default());
+}
+
+pub(super) fn scanned(sizing: &Sizing) {
+    let key = ptr::from_ref(sizing) as usize;
+    MEMBER_SCANS.with(|counts| *counts.borrow_mut().entry(key).or_insert(0) += 1);
+}
+
+pub(crate) fn member_scans(limits: &LoadLimits, pool: usize) -> u64 {
+    let key = ptr::from_ref(limits.sizing(pool).expect("sized pool")) as usize;
+    MEMBER_SCANS.with(|counts| counts.borrow().get(&key).copied().unwrap_or(0))
 }
 
 pub(crate) fn summary_levels(limits: &LoadLimits, pool: usize) -> usize {

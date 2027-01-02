@@ -9,6 +9,7 @@ use super::{
     order::{Asks, Chooses, Key, Look, Order, Starved, REACH},
     Part, Room, Ticket,
 };
+use crate::engine::framework::admission::booked::{DECODES, FIRST, PREFILL_ONLY};
 
 #[derive(Clone, Copy)]
 struct Read {
@@ -117,13 +118,30 @@ impl Chooses for BestFit {
         if self.gone == REACH || (self.whole && self.held == self.gone) {
             return Look::End;
         }
-        let measure = room.measure(band);
+        let head_prefill = if self.held > 0 {
+            self.reach[0].pools & PREFILL_ONLY != 0
+        } else {
+            let first = order.first().and_then(|&(_, id)| tickets.get(&id));
+            first.is_some_and(|t| t.pools & PREFILL_ONLY != 0)
+        };
+        let (measure, limit) = if head_prefill {
+            self.fill(order, tickets, asks);
+            let (reach, pf) = (&self.reach[..self.held], FIRST | PREFILL_ONLY);
+            let at = reach.iter().position(|r| r.pools & PREFILL_ONLY == 0);
+            match (at, at.map(|_| room.measure(band, FIRST | DECODES))) {
+                (Some(_), Some(m)) if !m.full() => (m, self.held),
+                (Some(0), _) => return Look::End,
+                (at, _) => (room.measure(band, pf), at.unwrap_or(self.held)),
+            }
+        } else {
+            (room.measure(band, FIRST | DECODES), usize::MAX)
+        };
         if measure.full() {
             return Look::End;
         }
         self.fill(order, tickets, asks);
         let (mut least, mut best) = (f64::INFINITY, None);
-        for (at, read) in self.reach.iter().take(self.held).enumerate() {
+        for (at, read) in self.reach.iter().take(limit.min(self.held)).enumerate() {
             if read.lost {
                 continue;
             }

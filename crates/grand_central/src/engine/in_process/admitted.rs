@@ -200,11 +200,12 @@ impl<'d> Loaded<'_, 'd> {
         let (admitted, limits) = self.worker_limits(facts, (pools, None), loads, now)?;
         let reserved = facts.attempt == 0 && self.reserved(limits.number());
         let band = (!reserved).then_some(facts.priority);
+        let road = [FIRST, FIRST | DECODES][usize::from(pools.len() > 1)];
         let shut = first
             && facts.attempt == 0
             && !limits.scheduled()
             && limits.before_count()
-            && !limits.open();
+            && !limits.open_on(LoadLimits::pools_for(road, facts.phase), None);
         let verdicts = admitted.verdicts(limits, band).shut(shut);
         Some(if limits.reads_request() {
             WorkerVerdicts::Sized(
@@ -581,6 +582,7 @@ fn charge_telling(
     let at = engine.binding_position_of(facts, facts.phase)?;
     let (list, enforces, named) = admitted.limited_of(at)?;
     let request = unmade.or_else(|| requested(late));
+    let pools = LoadLimits::pools_for(pools, facts.phase);
     let charged = match asker {
         Some(asker) => asker.ticket.is_some_and(|id| {
             let tickets = &own.tickets;
@@ -687,6 +689,7 @@ fn charge_at(
         let gives = facts.attempt == 0 && late.is_some_and(Made::arrived);
         return Ok(if placed { again(gives) } else { Charged::NONE });
     }
+    let pools = LoadLimits::pools_for(pools, facts.phase);
     let issued = match asker {
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
@@ -821,6 +824,7 @@ pub(super) fn charge_looking<'d>(
     let tenant = facts.tenant.hash;
     // The part is read ahead of the profile's word: a spec pushed since may have turned the
     // profile, and the part still stands in the cached budget.
+    let pools = LoadLimits::pools_for(pools, facts.phase);
     let turn = sized.zip(late).filter(|_| first());
     let turn = turn.and_then(|(place, made)| {
         let (under, cached, charged_here, first) =

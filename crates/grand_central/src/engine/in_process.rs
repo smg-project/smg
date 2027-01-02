@@ -2590,7 +2590,9 @@ impl Loaded<'_, '_> {
         let mut request = self.made(maker, late.is_some(), true);
         let later = request.constraints.decode_later;
         if let Some(lent) = single() {
-            if self.stands_alone(request.facts.model, request.facts.phase) {
+            if self.stands_alone(request.facts.model, request.facts.phase)
+                || late.is_some_and(|m| m.request.prefill_only)
+            {
                 // The maker may have selected a different list during construction.
                 let members = match asked {
                     Some((cell, members)) if ptr::eq(cell, lent.cell) => members,

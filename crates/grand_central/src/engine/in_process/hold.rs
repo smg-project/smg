@@ -591,8 +591,8 @@ fn step_as<'m>(
         uncached: left.unwrap_or(0),
         ..Part::of(facts)
     };
-    let booked_on = road & (FIRST | DECODES);
-    if ticket.is_none() && load_limits.open() {
+    let booked_on = LoadLimits::pools_for(road, facts.phase);
+    if ticket.is_none() && load_limits.open_on(booked_on, None) {
         let booked = keeps.then_some((part, booked_on));
         return passed(load_limits, facts, true, booked, None);
     }
@@ -637,12 +637,12 @@ fn by_band(
         return under_right(load_limits, part, pools, keeps, facts, late);
     }
     let level = entries.lowered_level(facts.priority);
-    by_level(load_limits, keeps, level)
+    by_level(load_limits, pools, keeps, level)
 }
 
 #[inline(always)]
-fn by_level(load_limits: &LoadLimits, keeps: bool, level: usize) -> (bool, bool) {
-    let passes = load_limits.open_at(level);
+fn by_level(load_limits: &LoadLimits, pools: u8, keeps: bool, level: usize) -> (bool, bool) {
+    let passes = load_limits.open_on(pools, Some(level));
     (passes && keeps, passes)
 }
 
@@ -658,7 +658,7 @@ fn under_right(
 ) -> (bool, bool) {
     let band = facts.priority;
     let level = load_limits.hold().entries.level_of(band);
-    let judged = by_level(load_limits, keeps, level);
+    let judged = by_level(load_limits, pools, keeps, level);
     if judged.0 && load_limits.prices_sends() {
         put_out::offer(load_limits, part, pools, band, unheld(facts, late));
     }
@@ -1493,9 +1493,10 @@ pub(super) fn prepare_ticket<'e, 'd>(
     let who = asker.map_or((GatewayId::LOCAL, LeaseId::OWN), |a| {
         (a.gateway, a.minted_under)
     });
+    let pools = LoadLimits::pools_for(road, facts.phase);
     match own.tickets.inspect_ticket(
         (id, who.0, who.1),
-        (load_limits.name(), facts.model, road & PAIR),
+        (load_limits.name(), facts.model, pools),
         &**load_limits,
         own.document,
         now,

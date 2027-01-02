@@ -125,11 +125,14 @@ That covers:
 A supplied spec states its own load limits.
 Without one, the gateway writes active thresholds under `worker_load_<plan>`:
 
-- for `pd-pair` and `epd` roles, 8 queued requests and 0.8 KV usage by default;
+- for `pd-pair` and `epd` roles, 8 queued requests and 0.8 KV usage by default (under `--enable-igw`, HTTP PD token counts use these `prefill` limits directly);
 - for `single`, only thresholds you state (or both with `--worker-overload-protection`);
 - for HTTP PD's `single` binding without `--enable-igw`, which sends token counts to prefill workers, both by default, as on pairs.
 
 `--print-policy-spec` shows these limits.
+When that `pd-pair` or `epd` binding also has a scheduler, IGW token counts join its queues.
+Under `fifo`, `first-fit` and `best-fit`, a count waits behind any pair already queued on decode.
+Under `smallest-first`, and under `tenant-fair` for another tenant's count, it can go ahead while prefill has room.
 
 A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
 The limits use the worker's latest load record at any age.

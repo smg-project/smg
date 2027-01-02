@@ -68,7 +68,7 @@ impl Room for LoadLimits {
         if entries.sizes(band) {
             self.fits(part, pools)
         } else {
-            Self::candidate(self, part)
+            Self::candidate_on(self, part, pools)
         }
     }
 
@@ -78,13 +78,13 @@ impl Room for LoadLimits {
         Self::turn_stands(self, part, pools, level, sized)
     }
 
-    fn arrives(&self, part: Part, _: u8, band: i32) -> bool {
+    fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         let level = self.entries().level_of(band);
-        Self::candidate(self, Under { part, level }) && self.pass_first()
+        Self::candidate_on(self, Under { part, level }, pools) && self.pass_first()
     }
 
-    fn measure(&self, band: i32) -> Measure {
-        Self::measure(self, self.hold().entries.level_of(band))
+    fn measure(&self, band: i32, pools: u8) -> Measure {
+        Self::measure_on(self, self.hold().entries.level_of(band), pools)
     }
 
     fn unbook(&self, _: Part, pools: u8) {
@@ -124,7 +124,11 @@ impl Room for LoadLimits {
     }
 
     fn unlisted(&self) -> bool {
-        Self::unlisted(self)
+        Self::unlisted_on(self, super::FIRST | super::DECODES)
+    }
+
+    fn load_limits(&self) -> Option<&LoadLimits> {
+        Some(self)
     }
 
     fn number(&self) -> u64 {
@@ -155,7 +159,7 @@ impl Room for LoadLimits {
     fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan_open: bool) -> PutOut {
         // A starved ticket's turn is not sized, but `request.` terms still judge its pick.
         let sizes = self.entries().sizes(band.0) && (!band.1 || self.reads_request());
-        Self::put_out_checked(self, band, sizes.then_some((part, pools)), scan_open)
+        Self::put_out_checked(self, band, pools, sizes.then_some((part, pools)), scan_open)
     }
 
     fn sought(&self, band: i32) -> (bool, bool) {

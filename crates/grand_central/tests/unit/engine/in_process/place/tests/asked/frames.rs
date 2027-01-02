@@ -472,6 +472,47 @@ async fn nothing_of_a_request_that_is_not_asked_is_made() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn prefill_only_single_skips_controller_frame_and_falls_back_to_local_pd_pair_prefill() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+        "profiles": {
+            "pf": { "filter": ["healthy"], "pick": "round-robin" },
+            "dc": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "bindings": [
+            { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "pf", "decode": "dc" } }
+        ]
+    }))
+    .expect("pd-pair policy spec");
+    let spec = AppliedSpec::validate_in(&document, &StageRegistry::builtin(), &[])
+        .expect("pd-pair spec validates");
+    let host = Host::of(InProcess::new(spec), 2, &peer);
+    let request = PlaceRequest {
+        prefill_only: true,
+        ..host.request()
+    };
+    let asked = host.ask(&request).await;
+    assert_eq!(
+        asked.heard(),
+        None,
+        "prefill-only single request must not send a controller frame"
+    );
+    assert!(
+        poll(pin!(peer.requests.next())).is_pending(),
+        "no wire request sent to controller"
+    );
+    let placement = asked
+        .place(&request)
+        .expect("local fallback places against pd-pair prefill profile");
+    assert_eq!(placement.profile, "pf");
+    assert!(placement.decode.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pair_and_its_decode_count_one_round_trip_per_queued_frame() {
     #[derive(Clone, Copy, Debug)]
     enum End {

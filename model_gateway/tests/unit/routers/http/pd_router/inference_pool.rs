@@ -24,6 +24,7 @@ fn test_pd_router() -> PDRouter {
         prefill_admission: None,
         moriio_dp_turn: AtomicUsize::new(0),
         rate_limit_manager: None,
+        enable_igw: false,
     }
 }
 

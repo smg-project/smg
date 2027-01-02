@@ -373,6 +373,8 @@ impl Sizing {
         })
     }
     pub(super) fn members(&self, at: Option<(&LoadLimits, usize)>) -> Members<'_> {
+        #[cfg(test)]
+        tests::scanned(self);
         let mut guard = self.inner.lock();
         self.drain_dirty(&mut guard, at);
         Members { guard }
