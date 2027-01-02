@@ -1499,8 +1499,7 @@ impl BasicWorker {
             breaker: self.circuit_breaker.load_full(),
         }));
         let rt = self.runtime.load();
-        let _contact = rt.contact_lock.lock();
-        let slot = &rt.liveness_guard;
+        let (_contact, slot) = (rt.contact_lock.lock(), &rt.liveness_guard);
         if replace {
             slot.store(g);
             return;
@@ -1572,9 +1571,8 @@ impl BasicWorker {
         let worker = Arc::new(self.liveness_view());
         let slot = self.engine_connection.slot_weak();
         Arc::new(move |state| {
-            let rt = worker.runtime.load();
-            let contact = (state == TransportState::Connected)
-                .then(|| (rt.contact_failure_seq(), liveness::now_ms()));
+            let (rt, ok) = (worker.runtime.load(), state == TransportState::Connected);
+            let contact = ok.then(|| (rt.contact_failure_seq(), liveness::now_ms()));
             let Some(g) = Self::live_guard(&rt, &slot) else {
                 return;
             };
@@ -1620,16 +1618,16 @@ impl BasicWorker {
         }
 
         self.adopt_backend_client_from(other);
+        let _liveness = shared_runtime.liveness_lock();
         // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
-        let _liveness = shared_runtime.liveness_lock();
         let old_slot = other.engine_connection.slot_weak();
         if !self.engine_connection.slot_ptr_eq(&old_slot) {
             if same_engine && shared_runtime.liveness_veto() == Some(StallReason::Wedged) {
                 let view: Arc<dyn Worker> = Arc::new(self.liveness_view());
                 liveness::clear_deferred_wedged(&view, Some(&shared_runtime), true);
             }
-            shared_runtime.discard_deferred_wedged(true, same_engine);
+            shared_runtime.discard_deferred_wedged(same_engine);
         }
         if !same_engine {
             shared_runtime.forget_load_records();

@@ -431,7 +431,8 @@ async fn a_same_engine_replacement_waits_for_the_timer_and_cannot_strand_the_coo
         let (done_tx, done_rx) = mpsc::channel();
         let (hooked_tx, hooked_rx) = mpsc::channel();
         let (before, after) = (Arc::clone(&old), Arc::clone(&new));
-        let (rt_hook, old_guard_hook) = (Arc::clone(&rt), Arc::clone(&old_guard));
+        let (rt_hook, old_guard_hook, old_rev) =
+            (Arc::clone(&rt), Arc::clone(&old_guard), rt.revision());
         // Arm after `fail` so replacement launches inside the real `CooldownTimer::end`.
         LIVENESS_GUARD_HOOK.set(Some(Box::new(move || {
             thread::spawn(move || {
@@ -440,15 +441,19 @@ async fn a_same_engine_replacement_waits_for_the_timer_and_cannot_strand_the_coo
                 done_tx.send(())
             });
             let began = Instant::now();
-            while rt_hook
-                .liveness_guard
-                .load_full()
-                .is_some_and(|g| Arc::ptr_eq(&g, &old_guard_hook))
-            {
-                assert!(began.elapsed() < STUCK, "{name}: new guard not stored");
+            while rt_hook.revision() == old_rev {
+                assert!(began.elapsed() < STUCK, "{name}: replacement did not start");
                 thread::yield_now();
             }
             let waited = done_rx.recv_timeout(Duration::from_millis(50)).is_err();
+            let guard_swapped_early = rt_hook
+                .liveness_guard
+                .load_full()
+                .is_none_or(|g| !Arc::ptr_eq(&g, &old_guard_hook));
+            assert!(
+                !guard_swapped_early,
+                "{name}: new guard published while timer held liveness_lock"
+            );
             let retired_early = old_guard_hook.retired.load(Ordering::Acquire);
             let published_early = rt_hook.published_state() == AVAILABLE_CODE;
             let _ = hooked_tx.send((waited, retired_early, published_early, done_rx));
@@ -806,13 +811,14 @@ async fn a_failure_that_races_another_engines_replacement_still_ends_on_time() {
     // Between the check that the failure is of the current engine and its cooldown, the
     // replacement puts itself in place and finishes without deadlocking.
     let (rt, before, after) = (runtime(&old), Arc::clone(&old), Arc::clone(&new));
+    let old_rev = rt.revision();
     assert!(rt.liveness_guard.load().is_none());
     let race = move || {
         thread::spawn(move || replaced.send(after.inherit_shared_state_from(before.as_ref())));
         let began = Instant::now();
-        while rt.liveness_guard.load().is_none() {
+        while rt.revision() == old_rev {
             let waited = began.elapsed();
-            assert!(waited < STUCK, "the replacement is not in place");
+            assert!(waited < STUCK, "the replacement did not start");
             thread::yield_now();
         }
     };
