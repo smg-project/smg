@@ -678,16 +678,15 @@ impl JobHost for AppContext {
                 // and did not finish (a DELETE's cancel landing after the
                 // registry step, a later step's failure) leaves no worker
                 // behind: it goes out through the removal job, as a DELETE of
-                // a live worker sends it. A startup or discovery registration
-                // is its own pass's to reconcile.
+                // a live worker sends it.
                 match outcome {
                     Err(failure) if create_only => {
                         if state.status == WorkflowStatus::Cancelled {
                             run.ended_by_delete.store(true, Ordering::Relaxed);
                         }
-                        // A POST's acquired ids are pinned at no revision; a discovery run pins
-                        // each matching worker's revision. A worker claimed under a fresh id
-                        // stays, and the step record alone can be read before its end.
+                        // A POST's acquired ids pin no revision; a discovery CreateOnly run pins
+                        // each acquired id's registration generation. Workers claimed under fresh
+                        // ids or newer registrations stay.
                         let entries = registered_entries(&context.worker_registry, &state);
                         Err(if entries.is_empty() {
                             if registered_in(&state) {

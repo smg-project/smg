@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     identity::{
-        basic::{BasicWorker, ZmqRankDiscovery},
+        basic::{BasicWorker, Worker, ZmqRankDiscovery},
         endpoint::Endpoint,
     },
     registry::WorkerId,
@@ -20,14 +20,17 @@ use crate::{
 
 const GROUP_PIN_PREFIX: &str = "group:";
 const RESERVATION_PIN_PREFIX: &str = "reservation:";
+const GENERATION_PIN_PREFIX: &str = "gen:";
+pub(super) const DRAINED_GEN_PREFIX: &str = "drained:";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkerRemovalRequest {
     pub url: String,
     /// Revision guards by registry worker id; a worker missing from the map is left alone, an id
     /// mapped to `None` is removed at any revision, and a `None` map removes every match.
-    /// [`Self::group_pin`] pins a whole group; [`Self::reservation_pin`] marks an unused
-    /// reservation for the host's removal job to release without matching any worker.
+    /// [`Self::group_pin`] pins a whole group; [`Self::generation_pin`] pins registration
+    /// generation; [`Self::reservation_pin`] marks an unused reservation for the host's removal
+    /// job to release without matching any worker.
     pub expected_revisions: Option<HashMap<String, Option<u64>>>,
 }
 
@@ -48,6 +51,42 @@ impl WorkerRemovalRequest {
     pub fn reservation_pin_id(pin: &str) -> Option<&str> {
         pin.strip_prefix(RESERVATION_PIN_PREFIX)
     }
+
+    /// Guards a worker by registration generation (`PATCH`/refresh match; full upserts do not).
+    pub fn generation_pin(id: &WorkerId) -> String {
+        format!("{GENERATION_PIN_PREFIX}{}", id.as_str())
+    }
+}
+
+pub(super) fn drained_gen_pin(id: &WorkerId) -> String {
+    format!("{DRAINED_GEN_PREFIX}{}", id.as_str())
+}
+
+pub(super) fn revision_pin_matches(
+    pins: &HashMap<String, Option<u64>>,
+    id: &WorkerId,
+    revision: u64,
+) -> bool {
+    pins.get(id.as_str())
+        .is_some_and(|e| e.is_none_or(|r| r == revision))
+}
+
+pub(super) fn generation_pin_matches<G: crate::registry::Generation>(
+    registry: &crate::registry::WorkerRegistry<G>,
+    pins: &HashMap<String, Option<u64>>,
+    id: &WorkerId,
+) -> bool {
+    pins.get(&WorkerRemovalRequest::generation_pin(id))
+        .is_some_and(|e| e.is_none_or(|g| registry.registration_generation(id) == Some(g)))
+}
+
+pub(super) fn pin_matches<G: crate::registry::Generation>(
+    registry: &crate::registry::WorkerRegistry<G>,
+    pins: &HashMap<String, Option<u64>>,
+    id: &WorkerId,
+    worker: &dyn Worker,
+) -> bool {
+    revision_pin_matches(pins, id, worker.revision()) || generation_pin_matches(registry, pins, id)
 }
 
 /// Selects the registered workers at the removal's URL or under it as their DP base URL, keeping
@@ -97,12 +136,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
             // An id absent from the map or a moved revision means a different worker, skipped until
             // the next reconcile pass.
             workers_to_remove.retain(|worker| {
-                registry
-                    .get_id_by_url(worker.url())
-                    .and_then(|id| expected_revisions.get(id.as_str()).copied())
-                    .is_some_and(|expected| {
-                        expected.is_none_or(|revision| revision == worker.revision())
-                    })
+                registry.get_id_by_url(worker.url()).is_some_and(|id| {
+                    pin_matches(registry, expected_revisions, &id, worker.as_ref())
+                })
             });
             if workers_to_remove.is_empty() {
                 debug!(
@@ -142,7 +178,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        identity::basic::{ConnectionMode, Worker},
+        identity::basic::ConnectionMode,
         test_support::{BasicWorkerBuilder, ScriptedAnswers, WorkerRegistry},
         workflow::host::testing::RegistryHost,
     };
@@ -299,6 +335,40 @@ mod tests {
         remove_pinned(&registry, pins, || ()).await;
         assert_eq!(registry.len(), 1);
         assert!(registry.get(&id).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_generation_pin_removes_carry_rebuilds_and_keeps_re_registrations() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let (r0, g0) = registry.register_with_generation(rank(0)).unwrap();
+        let (r1, g1) = registry.register_with_generation(rank(1)).unwrap();
+        assert_ne!(g0, g1);
+        assert!(registry.replace_claiming_local(&r0, rank(0), 0));
+        assert_eq!(registry.register_or_replace_clearing_drain(rank(1)), r1);
+
+        let pins = HashMap::from([
+            (WorkerRemovalRequest::generation_pin(&r0), Some(g0)),
+            (WorkerRemovalRequest::generation_pin(&r1), Some(g1)),
+        ]);
+        remove_pinned(&registry, pins, || ()).await;
+
+        assert!(registry.get(&r0).is_none(), "carry rebuild leaves");
+        assert!(registry.get(&r1).is_some(), "re-registered rank stays");
+
+        let merged = HashMap::from([
+            (WorkerRemovalRequest::generation_pin(&r1), Some(g1)),
+            (r1.as_str().to_owned(), Some(1)),
+        ]);
+        remove_pinned(&registry, merged, || ()).await;
+        assert!(registry.get(&r1).is_none(), "merged revision pin matches");
+
+        let orphan = rank(0);
+        let absent_id = WorkerId::new();
+        let guarded = HashMap::from([(WorkerRemovalRequest::generation_pin(&absent_id), Some(g0))]);
+        assert!(
+            !pin_matches(&registry, &guarded, &absent_id, orphan.as_ref()),
+            "guarded generation pin rejects when generation is unavailable"
+        );
     }
 
     #[tokio::test]

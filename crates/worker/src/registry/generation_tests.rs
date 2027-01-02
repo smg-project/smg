@@ -1169,11 +1169,11 @@ fn racing_stale_lock_and_mesh_reimport_do_not_double_count_alias_claims() {
     });
 
     match (&local_res, &mesh_res) {
-        (Some(id), None) => {
+        (Some((id, _)), None) => {
             assert_eq!(id, &worker_id);
             assert_eq!(registry.origin_of(&worker_id), Some(WorkerOrigin::Local));
         }
-        (None, Some(id)) => {
+        (None, Some((id, _))) => {
             assert_eq!(id, &worker_id);
             assert_eq!(registry.origin_of(&worker_id), Some(WorkerOrigin::Mesh));
         }

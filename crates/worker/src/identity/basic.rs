@@ -195,7 +195,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         0
     }
 
-    /// Raise the revision to at least `floor`; a worker whose revision is always `0` ignores it.
+    /// Raise the revision to at least `floor`; a worker whose revision stays `0` ignores it and
+    /// cannot be installed by a carry replacement (`replace` or `replace_claiming_local`).
     fn raise_revision_to(&self, _floor: u64) {}
 
     /// Epochs reported during metadata discovery, as the registration advertises them: current only
@@ -1264,11 +1265,6 @@ impl BasicWorker {
         self.runtime.load_full()
     }
 
-    #[cfg(feature = "workflow")]
-    pub(crate) fn drained_at(&self) -> u64 {
-        self.runtime.load().drained_at()
-    }
-
     /// The handshake is never driven inline: it can take as long as a model load, so callers peek
     /// the cell and report unavailable until the driver lands.
     fn spawn_zmq_connect_driver(&self, cell: &Arc<OnceCell<Arc<dyn EngineConnection>>>) {
@@ -1826,6 +1822,19 @@ impl BasicWorker {
             }
         }
     }
+}
+
+pub(crate) fn worker_runtime(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> {
+    worker.runtime_state().or_else(|| {
+        worker
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .map(BasicWorker::shared_runtime)
+    })
+}
+
+pub(crate) fn is_basic_worker(worker: &dyn Worker) -> bool {
+    basic_worker(worker).is_some()
 }
 
 #[async_trait]

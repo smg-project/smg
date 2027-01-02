@@ -184,6 +184,522 @@ fn a_replace_promotion_to_ready_puts_an_open_circuit_breaker_on_trial() {
 }
 
 #[test]
+fn registration_generation_increments_on_registration_and_holds_across_carry_rebuilds() {
+    let registry = WorkerRegistry::new();
+    let url = "http://gen-test:8000";
+    let build = || Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>;
+
+    let (id, g0) = registry
+        .register_with_generation(build())
+        .expect("initial register");
+    assert_eq!(registry.get(&id).unwrap().revision(), 0);
+    assert_eq!(registry.registration_generation(&id), Some(g0));
+
+    assert!(registry.replace_claiming_local(&id, build(), 0));
+    assert_eq!(registry.get(&id).unwrap().revision(), 1);
+    assert_eq!(registry.registration_generation(&id), Some(g0));
+
+    assert!(registry.replace(&id, build()));
+    assert_eq!(registry.get(&id).unwrap().revision(), 2);
+    assert_eq!(registry.registration_generation(&id), Some(g0));
+
+    assert_eq!(registry.register_or_replace_clearing_drain(build()), id);
+    assert_eq!(registry.get(&id).unwrap().revision(), 3);
+    let g1 = registry.registration_generation(&id).unwrap();
+    assert!(g1 > g0);
+
+    assert!(registry.replace_claiming_local(&id, build(), 3));
+    assert_eq!(registry.get(&id).unwrap().revision(), 4);
+    assert_eq!(registry.registration_generation(&id), Some(g1));
+
+    assert_eq!(registry.register_or_replace(build()), id);
+    assert_eq!(registry.get(&id).unwrap().revision(), 5);
+    let g2 = registry.registration_generation(&id).unwrap();
+    assert!(g2 > g1);
+
+    assert!(registry.replace_claiming_local_unless_draining(&id, build(), 5));
+    assert_eq!(registry.get(&id).unwrap().revision(), 6);
+    let g3 = registry.registration_generation(&id).unwrap();
+    assert!(g3 > g2);
+
+    assert!(registry.remove(&id).is_some());
+    assert_eq!(registry.registration_generation(&id), None);
+
+    registry.on_remote_worker_state(&RemoteWorkerState {
+        worker_id: id.as_str().to_string(),
+        model_id: "llama".to_string(),
+        url: url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let g4 = registry.registration_generation(&id).unwrap();
+    assert!(
+        g4 > g3,
+        "reusing a removed worker id must allocate a non-repeating generation"
+    );
+}
+
+#[test]
+fn registration_replacement_bumps_generation_before_revision_becomes_visible() {
+    use std::sync::Mutex;
+
+    use crate::{
+        connection::engine::EngineConnection,
+        health::resilience::ResolvedResilience,
+        identity::{error::WorkerResult, metadata::WorkerMetadata},
+        runtime::WorkerRuntime,
+    };
+
+    struct ObserveOnInherit {
+        inner: Arc<dyn Worker>,
+        adopt: bool,
+        on_after_inherit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl std::fmt::Debug for ObserveOnInherit {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Debug::fmt(&self.inner, f)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for ObserveOnInherit {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self.inner.as_any()
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn revision(&self) -> u64 {
+            self.inner.revision()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+            self.inner.runtime_state()
+        }
+        fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
+            let adopted = self.adopt && self.inner.inherit_shared_state_from(other);
+            if let Some(hook) = self.on_after_inherit.lock().unwrap().take() {
+                hook();
+            }
+            adopted
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let url = "http://gen-order:8000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let initial: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
+    let (id, g0) = registry
+        .register_with_generation(initial)
+        .expect("initial register");
+
+    let seen = Arc::new(Mutex::new(None));
+    let seen_hook = Arc::clone(&seen);
+    let reg_hook = Arc::clone(&registry);
+    let id_hook = id.clone();
+    #[cfg(feature = "workflow")]
+    let seen_pin = Arc::new(Mutex::new(None));
+    #[cfg(feature = "workflow")]
+    let seen_pin_hook = Arc::clone(&seen_pin);
+
+    let upsert: Arc<dyn Worker> = Arc::new(ObserveOnInherit {
+        inner: Arc::new(BasicWorkerBuilder::new(url).build()),
+        adopt: true,
+        on_after_inherit: Mutex::new(Some(Box::new(move || {
+            let live = reg_hook.get(&id_hook).expect("old worker still live");
+            let rev = live.revision();
+            let gen = reg_hook.registration_generation(&id_hook);
+            *seen_hook.lock().unwrap() = Some((rev, gen));
+            #[cfg(feature = "workflow")]
+            {
+                use crate::workflow::{pin, WorkerRemovalRequest};
+                let pins =
+                    HashMap::from([(WorkerRemovalRequest::generation_pin(&id_hook), Some(g0))]);
+                *seen_pin_hook.lock().unwrap() = Some(pin(&reg_hook, Some(&pins), url));
+            }
+        }))),
+    });
+    assert_eq!(registry.register_or_replace_clearing_drain(upsert), id);
+    let g1 = registry.registration_generation(&id).unwrap();
+    assert!(g1 > g0);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some((1, Some(g1))),
+        "generation must already be bumped when revision 1 becomes visible"
+    );
+    #[cfg(feature = "workflow")]
+    {
+        use crate::workflow::Pin;
+        assert_eq!(
+            *seen_pin.lock().unwrap(),
+            Some(Pin::LeftAlone),
+            "concurrent pin() must not see revision 1 under initial generation"
+        );
+    }
+
+    let carry_seen = Arc::new(Mutex::new(None));
+    let carry_seen_hook = Arc::clone(&carry_seen);
+    let reg_hook = Arc::clone(&registry);
+    let id_hook = id.clone();
+    let carry: Arc<dyn Worker> = Arc::new(ObserveOnInherit {
+        inner: Arc::new(BasicWorkerBuilder::new(url).build()),
+        adopt: true,
+        on_after_inherit: Mutex::new(Some(Box::new(move || {
+            let live = reg_hook.get(&id_hook).expect("worker live");
+            *carry_seen_hook.lock().unwrap() =
+                Some((live.revision(), reg_hook.registration_generation(&id_hook)));
+        }))),
+    });
+    assert!(registry.replace_claiming_local(&id, carry, 1));
+    assert_eq!(*carry_seen.lock().unwrap(), Some((2, Some(g1))));
+
+    let non_adopting: Arc<dyn Worker> = Arc::new(ObserveOnInherit {
+        inner: Arc::new(BasicWorkerBuilder::new(url).build()),
+        adopt: false,
+        on_after_inherit: Mutex::new(None),
+    });
+    assert_eq!(
+        registry.register_or_replace_clearing_drain(non_adopting),
+        id
+    );
+    let g2 = registry.registration_generation(&id).unwrap();
+    assert!(
+        g2 > g1,
+        "non-adopting registration must still advance the per-id generation"
+    );
+}
+
+#[cfg(feature = "workflow")]
+#[test]
+fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_generation_pins() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::{
+        connection::engine::EngineConnection,
+        health::resilience::ResolvedResilience,
+        identity::{basic::worker_runtime, error::WorkerResult, metadata::WorkerMetadata},
+        runtime::WorkerRuntime,
+        workflow::{pin, Pin, WorkerRemovalRequest},
+    };
+
+    struct CustomReplaceWorker {
+        inner: Arc<dyn Worker>,
+        adopt: bool,
+        expose_runtime: bool,
+        allow_status_write: bool,
+        own_revision: Option<AtomicU64>,
+    }
+
+    impl std::fmt::Debug for CustomReplaceWorker {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Debug::fmt(&self.inner, f)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for CustomReplaceWorker {
+        fn as_any(&self) -> &dyn std::any::Any {
+            if self.expose_runtime {
+                self.inner.as_any()
+            } else {
+                self
+            }
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn revision(&self) -> u64 {
+            match &self.own_revision {
+                Some(rev) => rev.load(Ordering::Acquire),
+                None => self.inner.revision(),
+            }
+        }
+        fn raise_revision_to(&self, floor: u64) {
+            if let Some(rev) = &self.own_revision {
+                rev.fetch_max(floor, Ordering::AcqRel);
+            }
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            if self.allow_status_write {
+                self.inner.set_status(status);
+            }
+        }
+        fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+            self.expose_runtime
+                .then(|| self.inner.runtime_state())
+                .flatten()
+        }
+        fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {
+            self.adopt && self.inner.inherit_shared_state_from(other)
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let url = "http://non-adopting-gen:8000";
+    let registry = WorkerRegistry::new();
+    let wrap_with = |adopt, expose_runtime, allow_status_write, status| -> Arc<dyn Worker> {
+        Arc::new(CustomReplaceWorker {
+            inner: Arc::new(BasicWorkerBuilder::new(url).status(status).build()),
+            adopt,
+            expose_runtime,
+            allow_status_write,
+            own_revision: (!expose_runtime).then(|| AtomicU64::new(0)),
+        })
+    };
+    let wrap =
+        |adopt, expose_runtime| wrap_with(adopt, expose_runtime, true, WorkerStatus::Pending);
+    let (id, g0) = registry
+        .register_with_generation(wrap(true, true))
+        .expect("register");
+    let check_gen = |expected: u64| {
+        let pins = HashMap::from([(WorkerRemovalRequest::generation_pin(&id), Some(expected))]);
+        pin(&registry, Some(&pins), url)
+    };
+
+    assert!(matches!(check_gen(g0), Pin::Held { .. }), "initial gen");
+
+    assert_eq!(
+        registry.register_or_replace_clearing_drain(wrap(true, true)),
+        id
+    );
+    let g1 = registry.registration_generation(&id).unwrap();
+    assert!(g1 > g0);
+    assert_eq!(check_gen(g0), Pin::LeftAlone, "stale g0 rejected");
+    assert!(matches!(check_gen(g1), Pin::Held { .. }), "live g1 matches");
+
+    assert!(registry.replace(&id, wrap(false, true)));
+    assert_eq!(registry.get(&id).unwrap().revision(), 2);
+    assert_eq!(
+        check_gen(g0),
+        Pin::LeftAlone,
+        "non-adopting carry must not revalidate stale g0 pin"
+    );
+    assert!(
+        matches!(check_gen(g1), Pin::Held { .. }),
+        "non-adopting carry retains g1"
+    );
+
+    assert_eq!(
+        registry.register_or_replace_clearing_drain(wrap(false, true)),
+        id
+    );
+    let g2 = registry.registration_generation(&id).unwrap();
+    assert!(g2 > g1);
+    assert_eq!(registry.get(&id).unwrap().revision(), 3);
+    assert_eq!(
+        check_gen(g1),
+        Pin::LeftAlone,
+        "non-adopting upsert must not revalidate stale g1 pin"
+    );
+    assert!(
+        matches!(check_gen(g2), Pin::Held { .. }),
+        "non-adopting upsert advances to g2"
+    );
+
+    let runtimeless_upsert = wrap(false, false);
+    assert!(
+        worker_runtime(runtimeless_upsert.as_ref()).is_none(),
+        "opaque runtimeless worker must expose no runtime via either path"
+    );
+    assert_eq!(
+        registry.register_or_replace_clearing_drain(runtimeless_upsert),
+        id
+    );
+    let g3 = registry.registration_generation(&id).unwrap();
+    assert!(g3 > g2);
+    assert_eq!(registry.get(&id).unwrap().revision(), 4);
+    assert_eq!(
+        check_gen(g0),
+        Pin::LeftAlone,
+        "runtimeless worker must not match stale g0 pin"
+    );
+    assert_eq!(check_gen(g2), Pin::LeftAlone, "stale g2 rejected");
+    assert!(
+        matches!(check_gen(g3), Pin::Held { .. }),
+        "runtimeless upsert advances to g3"
+    );
+
+    let runtimeless_carry = wrap(false, false);
+    assert!(worker_runtime(runtimeless_carry.as_ref()).is_none());
+    assert!(registry.replace(&id, runtimeless_carry));
+    assert_eq!(registry.get(&id).unwrap().revision(), 5);
+    assert_eq!(check_gen(g0), Pin::LeftAlone);
+    assert!(matches!(check_gen(g3), Pin::Held { .. }));
+
+    assert_eq!(
+        registry.transition_status(&id, WorkerStatus::Draining),
+        Some((WorkerStatus::Pending, WorkerStatus::Draining))
+    );
+    assert!(!registry.replace(&id, wrap(false, false)));
+    assert!(!registry.replace(&id, wrap_with(false, true, true, WorkerStatus::Ready)));
+    assert_eq!(registry.get(&id).unwrap().revision(), 5);
+
+    assert_eq!(
+        registry.register_or_replace_clearing_drain(wrap(false, true)),
+        id
+    );
+    let g4 = registry.registration_generation(&id).unwrap();
+    assert!(g4 > g3);
+    assert_eq!(registry.get(&id).unwrap().revision(), 6);
+    assert_eq!(
+        registry.transition_status(&id, WorkerStatus::Draining),
+        Some((WorkerStatus::Pending, WorkerStatus::Draining))
+    );
+    assert!(registry.replace(&id, wrap_with(false, true, true, WorkerStatus::Ready)));
+    assert_eq!(registry.get(&id).unwrap().revision(), 7);
+    assert_eq!(
+        registry.get(&id).unwrap().status(),
+        WorkerStatus::Draining,
+        "non-adopting carry must preserve Draining status"
+    );
+    assert!(!registry.replace(&id, wrap_with(false, true, false, WorkerStatus::Ready)));
+    assert_eq!(registry.get(&id).unwrap().revision(), 7);
+    assert_eq!(
+        registry.get(&id).unwrap().status(),
+        WorkerStatus::Draining,
+        "un-drainable non-adopting carry must be rejected"
+    );
+    assert!(matches!(check_gen(g4), Pin::Held { .. }));
+
+    assert!(registry.remove(&id).is_some());
+    assert_eq!(check_gen(g4), Pin::Absent);
+}
+
+#[test]
 fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_swap() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
