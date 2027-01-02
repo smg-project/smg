@@ -2683,6 +2683,15 @@ impl Retirement {
             Self::PartnerSilent | Self::Silent | Self::HandoffSilent => None,
         }
     }
+
+    fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::HandoffCapped(_, request_id) => Some(request_id.as_str()),
+            Self::PartnerFailed(_) | Self::PartnerSilent | Self::Silent | Self::HandoffSilent => {
+                None
+            }
+        }
+    }
 }
 
 /// Dropping the abandoned side's stream as soon as it arrives is the only thing that releases its
@@ -2747,6 +2756,7 @@ pub(crate) fn retire_pd_side(
                 }
                 error!(
                     function = "retire_pd_side",
+                    request_id = retirement.request_id(),
                     side = side.name(),
                     worker = worker.redacted_url(),
                     cause,

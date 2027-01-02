@@ -1274,10 +1274,11 @@ impl EngineActivity {
         self.last_step_ms.fetch_max(at, Ordering::Relaxed);
     }
 
-    pub(crate) fn decode_activity_ago(&self) -> Option<Duration> {
-        let step = self.last_step_ms.load(Ordering::Relaxed);
-        let latest = step.max(self.last_progress_ms.load(Ordering::Relaxed));
-        (latest > 0).then(|| WorkerRuntime::age_of(latest))
+    pub(crate) fn decode_activity_stamps_ms(&self) -> [u64; 2] {
+        [
+            self.last_step_ms.load(Ordering::Relaxed),
+            self.last_progress_ms.load(Ordering::Relaxed),
+        ]
     }
 
     pub(crate) fn tracked_load(&self) -> usize {

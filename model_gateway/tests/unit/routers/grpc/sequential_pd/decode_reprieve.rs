@@ -1131,7 +1131,16 @@ fn decode_worker_errors(rendered: &str) -> f64 {
 fn late_dispatch_failure_after_stepping_cap_still_charges_breaker() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
+    let retire_errors = Arc::new(AtomicUsize::new(0));
+    let retire_error_ids = Arc::new(AtomicUsize::new(0));
     metrics::with_local_recorder(&recorder, || {
+        let _subscriber = test_subscriber(RetireLogCount {
+            level: Level::ERROR,
+            message: "Abandoned PD side failed after its request had given up on it",
+            count: Arc::clone(&retire_errors),
+            matching_id: Arc::clone(&retire_error_ids),
+            expected_id: "chatcmpl-late-internal-after-cap",
+        });
         let rt = RuntimeBuilder::new_current_thread()
             .enable_all()
             .start_paused(true)
@@ -1189,6 +1198,16 @@ fn late_dispatch_failure_after_stepping_cap_still_charges_breaker() {
                 decode.circuit_breaker_state(),
                 CircuitState::Open,
                 "real late INTERNAL failure after stepping cap must charge the breaker"
+            );
+            assert_eq!(
+                retire_errors.load(Ordering::SeqCst),
+                1,
+                "late dispatch INTERNAL must log the retirement error"
+            );
+            assert_eq!(
+                retire_error_ids.load(Ordering::SeqCst),
+                1,
+                "late dispatch INTERNAL error must carry the timed-out request_id"
             );
         });
     });
@@ -1723,23 +1742,26 @@ impl VllmEngine for ArmedVllmStub {
     }
 }
 
-struct GraceWarnCount {
+struct RetireLogCount {
+    level: Level,
+    message: &'static str,
     count: Arc<AtomicUsize>,
     matching_id: Arc<AtomicUsize>,
     expected_id: &'static str,
 }
 
-impl<S: Subscriber> Layer<S> for GraceWarnCount {
+impl<S: Subscriber> Layer<S> for RetireLogCount {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        if *event.metadata().level() != Level::WARN {
+        if *event.metadata().level() != self.level {
             return;
         }
-        struct WarnMatch {
+        struct LogMatch {
+            message: &'static str,
             msg: bool,
             id: bool,
             expected_id: &'static str,
         }
-        impl Visit for WarnMatch {
+        impl Visit for LogMatch {
             fn record_str(&mut self, field: &Field, value: &str) {
                 if field.name() == "request_id" && value == self.expected_id {
                     self.id = true;
@@ -1747,18 +1769,15 @@ impl<S: Subscriber> Layer<S> for GraceWarnCount {
             }
 
             fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-                if field.name() == "message"
-                    && format!("{value:?}").contains(
-                        "Deferred abort for capped PD side timed out waiting for the first item",
-                    )
-                {
+                if field.name() == "message" && format!("{value:?}").contains(self.message) {
                     self.msg = true;
                 } else if field.name() == "request_id" && format!("{value:?}") == self.expected_id {
                     self.id = true;
                 }
             }
         }
-        let mut visit = WarnMatch {
+        let mut visit = LogMatch {
+            message: self.message,
             msg: false,
             id: false,
             expected_id: self.expected_id,
@@ -1777,7 +1796,16 @@ impl<S: Subscriber> Layer<S> for GraceWarnCount {
 fn late_first_response_failure_after_stepping_cap_charges_breaker_once() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
+    let retire_errors = Arc::new(AtomicUsize::new(0));
+    let retire_error_ids = Arc::new(AtomicUsize::new(0));
     metrics::with_local_recorder(&recorder, || {
+        let _subscriber = test_subscriber(RetireLogCount {
+            level: Level::ERROR,
+            message: "Abandoned PD side failed after its request had given up on it",
+            count: Arc::clone(&retire_errors),
+            matching_id: Arc::clone(&retire_error_ids),
+            expected_id: "chatcmpl-first-response-late-internal",
+        });
         let rt = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -1851,6 +1879,16 @@ fn late_first_response_failure_after_stepping_cap_charges_breaker_once() {
                 CircuitState::Open,
                 "late INTERNAL arriving inside the 30 s grace must charge the breaker"
             );
+            assert_eq!(
+                retire_errors.load(Ordering::SeqCst),
+                1,
+                "late first-response INTERNAL must log the retirement error"
+            );
+            assert_eq!(
+                retire_error_ids.load(Ordering::SeqCst),
+                1,
+                "late first-response INTERNAL error must carry the timed-out request_id"
+            );
             server.abort();
         });
     });
@@ -1870,7 +1908,9 @@ fn capped_silent_first_response_aborts_once_after_single_grace_with_warning() {
     let grace_warn_ids = Arc::new(AtomicUsize::new(0));
     let aborts = Arc::new(AtomicUsize::new(0));
     metrics::with_local_recorder(&recorder, || {
-        let _subscriber = test_subscriber(GraceWarnCount {
+        let _subscriber = test_subscriber(RetireLogCount {
+            level: Level::WARN,
+            message: "Deferred abort for capped PD side timed out waiting for the first item",
             count: Arc::clone(&grace_warns),
             matching_id: Arc::clone(&grace_warn_ids),
             expected_id: "chatcmpl-armed-capped-silent",
@@ -2012,7 +2052,9 @@ fn capped_first_response_late_chunk_and_clean_eof_leave_breaker_closed() {
         let handle = recorder.handle();
         let grace_warns = Arc::new(AtomicUsize::new(0));
         metrics::with_local_recorder(&recorder, || {
-            let _subscriber = test_subscriber(GraceWarnCount {
+            let _subscriber = test_subscriber(RetireLogCount {
+                level: Level::WARN,
+                message: "Deferred abort for capped PD side timed out waiting for the first item",
                 count: Arc::clone(&grace_warns),
                 matching_id: Arc::new(AtomicUsize::new(0)),
                 expected_id: name,
@@ -2101,4 +2143,270 @@ fn capped_first_response_late_chunk_and_clean_eof_leave_breaker_closed() {
             "{name}: non-error retired outcome must keep decode worker errors at 1.0:\n{rendered}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_cap_poll_mixed_signals_preserve_pre_cap_qualification() {
+    let bound_dur = Duration::from_secs(3);
+
+    let step_workers = vllm_pd_pair(1);
+    let step_decode = Arc::clone(step_workers.decode_worker().unwrap());
+    let step_monitor = monitor_for(&step_decode);
+    let step_dispatched = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_secs(29)).await;
+    push_step(&step_monitor, &step_decode, Some(0), true);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    step_decode
+        .engine_activity()
+        .unwrap()
+        .note_decode_output_at(liveness::now_ms());
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let mut step_bound = DecodeBound {
+        dispatched: step_dispatched,
+        deadline: step_dispatched + Duration::from_secs(30),
+        bound: bound_dur,
+        capped: false,
+    };
+    let mut voided = Duration::ZERO;
+    assert_eq!(
+        step_bound.next(&mut voided, &step_decode, "chatcmpl-mixed-step-pre-cap"),
+        None
+    );
+    assert!(
+        step_bound.capped,
+        "step at 29 s must remain Capped even after a stale post-cap token at 31 s polled at 35 s"
+    );
+    let status = decode_side_silent(
+        &step_decode,
+        metrics_labels::CONNECTION_GRPC,
+        "chatcmpl-mixed-step-pre-cap",
+        256,
+        step_bound,
+        "first_response",
+    );
+    let response = sequential_decode_failure(
+        &status,
+        &step_workers,
+        &AttemptLedger::default(),
+        metrics_labels::CONNECTION_GRPC,
+    );
+    assert_decode_silent_504(&response);
+    assert_eq!(
+        step_decode.circuit_breaker_state(),
+        CircuitState::Closed,
+        "mixed-signal pre-cap step verdict must not charge the decode breaker"
+    );
+
+    let token_workers = vllm_pd_pair(1);
+    let token_decode = Arc::clone(token_workers.decode_worker().unwrap());
+    let token_monitor = monitor_for(&token_decode);
+    let token_dispatched = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_secs(29)).await;
+    token_decode
+        .engine_activity()
+        .unwrap()
+        .note_decode_output_at(liveness::now_ms());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    push_step(&token_monitor, &token_decode, Some(0), true);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let mut token_bound = DecodeBound {
+        dispatched: token_dispatched,
+        deadline: token_dispatched + Duration::from_secs(30),
+        bound: bound_dur,
+        capped: false,
+    };
+    let mut token_voided = Duration::ZERO;
+    assert_eq!(
+        token_bound.next(
+            &mut token_voided,
+            &token_decode,
+            "chatcmpl-mixed-token-pre-cap"
+        ),
+        None
+    );
+    assert!(
+        token_bound.capped,
+        "token at 29 s must remain Capped even after a stale post-cap step at 31 s polled at 35 s"
+    );
+    let status = decode_side_silent(
+        &token_decode,
+        metrics_labels::CONNECTION_GRPC,
+        "chatcmpl-mixed-token-pre-cap",
+        256,
+        token_bound,
+        "first_response",
+    );
+    let response = sequential_decode_failure(
+        &status,
+        &token_workers,
+        &AttemptLedger::default(),
+        metrics_labels::CONNECTION_GRPC,
+    );
+    assert_decode_silent_504(&response);
+    assert_eq!(
+        token_decode.circuit_breaker_state(),
+        CircuitState::Closed,
+        "mixed-signal pre-cap token verdict must not charge the decode breaker"
+    );
+
+    let stale_workers = vllm_pd_pair(1);
+    let stale_decode = Arc::clone(stale_workers.decode_worker().unwrap());
+    let stale_monitor = monitor_for(&stale_decode);
+    let stale_dispatched = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_secs(26)).await;
+    push_step(&stale_monitor, &stale_decode, Some(0), true);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    stale_decode
+        .engine_activity()
+        .unwrap()
+        .note_decode_output_at(liveness::now_ms());
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let mut stale_bound = DecodeBound {
+        dispatched: stale_dispatched,
+        deadline: stale_dispatched + Duration::from_secs(30),
+        bound: bound_dur,
+        capped: false,
+    };
+    let mut stale_voided = Duration::ZERO;
+    assert_eq!(
+        stale_bound.next(
+            &mut stale_voided,
+            &stale_decode,
+            "chatcmpl-mixed-both-stale"
+        ),
+        None
+    );
+    assert!(
+        !stale_bound.capped,
+        "stale pre-cap step (26 s) and stale post-cap token (31 s) polled at 35 s must stay Silent"
+    );
+    let status = decode_side_silent(
+        &stale_decode,
+        metrics_labels::CONNECTION_GRPC,
+        "chatcmpl-mixed-both-stale",
+        256,
+        stale_bound,
+        "first_response",
+    );
+    let response = sequential_decode_failure(
+        &status,
+        &stale_workers,
+        &AttemptLedger::default(),
+        metrics_labels::CONNECTION_GRPC,
+    );
+    assert_decode_silent_504(&response);
+    assert_eq!(
+        stale_decode.circuit_breaker_state(),
+        CircuitState::Open,
+        "mixed-signal timeout with both signals stale must open the decode breaker"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_cap_poll_exact_cap_observation_survives_fractional_millisecond_delay() {
+    let bound_dur = Duration::from_secs(3);
+    let mut hit_5000ms_age = false;
+
+    for phase in 0..2 {
+        let workers = vllm_pd_pair(1);
+        let decode = Arc::clone(workers.decode_worker().unwrap());
+        let dispatched = tokio::time::Instant::now().into_std();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let cap_stamp = liveness::now_ms();
+        decode
+            .engine_activity()
+            .unwrap()
+            .note_decode_output_at(cap_stamp);
+        tokio::time::advance(Duration::from_micros(5_000_500)).await;
+        hit_5000ms_age |= liveness::now_ms() - cap_stamp == 5_000;
+
+        let mut bound = DecodeBound {
+            dispatched,
+            deadline: dispatched + Duration::from_secs(30),
+            bound: bound_dur,
+            capped: false,
+        };
+        let mut voided = Duration::ZERO;
+        assert_eq!(
+            bound.next(&mut voided, &decode, "chatcmpl-fractional-cap-boundary"),
+            None
+        );
+        assert!(
+            bound.capped,
+            "phase {phase}: observation at exact 30 s cap polled 5000.5 ms late must judge Capped"
+        );
+        let status = decode_side_silent(
+            &decode,
+            metrics_labels::CONNECTION_GRPC,
+            "chatcmpl-fractional-cap-boundary",
+            256,
+            bound,
+            "first_response",
+        );
+        let response = sequential_decode_failure(
+            &status,
+            &workers,
+            &AttemptLedger::default(),
+            metrics_labels::CONNECTION_GRPC,
+        );
+        assert_decode_silent_504(&response);
+        assert_eq!(
+            decode.circuit_breaker_state(),
+            CircuitState::Closed,
+            "phase {phase}: exact-cap observation polled 5000.5 ms late must not charge the breaker"
+        );
+    }
+    assert!(
+        hit_5000ms_age,
+        "two 5000.5 ms advances must cover the submillisecond phase with 5000 ms whole-ms age"
+    );
+
+    let post_workers = vllm_pd_pair(1);
+    let post_decode = Arc::clone(post_workers.decode_worker().unwrap());
+    let post_dispatched = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_millis(30_001)).await;
+    post_decode
+        .engine_activity()
+        .unwrap()
+        .note_decode_output_at(liveness::now_ms());
+    tokio::time::advance(Duration::from_micros(4_999_500)).await;
+    let mut post_bound = DecodeBound {
+        dispatched: post_dispatched,
+        deadline: post_dispatched + Duration::from_secs(30),
+        bound: bound_dur,
+        capped: false,
+    };
+    let mut post_voided = Duration::ZERO;
+    assert_eq!(
+        post_bound.next(
+            &mut post_voided,
+            &post_decode,
+            "chatcmpl-fractional-post-cap"
+        ),
+        None
+    );
+    assert!(
+        !post_bound.capped,
+        "strictly post-cap observation (+1 ms) polled 5000.5 ms late must stay Silent"
+    );
+    let status = decode_side_silent(
+        &post_decode,
+        metrics_labels::CONNECTION_GRPC,
+        "chatcmpl-fractional-post-cap",
+        256,
+        post_bound,
+        "first_response",
+    );
+    let response = sequential_decode_failure(
+        &status,
+        &post_workers,
+        &AttemptLedger::default(),
+        metrics_labels::CONNECTION_GRPC,
+    );
+    assert_decode_silent_504(&response);
+    assert_eq!(
+        post_decode.circuit_breaker_state(),
+        CircuitState::Open,
+        "strictly post-cap observation polled 5000.5 ms late must still open the decode breaker"
+    );
 }

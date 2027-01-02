@@ -166,8 +166,7 @@ impl DecodeBound {
             .flatten()
             .map(|d| cap.map_or(d, |c| d.min(c)))
             .or_else(|| {
-                let waited = now.saturating_duration_since(self.dispatched);
-                let rep = liveness::decode_side_reprieve(w, self.bound, waited);
+                let rep = liveness::decode_side_reprieve_at(w, self.bound, self.dispatched, now);
                 self.capped |= rep == Rep::Capped;
                 match rep {
                     Rep::WithinBound(m) => now.checked_add(m),
