@@ -46,7 +46,7 @@ fn detect_err(kind: &str, url: &str, err: String) -> WorkflowError {
 pub(crate) trait RegistrationTransport<H: WorkflowHost>: Send + Sync {
     async fn probe_explicit(&self, host: &H, ctx: &mut Ctx<H>, timeout: u64) -> Result<(), String>;
     async fn detect_runtime(&self, host: &H, data: &Data<H>, timeout: u64) -> RuntimeRes;
-    async fn discover_metadata(&self, data: &Data<H>, mode: ConnectionMode) -> MetadataRes;
+    async fn discover_metadata(&self, data: &Data<H>) -> MetadataRes;
     async fn discover_dp(&self, host: &H, data: &Data<H>, rank_aware: bool) -> DpRes;
 }
 
@@ -72,7 +72,7 @@ impl<H: WorkflowHost> RegistrationTransport<H> for HttpRegistration {
             .map_err(|e| detect_err("HTTP", &cfg.url, e))
     }
 
-    async fn discover_metadata(&self, data: &Data<H>, mode: ConnectionMode) -> MetadataRes {
+    async fn discover_metadata(&self, data: &Data<H>) -> MetadataRes {
         let cfg = &data.config;
         let rt = data.detected_runtime_type.as_deref().unwrap_or_else(|| {
             let shown = Endpoint::redacted_str(&cfg.url);
@@ -86,7 +86,7 @@ impl<H: WorkflowHost> RegistrationTransport<H> for HttpRegistration {
             &client,
             conn.as_ref(),
             url,
-            mode,
+            ConnectionMode::Http,
             rt,
             key,
             false,
@@ -121,7 +121,7 @@ impl<H: WorkflowHost> RegistrationTransport<H> for GrpcRegistration {
             .map_err(|e| detect_err("gRPC", &config.url, e))
     }
 
-    async fn discover_metadata(&self, data: &Data<H>, _mode: ConnectionMode) -> MetadataRes {
+    async fn discover_metadata(&self, data: &Data<H>) -> MetadataRes {
         let cfg = &data.config;
         let guard = data.check_pool_tls_guard(DISCOVER_METADATA_STEP)?;
         let fallback = cfg.runtime_type.to_string();
@@ -145,17 +145,21 @@ impl<H: WorkflowHost> RegistrationTransport<H> for GrpcRegistration {
 
 #[async_trait]
 impl<H: WorkflowHost> RegistrationTransport<H> for ZmqRegistration {
+    // The host binds the ZMQ sockets and the engine dials in, so there is no endpoint to probe;
+    // an explicit ipc:// URL is taken as reachable.
     async fn probe_explicit(&self, _: &H, _: &mut Ctx<H>, _: u64) -> Result<(), String> {
         Ok(())
     }
 
+    // The ZMQ handshake is shared across the runtimes, so the runtime cannot be probed here; its
+    // host settles it.
     async fn detect_runtime(&self, _: &H, data: &Data<H>, _: u64) -> RuntimeRes {
         let shown = Endpoint::redacted_str(&data.config.url);
         debug!("No runtime is told apart over ZMQ for {shown}");
         Ok(None)
     }
 
-    async fn discover_metadata(&self, _: &Data<H>, _: ConnectionMode) -> MetadataRes {
+    async fn discover_metadata(&self, _: &Data<H>) -> MetadataRes {
         Ok(None)
     }
 
@@ -167,8 +171,11 @@ impl<H: WorkflowHost> RegistrationTransport<H> for ZmqRegistration {
 pub(crate) fn registration_transport<H: WorkflowHost>(
     mode: ConnectionMode,
 ) -> &'static dyn RegistrationTransport<H> {
-    let table: ByTransport<&'static dyn RegistrationTransport<H>> =
-        ByTransport::new(&HttpRegistration, &GrpcRegistration, &ZmqRegistration);
+    let table: ByTransport<&'static dyn RegistrationTransport<H>> = ByTransport {
+        http: &HttpRegistration,
+        grpc: &GrpcRegistration,
+        zmq: &ZmqRegistration,
+    };
     *table.pick(mode)
 }
 
@@ -176,14 +183,18 @@ pub(crate) fn registration_transport<H: WorkflowHost>(
 mod tests {
     use std::sync::Arc;
 
-    use wfaas::WorkflowInstanceId;
+    use wfaas::{StepExecutor, WorkflowInstanceId};
 
     use super::*;
     use crate::{
+        connection::engine::HealthAnswer,
         jobs::{WorkerJobAsker, WorkerRegistrationMode},
-        test_support::ScriptedConnector,
+        test_support::{ScriptedAnswers, ScriptedConnector},
         worker::WorkerSpec,
-        workflow::host::testing::ProbingHost,
+        workflow::{
+            data::WorkerKind, detect_runtime::DetectRuntimeStep, discover_dp::DiscoverDpInfoStep,
+            discover_metadata::DiscoverMetadataStep, host::testing::ProbingHost,
+        },
     };
 
     #[tokio::test]
@@ -211,7 +222,7 @@ mod tests {
             None
         );
         assert!(transport
-            .discover_metadata(&ctx.data, ConnectionMode::Zmq)
+            .discover_metadata(&ctx.data)
             .await
             .expect("zmq discover_metadata")
             .is_none());
@@ -229,5 +240,55 @@ mod tests {
                 .dp_size,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn keyed_grpc_registration_steps_forward_api_key_on_every_dial() {
+        let loads = serde_json::from_value(serde_json::json!({
+            "loads": [
+                {"dp_rank": 0, "num_running_reqs": 1},
+                {"dp_rank": 1, "num_running_reqs": 1}
+            ]
+        }))
+        .expect("loads");
+        let engine = Arc::new(ScriptedAnswers::answering_loads(loads));
+        engine.set_health(Ok(HealthAnswer {
+            healthy: true,
+            message: String::new(),
+        }));
+        let connector = ScriptedConnector::default().with_engine(RuntimeType::Vllm, engine);
+        let host = ProbingHost::new(false, connector);
+        let mut spec = WorkerSpec::new("grpc://worker-a:9000");
+        spec.api_key = Some("secret".to_owned());
+        spec.dp_size = Some(2);
+        let mut data = WorkerRegistrationWorkflowData::new(
+            spec,
+            WorkerRegistrationMode::Upsert,
+            Arc::clone(&host),
+            WorkerJobAsker::Api,
+        );
+        data.worker_kind = Some(WorkerKind::Local);
+        data.connection_mode = Some(ConnectionMode::Grpc);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+        DetectRuntimeStep.execute(&mut ctx).await.expect("detect");
+        assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("vllm"));
+        let after_detect = host.grpc_dials().len();
+        assert!(after_detect > 0);
+
+        DiscoverMetadataStep
+            .execute(&mut ctx)
+            .await
+            .expect("metadata");
+        let after_metadata = host.grpc_dials().len();
+        assert!(after_metadata > after_detect);
+
+        DiscoverDpInfoStep.execute(&mut ctx).await.expect("dp");
+        let dials = host.grpc_dials();
+        assert!(dials.len() > after_metadata);
+        assert_eq!(ctx.data.dp_info.as_ref().map(|info| info.dp_size), Some(2));
+        assert!(dials
+            .iter()
+            .all(|(url, key)| url == "grpc://worker-a:9000" && key.as_deref() == Some("secret")));
     }
 }

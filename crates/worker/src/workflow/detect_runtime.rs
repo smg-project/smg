@@ -33,6 +33,7 @@ use crate::{
 };
 
 const MAX_DETECT_TIMEOUT_SECS: u64 = 946_080_000;
+const HTTP_FALLBACK_RUNTIME: RuntimeType = RuntimeProfile::http_fallback_runtime();
 
 fn add_deadline(start: Instant, delta: Duration) -> Instant {
     start
@@ -413,7 +414,7 @@ pub(super) async fn detect_http_runtime(
     };
     match models_probe {
         // A gateway in front of an engine reports its own owner and serves no row's primary path;
-        // register it as generic instead of rejecting a healthy worker.
+        // register it as the configured HTTP fallback runtime instead of rejecting a healthy worker.
         ModelsProbe::UnrecognizedOwnedBy(owned_by) => {
             let probed = HTTP_RUNTIMES
                 .iter()
@@ -425,10 +426,10 @@ pub(super) async fn detect_http_runtime(
                 owned_by = ?owned_by,
                 "Could not identify backend engine: /v1/models responded but its \
                  owned_by is not a known engine, and neither {probed} is exposed; \
-                 registering as `generic` OpenAI-compatible. Set runtime_type on \
+                 registering as `{HTTP_FALLBACK_RUNTIME}` OpenAI-compatible. Set runtime_type on \
                  the worker to override."
             );
-            Ok(RuntimeProfile::http_fallback_runtime())
+            Ok(HTTP_FALLBACK_RUNTIME)
         }
         ModelsProbe::Failed(models_failure) => {
             let paths: String = HTTP_RUNTIMES

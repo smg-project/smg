@@ -68,16 +68,13 @@ impl TransportProfile {
 #[cfg(any(test, feature = "workflow"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ByTransport<T> {
-    http: T,
-    grpc: T,
-    zmq: T,
+    pub(crate) http: T,
+    pub(crate) grpc: T,
+    pub(crate) zmq: T,
 }
 
 #[cfg(any(test, feature = "workflow"))]
 impl<T> ByTransport<T> {
-    pub(crate) const fn new(http: T, grpc: T, zmq: T) -> Self {
-        Self { http, grpc, zmq }
-    }
     pub(crate) const fn pick(&self, mode: ConnectionMode) -> &T {
         match TransportProfile::of(mode).slot {
             TransportSlot::Http => &self.http,
@@ -113,7 +110,11 @@ mod tests {
 
     #[test]
     fn by_transport_picks_the_entry_for_each_connection_mode() {
-        let table = ByTransport::new("http-entry", "grpc-entry", "zmq-entry");
+        let table = ByTransport {
+            http: "http-entry",
+            grpc: "grpc-entry",
+            zmq: "zmq-entry",
+        };
         assert_eq!(*table.pick(ConnectionMode::Http), "http-entry");
         assert_eq!(*table.pick(ConnectionMode::Grpc), "grpc-entry");
         assert_eq!(*table.pick(ConnectionMode::Zmq), "zmq-entry");

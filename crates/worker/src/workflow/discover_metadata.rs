@@ -43,7 +43,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
         );
 
         let Some(fetch_result) = registration_transport(connection_mode)
-            .discover_metadata(&context.data, connection_mode)
+            .discover_metadata(&context.data)
             .await?
         else {
             return Ok(StepResult::Success);

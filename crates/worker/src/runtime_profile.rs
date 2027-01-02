@@ -122,7 +122,7 @@ macro_rules! runtime_profiles {
     ($(
         RuntimeType::$variant:ident => {
             default_runtime: $default:expr,
-            $(http_fallback: $http_fallback:expr,)?
+            http_fallback: $http_fallback:expr,
             self_hosted: $self_hosted:expr,
             encode_handoff: $handoff:expr,
             prefill_bootstrap: $bootstrap:ident,
@@ -146,7 +146,7 @@ macro_rules! runtime_profiles {
                 workflow: WorkflowProfile {
                     runtime: RuntimeType::$variant,
                     default_runtime: $default,
-                    http_fallback: false $(|| $http_fallback)?,
+                    http_fallback: $http_fallback,
                     grpc_dp_width_fallback: $dp_fallback,
                     grpc_ranks: $grpc_ranks,
                     zmq: $zmq,
@@ -168,6 +168,7 @@ macro_rules! runtime_profiles {
 runtime_profiles! {
     RuntimeType::Unspecified => {
         default_runtime: false,
+        http_fallback: false,
         self_hosted: true,
         encode_handoff: None,
         prefill_bootstrap: Always,
@@ -178,6 +179,7 @@ runtime_profiles! {
     },
     RuntimeType::Sglang => {
         default_runtime: true,
+        http_fallback: false,
         self_hosted: true,
         encode_handoff: Some(EncodeHandoff::PreparedInput),
         prefill_bootstrap: Always,
@@ -195,6 +197,7 @@ runtime_profiles! {
     },
     RuntimeType::Vllm => {
         default_runtime: false,
+        http_fallback: false,
         self_hosted: true,
         encode_handoff: Some(EncodeHandoff::Push),
         prefill_bootstrap: MooncakeOnly,
@@ -212,6 +215,7 @@ runtime_profiles! {
     },
     RuntimeType::Trtllm => {
         default_runtime: false,
+        http_fallback: false,
         self_hosted: true,
         encode_handoff: None,
         prefill_bootstrap: Always,
@@ -222,6 +226,7 @@ runtime_profiles! {
     },
     RuntimeType::Mlx => {
         default_runtime: false,
+        http_fallback: false,
         self_hosted: true,
         encode_handoff: None,
         prefill_bootstrap: Always,
@@ -232,6 +237,7 @@ runtime_profiles! {
     },
     RuntimeType::TokenSpeed => {
         default_runtime: false,
+        http_fallback: false,
         self_hosted: true,
         encode_handoff: Some(EncodeHandoff::Rendezvous),
         prefill_bootstrap: Always,
@@ -253,6 +259,7 @@ runtime_profiles! {
     },
     RuntimeType::External => {
         default_runtime: false,
+        http_fallback: false,
         self_hosted: false,
         encode_handoff: None,
         prefill_bootstrap: Always,
