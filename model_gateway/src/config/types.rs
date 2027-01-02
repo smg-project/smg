@@ -521,7 +521,10 @@ pub struct RouterConfig {
     /// mean; fallback 1024/core, min 4096, when none reports, multi-model,
     /// or labeled pools; disabled process-wide while any bound scheduler holds); 0 = off.
     pub max_concurrent_requests: i32,
-    pub queue_size: usize,
+    /// Pending-request queue depth when the concurrency bound is full (`0` = no queue).
+    /// `None` defaults to `10` when `uses_auto_admission_bound()` holds and `100` otherwise.
+    #[serde(default)]
+    pub queue_size: Option<usize>,
     /// Longest a request may wait inside the gateway: in the admission queue,
     /// and, in the gRPC router, from its admission (its acceptance without an
     /// admission layer) to worker selection: a request still ahead of
@@ -1069,6 +1072,8 @@ const fn default_max_background_responses() -> usize {
 }
 
 pub(crate) const DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS: i64 = 5;
+pub const DEFAULT_QUEUE_SIZE: usize = 100;
+pub const DEFAULT_AUTO_BOUND_QUEUE_SIZE: usize = 10;
 pub const DEFAULT_PREFILL_QUEUE_SIZE: usize = 100;
 pub const DEFAULT_PREFILL_QUEUE_TIMEOUT_SECS: u64 = 60;
 
@@ -2223,7 +2228,7 @@ impl Default for RouterConfig {
             storage_context_headers: HashMap::new(),
             tenant_resolution: TenantResolutionConfig::default(),
             max_concurrent_requests: -1,
-            queue_size: 100,
+            queue_size: None,
             queue_timeout_secs: 60,
             prefill_max_inflight_requests_per_worker: default_disabled_limit(),
             prefill_queue_size: None,
@@ -2478,6 +2483,20 @@ impl RouterConfig {
     /// Check if service discovery is enabled
     pub fn has_service_discovery(&self) -> bool {
         self.discovery.is_some()
+    }
+
+    pub fn uses_auto_admission_bound(&self) -> bool {
+        self.max_concurrent_requests < 0 && !self.priority_scheduler_enabled
+    }
+
+    pub fn effective_queue_size(&self) -> usize {
+        self.queue_size.unwrap_or_else(|| {
+            if self.uses_auto_admission_bound() {
+                DEFAULT_AUTO_BOUND_QUEUE_SIZE
+            } else {
+                DEFAULT_QUEUE_SIZE
+            }
+        })
     }
 
     pub fn effective_prefill_queue_size(&self) -> usize {
@@ -3149,6 +3168,93 @@ mod tests {
             .remove("remove_unhealthy_workers");
         let read: RouterConfig = serde_json::from_value(json).unwrap();
         assert_eq!(read.health_check.remove_unhealthy_workers, None);
+    }
+
+    #[test]
+    fn effective_queue_size_tracks_auto_bound_and_honors_explicit() {
+        let default_cfg = RouterConfig::default();
+        assert!(default_cfg.uses_auto_admission_bound());
+        assert_eq!(default_cfg.queue_size, None);
+        assert_eq!(default_cfg.effective_queue_size(), 10);
+
+        let explicit_100 = RouterConfig {
+            queue_size: Some(100),
+            ..RouterConfig::default()
+        };
+        assert_eq!(explicit_100.effective_queue_size(), 100);
+
+        let explicit_0 = RouterConfig {
+            queue_size: Some(0),
+            ..RouterConfig::default()
+        };
+        assert_eq!(explicit_0.effective_queue_size(), 0);
+
+        let fixed_cap = RouterConfig {
+            max_concurrent_requests: 500,
+            ..RouterConfig::default()
+        };
+        assert!(!fixed_cap.uses_auto_admission_bound());
+        assert_eq!(fixed_cap.effective_queue_size(), 100);
+
+        let under_controller = RouterConfig {
+            grand_central_address: Some("127.0.0.1:9000".to_owned()),
+            ..RouterConfig::default()
+        };
+        assert!(under_controller.uses_auto_admission_bound());
+        assert_eq!(under_controller.effective_queue_size(), 10);
+
+        let priority = RouterConfig {
+            priority_scheduler_enabled: true,
+            ..RouterConfig::default()
+        };
+        assert!(!priority.uses_auto_admission_bound());
+        assert_eq!(priority.effective_queue_size(), 100);
+
+        let built_default = RouterConfig::builder()
+            .regular_mode(vec![])
+            .random_policy()
+            .build_unchecked();
+        assert_eq!(built_default.queue_size, None);
+        assert_eq!(built_default.effective_queue_size(), 10);
+
+        let built_explicit = RouterConfig::builder()
+            .regular_mode(vec![])
+            .random_policy()
+            .queue_size(100)
+            .build_unchecked();
+        assert_eq!(built_explicit.queue_size, Some(100));
+        assert_eq!(built_explicit.effective_queue_size(), 100);
+
+        let built_unset = RouterConfig::builder()
+            .regular_mode(vec![])
+            .random_policy()
+            .queue_size(100)
+            .maybe_queue_size(None)
+            .build_unchecked();
+        assert_eq!(built_unset.queue_size, None);
+        assert_eq!(built_unset.effective_queue_size(), 10);
+
+        let mut json = serde_json::to_value(RouterConfig::default()).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        assert_eq!(obj.get("queue_size"), Some(&serde_json::Value::Null));
+        obj.remove("queue_size");
+        let omitted: RouterConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(omitted.queue_size, None);
+        assert_eq!(omitted.effective_queue_size(), 10);
+
+        json.as_object_mut()
+            .unwrap()
+            .insert("queue_size".to_owned(), serde_json::json!(100));
+        let explicit_json: RouterConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(explicit_json.queue_size, Some(100));
+        assert_eq!(explicit_json.effective_queue_size(), 100);
+
+        json.as_object_mut()
+            .unwrap()
+            .insert("queue_size".to_owned(), serde_json::json!(0));
+        let zero_json: RouterConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(zero_json.queue_size, Some(0));
+        assert_eq!(zero_json.effective_queue_size(), 0);
     }
 
     #[test]

@@ -1398,6 +1398,14 @@ every turn the grammar of the model's response template table where that table
 spells whole turns; otherwise it constrains the calls a tool request allows under
 `auto`.
 
+#### Start settings for TokenSpeed
+
+When the operator omits it on the CLI, the TokenSpeed servicer sets this engine start default on single-node aggregated generation launches (`--disaggregation-mode` unset or `null`, `--nnodes 1`) and logs one `INFO` line naming the chosen setting:
+
+- `--prefill-decode-interval 2` (runs two decode steps between prefill chunks to shorten mid-answer pauses; a long prompt that arrives while answers are running starts answering later, so pass `--prefill-decode-interval 0` where time to first token matters more; explicit `--prefill-decode-interval` values, direct programmatic `ServerArgs` with `0`, disaggregated `prefill`/`decode`/`encode` roles, the prefill-delay gate `--prefill-attempt-interval`/`--prefill-any-attempt-interval`, multi-node launches, and TokenSpeed builds without the field are left untouched).
+
+Pass an explicit `--prefill-decode-interval` flag to override, or set `SMG_TOKENSPEED_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave servicer start defaults off. Multi-node launches (`--nnodes > 1`) keep the engine default (`0`) so leader and headless worker rank schedulers agree, unless `--prefill-decode-interval` is passed explicitly on every pod.
+
 #### Metrics (`--servicer-metrics-port`)
 
 On the Rust servicer (the default), `--servicer-metrics-port <port>` (and
@@ -1541,7 +1549,7 @@ Pass an explicit flag to override any of these settings, or set `SMG_SGLANG_SERV
 Two things remain for the operator to configure:
 
 - **Host-memory cache (`--enable-hierarchical-cache`)**: left opt-in because SGLang's host-memory auto-sizing still fails at startup when pod memory headroom after its 10 GiB reserve is exhausted or cgroup limits cannot be read, and pinning host memory adds about a minute to startup. When the pod reserves host memory, pass `--enable-hierarchical-cache` (leave `--hicache-ratio` unset so SGLang scales down from 2 to fit the pod, or pass `--hicache-ratio 2` when the pod reserves twice each server's GPU KV-cache room, about 70 GB per server in the runs below). Grand Central's prefix index tracks host-tier blocks too.
-- **Gateway admission bound (`--max-concurrent-requests`)**: when unset (`-1`), single-model gateways automatically derive this 90 % bound from healthy servers' reported `max_running_requests` divided across gateways and export it as `smg_admission_inflight_limit` (multi-model and labeled-pool fleets keep the host-derived fallback of 1024 per available core, at least 4096; an explicit value pins one bound that every pool and model shares). Do not use a Grand Central admission `load_limits` rule with `scheduler` ([the admission step](../crates/grand_central/docs/admission.md)) for this bound: per-server limits let held requests drain onto any server with room while `not-overloaded` excludes a full server that holds the prefix. The gateway's `--queue-size` holds requests globally so cache-aware routing still picks the server holding the prefix.
+- **Gateway admission bound (`--max-concurrent-requests`)**: when unset (`-1`), single-model gateways automatically derive this 90 % bound from healthy servers' reported `max_running_requests` divided across gateways and export it as `smg_admission_inflight_limit` (multi-model and labeled-pool fleets keep the host-derived fallback of 1024 per available core, at least 4096; an explicit value pins one bound that every pool and model shares). Do not use a Grand Central admission `load_limits` rule with `scheduler` ([the admission step](../crates/grand_central/docs/admission.md)) for this bound: per-server limits let held requests drain onto any server with room while `not-overloaded` excludes a full server that holds the prefix. The gateway's `--queue-size` holds requests globally so cache-aware routing still picks the server holding the prefix (default `10` when `--max-concurrent-requests` is `-1` without `--priority-scheduler-enabled`, including multi-model, labeled-pool, and holding-policy fleets, and `100` otherwise; explicit values including `0` and `100` are kept).
 
 To verify the setup, check `max_running_requests` in SGLang's startup log and `smg_admission_queue_depth` on the gateway (0 except during bursts). For host-cache hits, pass `--enable-metrics` and read `sglang:prefill_effective_tokens_total{mode="host_hit"}` from `GET /metrics` on `--smg-http-sidecar-port` or `--port + 1`, not `--metrics-port` (see [Metrics](#metrics---metrics-port-1)).
 

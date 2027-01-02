@@ -998,7 +998,7 @@ impl AppContextBuilder {
     }
 
     fn maybe_rate_limiter(mut self, config: &RouterConfig, spec_holds: bool) -> Self {
-        let auto = config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled;
+        let auto = config.uses_auto_admission_bound();
         let bypassed = auto && spec_holds;
         let capacity = match effective_max_concurrent_requests(config.max_concurrent_requests) {
             None => {

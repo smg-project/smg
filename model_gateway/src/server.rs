@@ -1434,15 +1434,19 @@ pub fn build_apps(
             )),
             None,
         ),
-        middleware::scheduler::AdmissionMode::Legacy
-            if app_state.context.rate_limiter.is_some() =>
-        {
-            (
-                None,
-                Some(middleware::ConcurrencyLimitLayer::new(app_state.clone())),
-            )
+        middleware::scheduler::AdmissionMode::Legacy => {
+            if let Some(bucket) = &app_state.context.rate_limiter {
+                if !bucket.is_fully_bypassed() {
+                    AdmissionQueue::log_state(app_state.admission_queue.as_deref());
+                }
+                (
+                    None,
+                    Some(middleware::ConcurrencyLimitLayer::new(app_state.clone())),
+                )
+            } else {
+                (None, None)
+            }
         }
-        middleware::scheduler::AdmissionMode::Legacy => (None, None),
     };
     let wasm_layer = (app_state.context.router_config.enable_wasm
         && app_state.context.wasm_manager.is_some())
@@ -2930,25 +2934,10 @@ async fn startup_with_inner(
     }
 
     let admission_queue =
-        if app_context.rate_limiter.is_some() && config.router_config.queue_size > 0 {
-            debug!(
-                "Admission queue enabled (size: {}, timeout: {}s)",
-                config.router_config.queue_size, config.router_config.queue_timeout_secs
-            );
-            Some(Arc::new(AdmissionQueue::new(
-                config.router_config.queue_size,
-                Duration::from_secs(config.router_config.queue_timeout_secs),
-            )))
-        } else {
-            None
-        };
+        AdmissionQueue::for_config(&config.router_config, app_context.rate_limiter.is_some());
 
     if app_context.rate_limiter.is_none() {
         info!("Admission control is disabled (max_concurrent_requests = 0)");
-    } else if admission_queue.is_none() {
-        debug!(
-            "Admission queue disabled (queue_size = 0): requests past the in-flight bound are rejected at once"
-        );
     }
 
     let mesh_cluster_state = mesh_handler.as_ref().map(|h| h.state.clone());

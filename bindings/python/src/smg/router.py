@@ -471,7 +471,10 @@ class Router:
             or labeled pools; disabled process-wide while any bound scheduler
             holds); 0 = off. Default: -1
         queue_size: Queue size for pending requests when max concurrent limit reached
-            (0 = no queue, return 429 immediately). Default: 100
+            (0 = no queue, return 429 immediately; None defaults to 10 when
+            max_concurrent_requests is -1 and priority_scheduler_enabled is not
+            set, including multi-model, labeled-pool, and holding-policy fleets,
+            and 100 otherwise). Default: None
         queue_timeout_secs: Maximum time (in seconds) a request can wait in queue
             before timing out. Default: 60
         rate_limit_tokens_per_second: Sustained admission rate (requests per
