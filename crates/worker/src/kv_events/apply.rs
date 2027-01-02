@@ -68,48 +68,17 @@ pub fn apply_event<I: BlockIndex>(
 
     match data {
         kv_cache_event::Data::Stored(stored) => {
-            let was_group = stored
-                .group_idx
-                .filter(|&group| worker_blocks.shown.knows_group(group));
-            let has_tokens = tokenful(stored);
             match worker_blocks.admit(
                 stored.kv_cache_spec_kind.as_deref(),
                 stored.group_idx,
-                has_tokens,
+                tokenful(stored),
                 stored.locality,
                 stored.ownership.as_deref(),
             ) {
                 // A kind-less store of a group that is the main signal
                 // is the index's, as its tokenful stores are.
                 Placement::Main | Placement::MainAndGroup(_) => {
-                    let tier = stored_tier(stored).filter(|_| {
-                        has_tokens
-                            && store_width(stored)
-                                .is_none_or(|w| w as i32 >= worker_blocks.block_of_record)
-                    });
-                    let sig_g = stored
-                        .group_idx
-                        .filter(|&g| worker_blocks.shown.is_main_signal(g));
-                    let signal = tier.zip(sig_g);
-                    let before = signal.map(|(t, _)| {
-                        stored
-                            .blocks
-                            .iter()
-                            .map(|b| {
-                                let h = SequenceHash::from(b.block_hash);
-                                (h, worker_blocks.main_count(h, t))
-                            })
-                            .collect()
-                    });
                     apply_stored(stored, worker_id, indexer, worker_blocks);
-                    if let (Some((tier, group)), Some(prev)) = (signal, before) {
-                        worker_blocks.sync_signal_store(group, tier, prev);
-                    }
-                    if let Some(g) =
-                        was_group.filter(|&g| tier.is_some() && !worker_blocks.shown.knows_group(g))
-                    {
-                        worker_blocks.note_group_promoted(g);
-                    }
                 }
                 Placement::Group(mask) => {
                     apply_group_stored(stored, mask, worker_id, indexer, worker_blocks);
@@ -134,12 +103,12 @@ pub fn apply_event<I: BlockIndex>(
                     }
                     apply_removed(removed, worker_id, indexer, worker_blocks);
                 }
-                Placement::MainAndGroup(mask) => {
+                Placement::MainAndGroup(_) => {
                     worker_blocks.counters.window_only_removals += 1;
-                    apply_removed_on(removed, Some(mask), worker_id, indexer, worker_blocks);
+                    apply_removed(removed, worker_id, indexer, worker_blocks);
                 }
                 Placement::Group(mask) => {
-                    apply_group_removed(removed, None, mask, worker_blocks);
+                    apply_group_removed(removed, mask, worker_blocks);
                 }
                 Placement::Skip => {}
             }
@@ -180,28 +149,22 @@ pub fn apply_events<I: BlockIndex>(
     }
     let mut deferred = Vec::new();
     for event in events {
-        if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-            if worker_blocks.shown.is_group_store(stored) {
+        if let Some(kv_cache_event::Data::Stored(s)) = &event.data {
+            if worker_blocks.shown.is_group_store(s) && !foreign(s) && stored_tier(s).is_some() {
+                if let (Some(_), Some(g)) = (&s.kv_cache_spec_kind, s.group_idx) {
+                    worker_blocks.shown.show_group(g);
+                }
                 deferred.push(event);
                 continue;
             }
         }
+        let mut seen = None;
         deferred.retain(|&e| {
-            use kv_cache_event::Data;
-            match (&event.data, &e.data) {
-                (Some(Data::Cleared(c)), _) if !foreign_owner(c.ownership.as_deref()) => {}
-                (Some(Data::Removed(r)), Some(Data::Stored(s)))
-                    if !foreign_owner(r.ownership.as_deref())
-                        && !remote(r.locality)
-                        && indexed_tier(r.tier, r.cache_level).is_some()
-                        && s.group_idx == r.group_idx
-                        && s.blocks
-                            .iter()
-                            .any(|b| r.block_hashes.contains(&b.block_hash)) => {}
-                _ => return true,
+            let flush = worker_blocks.flushes(event, e, &mut seen);
+            if flush {
+                apply_event(e, worker_id, indexer, worker_blocks);
             }
-            apply_event(e, worker_id, indexer, worker_blocks);
-            false
+            !flush
         });
         apply_event(event, worker_id, indexer, worker_blocks);
     }
@@ -326,6 +289,9 @@ fn apply_stored<I: BlockIndex>(
         worker_blocks.counters.tokenless_stores += 1;
         return;
     }
+    let g = stored.group_idx;
+    let sig = g.filter(|&g| worker_blocks.shown.is_main_signal(g));
+    worker_blocks.retire_if_active(g.filter(|_| sig.is_none()));
 
     let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
     if parent_seq_hash.is_some_and(|parent| !worker_blocks.blocks.contains_key(parent)) {
@@ -335,7 +301,7 @@ fn apply_stored<I: BlockIndex>(
             .blocks
             .iter()
             .map(|b| SequenceHash::from(b.block_hash));
-        worker_blocks.note_held_copies(hashes, tier);
+        worker_blocks.note_held_copies(hashes, sig, tier);
         return;
     }
 
@@ -368,6 +334,7 @@ fn apply_stored<I: BlockIndex>(
                 blocks.iter().map(|b| b.seq_hash),
                 &indexed,
                 blocks.len(),
+                sig,
                 tier,
             );
             Some((parent_seq_hash, blocks.len()))
@@ -375,13 +342,13 @@ fn apply_stored<I: BlockIndex>(
         Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
             worker_blocks.counters.parentless_stores += 1;
             worker_blocks.counters.parentless_blocks += blocks.len() as u64;
-            worker_blocks.note_held_copies(blocks.iter().map(|b| b.seq_hash), tier);
+            worker_blocks.note_held_copies(blocks.iter().map(|b| b.seq_hash), sig, tier);
             None
         }
         Err(ApplyError::ArenaCapReached { placed }) => {
             note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
             if had_blocks && worker_blocks.blocks.len() == 0 {
-                worker_blocks.clear_copies();
+                worker_blocks.drain_main_copies(None);
                 if let Some(view) = worker_blocks.groups.clone() {
                     worker_blocks.restart_groups(&view);
                 }
@@ -391,6 +358,7 @@ fn apply_stored<I: BlockIndex>(
                     blocks.iter().map(|b| b.seq_hash),
                     &indexed,
                     placed,
+                    sig,
                     tier,
                 );
                 (placed > 0).then_some((parent_seq_hash, placed))
@@ -472,19 +440,16 @@ fn apply_group_stored<I: BlockIndex>(
     for group in (0..u16::BITS).filter(|group| mask & (1 << group) != 0) {
         view.learn(group, kind, width as u32);
     }
-    let (placed, unplaced, dropped) = match stored.group_idx.filter(|_| mask != 0) {
-        Some(group) => worker_blocks.store_group_copies(&view, group, tier, &stored.blocks),
-        None => (0, stored.blocks.len(), view.dropped_blocks()),
-    };
+    match stored.group_idx.filter(|_| mask != 0) {
+        Some(g) => worker_blocks.store_group(&view, g, tier, &stored.blocks),
+        None => worker_blocks.counters.group_unplaced += stored.blocks.len() as u64,
+    }
     worker_blocks.counters.group_stores += 1;
-    worker_blocks.counters.group_blocks += placed as u64;
-    worker_blocks.counters.group_unplaced += unplaced as u64;
-    worker_blocks.counters.group_dropped = dropped;
+    worker_blocks.counters.group_dropped = view.dropped_blocks();
 }
 
 fn apply_group_removed<H: HeldBlocks>(
     removed: &KvBlocksRemoved,
-    only: Option<&[SequenceHash]>,
     mask: u16,
     worker_blocks: &mut WorkerIndexState<H>,
 ) {
@@ -493,20 +458,9 @@ fn apply_group_removed<H: HeldBlocks>(
         return;
     };
     worker_blocks.counters.group_removals += 1;
-    if let Some(group) = removed.group_idx.filter(|_| mask != 0) {
-        let mut take = |h| worker_blocks.take_group_copy((h, group), tier);
-        let hashes: Vec<_> = match only {
-            Some(s) => s.iter().copied().filter(|&h| take(h)).collect(),
-            None => removed
-                .block_hashes
-                .iter()
-                .map(|&h| SequenceHash::from(h))
-                .filter(|&h| take(h))
-                .collect(),
-        };
-        if let Some(view) = worker_blocks.groups.as_ref().filter(|_| !hashes.is_empty()) {
-            view.removed(mask, &hashes);
-        }
+    if let Some(g) = removed.group_idx.filter(|_| mask != 0) {
+        let hashes = removed.block_hashes.iter().map(|&h| SequenceHash::from(h));
+        worker_blocks.remove_group(g, tier, hashes);
     }
 }
 
@@ -518,47 +472,32 @@ fn apply_removed<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    apply_removed_on(removed, None, worker_id, indexer, worker_blocks);
-}
-
-/// When `group_fallback` is `Some`, debits at most one physical copy per `(hash, tier)`: main
-/// copies first, then group copies for hashes main did not hold on `tier`.
-fn apply_removed_on<I: BlockIndex>(
-    removed: &KvBlocksRemoved,
-    group_fallback: Option<u16>,
-    worker_id: u32,
-    indexer: &I,
-    worker_blocks: &mut WorkerIndexState<I::Held>,
-) {
     let Some(tier) = indexed_tier(removed.tier, removed.cache_level) else {
         worker_blocks.counters.untracked_tier += 1;
         return;
     };
 
     let hashes = removed.block_hashes.iter().map(|&h| SequenceHash::from(h));
-    let signal_group = removed
-        .group_idx
-        .filter(|&g| worker_blocks.shown.is_main_signal(g));
     let mut seq_hashes = std::mem::take(&mut worker_blocks.scratch_removed);
     seq_hashes.clear();
-    let mut unmatched = Vec::new();
-    if group_fallback.is_some() || signal_group.is_some() {
-        let mut evicted = FxHashSet::default();
+    let (mut fallback, plain, g) = (
+        None,
+        !worker_blocks.shown.has_main_signal(),
+        removed.group_idx,
+    );
+    if let Some(g) = g.filter(|&g| worker_blocks.shown.is_main_signal(g)) {
+        let group_too = worker_blocks.shown.knows_group(g);
+        let mut unmatched = Vec::new();
         for hash in hashes {
-            match worker_blocks.take_main_copy(hash, signal_group, tier, &evicted) {
-                Some(true) => {
-                    evicted.insert(hash);
-                    seq_hashes.push(hash);
-                }
+            match worker_blocks.take_main_copy(hash, g, tier) {
+                Some(true) => seq_hashes.push(hash),
                 Some(false) => {}
-                None if group_fallback.is_some() => unmatched.push(hash),
-                None if tier == IndexedTier::Host || !worker_blocks.copies.is_empty() => {
-                    worker_blocks.counters.unknown_copy += 1;
-                }
-                None => {}
+                None if group_too => unmatched.push(hash),
+                None => worker_blocks.counters.unknown_copy += 1,
             }
         }
-    } else if tier == IndexedTier::Device && worker_blocks.copies.is_empty() {
+        fallback = (!unmatched.is_empty()).then_some((g, unmatched));
+    } else if plain && tier == IndexedTier::Device && worker_blocks.copies.is_empty() {
         seq_hashes.extend(hashes);
     } else {
         seq_hashes.extend(hashes.filter(|&seq_hash| worker_blocks.release(seq_hash, tier)));
@@ -573,8 +512,9 @@ fn apply_removed_on<I: BlockIndex>(
         seq_hashes.shrink_to(SCRATCH_CAP);
     }
     worker_blocks.scratch_removed = seq_hashes;
-    if let Some(mask) = group_fallback.filter(|_| !unmatched.is_empty()) {
-        apply_group_removed(removed, Some(&unmatched), mask, worker_blocks);
+    if let Some((g, unmatched)) = fallback {
+        worker_blocks.counters.group_removals += 1;
+        worker_blocks.remove_group(g, tier, unmatched.into_iter());
     }
 }
 
@@ -592,11 +532,11 @@ fn main_group_shown<I: BlockIndex>(
     worker_blocks.restart_groups(&view);
     match group_count {
         1 if group_mask(group) != 0 => {
-            worker_blocks.migrate_signal_copies(&view, group_mask(group), group, &signal);
-            worker_blocks.counters.group_dropped = view.dropped_blocks();
+            worker_blocks.drain_main_copies(Some((&view, group)));
         }
         _ => {
-            if !signal.is_empty() {
+            let over = signal.len().max(worker_blocks.drain_main_copies(None));
+            if over > 0 {
                 worker_blocks.counters.group_view_late += 1;
                 warn!(
                     worker_id,
@@ -605,10 +545,10 @@ fn main_group_shown<I: BlockIndex>(
                     "KV cache group view restarted over the blocks of more than one main-signal group, or of one the rule cannot read; its rule stays off until the worker's next clear"
                 );
             }
-            view.created_over(signal.len());
+            view.created_over(over);
         }
     }
-    worker_blocks.clear_copies();
+    worker_blocks.counters.group_dropped = view.dropped_blocks();
 }
 
 /// Drops every block of a worker from the index and forgets its copies and its block of record.
@@ -822,21 +762,29 @@ impl Copies {
         }
     }
 
+    fn none(self) -> bool {
+        self.device == 0 && self.host == 0
+    }
+
     fn get(mut self, tier: IndexedTier) -> u8 {
         *self.on(tier)
     }
 
     fn take(&mut self, tier: IndexedTier) -> Option<bool> {
-        (self.get(tier) != 0).then(|| {
-            *self.on(tier) -= 1;
-            self.none()
-        })
-    }
-
-    fn none(self) -> bool {
-        self.device == 0 && self.host == 0
+        let count = self.on(tier);
+        *count = count.checked_sub(1)?;
+        Some(self.none())
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GroupCopies {
+    main: Copies,
+    group: Copies,
+    placed: bool,
+}
+
+const GROUP_PENDING_CAP: usize = 1 << 20;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OverflowGroups {
@@ -960,6 +908,19 @@ impl GroupsShown {
                 .is_some_and(|ov| !ov.main_signal.is_empty())
     }
 
+    fn find_main_signal(&self, mut f: impl FnMut(u32) -> bool) -> Option<u32> {
+        let mut bits = self.main_signal_groups;
+        while bits != 0 {
+            let g = bits.trailing_zeros();
+            bits &= bits - 1;
+            if f(g) {
+                return Some(g);
+            }
+        }
+        let ov = self.overflow.as_deref()?;
+        ov.main_signal.iter().copied().find(|&g| f(g))
+    }
+
     fn main_signal(&mut self, group: u32) {
         if !self.has_main_signal() {
             self.main_signal_first = group;
@@ -1059,31 +1020,6 @@ impl GroupsShown {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct GroupCopies {
-    copies: Copies,
-    placed: bool,
-}
-
-fn pop_copy<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
-    map: &mut HashMap<K, V, S>,
-    key: K,
-    tier: IndexedTier,
-    copies: impl FnOnce(&mut V) -> &mut Copies,
-) -> Option<bool> {
-    let Entry::Occupied(mut e) = map.entry(key) else {
-        return None;
-    };
-    copies(e.get_mut()).take(tier).inspect(|&gone| {
-        if gone {
-            e.remove();
-        }
-    })
-}
-
-/// Matches `kv_index::groups::PENDING_CAP` for restart drop pruning without new `kv-index` pub API.
-const GROUP_PENDING_CAP: usize = 1 << 20;
-
 /// The engines do not deduplicate physical blocks, so copies are counted per tier and a removal
 /// evicts a block only when none remains; an indexed block without a `copies` entry is a single
 /// device copy.
@@ -1091,12 +1027,9 @@ const GROUP_PENDING_CAP: usize = 1 << 20;
 pub struct WorkerIndexState<H: HeldBlocks> {
     pub blocks: H,
     copies: HashMap<SequenceHash, Copies>,
-    /// Per-tier copies for masked non-main groups; `placed` matches whether the view names the
-    /// hash, and unplaced entries match the view's pending set.
-    group_copies: HashMap<(SequenceHash, u32), GroupCopies>,
-    /// Per-group copy counts held in the main index while main-signal groups are active.
-    signal_copies: FxHashMap<(SequenceHash, u32), Copies>,
-    promoted_groups: FxHashSet<u32>,
+    group_copies: FxHashMap<(SequenceHash, u32), GroupCopies>,
+    active_groups: u16,
+    promoted_groups: u16,
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
     /// 0 until a store names a width.
@@ -1121,8 +1054,7 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         }
         self.copies.clear();
         self.group_copies.clear();
-        self.signal_copies.clear();
-        self.promoted_groups.clear();
+        self.promoted_groups = 0;
         self.record_before_clear = self.block_of_record;
         self.block_of_record = 0;
     }
@@ -1131,8 +1063,12 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
     /// may hold a new one since it emptied the worker's blocks.
     pub fn index_emptied_in<I: BlockIndex<Held = H>>(&mut self, indexer: &I, worker_id: u32) {
         self.index_emptied();
-        if self.groups.is_some() {
-            self.groups = Some(indexer.groups(worker_id));
+        if let Some(old) = &mut self.groups {
+            let next = indexer.groups(worker_id);
+            if !Arc::ptr_eq(old, &next) {
+                self.active_groups = 0;
+            }
+            *old = next;
         }
     }
 
@@ -1234,25 +1170,25 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         false
     }
 
-    fn note_group_promoted(&mut self, group: u32) {
-        if let Some(view) = &self.groups {
-            view.learn(group, Some(GroupKind::Main), 0);
-            if group_mask(group) != 0 {
-                self.promoted_groups.insert(group);
+    fn retire_if_active(&mut self, group_idx: Option<u32>) {
+        if let Some(g) = group_idx.filter(|&g| self.active_groups & group_mask(g) != 0) {
+            let mask = group_mask(g);
+            self.active_groups &= !mask;
+            if let Some(view) = &self.groups {
+                view.learn(g, Some(GroupKind::Main), 0);
+                self.promoted_groups |= mask;
             }
         }
     }
 
     fn mark_group_placed(&mut self, blocks: &[(SequenceHash, ContentHash)]) {
-        for &(hash, _) in blocks {
-            for group in 0..u16::BITS {
-                if let Some(e) = self
-                    .group_copies
-                    .get_mut(&(hash, group))
-                    .filter(|e| !e.placed)
-                {
-                    e.placed = true;
-                    self.promoted_groups.remove(&group);
+        for &(h, _) in blocks {
+            for g in 0..u16::BITS {
+                if let Some(e) = self.group_copies.get_mut(&(h, g)) {
+                    if !e.group.none() && !e.placed {
+                        e.placed = true;
+                        self.promoted_groups &= !group_mask(g);
+                    }
                 }
             }
         }
@@ -1260,26 +1196,19 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
 
     fn restart_groups(&mut self, view: &WorkerGroups) {
         let room = GROUP_PENDING_CAP.saturating_sub(view.pending_blocks());
-        let mut excess = FxHashSet::default();
-        if self.group_copies.len().saturating_sub(room) != 0 {
-            let mut seen = FxHashSet::default();
-            for (&(hash, _), entry) in &self.group_copies {
-                if entry.placed && seen.insert(hash) && seen.len() > room {
-                    excess.insert(hash);
-                }
+        let over = self.group_copies.len() > room;
+        let (mut seen, mut excess) = (FxHashSet::default(), FxHashSet::default());
+        self.group_copies.retain(|&(h, g), e| {
+            let placed = std::mem::replace(&mut e.placed, false);
+            if !over || !placed || !(excess.contains(&h) || (seen.insert(h) && seen.len() > room)) {
+                return true;
             }
-        }
-        for &hash in &excess {
-            for group in 0..u16::BITS {
-                if self.group_copies.remove(&(hash, group)).is_some() {
-                    view.removed(group_mask(group), &[hash]);
-                }
-            }
-        }
+            excess.insert(h);
+            e.group = Copies::default();
+            view.removed(group_mask(g), &[h]);
+            !e.main.none()
+        });
         view.restarted();
-        self.group_copies
-            .values_mut()
-            .for_each(|e| e.placed = false);
         if !excess.is_empty() {
             let waited = view.waiting(1, &excess.into_iter().collect::<Vec<_>>());
             debug_assert_eq!(waited, 0, "pruned hashes only raise the dropped count");
@@ -1287,167 +1216,159 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         self.counters.group_dropped = view.dropped_blocks();
     }
 
-    fn store_group_copies(
-        &mut self,
-        view: &WorkerGroups,
-        group: u32,
-        tier: IndexedTier,
-        blocks: &[KvBlock],
-    ) -> (usize, usize, u64) {
-        let (mask, mut placed, mut unplaced, mut dropped) =
-            (group_mask(group), 0, 0, view.dropped_blocks());
-        for block in blocks {
-            let hash = SequenceHash::from(block.block_hash);
-            let key = (hash, group);
-            let cap =
-                COPIES_CAP.saturating_sub(self.signal_copies.get(&key).map_or(0, |c| c.get(tier)));
-            if let Some(entry) = self.group_copies.get_mut(&key) {
-                let count = entry.copies.on(tier);
-                if *count < cap {
-                    *count += 1;
-                } else {
-                    self.counters.capped_copies += 1;
-                }
-                if entry.placed {
-                    if self.promoted_groups.remove(&group) {
-                        view.stored(mask, &[hash]);
-                        view.removed(mask, &[hash]);
+    fn store_group(&mut self, view: &WorkerGroups, g: u32, t: IndexedTier, blocks: &[KvBlock]) {
+        let (mask, mut dropped) = (group_mask(g), view.dropped_blocks());
+        self.active_groups |= mask;
+        for b in blocks {
+            let h = SequenceHash::from(b.block_hash);
+            if let Some(e) = self.group_copies.get_mut(&(h, g)) {
+                let cap = e.main.get(t) + e.group.get(t) >= COPIES_CAP;
+                self.counters.capped_copies += u64::from(cap);
+                if !e.group.none() {
+                    *e.group.on(t) += u8::from(!cap);
+                    if e.placed && self.promoted_groups & mask != 0 {
+                        self.promoted_groups &= !mask;
+                        view.stored(mask, &[h]);
+                        view.removed(mask, &[h]);
                     }
-                    placed += 1;
-                } else {
-                    unplaced += 1;
+                    self.counters.group_blocks += u64::from(e.placed);
+                    self.counters.group_unplaced += u64::from(!e.placed);
+                    continue;
                 }
-                continue;
-            }
-            if cap == 0 {
-                self.counters.capped_copies += 1;
-                continue;
-            }
-            let mut copies = Copies::default();
-            *copies.on(tier) = 1;
-            let ok = view.stored(mask, &[hash]).0 != 0;
-            if ok {
-                self.promoted_groups.remove(&group);
-                placed += 1;
-            } else {
-                unplaced += 1;
-                let after = view.dropped_blocks();
-                if after != dropped {
-                    dropped = after;
+                if cap {
                     continue;
                 }
             }
-            self.group_copies
-                .insert(key, GroupCopies { copies, placed: ok });
+            let ok = view.stored(mask, &[h]).0 != 0;
+            self.counters.group_blocks += u64::from(ok);
+            self.counters.group_unplaced += u64::from(!ok);
+            if ok {
+                self.promoted_groups &= !mask;
+            } else if view.dropped_blocks() != dropped {
+                dropped = view.dropped_blocks();
+                continue;
+            }
+            let e = self.group_copies.entry((h, g)).or_default();
+            (*e.group.on(t), e.placed) = (1, ok);
         }
-        (placed, unplaced, dropped)
     }
 
-    fn migrate_signal_copies(
-        &mut self,
-        view: &WorkerGroups,
-        mask: u16,
-        group: u32,
-        signal: &[SequenceHash],
-    ) {
-        let dev1 = Copies { device: 1, host: 0 };
-        for &hash in signal {
-            let copies = self.copies.get(&hash).copied().unwrap_or(dev1);
-            if let Some(entry) = self.group_copies.get_mut(&(hash, group)) {
-                let dst = &mut entry.copies;
-                dst.device = dst.device.saturating_add(copies.device).min(COPIES_CAP);
-                dst.host = dst.host.saturating_add(copies.host).min(COPIES_CAP);
-            } else if view.waiting(mask, &[hash]) != 0 {
-                let placed = false;
-                self.group_copies
-                    .insert((hash, group), GroupCopies { copies, placed });
+    fn drain_main_copies(&mut self, into: Option<(&WorkerGroups, u32)>) -> usize {
+        let (mut dropped, mut migrated) = (self.copies.len(), Vec::new());
+        self.copies.clear();
+        self.group_copies.retain(|&(h, g), e| {
+            let main = std::mem::take(&mut e.main);
+            dropped += usize::from(!main.none());
+            if !main.none() && into.is_some_and(|(_, t)| g == t) {
+                migrated.push((h, main));
+            }
+            !e.group.none()
+        });
+        if let Some((view, group)) = into {
+            for (h, main) in migrated {
+                if let Some(e) = self.group_copies.get_mut(&(h, group)) {
+                    e.group.device = e.group.device.saturating_add(main.device).min(COPIES_CAP);
+                    e.group.host = e.group.host.saturating_add(main.host).min(COPIES_CAP);
+                } else if view.waiting(group_mask(group), &[h]) != 0 {
+                    self.group_copies.entry((h, group)).or_default().group = main;
+                }
             }
         }
+        dropped
     }
 
-    fn take_group_copy(&mut self, key: (SequenceHash, u32), tier: IndexedTier) -> bool {
-        pop_copy(&mut self.group_copies, key, tier, |e| &mut e.copies).unwrap_or_else(|| {
-            self.counters.unknown_copy += 1;
-            false
+    fn pop_copy(&mut self, key: (SequenceHash, u32), t: IndexedTier, main: bool) -> Option<bool> {
+        let Entry::Occupied(mut e) = self.group_copies.entry(key) else {
+            return None;
+        };
+        let v = e.get_mut();
+        let emptied = (if main { &mut v.main } else { &mut v.group }).take(t)?;
+        v.placed &= main || !emptied;
+        if v.main.none() && v.group.none() {
+            e.remove();
+        }
+        Some(emptied)
+    }
+
+    fn remove_group(&mut self, g: u32, t: IndexedTier, hs: impl Iterator<Item = SequenceHash>) {
+        if group_mask(g) == 0 {
+            return;
+        }
+        let mut evicted = Vec::new();
+        for h in hs {
+            match self.pop_copy((h, g), t, false) {
+                Some(true) => evicted.push(h),
+                Some(false) => {}
+                None => self.counters.unknown_copy += 1,
+            }
+        }
+        if let Some(v) = self.groups.as_ref().filter(|_| !evicted.is_empty()) {
+            v.removed(group_mask(g), &evicted);
+        }
+    }
+
+    fn flushes(&self, a: &KvCacheEvent, b: &KvCacheEvent, s: &mut Option<FxHashSet<i64>>) -> bool {
+        use kv_cache_event::Data;
+        let (r, ds) = match (&a.data, &b.data) {
+            (Some(Data::Cleared(c)), _) => return !foreign_owner(c.ownership.as_deref()),
+            (Some(Data::Stored(s)), Some(Data::Stored(ds))) => {
+                let k = s.kv_cache_spec_kind.as_deref();
+                let main = k.is_some_and(|k| MAIN_ATTENTION_KINDS.contains(&k));
+                return main
+                    && ds.kv_cache_spec_kind.is_some()
+                    && !foreign(s)
+                    && ds.group_idx == s.group_idx;
+            }
+            (Some(Data::Removed(r)), Some(Data::Stored(ds))) => (r, ds),
+            _ => return false,
+        };
+        let (Some(rt), Some(g)) = (indexed_tier(r.tier, r.cache_level), r.group_idx) else {
+            return false;
+        };
+        if ds.group_idx != Some(g) || foreign_owner(r.ownership.as_deref()) || remote(r.locality) {
+            return false;
+        }
+        let (gc, same) = (&self.group_copies, stored_tier(ds) == Some(rt));
+        let set = s.get_or_insert_with(|| r.block_hashes.iter().copied().collect());
+        let live = |h| gc.get(&(h, g)).is_some_and(|e| e.group.get(rt) > 0);
+        let hit = |b: &KvBlock| set.contains(&b.block_hash) && (same || live(b.block_hash.into()));
+        ds.blocks.iter().any(hit)
+    }
+
+    fn signal_holder(&self, h: SequenceHash, tier: Option<IndexedTier>) -> Option<u32> {
+        self.shown.find_main_signal(|g| {
+            let ok = |e: &GroupCopies| tier.map_or_else(|| !e.main.none(), |t| e.main.get(t) > 0);
+            self.group_copies.get(&(h, g)).is_some_and(ok)
         })
     }
 
-    fn clear_copies(&mut self) {
-        self.copies.clear();
-        self.signal_copies.clear();
+    /// Consumes one main-index copy of `(hash, tier)` owned by signal `group`: `None` when none is
+    /// held, `Some(evict)` when consumed.
+    fn take_main_copy(&mut self, h: SequenceHash, g: u32, t: IndexedTier) -> Option<bool> {
+        let emptied = self.pop_copy((h, g), t, true)?;
+        Some(emptied && !self.copies.contains_key(&h) && self.signal_holder(h, None).is_none())
     }
 
-    fn main_count(&self, hash: SequenceHash, tier: IndexedTier) -> u8 {
-        self.copies.get(&hash).map_or_else(
-            || u8::from(tier == IndexedTier::Device && self.blocks.contains_key(hash)),
-            |c| c.get(tier),
-        )
-    }
-
-    fn sync_signal_store(&mut self, g: u32, t: IndexedTier, prev: FxHashMap<SequenceHash, u8>) {
-        for (hash, old) in prev {
-            let now = self.main_count(hash, t);
-            let Some(delta) = now.checked_sub(old).filter(|&d| d != 0) else {
-                continue;
-            };
-            let key = (hash, g);
-            let mut sig = 0;
-            if let Entry::Occupied(mut e) = self.signal_copies.entry(key) {
-                let v = e.get_mut().on(t);
-                *v = (*v).min(old);
-                sig = *v;
-                if e.get().none() {
-                    e.remove();
-                }
-            }
-            let used = sig + self.group_copies.get(&key).map_or(0, |e| e.copies.get(t));
-            let room = COPIES_CAP.saturating_sub(used);
-            let keep = delta.min(room.max(u8::from(old == 0)));
-            let refund = delta - keep;
-            if let Some(c) = self.copies.get_mut(&hash).filter(|_| refund != 0) {
-                *c.on(t) -= refund;
-                self.counters.capped_copies += u64::from(refund);
-            }
-            let transfer = room == 0 && old == 0;
-            if let Some(e) = self.group_copies.get_mut(&key).filter(|_| transfer) {
-                *e.copies.on(t) -= 1;
-                self.counters.capped_copies += 1;
-            }
-            if keep != 0 {
-                *self.signal_copies.entry(key).or_default().on(t) += keep;
-            }
-        }
-    }
-
-    /// Consumes one main-index copy of `(hash, tier)` owned by `signal_group` (or any main copy
-    /// when `None`): `None` when none is held, `Some(evict)` when consumed.
-    fn take_main_copy(
-        &mut self,
-        hash: SequenceHash,
-        signal_group: Option<u32>,
-        tier: IndexedTier,
-        evicted: &FxHashSet<SequenceHash>,
-    ) -> Option<bool> {
-        if let Some(g) = signal_group {
-            pop_copy(&mut self.signal_copies, (hash, g), tier, |c| c)?;
-        }
-        let main = if evicted.contains(&hash) {
-            None
-        } else if self.copies.contains_key(&hash) {
-            pop_copy(&mut self.copies, hash, tier, |c| c)
-        } else {
-            (tier == IndexedTier::Device && self.blocks.contains_key(hash)).then_some(true)
+    fn take_any_signal_main(&mut self, hash: SequenceHash, tier: IndexedTier) -> bool {
+        let Some(g) = self.signal_holder(hash, Some(tier)) else {
+            self.counters.unknown_copy += 1;
+            return false;
         };
-        signal_group.map_or(main, |_| Some(main.unwrap_or(false)))
+        self.take_main_copy(hash, g, tier).unwrap_or(false)
     }
 
-    fn note_held_copies(&mut self, hashes: impl Iterator<Item = SequenceHash>, tier: IndexedTier) {
+    fn note_held_copies(
+        &mut self,
+        hashes: impl Iterator<Item = SequenceHash>,
+        signal: Option<u32>,
+        tier: IndexedTier,
+    ) {
         if self.blocks.len() == 0 {
             return;
         }
         for seq_hash in hashes {
             if self.blocks.contains_key(seq_hash) {
-                self.note_stored(std::iter::once(seq_hash), &[true], 0, tier);
+                self.note_stored(std::iter::once(seq_hash), &[true], 0, signal, tier);
             }
         }
     }
@@ -1457,21 +1378,40 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         hashes: impl Iterator<Item = SequenceHash>,
         was_indexed: &[bool],
         placed: usize,
+        signal: Option<u32>,
         tier: IndexedTier,
     ) {
-        if tier == IndexedTier::Device && self.copies.is_empty() && !was_indexed.contains(&true) {
+        let dev_only = tier == IndexedTier::Device && self.copies.is_empty();
+        if dev_only && !self.shown.has_main_signal() && !was_indexed.contains(&true) {
             return;
         }
         for (idx, (seq_hash, &indexed)) in hashes.zip(was_indexed).enumerate() {
             if idx >= placed && !indexed {
                 continue;
             }
+            let sig = self.signal_holder(seq_hash, None).is_some();
+            if let Some(group) = signal {
+                if indexed && !sig && !self.copies.contains_key(&seq_hash) {
+                    self.copies.insert(seq_hash, Copies { device: 1, host: 0 });
+                }
+                let e = self.group_copies.entry((seq_hash, group)).or_default();
+                let main = e.main.get(tier);
+                let capped = main + e.group.get(tier) >= COPIES_CAP;
+                self.counters.duplicate_copies += u64::from(main > 0);
+                self.counters.capped_copies += u64::from(capped);
+                if !capped {
+                    *e.main.on(tier) += 1;
+                } else if main == 0 {
+                    (*e.group.on(tier), *e.main.on(tier)) = (e.group.get(tier) - 1, 1);
+                }
+                continue;
+            }
             let entry = match self.copies.entry(seq_hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(vacant) => match tier {
-                    IndexedTier::Device if !indexed => continue,
+                    IndexedTier::Device if !indexed && !sig => continue,
                     _ => vacant.insert(Copies {
-                        device: u8::from(indexed),
+                        device: u8::from(indexed && !sig),
                         host: 0,
                     }),
                 },
@@ -1490,21 +1430,22 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
 
     /// `true` when no counted copy remains and the block should leave the index.
     fn release(&mut self, seq_hash: SequenceHash, tier: IndexedTier) -> bool {
+        let sig = self.signal_holder(seq_hash, None).is_some();
         match self.copies.entry(seq_hash) {
             Entry::Occupied(mut entry) => {
                 let count = entry.get_mut().on(tier);
                 if *count == 0 {
-                    self.counters.unknown_copy += 1;
-                    return false;
+                    return self.take_any_signal_main(seq_hash, tier);
                 }
                 *count -= 1;
                 if entry.get().none() {
                     entry.remove();
-                    true
+                    !sig
                 } else {
                     false
                 }
             }
+            Entry::Vacant(_) if sig => self.take_any_signal_main(seq_hash, tier),
             Entry::Vacant(_) => match tier {
                 IndexedTier::Device => true,
                 IndexedTier::Host => {

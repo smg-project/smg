@@ -3667,3 +3667,257 @@ fn io_failure_reads_uncategorized_io_as_missing_host_only_without_os_code() {
     assert_eq!(io_failure(&resolver), "the host was not found");
     assert_eq!(io_failure(&socket), "no answer: uncategorized error");
 }
+
+struct RestartableServer {
+    url: String,
+    addr: std::net::SocketAddr,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RestartableServer {
+    fn start(session_id: &'static str) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        Self::serve(listener, session_id)
+    }
+
+    fn start_on(addr: std::net::SocketAddr, session_id: &'static str) -> Self {
+        let listener = std::net::TcpListener::bind(addr).expect("rebind loopback address");
+        Self::serve(listener, session_id)
+    }
+
+    fn serve(listener: std::net::TcpListener, session_id: &'static str) -> Self {
+        let addr = listener.local_addr().expect("listener address");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let accept_thread = std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else { break };
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::spawn(move || Self::answer(socket, session_id));
+            }
+        });
+        Self {
+            url: format!("http://{addr}/mcp"),
+            addr,
+            stop,
+            accept_thread: Some(accept_thread),
+        }
+    }
+
+    fn stop(&mut self) {
+        let Some(handle) = self.accept_thread.take() else {
+            return;
+        };
+        self.stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+        let _ = handle.join();
+    }
+
+    fn answer(mut socket: std::net::TcpStream, session_id: &str) {
+        use std::io::Write;
+
+        let Some((head, body)) = read_http_request(&mut socket) else {
+            return;
+        };
+        if head.starts_with("delete ") {
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if !head.starts_with("post ") {
+            let _ = socket.write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let method = request["method"].as_str().unwrap_or_default();
+        if method != "initialize" {
+            let presented = head
+                .lines()
+                .find_map(|line| line.strip_prefix("mcp-session-id:"))
+                .map(str::trim);
+            if presented != Some(session_id) {
+                return;
+            }
+        }
+        if request.get("id").is_none() {
+            let _ = socket.write_all(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        let (extra_header, result) = match method {
+            "initialize" => (
+                format!("Mcp-Session-Id: {session_id}\r\n"),
+                serde_json::json!({
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "restartable", "version": "0" },
+                }),
+            ),
+            "tools/list" => (
+                String::new(),
+                serde_json::json!({
+                    "tools": [{
+                        "name": "lookup",
+                        "description": "Answers read-only calls",
+                        "annotations": { "readOnlyHint": true },
+                        "inputSchema": { "type": "object" },
+                    }],
+                }),
+            ),
+            "prompts/list" => (String::new(), serde_json::json!({ "prompts": [] })),
+            "resources/list" => (String::new(), serde_json::json!({ "resources": [] })),
+            "tools/call" => (
+                String::new(),
+                serde_json::json!({
+                    "content": [{ "type": "text", "text": session_id }],
+                }),
+            ),
+            _ => (String::new(), serde_json::json!({})),
+        };
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": result,
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let _ = socket.write_all(response.as_bytes());
+    }
+}
+
+impl Drop for RestartableServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[tokio::test]
+async fn active_connections_stays_one_across_recovery_and_returns_to_zero_at_shutdown() {
+    let mut server = RestartableServer::start("session-1");
+    let addr = server.addr;
+    let url = server.url.clone();
+
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .connect_static_server(&streamable("srv", &url))
+        .await
+        .expect("initial static connect succeeds");
+    assert_eq!(
+        orchestrator.metrics().snapshot().active_connections,
+        1,
+        "initial connect should record one active connection"
+    );
+
+    let first_client = Arc::clone(
+        &orchestrator
+            .static_servers
+            .get("srv")
+            .expect("initial server entry present")
+            .client,
+    );
+    let tool = orchestrator
+        .tool_inventory
+        .get_entry("srv", "lookup")
+        .expect("listed tool present");
+
+    server.stop();
+    let _restarted = RestartableServer::start_on(addr, "session-2");
+
+    let call = orchestrator
+        .execute_tool_with_reconnect(&tool, serde_json::json!({}), "srv", None)
+        .await
+        .expect("call recovers against restarted server on same address");
+    assert_ne!(
+        call.is_error,
+        Some(true),
+        "replayed call after recovery should succeed: {call:?}"
+    );
+    assert!(
+        !Arc::ptr_eq(
+            &first_client,
+            &orchestrator
+                .static_servers
+                .get("srv")
+                .expect("recovered server entry present")
+                .client,
+        ),
+        "recovery should replace the disconnected client"
+    );
+    assert_eq!(
+        orchestrator.metrics().snapshot().active_connections,
+        1,
+        "recovery of an existing server must keep active_connections at one"
+    );
+
+    orchestrator.shutdown().await;
+    assert_eq!(
+        orchestrator.metrics().snapshot().active_connections,
+        0,
+        "shutdown should return active_connections to zero"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_shutdowns_debit_active_connections_once_per_server() {
+    let server = RestartableServer::start("shutdown-session");
+    let seed = McpOrchestrator::new_test();
+    seed.connect_static_server(&streamable("seed", &server.url))
+        .await
+        .expect("seed static server connects");
+    let template = seed
+        .static_servers
+        .get("seed")
+        .expect("seed server entry present")
+        .clone();
+    seed.shutdown().await;
+    assert_eq!(
+        seed.metrics().snapshot().active_connections,
+        0,
+        "seed shutdown should return active_connections to zero"
+    );
+
+    let handle = tokio::runtime::Handle::current();
+    for round in 0..64 {
+        let orchestrator = McpOrchestrator::new_test();
+        for idx in 0..64 {
+            orchestrator
+                .static_servers
+                .insert(format!("srv-{idx}"), template.clone());
+            orchestrator.metrics.record_connection_opened();
+        }
+        assert_eq!(
+            orchestrator.metrics().snapshot().active_connections,
+            64,
+            "round {round}: active_connections should equal populated static servers before shutdown"
+        );
+
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    handle.block_on(orchestrator.shutdown());
+                });
+            }
+        });
+
+        assert_eq!(
+            orchestrator.metrics().snapshot().active_connections,
+            0,
+            "round {round}: concurrent shutdowns must leave active_connections at zero"
+        );
+        assert!(
+            orchestrator.static_servers.is_empty(),
+            "round {round}: shutdown must remove every static server entry"
+        );
+    }
+}

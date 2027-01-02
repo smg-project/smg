@@ -4,6 +4,12 @@ use zip::ZipArchive;
 
 use super::*;
 
+mod bounds;
+
+fn select_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    select_files_capped(dir, usize::MAX).unwrap_or_default()
+}
+
 fn touch(dir: &Path, name: &str) {
     fs::write(dir.join(name), name).unwrap();
 }
