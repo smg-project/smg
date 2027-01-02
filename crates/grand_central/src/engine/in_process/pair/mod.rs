@@ -1059,6 +1059,13 @@ impl<'a> PairLists<'a> {
                 said_apart(&own.scratch);
             }
         });
+        if let Some(v) = verdicts
+            .as_ref()
+            .filter(|v| !cx.overload_lifted && v.has_lifted(3))
+        {
+            let ctx = (spec.engine(), facts, held.map(under_canary));
+            v.apply_lifted(room, None, if held.is_some() { 2 } else { 3 }, ctx);
+        }
         if let Some(tried) = tried {
             single::TRIED.set(tried);
         }

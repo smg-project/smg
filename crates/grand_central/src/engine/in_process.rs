@@ -1927,7 +1927,8 @@ impl Loaded<'_, '_> {
                     if own.stands_alone(request.facts.model, phase) =>
                 {
                     let members = own.members_of(lent);
-                    let decided = own.decide_made(
+                    let lift = own.document.admits.then(single::LiftScope::enter);
+                    let mut decided = own.decide_made(
                         maker,
                         None,
                         asker,
@@ -1937,6 +1938,7 @@ impl Loaded<'_, '_> {
                         &mut said,
                         None,
                     );
+                    single::LiftScope::apply(lift, &mut decided);
                     Ok(decided)
                 }
                 (
@@ -2313,8 +2315,12 @@ impl Loaded<'_, '_> {
         let read = self.loads_read(made);
         let (loads, late) = (read.snapshot(), Some(made));
         let unmade = single::Unmade;
+        let lift = self.document.admits.then(single::LiftScope::enter);
         let decision = single::decide(self, &mut request, members, made, late, loads, now, unmade);
         single::issued_bare(self, decision, &request, made, now, whole);
+        if let Some((o, _)) = whole.as_mut() {
+            single::LiftScope::apply(lift, &mut o.decision);
+        }
         sample::whole(self, made, &request, now, whole.as_ref(), None);
     }
 
@@ -2368,9 +2374,16 @@ impl Loaded<'_, '_> {
         now: Instant,
     ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
         let verdicts = self.worker_verdicts(facts, &[members], loads, now, true);
-        let verdicts = verdicts.as_ref().map(|verdicts| verdicts.as_dyn());
-        let live = live.judged_by(super::view::Role::Single, verdicts);
-        self.first_decided(records, members.workers(), live, facts)
+        let dyn_v = verdicts.as_ref().map(|v| v.as_dyn());
+        let live = live.judged_by(super::view::Role::Single, dyn_v);
+        let (t, l) = self.first_decided(records, members.workers(), live, facts)?;
+        let l = match verdicts {
+            Some(v) if v.has_lifted(1) => {
+                v.lifted_or(l, 1, (self.document.spec.engine(), facts, None))
+            }
+            _ => l,
+        };
+        Ok((t, l))
     }
 
     /// On `None`, the caller must apply the rule to the list and decide among workers it accepts.
@@ -2593,6 +2606,7 @@ impl Loaded<'_, '_> {
                 let mut said = None;
                 let lending = lent_at.map(|at| self.lend_made(at, &request));
                 let mut in_room = false;
+                let lift = self.document.admits.then(single::LiftScope::enter);
                 let decision = self.decide_made(
                     maker,
                     late,
@@ -2606,6 +2620,7 @@ impl Loaded<'_, '_> {
                         kept: &mut in_room,
                     }),
                 );
+                let lifted = lift.is_some_and(single::LiftScope::take);
                 drop(lending);
                 if let Some(said) = said {
                     debug_assert!(
@@ -2614,6 +2629,11 @@ impl Loaded<'_, '_> {
                     );
                     let decided = with_shadow::issued(self, decision, &request, now, said);
                     *whole = Some((decided, later));
+                    if lifted {
+                        if let Some((o, _)) = whole.as_mut() {
+                            single::mark_overload(&mut o.decision);
+                        }
+                    }
                     sample::whole(self, maker, &request, now, whole.as_ref(), Some(said));
                     return Ok(None);
                 }
@@ -2622,6 +2642,9 @@ impl Loaded<'_, '_> {
                 } else {
                     single::kept_in(decision, later, whole)
                 };
+                if lifted {
+                    single::mark_overload(&mut kept.0.decision);
+                }
                 single::issued_where_kept(self, &request, now, late, kept);
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);

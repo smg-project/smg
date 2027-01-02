@@ -26,8 +26,10 @@ use super::{
 };
 use crate::{
     engine::{
-        records::{DecisionClock, WorkerVerdict},
-        view::{Role, WorkerId},
+        decision::{Decision, LiftedVeto},
+        framework::{EncodePlaced, Engine},
+        records::{DecisionClock, PoolRecords, WorkerVerdict},
+        view::{RequestFacts, Role, WorkerId},
     },
     load::{ReportSignals, SignalColumn},
 };
@@ -39,6 +41,7 @@ pub(crate) struct Verdicts<'a> {
     level: usize,
     pools: u8,
     shut: bool,
+    lifted: AtomicU8,
 }
 
 #[derive(Debug)]
@@ -52,12 +55,67 @@ pub(crate) enum WorkerVerdicts<'a> {
     Sized(RequestVerdicts<'a>),
 }
 
+type LiftCtx<'a, 'b> = (&'a Engine, &'a RequestFacts<'b>, Option<bool>);
+
 impl WorkerVerdicts<'_> {
+    #[inline(always)]
+    fn inner(&self) -> &Verdicts<'_> {
+        let (Self::Plain(v) | Self::Sized(RequestVerdicts(v, ..))) = self;
+        v
+    }
+
     #[inline(always)]
     pub(crate) fn as_dyn(&self) -> &dyn WorkerVerdict {
         match self {
             Self::Plain(v) => v,
             Self::Sized(v) => v,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_lifted(&self, on: u8) -> bool {
+        self.inner().lifted.load(Relaxed) & on != 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn active(&self, mask: u8, (engine, facts, canary): LiftCtx<'_, '_>) -> u8 {
+        let raw = self.inner().lifted.load(Relaxed);
+        if raw & mask == 0 {
+            0
+        } else {
+            raw & engine.overload_pools(facts, canary)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn lifted_or(&self, cur: LiftedVeto, on: u8, ctx: LiftCtx<'_, '_>) -> LiftedVeto {
+        if cur == LiftedVeto::None && self.active(on, ctx) & on != 0 {
+            LiftedVeto::Overload
+        } else {
+            cur
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn apply_lifted(
+        &self,
+        dec: &mut Decision,
+        enc: Option<&mut EncodePlaced>,
+        on: u8,
+        ctx: LiftCtx<'_, '_>,
+    ) {
+        let Decision::Pick(pick) = dec else { return };
+        let enc_used = enc.as_ref().is_some_and(|p| !p.encoders().is_empty());
+        let mask = on | if enc_used { 4 } else { 0 };
+        let active = self.active(mask, ctx);
+        if let Some(p) = enc.filter(|_| enc_used && active & 4 != 0) {
+            p.overload_lifted = true;
+        }
+        if pick.trace.lifted == LiftedVeto::None && active & mask != 0 {
+            pick.trace.lifted = LiftedVeto::Overload;
         }
     }
 }
@@ -92,6 +150,7 @@ impl Admitted {
             level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
             pools,
             shut: false,
+            lifted: AtomicU8::new(0),
         }
     }
 
@@ -178,11 +237,31 @@ impl Verdicts<'_> {
                 .ok_or(()),
         )
     }
+
+    #[cold]
+    #[inline(never)]
+    fn record_lift(&self, role: Role, pool: &PoolRecords, workers: &[Arc<dyn Worker>]) {
+        let bit = 1_u8 << (u8::from(role == Role::Decode) | (u8::from(role == Role::Encode) << 1));
+        let done = bit << 4;
+        if self.lifted.load(Relaxed) & done == 0 {
+            let mark = done
+                | if pool.all_worker_overloaded(workers) {
+                    bit
+                } else {
+                    0
+                };
+            self.lifted.fetch_or(mark, Relaxed);
+        }
+    }
 }
 
 impl WorkerVerdict for Verdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
         self.standing(role, key).map(|s| s.is_err())
+    }
+
+    fn note_lifted(&self, role: Role, pool: &PoolRecords, workers: &[Arc<dyn Worker>]) {
+        self.record_lift(role, pool, workers);
     }
 }
 
@@ -200,6 +279,10 @@ impl WorkerVerdict for RequestVerdicts<'_> {
                         && !rule.room_for(self.0.level, st, (self.1, self.2))
                 }),
         )
+    }
+
+    fn note_lifted(&self, role: Role, pool: &PoolRecords, workers: &[Arc<dyn Worker>]) {
+        self.0.record_lift(role, pool, workers);
     }
 }
 

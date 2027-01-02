@@ -293,3 +293,71 @@ fn an_empty_prefill_list_leaves_the_encoders_list_asked() {
         "the encoders' load limit is read"
     );
 }
+
+#[test]
+fn all_vetoed_encoders_under_load_limits_record_fallback_only_when_encoders_are_picked() {
+    use std::cell::Cell;
+
+    use smg_worker::runtime::PoolRoutingSummary;
+
+    use crate::engine::decision::LiftedVeto;
+
+    let mut document = by_turns();
+    for profile in document.profiles.values_mut() {
+        profile.filter = vec!["healthy".into(), "not-overloaded".into()];
+    }
+    let roles = json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 8, "metrics": [{ "name": "load.queued" }] }],
+    });
+    let engine = admitting(document, json!({ "load_limits": roles }));
+    let loads: HashMap<_, _> = (0..2)
+        .map(|at| {
+            (
+                format!("http://encoder-{at}:8000"),
+                one_rank_load_reqs_only(0, 0.0, 0.0),
+            )
+        })
+        .collect();
+    publish_reports(engine, &loads);
+    let mut three = Three::of([2, 2, 2], |_, _| false);
+    for side in 0..3 {
+        let workers = Arc::clone(&three.workers[side]);
+        let summary = PoolRoutingSummary::from_workers(&workers);
+        three.published[side] = PublishedList::with_summary(workers, summary);
+    }
+    let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
+    let item = EncodeItems {
+        keys: &KEYS,
+        ..EncodeItems::default()
+    };
+    let place_with = |encode: Option<EncodeItems<'static>>| {
+        let lifted = Cell::new(LiftedVeto::None);
+        let mut req = PlaceRequest {
+            priority: -100,
+            encode,
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(three.lists(said)))
+        };
+        req.lifted_veto_kept = Some(&lifted);
+        let placed = engine.place(&req).expect("places");
+        let enc_lifted = placed.encoders.overload_lifted();
+        drop(placed);
+        (req.lifted_veto(), enc_lifted)
+    };
+
+    assert!(three.workers[2][0].set_overloaded(true));
+    assert_eq!(place_with(Some(item)), (LiftedVeto::None, false));
+
+    assert!(three.workers[2][1].set_overloaded(true));
+    assert_eq!(
+        place_with(Some(item)),
+        (LiftedVeto::Overload, true),
+        "media request with all encoders vetoed under load limits must record overload fallback"
+    );
+    assert_eq!(
+        place_with(None),
+        (LiftedVeto::None, false),
+        "text-only request without encoders must not inherit encoder overload fallback"
+    );
+}

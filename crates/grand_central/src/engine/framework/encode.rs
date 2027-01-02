@@ -112,7 +112,7 @@ impl EncodeItems<'_> {
 pub struct EncodePlaced {
     encoders: Vec<Target>,
     one: bool,
-    overload_lifted: bool,
+    pub(crate) overload_lifted: bool,
 }
 
 impl EncodePlaced {

@@ -7521,3 +7521,73 @@ fn swept_as_defers_only_previously_staffed_rooms_outside_asked() {
         );
     }
 }
+
+#[test]
+fn concurrent_veto_clear_does_not_erase_observed_lift_from_trace() {
+    use super::WorkerVerdicts;
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            decision::{Decision, LiftedVeto, Pick, Targets},
+            records::PoolRecords,
+            view::RequestFacts,
+        },
+    };
+
+    let doc = PolicySpec::preset("round_robin").expect("preset");
+    let spec = AppliedSpec::validate(&doc).expect("valid");
+    let facts = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(enforce, |_| vec![queued_and_sent(4.0)], 1);
+    let records = PoolRecords::new(&room.workers, &spec, &room.clock);
+    let t0 = Instant::now();
+    assert!(room.workers[0].set_overloaded(true));
+    let loads = room.loads(&[(0, 0)], t0);
+    room.staffed(&loads, t0);
+
+    let verdicts = WorkerVerdicts::Plain(room.admitted.verdicts(&room.load_limits, Some(-100)));
+    assert_eq!(
+        verdicts.as_dyn().overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false)
+    );
+    verdicts
+        .as_dyn()
+        .note_lifted(Role::Single, &records, &room.workers);
+
+    assert!(room.workers[0].set_overloaded(false));
+    room.admitted
+        .swept(&room.clock, t0 + Duration::from_millis(10));
+
+    let mut targets = Targets::new();
+    targets.push(Target {
+        position: 0,
+        id: room.ids[0],
+        dp_rank: 0,
+        pair: None,
+    });
+    let mut decision = Decision::Pick(Pick {
+        targets,
+        ..Pick::default()
+    });
+    verdicts.apply_lifted(&mut decision, None, 1, (spec.engine(), &facts, None));
+    assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+
+    let unlifted = WorkerVerdicts::Plain(room.admitted.verdicts(&room.load_limits, Some(-100)));
+    assert_eq!(
+        unlifted.as_dyn().overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false)
+    );
+    unlifted
+        .as_dyn()
+        .note_lifted(Role::Single, &records, &room.workers);
+    assert_eq!(
+        unlifted.lifted_or(LiftedVeto::None, 1, (spec.engine(), &facts, None)),
+        LiftedVeto::None
+    );
+}

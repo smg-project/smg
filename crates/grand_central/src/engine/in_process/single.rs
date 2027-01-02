@@ -16,7 +16,10 @@ use super::{
 use crate::{
     document::AppliedSpec,
     engine::{
-        decision::{Decision, Shed, ShedReason, Trace, MAX_TARGETS, NO_STAGE, SUBSET_HINT, WIRES},
+        decision::{
+            Decision, LiftedVeto, Shed, ShedReason, Trace, MAX_TARGETS, NO_STAGE, SUBSET_HINT,
+            WIRES,
+        },
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
         demands::UnmetDemand,
         framework::{undecided, AloneAsks, Engine, PoolWord, RowTest},
@@ -35,6 +38,56 @@ thread_local! {
     pub(super) static TRIED: Cell<Vec<WorkerId>> = const { Cell::new(Vec::new()) };
 
     static IDS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+
+    static SINGLE_LIFTED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) struct LiftScope(bool);
+
+impl LiftScope {
+    #[inline(always)]
+    pub(super) fn enter() -> Self {
+        Self(SINGLE_LIFTED.replace(false))
+    }
+
+    #[inline(always)]
+    pub(super) fn take(self) -> bool {
+        let got = SINGLE_LIFTED.replace(self.0);
+        std::mem::forget(self);
+        got
+    }
+
+    #[inline(always)]
+    pub(super) fn apply(scope: Option<Self>, dec: &mut Decision) {
+        if scope.is_some_and(Self::take) {
+            mark_overload(dec);
+        }
+    }
+}
+
+impl Drop for LiftScope {
+    #[inline(always)]
+    fn drop(&mut self) {
+        SINGLE_LIFTED.set(self.0);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn mark_overload(dec: &mut Decision) {
+    if let Decision::Pick(p) = dec {
+        if p.trace.lifted == LiftedVeto::None {
+            p.trace.lifted = LiftedVeto::Overload;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_single_lift(engine: &Engine, facts: &RequestFacts<'_>) {
+    if engine.overload_pools(facts, None) & 1 != 0 {
+        SINGLE_LIFTED.set(true);
+    }
 }
 
 pub(super) const ID_RUN: u64 = 64;
@@ -755,6 +808,12 @@ pub(super) fn decide_lent(
             own, members, records, &live, facts, cx, maker, late, now, whole,
         )
     };
+    if verdicts
+        .as_ref()
+        .is_some_and(|v| !cx.overload_lifted && v.has_lifted(1))
+    {
+        record_single_lift(spec.engine(), facts);
+    }
     if let Some(meeting) = meeting {
         MEETING.set(meeting);
     }
