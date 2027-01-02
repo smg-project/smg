@@ -2182,12 +2182,7 @@ impl Worker for BasicWorker {
     }
 
     fn signal_connected(&self) {
-        if let Some(tx) = &self.connect_signal_tx {
-            let _ = tx.send(WorkerSignal::Connected(WorkerConnected {
-                url: self.url().to_string(),
-                revision: self.revision(),
-            }));
-        }
+        self.signal_connected_at(self.revision());
     }
 
     fn reset_circuit_breaker(&self) {

@@ -735,7 +735,11 @@ fn clear_unreachable_on_contact(
 ) {
     if !state.map_or_else(
         || worker.stall_reason() == Some(StallReason::Unreachable),
-        |s| s.unreachable_or_provisional() || s.has_deferred_wedged_clear(),
+        |s| {
+            s.unreachable_or_provisional()
+                || s.has_deferred_wedged_clear()
+                || s.needs_reconnect_signal()
+        },
     ) {
         return;
     }
@@ -745,16 +749,25 @@ fn clear_unreachable_on_contact(
     if state.is_some_and(|s| !is_of_same_engine(worker, s) || !live()) {
         return;
     }
-    if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
-        || state.is_some_and(WorkerRuntime::contact_failure_active)
-    {
+    let fail = state.is_some_and(WorkerRuntime::contact_failure_active);
+    let unreachable = stall_reason_of(worker, state) == Some(StallReason::Unreachable) && !fail;
+    let rev = if unreachable {
+        let rev = state.map(WorkerRuntime::revision);
+        set(worker, state, None, "contact");
+        if let Some((s, r)) = state.zip(rev) {
+            let _ = s.mark_reconnect_signal(r);
+        }
+        rev
+    } else {
         clear_deferred_wedged(worker, state, false);
-        return;
-    }
-    let rev = state.map(WorkerRuntime::revision);
-    set(worker, state, None, "contact");
+        state
+            .filter(|s| !fail && stall_reason_of(worker, Some(s)).is_none())
+            .and_then(WorkerRuntime::take_reconnect_signal)
+    };
     drop(liveness);
-    signal_if_demoted(worker, rev);
+    if unreachable || rev.is_some() {
+        signal_if_demoted(worker, rev);
+    }
 }
 
 /// Record freshness from a sibling transport without clearing primary transport failures or vetoes.
@@ -1114,7 +1127,7 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
                 let b = wedge_bound_given(state, wedge, Duration::ZERO);
                 wedged_by_pile(load, previous_load, a, b)
             }) {
-                s.commit_stall(s.engine_stalled(), true, (gen, ref_ms));
+                s.commit_local_stall(gen, ref_ms);
             } else {
                 clear_deferred_wedged(worker, state, false);
             }
@@ -1147,8 +1160,8 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
             ref_ms.map_or(Duration::ZERO, WorkerRuntime::age_of),
             wedge_bound(state, wedge),
         )
+        && state.is_none_or(|s| s.commit_provisional_local_stall(gen, ref_ms))
     {
-        let _ = state.map(|s| s.commit_stall(s.engine_stalled(), true, (gen, ref_ms)));
         set(
             worker,
             state,
@@ -1191,7 +1204,7 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
     }) {
         return;
     }
-    if !runtime.has_stall_or_provisional() {
+    if !runtime.has_stall_or_provisional() && !runtime.needs_reconnect_signal() {
         return;
     }
     with_live_worker(runtime, worker, true, |target| {
@@ -1201,17 +1214,26 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
         if !is_of_same_engine(target, runtime) || !BasicWorker::slot_live(worker, runtime) {
             return;
         }
+        let can = ok && !runtime.contact_failure_active();
+        let mut rev = None;
         match runtime.liveness_veto() {
-            Some(StallReason::Unreachable) if ok && !runtime.contact_failure_active() => {
-                let rev = Some(runtime.revision());
+            Some(StallReason::Unreachable) if can => {
+                let r = runtime.revision();
                 set(target, Some(runtime), None, "contact");
-                drop(liveness);
-                signal_if_demoted(target, rev);
+                let _ = runtime.mark_reconnect_signal(r);
+                rev = Some(r);
             }
             Some(StallReason::Wedged) if runtime.defer_wedged(tok, thresholds().0) => {
                 set(target, Some(runtime), None, "progress");
             }
             Some(StallReason::Wedged | StallReason::Unreachable) | None => {}
+        }
+        if rev.is_none() && can && runtime.liveness_veto().is_none() {
+            rev = runtime.take_reconnect_signal();
+        }
+        if rev.is_some() {
+            drop(liveness);
+            signal_if_demoted(target, rev);
         }
     });
 }
@@ -1349,7 +1371,8 @@ fn on_load_report_on(
     let previous = state.map_or(0, |state| state.swap_waiting_reqs(waiting));
     // The cold-shape grace arms no veto and lifts none: a worker vetoed before the longer prompt
     // reached it is judged as before until it produces.
-    let standing = stall_reason_of(worker, state).is_some();
+    let veto = stall_reason_of(worker, state);
+    let standing = veto.is_some();
     let grace = if standing {
         Duration::ZERO
     } else {
@@ -1371,17 +1394,22 @@ fn on_load_report_on(
         Silence::Poll => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
     };
     let q = !wedge.is_zero() && wedged_by_queue(tracked_load, waiting, previous, token_age, bound);
-    if pushed || q {
+    if pushed {
         if let Some(state) = state {
-            let _ = pushed.then(|| state.note_pushed_load_report());
-            if stall_reason_of(worker, Some(state)) != Some(StallReason::Unreachable) {
-                let pg = (pushed && !q && g.0 == std::ptr::from_ref(state).addr()).then_some(g.1);
-                state.commit_stall(engine_stalled, q, (pg.or(q_gen), ref_ms.filter(|_| q)));
+            state.note_pushed_load_report();
+            if veto != Some(StallReason::Unreachable) {
+                let pg = (g.0 == std::ptr::from_ref(state).addr()).then_some(g.1);
+                state.commit_engine_stall(engine_stalled, pg.or(q_gen).unwrap_or(0), true);
             }
         }
     }
-    match stall_reason_of(worker, state) {
+    let eng = pushed && engine_stalled && state.is_none_or(WorkerRuntime::engine_stalled);
+    let engine_stalled = engine_stalled || state.is_some_and(WorkerRuntime::engine_stalled);
+    match veto {
         Some(StallReason::Wedged) => {
+            if let Some(s) = state.filter(|_| q) {
+                s.commit_local_stall(q_gen, ref_ms);
+            }
             // A clock that restarted with this gateway's first dispatch is not progress while the
             // engine still reports silence.
             if !engine_stalled && token_age < wedge {
@@ -1392,14 +1420,17 @@ fn on_load_report_on(
         }
         Some(StallReason::Unreachable) => {}
         None => {
-            if pushed && engine_stalled {
+            if eng {
+                if let Some(s) = state.filter(|_| q) {
+                    let _ = s.commit_provisional_local_stall(q_gen, ref_ms);
+                }
                 set(
                     worker,
                     state,
                     Some(StallReason::Wedged),
                     "the engine reports no output for its in-flight requests",
                 );
-            } else if q {
+            } else if q && state.is_none_or(|s| s.commit_provisional_local_stall(q_gen, ref_ms)) {
                 set(
                     worker,
                     state,
@@ -8215,15 +8246,19 @@ pub(crate) mod tests {
 
                 check_resume_tx.send(()).unwrap();
                 check_thread.join().unwrap();
-                assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+                assert_eq!(
+                    w.stall_reason(),
+                    pre_wedged.then_some(StallReason::Wedged),
+                    "{url}: fresh token prevents a new local veto while pre-wedged stays Wedged until token resumes"
+                );
 
                 tok_resume_tx.send(()).unwrap();
                 tok_thread.join().unwrap();
                 assert_eq!(
-                w.stall_reason(),
-                None,
-                "{url}: late generation commit must not invalidate fresh token newer than silence sample"
-            );
+                    w.stall_reason(),
+                    None,
+                    "{url}: late generation commit must not invalidate fresh token newer than silence sample"
+                );
                 assert!(!rt.engine_stalled());
                 assert!(w.published_available());
                 assert!(w.is_available());
@@ -8293,7 +8328,7 @@ pub(crate) mod tests {
             let engine = format!("grpc://eng-prelock-rev-{name}:9000");
             let (tx, mut rx) = mpsc::unbounded_channel();
             let old = build(&url, &engine, "k1", tx.clone());
-            let new = build(&url, &engine, "k2", tx);
+            let new = build(&url, &engine, "k2", tx.clone());
             let registry = Arc::new(WorkerRegistry::new());
             let worker_id = registry.register(Arc::clone(&old)).expect("register old");
             old.set_status(WorkerStatus::NotReady);
@@ -8331,12 +8366,12 @@ pub(crate) mod tests {
             let new_rev = new.revision();
             assert!(new_rev > old_rev);
 
-            let connected = next_connected(&mut rx);
+            let sig = next_connected(&mut rx);
             assert_eq!(
-                connected.revision, old_rev,
+                sig.revision, old_rev,
                 "{name}: predecessor reconnect must emit its own revision, not replacement's"
             );
-            assert_ne!(connected.revision, new_rev);
+            assert_ne!(sig.revision, new_rev);
             assert_eq!(
                 rev_at_lock, old_rev,
                 "{name}: replacement must not bump shared revision before acquiring liveness_lock"
@@ -8344,7 +8379,7 @@ pub(crate) mod tests {
 
             // End-to-end promotion guard matching health/manager.rs:2122.
             assert_eq!(
-                registry.apply_if_revision(&worker_id, connected.revision, |w| {
+                registry.apply_if_revision(&worker_id, sig.revision, |w| {
                     let leaving = w.status() == WorkerStatus::Draining;
                     ((), (!leaving).then_some(WorkerStatus::Ready))
                 }),
@@ -8352,6 +8387,41 @@ pub(crate) mod tests {
                 "{name}: stale predecessor Connected signal must not promote unprobed replacement"
             );
             assert_eq!(new.status(), WorkerStatus::NotReady);
+
+            // A second stale predecessor contact must not consume pending recovery for new.
+            recover(&old, &rt);
+            assert!(
+                connected(&mut rx).is_none(),
+                "{name}: stale predecessor contact must not signal for replacement"
+            );
+
+            // Replacement's own contact carries new_rev and promotes the unprobed worker.
+            recover(&new, &rt);
+            let new_sig = connected(&mut rx).unwrap_or_else(|| {
+                panic!("{name}: replacement contact must emit Connected signal")
+            });
+            assert_eq!(new_sig.revision, new_rev);
+            assert_eq!(
+                registry.apply_if_revision(&worker_id, new_sig.revision, |w| {
+                    let leaving = w.status() == WorkerStatus::Draining;
+                    ((), (!leaving).then_some(WorkerStatus::Ready))
+                }),
+                Some(((), Some((WorkerStatus::NotReady, WorkerStatus::Ready)))),
+                "{name}: replacement Connected signal must promote unprobed replacement"
+            );
+            assert_eq!(new.status(), WorkerStatus::Ready);
+
+            // After promotion, a later health demotion without an outage must not signal across replacement.
+            new.set_status(WorkerStatus::NotReady);
+            let new2 = build(&url, &engine, "k3", tx);
+            assert!(registry.replace(&worker_id, Arc::clone(&new2)));
+            assert_eq!(new2.status(), WorkerStatus::NotReady);
+            recover(&new2, &rt);
+            assert!(
+                connected(&mut rx).is_none(),
+                "{name}: health demotion without outage must not signal across replacement"
+            );
+            assert_eq!(new2.status(), WorkerStatus::NotReady);
         }
 
         // 2. Post-unlock race: replacement runs between drop(liveness) and signal_if_demoted.
@@ -8531,5 +8601,171 @@ pub(crate) mod tests {
         run_case("grpc://w-old-tok-push-queue:9000", false, 1, |w, rt| {
             on_load_report(w, Some(rt), 1, None, false, None);
         });
+    }
+
+    #[test]
+    fn fresh_token_at_summary_hook_prevents_or_clears_local_wedge_veto() {
+        use std::cell::RefCell;
+
+        use crate::runtime::{tests::LIVENESS_LOCK_HOOK, SUMMARY_HOOK};
+
+        struct HookPause {
+            target: usize,
+            seen: usize,
+            hit: Option<std_mpsc::Sender<()>>,
+            resume: Option<std_mpsc::Receiver<()>>,
+        }
+
+        std::thread_local! {
+            static PAUSE: RefCell<Option<HookPause>> = const { RefCell::new(None) };
+        }
+
+        fn summary_pause_hook(point: u8) {
+            if point != 18 {
+                return;
+            }
+            let wait = PAUSE.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let state = borrow.as_mut()?;
+                state.seen += 1;
+                if state.seen == state.target {
+                    if let Some(tx) = state.hit.take() {
+                        tx.send(()).unwrap();
+                    }
+                    return state.resume.take();
+                }
+                None
+            });
+            if let Some(rx) = wait {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("hook resumed");
+            }
+        }
+
+        let build = |url: &str, count: usize| -> (Arc<dyn Worker>, Arc<WorkerRuntime>) {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            let rt = w.runtime_state().unwrap();
+            let old_ms = now_ms().saturating_sub(10_000).max(1);
+            for _ in 0..count {
+                rt.note_tracked_started_at(old_ms);
+            }
+            rt.set_progress_stamps_for_test(old_ms);
+            (w, rt)
+        };
+
+        type CheckFn = fn(&Arc<dyn Worker>, &Arc<WorkerRuntime>);
+        let cases: [(&str, usize, CheckFn); 2] = [
+            ("sweep", WEDGE_PILE, |w, _| sweep(w)),
+            ("poll", 1, |w, rt| on_load_poll(w, Some(rt), 1)),
+        ];
+
+        // 1. Fresh token arrives at first SUMMARY_HOOK(18) (between ref_ms sample and provisional
+        //    check), returns on the fast path, and prevents the local Wedged commit.
+        for (name, count, run_check) in cases {
+            let (w, rt) = build(&format!("grpc://w-hook1-{name}:9000"), count);
+            let (hit_tx, hit_rx) = std_mpsc::channel();
+            let (resume_tx, resume_rx) = std_mpsc::channel();
+            let (w_chk, rt_chk) = (Arc::clone(&w), Arc::clone(&rt));
+            let chk = thread::spawn(move || {
+                PAUSE.with(|c| {
+                    *c.borrow_mut() = Some(HookPause {
+                        target: 1,
+                        seen: 0,
+                        hit: Some(hit_tx),
+                        resume: Some(resume_rx),
+                    });
+                });
+                SUMMARY_HOOK.set(Some(summary_pause_hook));
+                run_check(&w_chk, &rt_chk);
+                SUMMARY_HOOK.set(None);
+                PAUSE.with(|c| *c.borrow_mut() = None);
+            });
+            hit_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("check paused at first SUMMARY_HOOK(18)");
+
+            on_token_progress_on(&rt, &w, now_ms());
+
+            resume_tx.send(()).unwrap();
+            chk.join().unwrap();
+            assert_eq!(
+                w.stall_reason(),
+                None,
+                "{name}: fresh token at first SUMMARY_HOOK(18) must prevent local Wedged veto"
+            );
+            assert!(w.published_available());
+            assert!(w.is_available());
+        }
+
+        // 2. Fresh token arrives after provisional Wedged is marked (at set()'s SUMMARY_HOOK(18)),
+        //    sees has_stall_or_provisional(), waits on liveness_lock, and clears the veto.
+        for (name, count, run_check) in cases {
+            let (w, rt) = build(&format!("grpc://w-hook2-{name}:9000"), count);
+            let (hit_tx, hit_rx) = std_mpsc::channel();
+            let (resume_tx, resume_rx) = std_mpsc::channel();
+            let (w_chk, rt_chk) = (Arc::clone(&w), Arc::clone(&rt));
+            let chk = thread::spawn(move || {
+                PAUSE.with(|c| {
+                    *c.borrow_mut() = Some(HookPause {
+                        target: 2,
+                        seen: 0,
+                        hit: Some(hit_tx),
+                        resume: Some(resume_rx),
+                    });
+                });
+                SUMMARY_HOOK.set(Some(summary_pause_hook));
+                run_check(&w_chk, &rt_chk);
+                SUMMARY_HOOK.set(None);
+                PAUSE.with(|c| *c.borrow_mut() = None);
+            });
+            hit_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("check paused at set() SUMMARY_HOOK(18) with provisional Wedged");
+
+            assert!(
+                rt.has_stall_or_provisional(),
+                "{name}: provisional Wedged bit must be visible to token fast path"
+            );
+            assert_eq!(
+                w.stall_reason(),
+                None,
+                "{name}: provisional Wedged bit must stay private from stall_reason readers"
+            );
+
+            let (tok_lock_tx, tok_lock_rx) = std_mpsc::channel();
+            let (w_tok, rt_tok) = (Arc::clone(&w), Arc::clone(&rt));
+            let tok = thread::spawn(move || {
+                let mut tx = Some(tok_lock_tx);
+                LIVENESS_LOCK_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        if let Some(tx) = tx.take() {
+                            tx.send(()).unwrap();
+                        }
+                    }));
+                });
+                on_token_progress_on(&rt_tok, &w_tok, now_ms());
+                LIVENESS_LOCK_HOOK.with(|slot| *slot.borrow_mut() = None);
+            });
+            tok_lock_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("token must leave fast path and block on liveness_lock");
+
+            resume_tx.send(()).unwrap();
+            chk.join().unwrap();
+            tok.join().unwrap();
+            assert_eq!(
+                w.stall_reason(),
+                None,
+                "{name}: fresh token synchronized via provisional Wedged must clear veto"
+            );
+            assert!(w.published_available());
+            assert!(w.is_available());
+        }
     }
 }

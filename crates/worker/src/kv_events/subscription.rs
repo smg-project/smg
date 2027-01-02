@@ -7114,6 +7114,130 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mixed_queue_and_engine_silence_push_after_token_keeps_local_wedge_and_allows_drained_recovery(
+    ) {
+        let run_case = |url: &str, pre_engine_stalled: bool, deliver_token: bool| {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            let registry = Arc::new(WorkerRegistry::new());
+            registry.register(Arc::clone(&w)).expect("register worker");
+            let monitor = Arc::new(WorkerMonitor::new(
+                Arc::clone(&registry),
+                Arc::new(LoadReaders::Blind),
+                1,
+                false,
+                false,
+            ));
+            let rt = w.runtime_state().unwrap();
+            rt.note_load_record();
+            if pre_engine_stalled {
+                rt.note_engine_stall(true);
+            }
+            w.set_stall(Some(StallReason::Wedged));
+
+            let old_ms = liveness::now_ms().saturating_sub(10_000).max(1);
+            rt.note_tracked_started_at(old_ms);
+            rt.set_progress_stamps_for_test(old_ms);
+
+            let (entered_tx, entered_rx) = std_mpsc::channel();
+            let (resume_tx, resume_rx) = std_mpsc::channel();
+            let pausing: Arc<dyn PushedLoadSink> = Arc::new(PausingLoadSink {
+                inner: Arc::clone(&monitor) as Arc<dyn PushedLoadSink>,
+                entered: Mutex::new(Some(entered_tx)),
+                resume: Mutex::new(Some(resume_rx)),
+            });
+            let w_load = Arc::clone(&w);
+            let sink_arc = Arc::clone(&pausing);
+            let handle = tokio::runtime::Handle::current();
+            let load_thread = std::thread::spawn(move || {
+                let _enter = handle.enter();
+                let sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&sink_arc);
+                let avail = parking_lot::Mutex::new(());
+                let sub = WorkerSubscription {
+                    worker: &w_load,
+                    worker_url: w_load.url(),
+                    roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&[
+                        Arc::clone(&w_load),
+                    ]))),
+                    role: Role::<Said>::Loads,
+                    model_id: "m",
+                    load_sink: Some(&sink),
+                    wake: None,
+                    avail: &avail,
+                    incarnation: AtomicU64::new(0),
+                };
+                let load = EngineLoad {
+                    running_requests: 1,
+                    waiting_requests: 1,
+                    engine_silence_ms: Some(5_000),
+                    engine_reports_steps: Some(true),
+                    load_only: true,
+                    ..Default::default()
+                };
+                let batch = KvEventBatch {
+                    sequence_number: 1,
+                    dp_rank: Some(0),
+                    load: Some(load.clone()),
+                    ..Default::default()
+                };
+                let now = Instant::now();
+                Rounds::forward_record(&sub, &batch, &load, now, now);
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("mixed push holding LoadGuard before on_load_report_on");
+
+            if deliver_token {
+                liveness::on_token_progress_on(&rt, &w, liveness::now_ms());
+                assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+                // Simulate advancing past the wedge bound after the token while stream stays active.
+                rt.set_progress_stamps_for_test(old_ms);
+            }
+
+            resume_tx.send(()).unwrap();
+            load_thread.join().unwrap();
+
+            assert_eq!(
+                w.stall_reason(),
+                Some(StallReason::Wedged),
+                "{url}: local queue veto must remain standing while stream is active"
+            );
+            assert_eq!(
+                rt.engine_stalled(),
+                !deliver_token,
+                "{url}: engine_stalled must be ordered by report receipt against post-receipt token"
+            );
+
+            rt.note_tracked_ended();
+            liveness::sweep(&w);
+            if deliver_token {
+                assert_eq!(
+                    w.stall_reason(),
+                    None,
+                    "{url}: drained worker must recover when pre-token engine_silence was obsolete"
+                );
+                assert!(w.published_available());
+                assert!(w.is_available());
+            } else {
+                assert_eq!(
+                    w.stall_reason(),
+                    Some(StallReason::Wedged),
+                    "{url}: genuine engine_silence without post-receipt token must keep drained worker Wedged"
+                );
+            }
+        };
+
+        run_case("grpc://w-mixed-local:9000", false, true);
+        run_case("grpc://w-mixed-pre-stalled:9000", true, true);
+        run_case("grpc://w-mixed-no-token:9000", false, false);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn applied_event_liveness_routes_to_event_rank_and_falls_back_to_carrier() {
         let workers: Vec<Arc<dyn Worker>> = (0..4)
             .map(|rank| {

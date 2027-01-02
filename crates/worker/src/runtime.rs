@@ -180,11 +180,13 @@ impl StallReason {
     }
 }
 
-const STALL_REASON_MASK: u8 = 0x7f;
+const STALL_REASON_MASK: u8 = 0x3f;
+const STALL_PROVISIONAL_WEDGED_BIT: u8 = 0x40;
 /// An uncommitted `Unreachable` in the stall byte, set only inside `note_contact_failure` (under
 /// `unreachable_since_ms` and `publish_lock`). `stall_reason()` masks it; a contact path tests it
 /// after moving the epoch, then waits on `liveness_lock` for that failure to commit or roll back.
 const STALL_PROVISIONAL_UNREACHABLE_BIT: u8 = 0x80;
+const STALL_PROVISIONAL_MASK: u8 = STALL_PROVISIONAL_UNREACHABLE_BIT | STALL_PROVISIONAL_WEDGED_BIT;
 
 /// The places of a worker's [`Facts`] in their word, a byte each. The bits above count their moves.
 const STATUS: u32 = 0;
@@ -1018,10 +1020,11 @@ pub struct WorkerRuntime {
     pushed_loads: AtomicBool,
     load_record_seq: AtomicU64,
     pub(crate) load_report_seq: AtomicU64,
-    engine_stalled: AtomicBool,
+    engine_stall_state: AtomicU64,
     engine_stall_gen: AtomicU64,
     stall_progress_ms: AtomicU64,
     deferred_wedged: AtomicU64,
+    reconnect_signal_rev: AtomicU64,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
     warmup_base_admitted_ms: AtomicU64,
@@ -1722,10 +1725,11 @@ impl WorkerRuntime {
             pushed_loads: AtomicBool::new(false),
             load_record_seq: AtomicU64::new(0),
             load_report_seq: AtomicU64::new(0),
-            engine_stalled: AtomicBool::new(false),
+            engine_stall_state: AtomicU64::new(0),
             engine_stall_gen: AtomicU64::new(0),
             stall_progress_ms: AtomicU64::new(0),
             deferred_wedged: AtomicU64::new(0),
+            reconnect_signal_rev: AtomicU64::new(0),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
             warmup_base_admitted_ms: AtomicU64::new(u64::MAX),
@@ -1922,7 +1926,52 @@ impl WorkerRuntime {
     }
 
     pub(crate) fn has_stall_or_provisional(&self) -> bool {
-        (self.facts.load(Ordering::Acquire) >> STALL) as u8 != 0
+        (self.facts.load(Ordering::SeqCst) >> STALL) as u8 != 0
+    }
+
+    pub(crate) fn commit_provisional_local_stall(
+        &self,
+        gen: Option<u64>,
+        ref_ms: Option<u64>,
+    ) -> bool {
+        if let Some(ms) = ref_ms {
+            self.move_fact(STALL, STALL_PROVISIONAL_WEDGED_BIT);
+            fence(Ordering::SeqCst);
+            if self.progress_reference_ms() > ms {
+                self.move_fact(STALL, 0);
+                return false;
+            }
+        }
+        self.commit_local_stall(gen, ref_ms);
+        true
+    }
+
+    pub(crate) fn needs_reconnect_signal(&self) -> bool {
+        let p = self.reconnect_signal_rev.load(Ordering::Acquire);
+        p != 0 && self.revision.load(Ordering::Acquire) >= p
+    }
+
+    pub(crate) fn mark_reconnect_signal(&self, rev: u64) -> Option<u64> {
+        let dem = |s| matches!(s, WorkerStatus::NotReady | WorkerStatus::Failed);
+        let next = u64::from(dem(self.status())) * rev.saturating_add(1);
+        self.reconnect_signal_rev.store(next, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        if next != 0 && !dem(self.status()) {
+            let _ = self.reconnect_signal_rev.compare_exchange(
+                next,
+                0,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            );
+            return None;
+        }
+        (next != 0).then_some(rev)
+    }
+
+    pub(crate) fn take_reconnect_signal(&self) -> Option<u64> {
+        self.needs_reconnect_signal()
+            .then(|| self.mark_reconnect_signal(self.revision()))
+            .flatten()
     }
 
     fn update_deferred(&self, f: impl FnMut(u64) -> Option<u64>) -> bool {
@@ -1987,6 +2036,9 @@ impl WorkerRuntime {
             return false;
         }
         self.deferred_wedged.fetch_and(SLOT_MASK | HOLD_MASK, RMW.0);
+        if reason == Some(StallReason::Unreachable) {
+            self.reconnect_signal_rev.store(0, Ordering::Release);
+        }
         *since = (reason == Some(StallReason::Unreachable))
             .then(super::health::liveness::now_ms)
             .unwrap_or(u64::MAX);
@@ -2466,7 +2518,7 @@ impl WorkerRuntime {
             return false;
         }
         self.pushed_loads.store(false, Ordering::Relaxed);
-        self.engine_stalled.store(false, Ordering::Relaxed);
+        self.note_engine_stall(false);
         true
     }
 
@@ -2517,23 +2569,51 @@ impl WorkerRuntime {
     }
 
     pub fn note_engine_stall(&self, stalled: bool) {
-        self.commit_stall(stalled, false, (None, None));
-    }
-
-    pub(crate) fn commit_stall(&self, stalled: bool, wedged: bool, at: (Option<u64>, Option<u64>)) {
-        self.engine_stalled.store(stalled, Ordering::Relaxed);
-        if stalled || wedged {
-            let (gen, ms) = at;
-            let g = gen.unwrap_or_else(|| self.load_report_seq.fetch_add(1, Ordering::SeqCst) + 1);
-            self.engine_stall_gen.fetch_max(g, Ordering::Release);
-            let _ = ms.map(|m| self.stall_progress_ms.fetch_max(m, Ordering::Release));
-            let clear = |c| c & !(DRAINED_BIT | (u64::from(c & GEN_MASK <= g) * GEN_MASK));
-            self.update_deferred(|c| Some(clear(c)));
+        if stalled {
+            let g = self.load_report_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.commit_engine_stall(true, g, false);
+        } else {
+            self.engine_stall_state.fetch_and(!1, Ordering::AcqRel);
         }
     }
 
+    fn clear_deferred_up_to(&self, g: u64) {
+        let clear = |c| c & !(DRAINED_BIT | (u64::from(c & GEN_MASK <= g) * GEN_MASK));
+        self.update_deferred(|c| Some(clear(c)));
+    }
+
+    fn set_engine_stall(&self, gen: u64, stalled: bool) -> bool {
+        let next = (gen << 1) | u64::from(stalled);
+        self.engine_stall_state
+            .try_update(RMW.0, RMW.1, |c| ((c >> 1) <= gen).then_some(next))
+            .is_ok()
+    }
+
+    pub(crate) fn commit_engine_stall(&self, stalled: bool, g: u64, check_def: bool) {
+        let def = u64::from(check_def) * (self.deferred_wedged.load(RMW.1) & GEN_MASK);
+        let ok = if def > g {
+            self.set_engine_stall(def - 1, false);
+            false
+        } else {
+            self.set_engine_stall(g, stalled)
+        };
+        if stalled && (def > g || ok) {
+            self.engine_stall_gen.fetch_max(g, Ordering::Release);
+            if def <= g {
+                self.clear_deferred_up_to(g);
+            }
+        }
+    }
+
+    pub(crate) fn commit_local_stall(&self, gen: Option<u64>, ref_ms: Option<u64>) {
+        let g = gen.unwrap_or_else(|| self.load_report_seq.fetch_add(1, Ordering::SeqCst) + 1);
+        self.engine_stall_gen.fetch_max(g, Ordering::Release);
+        let _ = ref_ms.map(|m| self.stall_progress_ms.fetch_max(m, Ordering::Release));
+        self.clear_deferred_up_to(g);
+    }
+
     pub fn engine_stalled(&self) -> bool {
-        self.engine_stalled.load(Ordering::Relaxed)
+        self.engine_stall_state.load(Ordering::Acquire) & 1 != 0
     }
 
     /// Time without a token or completion, counted from the later of the last one and the start of
@@ -2663,7 +2743,7 @@ impl WorkerRuntime {
 
     pub(super) fn facts(&self) -> Facts {
         summary_hook(18);
-        const PRIVATE: u64 = (STALL_PROVISIONAL_UNREACHABLE_BIT as u64) << STALL;
+        const PRIVATE: u64 = (STALL_PROVISIONAL_MASK as u64) << STALL;
         Facts(self.facts.load(Ordering::Acquire) & !PRIVATE)
     }
 
@@ -2684,7 +2764,7 @@ impl WorkerRuntime {
     /// changes nothing but the private bit is no move.
     fn move_fact(&self, fact: u32, to: u8) -> u8 {
         let step = |word: u64| match (word >> fact) as u8 ^ to {
-            by @ (0 | STALL_PROVISIONAL_UNREACHABLE_BIT) => word ^ (u64::from(by) << fact),
+            by if by & !STALL_PROVISIONAL_MASK == 0 => word ^ (u64::from(by) << fact),
             by => (word ^ (u64::from(by) << fact)).wrapping_add(MOVE),
         };
         (self.facts.update(Ordering::AcqRel, Ordering::Acquire, step) >> fact) as u8
@@ -2711,6 +2791,10 @@ impl WorkerRuntime {
             self.drained_at.store(self.revision(), Ordering::Release);
         }
         self.move_fact(STATUS, status as u8);
+        if !matches!(status, WorkerStatus::NotReady | WorkerStatus::Failed) {
+            fence(Ordering::SeqCst);
+            self.reconnect_signal_rev.store(0, Ordering::SeqCst);
+        }
         self.status_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
