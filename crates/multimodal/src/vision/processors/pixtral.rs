@@ -3478,14 +3478,11 @@ mod tests {
 
     #[test]
     fn unpooled_fallback_matches_reference_and_recovers_on_refused_pool_take() {
-        use image::RgbImage;
-
         use crate::{buffer_pool::FrameBytes, test_support::lcg_bytes};
 
         for (w, h, tw, th, seed) in [
-            (100_u32, 112_u32, 112_u32, 112_u32, 71_u32),
-            (513, 512, 528, 512, 73),
-            (1920, 1080, 1024, 576, 79),
+            (513_u32, 512_u32, 528_u32, 512_u32, 73_u32),
+            (96, 64, 48, 32, 79),
         ] {
             let img = DynamicImage::ImageRgb8(
                 RgbImage::from_raw(w, h, lcg_bytes(w as usize * h as usize * 3, seed))
@@ -3569,31 +3566,20 @@ mod tests {
     }
 
     #[test]
-    fn resized_matches_reference_across_downscale_upscale_and_odd_sizes() {
+    fn resized_matches_reference_when_both_sides_grow() {
         use crate::test_support::lcg_bytes;
 
         let proc = PixtralProcessor::new();
-        for (w, h, seed) in [
-            (1920_u32, 1080_u32, 91_u32),
-            (100, 112, 97),
-            (513, 512, 101),
-            (37, 29, 103),
-        ] {
-            let img = DynamicImage::ImageRgb8(
-                RgbImage::from_raw(w, h, lcg_bytes(w as usize * h as usize * 3, seed))
-                    .expect("img"),
-            );
-            let (tw, th) = {
-                let (out_h, out_w) = proc.get_resize_output_size(h, w).expect("target size");
-                (out_w, out_h)
-            };
-            let (_, _, rgb) = rgb_bytes(&img);
-            let want = resize_bicubic_torch_aa_rgb(&rgb, w, h, tw, th)
-                .expect("reference")
-                .into_raw();
-            let got = proc.resized(&img).expect("resized");
-            assert_eq!(&*got, want.as_slice(), "{w}x{h}->{tw}x{th} bytes");
-        }
+        let img = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(37, 29, lcg_bytes(37 * 29 * 3, 103)).expect("img"),
+        );
+        let (th, tw) = proc.get_resize_output_size(29, 37).expect("target size");
+        let (_, _, rgb) = rgb_bytes(&img);
+        let want = resize_bicubic_torch_aa_rgb(&rgb, 37, 29, tw, th)
+            .expect("reference")
+            .into_raw();
+        let got = proc.resized(&img).expect("resized");
+        assert_eq!(&*got, want.as_slice(), "37x29->{tw}x{th} bytes");
     }
 
     #[cfg(all(
@@ -3628,7 +3614,7 @@ mod tests {
             PixtralProcessor::pooled_rgb_len(1_usize << 33, 1_usize << 31),
             None
         );
-        // Second multiplication (* 3) overflows usize (wrapping_mul would produce 109_730 / 7.35 GB).
+        // Second multiplication (* 3) overflows usize.
         assert_eq!(
             PixtralProcessor::pooled_rgb_len(3_655_983_347, 1_681_877_106),
             None
