@@ -6,6 +6,7 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 
 use super::{
     data::{DpInfo, WorkerKind, WorkerRegistrationWorkflowData},
+    detect_connection::registration_transport,
     host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
     reach::{connect_grpc_for_probe, grpc_probe, http_base_url},
     registration::DISCOVER_DP_STEP,
@@ -20,6 +21,7 @@ use crate::{
         counts::FetchFailure,
         monitor::{NativeLoads, WorkerMonitor, ENGINE_LOADS_ROUTE},
     },
+    runtime_profile::RuntimeProfile,
     worker::{EngineDial, WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
@@ -50,7 +52,7 @@ fn model_id_from_labels(labels: &HashMap<String, String>) -> String {
         .unwrap_or_else(|| UNKNOWN_MODEL_ID.to_string())
 }
 
-fn zmq_dp_info(config: &WorkerSpec, labels: &HashMap<String, String>) -> DpInfo {
+pub(super) fn zmq_dp_info(config: &WorkerSpec, labels: &HashMap<String, String>) -> DpInfo {
     DpInfo {
         dp_size: config.dp_size.unwrap_or(1).max(1),
         model_id: model_id_from_labels(labels),
@@ -79,19 +81,19 @@ fn dp_info_of(
     }
 }
 
-/// A vLLM servicer may start above rank zero. A policy refusal must stop registration even when an
+/// A servicer may start above rank zero. A policy refusal must stop registration even when an
 /// unconfirmed width would give a single worker.
-async fn vllm_fallback_width<H: WorkflowHost>(
+async fn grpc_fallback_width<H: WorkflowHost>(
     host: &H,
     url: &str,
+    runtime: RuntimeType,
     count: usize,
     dial: &EngineDial,
 ) -> Result<Option<usize>, String> {
     let connector = host.engine_connector();
     dial.check_grpc_with_tls(url, connector.supports_tls())?;
     let read = async {
-        let connection =
-            connect_grpc_for_probe(connector.as_ref(), url, RuntimeType::Vllm, dial).await?;
+        let connection = connect_grpc_for_probe(connector.as_ref(), url, runtime, dial).await?;
         let loads = connection
             .get_loads()
             .await
@@ -143,6 +145,81 @@ fn plain_worker_warning(url: &str, ranks: usize, read: &str) -> String {
     )
 }
 
+pub(super) async fn discover_grpc_dp<H: WorkflowHost>(
+    host: &H,
+    data: &WorkerRegistrationWorkflowData<H>,
+) -> WorkflowResult<Option<DpInfo>> {
+    let (config, labels) = (&data.config, &data.discovered_labels);
+    let guard = data.check_pool_tls_guard(DISCOVER_DP_STEP)?;
+    let profile = data
+        .detected_runtime_type
+        .as_deref()
+        .and_then(RuntimeProfile::by_str)
+        .filter(|p| p.supports_grpc_dp_width_fallback());
+    let mut fallback = None;
+    if let (Some(profile), Some(count)) = (profile, config.dp_size) {
+        if count > 1 && !labels.contains_key("dp_size") && !labels.contains_key("attn_dp_size") {
+            let dial = EngineDial::for_key(config.api_key.as_deref()).with_policy_guard(guard);
+            fallback = grpc_fallback_width(host, &config.url, profile.runtime(), count, &dial)
+                .await
+                .map_err(|message| WorkflowError::StepFailed {
+                    step_id: StepId::new(DISCOVER_DP_STEP),
+                    message,
+                })?;
+        }
+    }
+    Ok(dp_info_of(labels, &config.url, fallback))
+}
+
+pub(super) async fn discover_http_dp<H: WorkflowHost>(
+    host: &H,
+    data: &WorkerRegistrationWorkflowData<H>,
+    rank_aware: bool,
+) -> WorkflowResult<Option<DpInfo>> {
+    let (config, labels) = (&data.config, &data.discovered_labels);
+    let runtime = data.detected_runtime_type.as_deref();
+    if !rank_aware {
+        // HTTP prefill chooses a rank for a bootstrap room within a grouped worker.
+        let keep = config.worker_type == WorkerType::Prefill && runtime.is_some_and(reports_dp);
+        return Ok(keep
+            .then(|| dp_info_of(labels, &config.url, None))
+            .flatten());
+    }
+    if !runtime.is_some_and(reports_dp) {
+        debug!(
+            "No DP size is read for {} HTTP workers ({}); registering as a single \
+             non-DP worker",
+            runtime.unwrap_or("unknown"),
+            Endpoint::redacted_str(&config.url)
+        );
+        return Ok(None);
+    }
+    let Some(info) = dp_info_of(labels, &config.url, config.dp_size) else {
+        return Ok(None);
+    };
+    if info.dp_size <= 1 {
+        return Ok(Some(info));
+    }
+    let (client, base) = data.http_target(DISCOVER_DP_STEP)?;
+    let url = base.as_deref().unwrap_or(&config.url);
+    let rt = runtime
+        .and_then(|id| id.parse().ok())
+        .unwrap_or(config.runtime_type);
+    let read = WorkerMonitor::<H::Generation>::read_engine_loads(
+        host.engine_connector().as_ref(),
+        rt,
+        &client,
+        &http_base_url(url),
+        config.api_key.as_deref(),
+    )
+    .await;
+    if let Some(read) = read.and_then(|loads| missing_rank_loads(&loads, info.dp_size)) {
+        warn!("{}", plain_worker_warning(&config.url, info.dp_size, read));
+        return Ok(None);
+    }
+    Ok(Some(info))
+}
+
 /// Unless the host's connector keeps a load source for it, an HTTP worker of several ranks keeps
 /// its shape only if one read of its load route holds a row for every rank; its rank workers read
 /// loads there alone.
@@ -163,88 +240,17 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
         let rank_aware = host
             .registration_settings()
             .dp_aware_for(config.worker_type);
-        let labels = &context.data.discovered_labels;
-        let dp_info = match context.data.connection_mode {
-            // HTTP prefill can still choose a rank for a bootstrap room within a grouped worker, so
-            // it needs the reported width without the load probe.
-            Some(ConnectionMode::Http)
-                if !rank_aware && config.worker_type == WorkerType::Prefill =>
-            {
-                context
-                    .data
-                    .detected_runtime_type
-                    .as_deref()
-                    .filter(|runtime| reports_dp(runtime))
-                    .and_then(|_| dp_info_of(labels, &config.url, None))
+        let dp_info = match context
+            .data
+            .connection_mode
+            .or_else(|| rank_aware.then(ConnectionMode::default))
+        {
+            Some(mode) => {
+                registration_transport(mode)
+                    .discover_dp(host.as_ref(), &context.data, rank_aware)
+                    .await?
             }
-            _ if !rank_aware => None,
-            // The vLLM wire accepts rank pins independently of its width report.
-            Some(ConnectionMode::Grpc) => {
-                let policy_guard = context.data.check_pool_tls_guard(DISCOVER_DP_STEP)?;
-                let fallback = match (
-                    context.data.detected_runtime_type.as_deref(),
-                    config.dp_size,
-                ) {
-                    (Some("vllm"), Some(count))
-                        if count > 1
-                            && !labels.contains_key("dp_size")
-                            && !labels.contains_key("attn_dp_size") =>
-                    {
-                        let dial = EngineDial::for_key(config.api_key.as_deref())
-                            .with_policy_guard(policy_guard);
-                        vllm_fallback_width(host.as_ref(), &config.url, count, &dial)
-                            .await
-                            .map_err(|message| WorkflowError::StepFailed {
-                                step_id: StepId::new(DISCOVER_DP_STEP),
-                                message,
-                            })?
-                    }
-                    _ => None,
-                };
-                dp_info_of(labels, &config.url, fallback)
-            }
-            Some(ConnectionMode::Zmq) => Some(zmq_dp_info(config, labels)),
-            _ => {
-                let runtime = context.data.detected_runtime_type.as_deref();
-                if runtime.is_some_and(reports_dp) {
-                    match dp_info_of(labels, &config.url, config.dp_size) {
-                        Some(info) if info.dp_size > 1 => {
-                            let (client, request_base_url) =
-                                context.data.http_target(DISCOVER_DP_STEP)?;
-                            let request_url = request_base_url.as_deref().unwrap_or(&config.url);
-                            let read = WorkerMonitor::<H::Generation>::read_engine_loads(
-                                host.engine_connector().as_ref(),
-                                runtime
-                                    .and_then(|id| id.parse().ok())
-                                    .unwrap_or(config.runtime_type),
-                                &client,
-                                &http_base_url(request_url),
-                                config.api_key.as_deref(),
-                            )
-                            .await;
-                            match read.and_then(|loads| missing_rank_loads(&loads, info.dp_size)) {
-                                None => Some(info),
-                                Some(read) => {
-                                    warn!(
-                                        "{}",
-                                        plain_worker_warning(&config.url, info.dp_size, read)
-                                    );
-                                    None
-                                }
-                            }
-                        }
-                        shape => shape,
-                    }
-                } else {
-                    debug!(
-                        "No DP size is read for {} HTTP workers ({}); registering as a single \
-                         non-DP worker",
-                        runtime.unwrap_or("unknown"),
-                        Endpoint::redacted_str(&config.url)
-                    );
-                    None
-                }
-            }
+            None => None,
         };
 
         if let Some(dp_info) = &dp_info {

@@ -493,3 +493,549 @@ fn the_values_above_every_cap_are_warned_of_at_the_start() {
     assert_eq!(warned(&started(r#","tenants":{"acme":{}}"#)), 0);
     assert_eq!(warned(&started("")), 0);
 }
+
+#[test]
+fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
+    fn bucket_rows(said: &str) -> Vec<&str> {
+        said.lines()
+            .filter(|line| line.contains("only scores `prefill`"))
+            .map(|line| line.split_once(" WARN ").map_or(line, |(_, row)| row))
+            .collect()
+    }
+    fn one_bucket_row<'a>(said: &'a str, label: &str) -> &'a str {
+        let rows = bucket_rows(said);
+        assert_eq!(rows.len(), 1, "{label}: {said}");
+        rows[0]
+    }
+    let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
+    let parse = |json: &str| serde_json::from_str::<PolicySpec>(json).expect("a valid document");
+    let validated = |mut document: PolicySpec, number: u64| {
+        document.generation = number;
+        AppliedSpec::validate(&document).expect("the document validates")
+    };
+    let started = |document: PolicySpec| logged(|| _ = InProcess::new(validated(document, 1)));
+
+    let mut spec = None;
+    let said = logged(|| spec = Some(validated(preset("bucket"), 1)));
+    assert!(
+        bucket_rows(&said).is_empty(),
+        "validation is silent: {said}"
+    );
+    let spec = spec.expect("validated bucket preset");
+    let at_door = logged(|| InProcess::warn_of_start(&spec));
+    let door_row = one_bucket_row(&at_door, "warn_of_start");
+    for expected in ["outside `prefill`", "0.0", "random routing", "generation=1"] {
+        assert!(door_row.contains(expected), "{expected}: {door_row}");
+    }
+    assert!(
+        door_row.ends_with("bindings=0 (single, profile bucket)"),
+        "exact bindings: {door_row}"
+    );
+    let mut engine = None;
+    let at_start = logged(|| engine = Some(InProcess::new(spec)));
+    assert_eq!(bucket_rows(&at_door), bucket_rows(&at_start));
+    let engine = engine.expect("engine started");
+    let on_apply = logged(|| {
+        engine
+            .apply(validated(preset("bucket"), 2))
+            .expect("higher generation applies");
+    });
+    let apply_row = one_bucket_row(&on_apply, "apply");
+    assert!(apply_row.contains("generation=2"), "{apply_row}");
+    assert!(
+        apply_row.ends_with("bindings=0 (single, profile bucket)"),
+        "{apply_row}"
+    );
+    let store = MemoryStore::new();
+    let on_store = logged(|| {
+        store
+            .apply(validated(preset("bucket"), 1))
+            .expect("store applies generation 1");
+    });
+    let store_row = one_bucket_row(&on_store, "store apply");
+    assert!(
+        store_row.ends_with("bindings=0 (single, profile bucket)"),
+        "{store_row}"
+    );
+
+    for implicit in [
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"b":{"filter":["healthy"],"score":["bucket"],"pick":"best"}}}"#,
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"b":{"filter":["healthy"],
+              "score":[{"bucket":{"abs_threshold":32,"rel_threshold":2.0,"adjust_interval_s":10}}],
+              "pick":"best"}}}"#,
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"b":{"filter":["healthy"],"score":["bucket","least-load"],"pick":"best"}}}"#,
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"b":{"filter":["healthy"],"score":["bucket","bucket","bucket"],"pick":"best"}}}"#,
+    ] {
+        let said = started(parse(implicit));
+        let row = one_bucket_row(&said, implicit);
+        assert!(row.ends_with("bindings=0 (single, profile b)"), "{row}");
+    }
+
+    let with_bucket = |mut document: PolicySpec| {
+        let profile = preset("bucket")
+            .profiles
+            .into_values()
+            .next()
+            .expect("bucket profile");
+        document.profiles.insert("b".into(), profile);
+        document
+    };
+    let canary = |profile: &str| CanarySpec {
+        profile: profile.into(),
+        percent: Some(10),
+        tenants: Vec::new(),
+        header: None,
+    };
+    let mut compare_single = with_bucket(preset("round_robin"));
+    compare_single.bindings[0].compare = Some(ShadowSpec::Profile("b".into()));
+    let said = started(compare_single);
+    assert!(one_bucket_row(&said, "single compare").ends_with("bindings=0 (single, profile b)"));
+
+    let mut canary_single = with_bucket(preset("round_robin"));
+    canary_single.bindings[0].canary = Some(canary("b"));
+    let said = started(canary_single);
+    assert!(one_bucket_row(&said, "single canary").ends_with("bindings=0 (single, profile b)"));
+
+    let mut same_twice = preset("bucket");
+    same_twice.bindings[0].canary = Some(canary("bucket"));
+    let said = started(same_twice);
+    let row = one_bucket_row(&said, "dedup same profile on single");
+    assert!(
+        row.ends_with("bindings=0 (single, profile bucket)"),
+        "{row}"
+    );
+
+    let mut all_three = with_bucket(preset("bucket"));
+    let cmp_profile = all_three.profiles["b"].clone();
+    all_three.profiles.insert("b_cmp".into(), cmp_profile);
+    all_three.bindings[0].compare = Some(ShadowSpec::Profile("b_cmp".into()));
+    all_three.bindings[0].canary = Some(canary("b"));
+    let said = started(all_three);
+    let row = one_bucket_row(&said, "distinct profiles on single");
+    assert!(
+        row.ends_with(
+            "bindings=0 (single, profile b), 0 (single, profile b_cmp), 0 (single, profile bucket)"
+        ),
+        "{row}"
+    );
+
+    let pair = |p, d| PolicySpec::pair_presets(p, d).expect("pair presets");
+    let epd = |e, p, d| PolicySpec::epd_presets(e, p, d).expect("epd presets");
+    let prefill_pair = validated(pair("bucket", "round_robin"), 1);
+    assert!(
+        bucket_rows(&logged(|| InProcess::warn_of_start(&prefill_pair))).is_empty(),
+        "pd-pair prefill emits zero warnings via warn_of_start"
+    );
+    assert!(
+        bucket_rows(&logged(|| _ = InProcess::new(prefill_pair))).is_empty(),
+        "pd-pair prefill emits zero warnings at start"
+    );
+    assert!(
+        bucket_rows(&started(epd("round_robin", "bucket", "round_robin"))).is_empty(),
+        "epd prefill emits zero warnings"
+    );
+
+    let said = started(pair("round_robin", "bucket"));
+    assert!(
+        one_bucket_row(&said, "pd-pair decode").ends_with("bindings=0 (decode, profile decode)")
+    );
+
+    let said = started(pair("bucket", "bucket"));
+    assert!(one_bucket_row(&said, "pd-pair both sides")
+        .ends_with("bindings=0 (decode, profile decode)"));
+
+    let side_map = |side: &str| BTreeMap::from([(side.to_owned(), "b".to_owned())]);
+    let mut compare_prefill = with_bucket(pair("round_robin", "round_robin"));
+    compare_prefill.bindings[0].compare = Some(ShadowSpec::Sides(side_map("prefill")));
+    assert!(
+        bucket_rows(&started(compare_prefill)).is_empty(),
+        "pd-pair compare prefill emits zero warnings"
+    );
+    let mut compare_decode = with_bucket(pair("round_robin", "round_robin"));
+    compare_decode.bindings[0].compare = Some(ShadowSpec::Sides(side_map("decode")));
+    let said = started(compare_decode);
+    assert!(
+        one_bucket_row(&said, "pd-pair compare decode").ends_with("bindings=0 (decode, profile b)")
+    );
+
+    let follow = StageRegistry::builtin().following_first_decisions();
+    let mut canary_prefill = with_bucket(pair("round_robin", "round_robin"));
+    canary_prefill.bindings[0].canary = Some(
+        serde_json::from_str(r#"{"profile":{"prefill":"b"},"percent":10}"#)
+            .expect("prefill canary"),
+    );
+    let applied = AppliedSpec::validate_in(&canary_prefill, &follow, &[]).expect("valid");
+    assert!(
+        bucket_rows(&logged(|| InProcess::warn_of_start(&applied))).is_empty(),
+        "pd-pair canary prefill emits zero warnings"
+    );
+    let mut canary_decode = with_bucket(pair("round_robin", "round_robin"));
+    canary_decode.bindings[0].canary = Some(
+        serde_json::from_str(r#"{"profile":{"decode":"b"},"percent":10}"#).expect("decode canary"),
+    );
+    let applied = AppliedSpec::validate_in(&canary_decode, &follow, &[]).expect("valid");
+    let said = logged(|| InProcess::warn_of_start(&applied));
+    assert!(
+        one_bucket_row(&said, "pd-pair canary decode").ends_with("bindings=0 (decode, profile b)")
+    );
+
+    let said = started(epd("bucket", "round_robin", "round_robin"));
+    assert!(one_bucket_row(&said, "epd encode").ends_with("bindings=0 (encode, profile encode)"));
+    let said = started(epd("round_robin", "round_robin", "bucket"));
+    assert!(one_bucket_row(&said, "epd decode").ends_with("bindings=0 (decode, profile decode)"));
+    let said = started(epd("bucket", "bucket", "bucket"));
+    assert!(one_bucket_row(&said, "epd encode+decode")
+        .ends_with("bindings=0 (decode, profile decode), 0 (encode, profile encode)"));
+
+    let mixed = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{
+              "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+              "rr":{"filter":["healthy"],"pick":"round-robin"}
+            },
+            "bindings":[
+              {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"b","decode":"rr"}},
+              {"match":{"model":"*"},"profile":"b"}
+            ]}"#,
+    );
+    let said = started(mixed);
+    let row = one_bucket_row(&said, "mixed bindings");
+    assert!(row.ends_with("bindings=1 (single, profile b)"), "{row}");
+
+    let both_warn = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{
+              "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+              "rr":{"filter":["healthy"],"pick":"round-robin"}
+            },
+            "bindings":[
+              {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"b","decode":"b"}},
+              {"match":{"model":"*"},"profile":"b"}
+            ]}"#,
+    );
+    let said = started(both_warn);
+    let row = one_bucket_row(&said, "two bindings both warn");
+    assert!(
+        row.ends_with("bindings=0 (decode, profile b), 1 (single, profile b)"),
+        "{row}"
+    );
+
+    let unreferenced = with_bucket(preset("round_robin"));
+    assert!(
+        bucket_rows(&started(unreferenced)).is_empty(),
+        "unreferenced bucket profile under override: locked emits zero warnings"
+    );
+
+    let naming = StageRegistry::builtin().naming_profiles();
+    for (label, json, expected) in [
+        (
+            "override allowed on single",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{
+                  "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                  "rr":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[{"match":{"model":"*"},"profile":"rr","override":"allowed"}]}"#,
+            "bindings=0 (single, override, profile b)",
+        ),
+        (
+            "override allowed on single beside valid pd-pair prefill bucket",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{
+                  "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                  "rr":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                  {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"b","decode":"rr"}},
+                  {"match":{"model":"*"},"profile":"rr","override":"allowed"}
+                ]}"#,
+            "bindings=1 (single, override, profile b)",
+        ),
+        (
+            "override allowed on pd-pair",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{
+                  "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                  "rr":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                             "profile":{"prefill":"rr","decode":"rr"},"override":"allowed"}]}"#,
+            "bindings=0 (decode, override, profile b)",
+        ),
+        (
+            "override allowed on pd-pair already naming decode directly deduplicates to direct",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{
+                  "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                  "rr":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                             "profile":{"prefill":"rr","decode":"b"},"override":"allowed"}]}"#,
+            "bindings=0 (decode, profile b)",
+        ),
+        (
+            "override allowed on epd leaves encode alone",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{
+                  "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                  "rr":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[{"match":{"model":"*"},"plan":"epd",
+                             "profile":{"encode":"rr","prefill":"rr","decode":"rr"},
+                             "override":"allowed"}]}"#,
+            "bindings=0 (decode, override, profile b)",
+        ),
+    ] {
+        let doc = parse(json);
+        let applied = AppliedSpec::validate_in(&doc, &naming, &[]).expect("valid override spec");
+        let said = logged(|| InProcess::warn_of_start(&applied));
+        let row = one_bucket_row(&said, label);
+        assert!(row.ends_with(expected), "{label}: {row}");
+    }
+
+    let full_canary = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":2,
+            "profiles":{
+              "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+              "rr":{"filter":["healthy"],"pick":"round-robin"}
+            },
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                         "profile":{"prefill":"rr","decode":"b"},
+                         "canary":{"profile":{"decode":"rr"},"percent":100},
+                         "override":"allowed"}]}"#,
+    );
+    let mut before_canary = full_canary.clone();
+    before_canary.generation = 1;
+    before_canary.bindings[0].canary = None;
+    let follow_and_name = StageRegistry::builtin()
+        .following_first_decisions()
+        .naming_profiles();
+    let before =
+        AppliedSpec::validate_in(&before_canary, &follow_and_name, &[]).expect("valid base spec");
+    let after =
+        AppliedSpec::validate_in(&full_canary, &follow_and_name, &[]).expect("valid 100% canary");
+    let names: Vec<String> = after
+        .engine()
+        .profiles()
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    {
+        use smg_worker::{
+            identity::{basic::Worker, builder::BasicWorkerBuilder},
+            runtime::PoolRoutingSummary,
+            test_support::no_health_check,
+            worker::{WorkerSpec, WorkerStatus, WorkerType},
+        };
+
+        use crate::engine::{
+            framework::pair_classes::PartnerClasses,
+            in_process::pair::{PairAdmission, PairLists},
+            records::worker_id,
+            Constraints,
+        };
+
+        #[derive(Debug)]
+        struct Open;
+        impl PairAdmission for Open {
+            fn has_capacity(&self, _: usize) -> bool {
+                true
+            }
+            fn has_room(&self, _: usize) -> bool {
+                true
+            }
+        }
+
+        let worker = |url: &str, worker_type| -> Arc<dyn Worker> {
+            let w = <BasicWorkerBuilder>::from_spec(WorkerSpec {
+                worker_type,
+                ..WorkerSpec::new(url.to_owned())
+            })
+            .health_config(no_health_check())
+            .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
+        };
+        let prefills: Arc<[Arc<dyn Worker>]> =
+            Arc::from([worker("grpc://p-0:9000", WorkerType::Prefill)]);
+        let decodes: Arc<[Arc<dyn Worker>]> =
+            Arc::from([worker("grpc://d-0:9000", WorkerType::Decode)]);
+        let [prefill_list, decode_list] = [&prefills, &decodes].map(|list| {
+            PublishedList::with_summary(Arc::clone(list), PoolRoutingSummary::from_workers(list))
+        });
+        let classes = PartnerClasses::number(1, [&[0u32][..]]);
+        let lists = PairLists::of(prefill_list.lent(), decode_list.lent(), &classes, &Open);
+        let req = || Request {
+            id: b"",
+            facts: RequestFacts {
+                model: "m",
+                ..RequestFacts::default()
+            },
+            constraints: Constraints {
+                decode_later: true,
+                ..Constraints::default()
+            },
+        };
+        let target =
+            |d: &Decision, label: &str| *d.pick().expect(label).targets.first().expect("a target");
+        let now = Instant::now();
+        let engine = InProcess::new(before);
+        let first = lists.decide(&engine, None, now, &mut req(), None);
+        let held = target(&first, "first pair pick");
+        assert!(
+            !held.pair.expect("first pair").decode_placing.under_canary(),
+            "first pair predates the canary"
+        );
+        let said = logged(|| engine.apply(after).expect("apply 100% canary"));
+        let row = one_bucket_row(&said, "100% canary pd-pair decode still directly reachable");
+        assert!(row.ends_with("bindings=0 (decode, profile b)"), "{row}");
+        let later = lists.decide(&engine, None, now, &mut req(), Some(&held));
+        let picked = target(&later, "held non-canary pair succeeds on decode");
+        let pair = picked.pair.expect("decode pick carries pair");
+        assert_eq!(pair.decode_id, worker_id(decodes[0].as_ref()));
+        assert!(!pair.decode_placing.under_canary());
+        assert_eq!(
+            names[usize::from(later.trace().profile)],
+            "b",
+            "held non-canary pair runs binding's own decode across 100%-canary apply"
+        );
+        let fresh = lists.decide(&engine, None, now, &mut req(), None);
+        let fresh_held = target(&fresh, "fresh pair pick");
+        assert!(fresh_held
+            .pair
+            .expect("fresh pair")
+            .decode_placing
+            .under_canary());
+        let fresh_decode = lists.decide(&engine, None, now, &mut req(), Some(&fresh_held));
+        assert!(fresh_decode.pick().is_some());
+        assert_eq!(
+            names[usize::from(fresh_decode.trace().profile)],
+            "rr",
+            "new pair after apply takes the 100% canary decode"
+        );
+    }
+
+    let shadowed = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"labels":["lane=live","lane=trial"]},
+            "profiles":{"b":{"filter":["healthy"],"score":["bucket"],"pick":"best"}},
+            "bindings":[{"labels":["lane=live"],"profile":"b",
+                         "shadow":{"labels":["lane=trial"]}}]}"#,
+    );
+    let copy_catalog = StageRegistry::builtin().holding_labels().sending_copies();
+    let live = AppliedSpec::validate_in(&shadowed, &copy_catalog, &[]).expect("live shadow spec");
+    assert!(
+        one_bucket_row(&logged(|| InProcess::warn_of_start(&live)), "live shadow")
+            .ends_with("bindings=0 (single, profile b)")
+    );
+    let copies = shadowed.for_copies().expect("derived copy spec");
+    let copies = AppliedSpec::validate_in(&copies, &copy_catalog, &[]).expect("copy spec");
+    assert!(
+        bucket_rows(&logged(|| InProcess::warn_of_start(&copies))).is_empty(),
+        "derived copy spec suppresses duplicate warning"
+    );
+}
+
+#[test]
+fn a_host_scorer_that_does_not_order_a_phase_is_warned_of_at_its_start() {
+    use crate::{
+        engine::{
+            framework::{Scorer, TieBand},
+            view::{Candidate, Phase, RequestFacts},
+        },
+        stages::Lifecycle,
+    };
+
+    #[derive(Debug)]
+    struct DecodeInert;
+
+    impl Lifecycle for DecodeInert {}
+
+    impl Scorer for DecodeInert {
+        fn name(&self) -> &'static str {
+            "decode-inert"
+        }
+
+        fn orders_at(&self, phase: Phase) -> bool {
+            phase != Phase::Decode
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let mut catalog = StageRegistry::builtin().naming_profiles();
+    catalog
+        .scorer("decode-inert", || Box::new(DecodeInert))
+        .expect("free scorer name");
+    let warn_rows = |json: &str| {
+        let doc: PolicySpec = serde_json::from_str(json).expect("valid spec");
+        let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates");
+        let said = logged(|| InProcess::warn_of_start(&applied));
+        said.lines()
+            .filter(|line| line.contains("orders_at"))
+            .map(|line| {
+                line.split_once(" WARN ")
+                    .map_or(line, |(_, row)| row)
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let single = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy"],"score":["decode-inert"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#;
+    assert!(warn_rows(single).is_empty(), "single orders cleanly");
+
+    let prefill = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "p":{"filter":["healthy"],"score":["decode-inert"],"pick":"best"},
+          "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                     "profile":{"prefill":"p","decode":"rr"}}]}"#;
+    assert!(warn_rows(prefill).is_empty(), "prefill orders cleanly");
+
+    let decode = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "p":{"filter":["healthy"],"score":["decode-inert"],"pick":"best"},
+          "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                     "profile":{"prefill":"rr","decode":"p"}}]}"#;
+    let rows = warn_rows(decode);
+    assert_eq!(rows.len(), 1, "decode warns once: {rows:?}");
+    assert!(
+        rows[0].ends_with("bindings=0 (decode, profile p, scorer decode-inert)"),
+        "{}",
+        rows[0]
+    );
+
+    let decode_override = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "p":{"filter":["healthy"],"score":["decode-inert"],"pick":"best"},
+          "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                     "profile":{"prefill":"rr","decode":"rr"},
+                     "override":"allowed"}]}"#;
+    let rows = warn_rows(decode_override);
+    assert_eq!(rows.len(), 1, "decode override warns once: {rows:?}");
+    assert!(
+        rows[0].ends_with("bindings=0 (decode, override, profile p, scorer decode-inert)"),
+        "{}",
+        rows[0]
+    );
+}

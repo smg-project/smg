@@ -86,7 +86,7 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 |---|---|---|---|---|
 | `enabled` | boolean | | `true` | Whether a request names a peer. |
 | `min_tokens` | integer | 1 or above | `2048` | The fewest tokens a peer must hold past the worker's own share of the prompt. |
-| `domain_label` | string | Not empty | Unset | A worker label: a request names only a peer with its worker's own value. The workers of an `InferencePool` read from each other alone. |
+| `domain_label` | string | Not empty | Unset: `pairing_protocol` when stated | A worker label overriding `pairing_protocol`: a request names only a peer with its worker's own value. Workers of an `InferencePool` still read from each other alone. |
 
 ## `signals.<name>`
 
@@ -275,7 +275,7 @@ Requests that arrive at the same instant are each checked before any of them is 
 | `size` | integer | 1 to 65535; at most the scheduler's `size` where one is written | Required | The most tickets of the queue's bands at one time, beside the scheduler's cap over every queue. |
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
 | `limit_percent` | integer | 1 to 100; at most the `limit_percent` of the queue above | `100` | The percent of each worker's ceiling under which a request of the queue's bands passes, but for a starved ticket. |
-| `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, by each worker's whole ceiling. |
+| `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age and minimum interval at which one waiting request of the queue is tried ahead of higher bands, by each worker's whole ceiling. |
 | `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` | `fifo` | Selects the first request, the earliest fit on one worker, the tightest fit on one worker, the smallest request, or the next tenant's earliest request. |
 | `can_preempt` | boolean | `true` only where a queue under the queue writes `preemptible: before_first_byte` or `always` | `false` | Whether a request of the queue's bands that would wait evicts one placed request of a lower queue, as far as that queue's `preemptible` reaches. |
 | `preemptible` | string | `never`, `before_first_byte` or `always`; without effect where no queue over the queue writes `can_preempt: true` | `never` | How far an eviction reaches into the queue's requests. One whose client received nothing waits again, first among those of its queue. Under `always` any other ends with an error. |
@@ -283,7 +283,8 @@ Requests that arrive at the same instant are each checked before any of them is 
 A request whose band no queue takes is never held.
 
 Under a controller a queue's `never` holds, and its other two values act alike: a request is evicted before its first byte alone, and ends.
-An SMG gateway does not put a request back yet: it answers 503, and it reads `always` as `before_first_byte`.
+On a `single` binding, over gRPC, a standalone gateway re-queues before first byte unless the request names its own `rid`; other paths answer 503.
+The gateway reads `always` as `before_first_byte`.
 
 A queue that states no `priority` is the top queue: it takes every band above the other queues.
 One queue at most leaves it out.

@@ -215,7 +215,7 @@ fn eight_lane_wakeup_under_churn_loses_no_wakeups_or_workers() {
     let pool: LanePool<Vec<u64>, u64> = LanePool::new(LanePoolConfig {
         lanes: LANES,
         max_workers: WORKERS as usize,
-        depth_cap: 32,
+        depth_cap: WAVES as usize,
         batch: 1,
         steal_after: 0,
     });
@@ -279,16 +279,8 @@ fn eight_lane_wakeup_under_churn_loses_no_wakeups_or_workers() {
                             } else {
                                 (worker as usize) % LANES
                             };
-                            let mut pending = wave;
-                            loop {
-                                match pool.enqueue(target_lane, worker, pending) {
-                                    Ok(()) => break,
-                                    Err(full) => {
-                                        pending = full.0;
-                                        std::thread::yield_now();
-                                    }
-                                }
-                            }
+                            pool.enqueue(target_lane, worker, wave)
+                                .expect("depth_cap == WAVES holds every wave without QueueFull");
                         }
                         if wave % 4 == 0 {
                             std::thread::sleep(Duration::from_micros(200));

@@ -556,8 +556,8 @@ class Gateway:
         ]
         if self.log_dir:
             cmd.extend(["--log-dir", self.log_dir])
-        if get_grand_central() == "on":
-            cmd.extend(["--grand-central", "on"])
+        if get_grand_central() == "off":
+            cmd.extend(["--grand-central", "off"])
         return cmd
 
     def _build_cloud_args(self, cloud_backend: str, history_backend: str) -> list[str]:

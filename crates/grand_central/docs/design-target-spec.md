@@ -735,7 +735,7 @@ The keys of one queue:
 | `size` | The most requests that wait in the queue at one time. | Required |
 | `timeout_ms` | The longest that a request waits in the queue. | Required |
 | `limit_percent` | The queue's own ceiling: the percent of each load limit under which its requests pass. | `100` |
-| `starvation_threshold_ms` | The age at which the queue's first request goes ahead of higher priorities. | Unset: it never does |
+| `starvation_threshold_ms` | The age and minimum interval at which one waiting request goes ahead of higher priorities. | Unset: it never does |
 | `order` | Which waiting request of the queue goes next. | `fifo` |
 | `can_preempt` | Whether a request of the queue that would wait may evict a request of a lower queue. | `false` |
 | `preemptible` | How far an eviction reaches into the queue's own requests. | `never` |
@@ -752,7 +752,7 @@ It judges by the whole limit for a request whose priority has no queue.
 
 **`starvation_threshold_ms`, with numbers.**
 The lower queue writes 30000.
-Once its first request has waited 30 seconds, that request goes ahead of the upper queue's requests.
+Once its first request has waited 30 seconds, at most one aged request per 30 seconds goes ahead of the upper queue.
 It is then judged against the whole limit, and not against its queue's percent.
 The key is optional on every queue, and it has this one job.
 
@@ -1108,7 +1108,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in where a spec writes no limit on a load. |
 | A load limit's test | Each worker by itself, for the scheduler alone: a filter judges a worker by a rule of its own. | One test for both: the filter `has-capacity` reads the load limits too. |
 | Load limits and a scheduler | Load limits may stand with no scheduler. A scheduler needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, for each listed non-`encode` role. | Load limits may stand with no scheduler. |
-| Eviction | `preemptible` sets how far eviction reaches, and an embedded host requeues eligible requests before first byte. The SMG gateway and controller never requeue and read `always` as `before_first_byte`. | The gateway also puts a request evicted before its first byte back in its queue, and under `always` ends a started stream with an error. |
+| Eviction | `preemptible` sets eviction reach; embedded hosts and gRPC on a `single` binding (no client `rid`) requeue before first byte. Other paths answer 503; `always` reads as `before_first_byte`. | All gateway paths put a request evicted before its first byte back in its queue, and under `always` end a started stream with an error. |
 | A rate limit | A named tenant may override any amount that its limit states. | A named tenant may override any of the six amounts. The rest come from the limit. |
 | A request of no tenant, at a rate limit | It counts under one shared fallback budget of the limit's default amounts (and tenants past 65,536 share another). | It counts under one budget that such requests share. |
 | Several gateways with no controller | `share` is `auto` by default. A gateway states its count of gateways only with a mesh or `--router-selector`: under `auto` any other takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |

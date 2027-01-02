@@ -270,7 +270,7 @@ fn a_binding_shares_its_refusal_with_the_profiles_a_request_can_name() {
         let named = applied.take_named();
         assert_eq!(named.len(), count, "{binding}");
         for profile in named {
-            let engine = profile.spec.as_ref().unwrap_or(&applied).engine();
+            let engine = profile.spec.as_deref().unwrap_or(&applied).engine();
             let scratch = &mut Scratch::new();
             let decision = engine.decide_keeping(&req, &pool, &[row], &cx, scratch);
             check_overloaded(&decision, sheds, binding);
@@ -368,7 +368,7 @@ fn the_one_judgment_of_an_override_decides_both_its_installation_and_the_binding
         assert_eq!(named.len(), 2 + usize::from(accepts));
         assert_eq!(named.iter().any(|n| n.name.as_ref() == "refuse"), accepts);
         for name in named {
-            let engine = name.spec.as_ref().unwrap_or(&applied).engine();
+            let engine = name.spec.as_deref().unwrap_or(&applied).engine();
             check_overloaded(&decide(engine, &facts(1), &[row]), accepts, &name.name);
         }
     }

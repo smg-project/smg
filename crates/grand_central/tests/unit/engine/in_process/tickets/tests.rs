@@ -137,6 +137,18 @@ impl Tickets {
         self.turned_charged(id, "", model, pools)
             .map(|(under, ..)| under)
     }
+
+    pub(crate) fn file_is_locked(&self) -> bool {
+        self.file.0.is_locked()
+    }
+
+    pub(crate) fn turn_is_aged(&self, id: u64) -> Option<bool> {
+        match self.file.lock().tickets.get(&id)?.stands {
+            Stands::Turned(_, TurnBooking::Aged(_)) => Some(true),
+            Stands::Turned(_, TurnBooking::Room(_)) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 thread_local! {

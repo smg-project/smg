@@ -3,8 +3,11 @@
 
 use std::time::Duration;
 
-use super::{put_out, Carried, Measure, Part, PutOut, Room, Terms};
-use crate::engine::framework::admission::{booked::Under, BandEntries, LoadLimits, TicketEnd};
+use super::{put_out, Carried, FastBook, Measure, Part, PutOut, Room, Terms};
+use crate::engine::framework::admission::{
+    booked::{FastFit, Under},
+    BandEntries, LoadLimits, TicketEnd,
+};
 
 impl Room for LoadLimits {
     fn holds(&self, band: i32) -> bool {
@@ -21,6 +24,39 @@ impl Room for LoadLimits {
             level: entries.level_of(band),
         };
         (!entries.sizes(band) || self.fits(part, pools)) && Self::book(self, part, pools)
+    }
+
+    fn book_fast(&self, part: Part, pools: u8, band: i32) -> FastBook {
+        let entries = self.entries();
+        let part = Under {
+            part,
+            level: entries.level_of(band),
+        };
+        if !entries.sizes(band) {
+            return FastBook::from_booked(Self::book(self, part, pools));
+        }
+        match self.fits_fast(part, pools) {
+            FastFit::Fits => FastBook::from_booked(Self::book(self, part, pools)),
+            FastFit::NoRoom => FastBook::NoRoom,
+            FastFit::Dirty => FastBook::Dirty,
+            FastFit::Unsummarized => FastBook::Unsummarized,
+        }
+    }
+
+    fn book_exact(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
+        let entries = self.entries();
+        let part = Under {
+            part,
+            level: entries.level_of(band),
+        };
+        if !entries.sizes(band) {
+            return Some(Self::book(self, part, pools));
+        }
+        match self.fits_exact(part, pools) {
+            FastFit::Fits => Some(Self::book(self, part, pools)),
+            FastFit::NoRoom => Some(false),
+            FastFit::Dirty | FastFit::Unsummarized => None,
+        }
     }
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {

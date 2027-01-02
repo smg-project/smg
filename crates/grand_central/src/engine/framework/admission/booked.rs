@@ -614,6 +614,45 @@ impl LoadLimits {
             .then(|| self.candidate_on(u, pools) && self.usable_beyond_turns(0, level))
     }
 
+    /// O(1) non-draining fit check for arrivals under the ticket-file lock.
+    #[inline(never)]
+    pub(crate) fn fits_fast(&self, part: impl Booked, pools: u8) -> FastFit {
+        self.fits_summary(part, pools, false)
+    }
+
+    /// Draining exact-summary fit check with no worker scan; call with `Tickets::file` unlocked.
+    #[inline(never)]
+    pub(crate) fn fits_exact(&self, part: impl Booked, pools: u8) -> FastFit {
+        self.fits_summary(part, pools, true)
+    }
+
+    fn fits_summary(&self, part: impl Booked, pools: u8, drain: bool) -> FastFit {
+        if !self.candidate_on(part, pools) {
+            return FastFit::NoRoom;
+        }
+        let on = pools & self.enforced_queue_pools();
+        let (level, whole) = (part.level(), part.whole());
+        let mut state = FastFit::Fits;
+        for (pool, room) in self.pools.iter().enumerate() {
+            if on & (1 << pool) == 0 {
+                continue;
+            }
+            if !self.usable_beyond_turns(pool, level) {
+                return FastFit::NoRoom;
+            }
+            if room.sizing.is_some() {
+                match self.exact_summary_state(pool, level, whole, drain) {
+                    FastFit::Fits => {}
+                    FastFit::NoRoom => return FastFit::NoRoom,
+                    FastFit::Dirty if state == FastFit::Fits => state = FastFit::Dirty,
+                    FastFit::Dirty => {}
+                    FastFit::Unsummarized => state = FastFit::Unsummarized,
+                }
+            }
+        }
+        state
+    }
+
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
@@ -675,19 +714,43 @@ impl LoadLimits {
     }
 
     fn exact_summary_fits(&self, pool: usize, level: usize, part: Part) -> Option<bool> {
-        let (rule, sizing) = (&self.rules[self.exact_rule[pool]?], self.sizing(pool)?);
+        match self.exact_summary_state(pool, level, part, true) {
+            FastFit::Fits => Some(true),
+            FastFit::NoRoom => Some(false),
+            FastFit::Dirty | FastFit::Unsummarized => None,
+        }
+    }
+
+    fn exact_summary_state(&self, pool: usize, level: usize, part: Part, drain: bool) -> FastFit {
+        let Some((rule, sizing)) =
+            self.exact_rule[pool].and_then(|at| self.sizing(pool).map(|s| (&self.rules[at], s)))
+        else {
+            return FastFit::Unsummarized;
+        };
         let asked = rule.added(self.counted(pool, part));
         let within = fits(asked, rule.bound, 0.0);
         if !within && self.hold.share < 1.0 {
-            return None;
+            return FastFit::Unsummarized;
         }
-        let min_load = sizing.min_load(level, self, pool);
+        let min_load = if drain {
+            sizing.min_load(level, self, pool)
+        } else {
+            let Some(min_load) = sizing.try_min_load(level) else {
+                return FastFit::Dirty;
+            };
+            min_load
+        };
         let marks = rule.marks(&self.hold.entries, level, rule.bound);
-        Some(if within {
+        let ok = if within {
             fits(min_load + asked, marks.0, 0.0)
         } else {
             fits(min_load, marks.1, 0.0) && under(min_load, marks.0, 0.0)
-        })
+        };
+        if ok {
+            FastFit::Fits
+        } else {
+            FastFit::NoRoom
+        }
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
@@ -712,6 +775,14 @@ impl LoadLimits {
 fn left_under(load: f64, mark: f64) -> f64 {
     let left = mark - load;
     left.min(if reaches(load, mark, 0.0) { 0.0 } else { left })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FastFit {
+    Fits,
+    NoRoom,
+    Dirty,
+    Unsummarized,
 }
 
 #[inline(always)]

@@ -105,8 +105,9 @@ impl SlurmProviderConfig {
 
     /// Slurm stores an account lowercased and `squeue --account` matches in any case, so accounts
     /// compare case-insensitively; partition names are case-sensitive.
-    fn selects(&self, job: &Job, cluster: &str, user: &str) -> bool {
-        job.cluster == cluster
+    fn select_role(&self, job: &Job, cluster: &str, user: &str) -> Option<WorkerType> {
+        let &worker_type = self.roles.get(&job.name)?;
+        let selected = job.cluster == cluster
             && job.states.iter().any(|state| state == "RUNNING")
             && (job.user_name == user || user.parse::<u64>() == Ok(job.user_id))
             && self
@@ -116,7 +117,26 @@ impl SlurmProviderConfig {
             && self
                 .partition
                 .as_ref()
-                .is_none_or(|partition| *partition == job.partition)
+                .is_none_or(|partition| *partition == job.partition);
+        selected.then_some(worker_type)
+    }
+
+    fn bootstrap_port_for(&self, worker_type: WorkerType) -> Option<u16> {
+        self.bootstrap_port
+            .filter(|_| matches!(worker_type, WorkerType::Encode | WorkerType::Prefill))
+    }
+
+    fn log_startup(&self) {
+        info!(
+            "Starting Slurm service discovery | jobs: {} | port: {} | poll every {}s",
+            self.roles
+                .iter()
+                .map(|(name, worker_type)| format!("{name} ({worker_type})"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.port,
+            self.check_interval.as_secs_f64()
+        );
     }
 }
 
@@ -224,12 +244,9 @@ async fn poll(
     let mut skipped = Vec::new();
     let mut placements = Vec::new();
     for job in answer.jobs {
-        let Some(&worker_type) = config.roles.get(&job.name) else {
+        let Some(worker_type) = config.select_role(&job, cluster, user) else {
             continue;
         };
-        if !config.selects(&job, cluster, user) {
-            continue;
-        }
         // Part of the instance's identity, so only a placed job needs one.
         let Some(start_time) = job.start_time else {
             skipped.push(Skip::job(&job, "running with no start time"));
@@ -291,9 +308,7 @@ async fn poll(
                 ),
                 endpoint,
                 worker_type: *worker_type,
-                bootstrap_port: config
-                    .bootstrap_port
-                    .filter(|_| matches!(worker_type, WorkerType::Encode | WorkerType::Prefill)),
+                bootstrap_port: config.bootstrap_port_for(*worker_type),
                 model_id_override: None,
                 kv_connector: None,
                 kv_role: None,
@@ -714,17 +729,7 @@ pub(super) fn start_slurm_discovery(
     if let Some(command) = client.missing_command(std::env::var_os("PATH").as_deref()) {
         return Err(missing_command_error(command));
     }
-    info!(
-        "Starting Slurm service discovery | jobs: {} | port: {} | poll every {}s",
-        config
-            .roles
-            .iter()
-            .map(|(name, worker_type)| format!("{name} ({worker_type})"))
-            .collect::<Vec<_>>()
-            .join(", "),
-        config.port,
-        config.check_interval.as_secs_f64()
-    );
+    config.log_startup();
 
     #[expect(
         clippy::disallowed_methods,

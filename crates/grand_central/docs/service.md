@@ -586,7 +586,7 @@ It builds the protocol and the clients, and no part of the controller.
 
 **The stock gateway.**
 
-- `--grand-central` takes `on` or `off`, and its default is `off`.
+- `--grand-central` takes `on` or `off`, and its default is `on`.
 
 - `--grand-central-address` takes one `HOST:PORT` or a comma-separated list for [several replicas](run-as-a-service.md#6-run-more-than-one-controller) and has no default.
 
@@ -1177,6 +1177,9 @@ The call takes no principal.
 
 - The controller accepts a `shadow` with `labels`, including profiles that run a stage keeping worker load reports.
   It places valid `mirror` asks from an isolated copies engine without moving non-mirror counters.
+
+- `Link` omits mirror pins from `Hello` pages and lists held mirror leases as `chosen` singles with no session key, including while an unread end awaits replay.
+  The controller reconciles or restores them as copy leases without affecting live leases or live pins.
 
 - The controller pushes such a spec too: a gateway under a controller sends no copy yet, so it refuses the push at `bindings[N].shadow` and keeps its earlier spec.
 

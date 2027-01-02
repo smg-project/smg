@@ -10,7 +10,7 @@ use tonic::Status;
 use super::State;
 use crate::{
     choice::{Plain, Shape, StopMatched},
-    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe, Submission},
+    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe},
     servicer::RequestOrigin,
     stop_match::RequestStops,
     stream::{Choices, RequestStream},
@@ -60,10 +60,8 @@ pub(super) async fn generate(
     let subs = client
         .generate_tokenspeed_streams_for_model(req, state.model.grid_tensors())
         .await?;
-    // Prefill is sampled on the servicer's clock because this wire carries no engine timing.
-    let (probe, loads, metrics) = match origin {
+    let (loads, metrics) = match origin {
         RequestOrigin::Client => {
-            let at = Instant::now();
             let first = subs
                 .iter()
                 .find(|sub| sub.index() == 0)
@@ -74,13 +72,9 @@ pub(super) async fn generate(
             let rank_index = first
                 .and_then(TokenSpeedGenerateStream::engine_index)
                 .and_then(|_| u32::try_from(rank).ok());
+            let tracker = &state.shared.loads;
+            tracker.submitted(rank, &request_id, prompt_tokens);
             (
-                state.shared.loads.submit(Submission {
-                    request_id: &request_id,
-                    rank,
-                    prompt_tokens,
-                    at,
-                }),
                 Some(PendingGuard::new(Arc::clone(state), &request_id)),
                 state
                     .shared
@@ -88,11 +82,13 @@ pub(super) async fn generate(
                     .request(arrival, rank_index, prompt_tokens, max_tokens, n),
             )
         }
-        RequestOrigin::HealthProbe => (
-            PrefillProbe::default(),
-            None,
-            state.shared.metrics.uncounted(),
-        ),
+        RequestOrigin::HealthProbe => (None, state.shared.metrics.uncounted()),
+    };
+    let timing = client.tokenspeed_carries_request_timing();
+    let probe = match (timing, stop_rules.is_some()) {
+        (false, _) => PrefillProbe::armed(None),
+        (true, true) => PrefillProbe::armed(None).defer(),
+        (true, false) => PrefillProbe::default(),
     };
     let mut choices = Choices::new();
     for sub in subs {

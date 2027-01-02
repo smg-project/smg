@@ -264,19 +264,29 @@ pub async fn create_test_app_context_with_config(router_config: &RouterConfig) -
         .expect("Failed to create MCP orchestrator");
     mcp_orchestrator_lock.set(Arc::new(mcp_orchestrator)).ok();
 
-    let forced = crate::grand_central_forced().then(|| RouterConfig {
-        grand_central: true,
+    let overridden = match crate::grand_central_override() {
+        Some(true) => Some(true),
+        Some(false)
+            if router_config.policy_spec.is_none()
+                && router_config.grand_central_address.is_none() =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
+    .map(|enabled| RouterConfig {
+        grand_central: enabled,
         ..router_config.clone()
     });
-    let router_config = forced.as_ref().unwrap_or(router_config);
+    let router_config = overridden.as_ref().unwrap_or(router_config);
 
     let worker_registry = Arc::new(WorkerRegistry::new());
-    let policy_registry = Arc::new(if forced.is_some() {
+    let policy_registry = Arc::new(if router_config.grand_central {
         PolicyRegistry::of_config(router_config)
     } else {
         PolicyRegistry::new(router_config.policy.clone())
     });
-    if forced.is_some() {
+    if router_config.grand_central {
         AppContextBuilder::start_engine_for_bench(
             router_config,
             &policy_registry,

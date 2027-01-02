@@ -300,12 +300,20 @@ Called from the router Deployment template.
 {{- end }}
 - "--policy"
 - {{ .Values.router.policy | quote }}
+{{- $gcMode := .Values.router.grandCentral | default "" -}}
+{{- if and (eq $gcMode "off") .Values.router.grandCentralAddress -}}
+{{- fail "router.grandCentral=off cannot be combined with router.grandCentralAddress: the gateway requires --grand-central on to follow a controller" -}}
+{{- end -}}
+{{- if and $gcMode (not .Values.router.grandCentralAddress) }}
+- "--grand-central"
+- {{ $gcMode | quote }}
+{{- end }}
 {{- /* A router under a controller: the address of the controller's gateway
-     listener. The gateway takes the address with Grand Central on alone, and
-     the chart has no other value for that switch, so the switch goes with
-     it. What the gateway refuses beside the address (worker URLs, a
-     discovery provider, the mesh) it refuses at its start. Absent when an
-     upgrade reuses the values of a release from before this value. */}}
+     listener. The gateway takes the address with Grand Central on alone, so
+     the switch goes with it. What the gateway refuses beside the address
+     (worker URLs, a discovery provider, the mesh) it refuses at its start.
+     Absent when an upgrade reuses the values of a release from before this
+     value. */}}
 {{- with .Values.router.grandCentralAddress }}
 - "--grand-central"
 - "on"
@@ -646,8 +654,10 @@ Called from the router Deployment template.
 {{- end }}
 - "--max-concurrent-requests"
 - {{ .Values.router.maxConcurrentRequests | quote }}
+{{- if ne .Values.router.queueSize nil }}
 - "--queue-size"
 - {{ .Values.router.queueSize | quote }}
+{{- end }}
 - "--queue-timeout-secs"
 - {{ .Values.router.queueTimeoutSecs | quote }}
 {{- if not .Values.router.retry.enabled }}

@@ -11,12 +11,16 @@ use crate::common::LEAF_EVICTING;
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
 
+#[path = "interleaving_tests.rs"]
+mod interleaving_tests;
+
 #[path = "hit_state_tests.rs"]
 mod hit_state_tests;
 pub(super) use hit_state_tests::on_hit_gap;
 
 #[path = "inline_path_tests.rs"]
 mod inline_path_tests;
+pub(super) use inline_path_tests::LastTenantLock;
 
 fn on_threads(tree: &TokenTree, num_threads: usize, body: impl Fn(&TokenTree, usize) + Sync) {
     let body = &body;
@@ -9916,7 +9920,7 @@ fn match_and_insert_lfu_replay_serializes_with_concurrent_split() {
                 tokens: ParkingLotRwLock::new(TokenSpan::from_slice(&[1])),
                 children: new_children_map(),
                 tenant_last_access_time: tenant_map,
-                last_tenant: ParkingLotRwLock::new(last_tenant),
+                last_tenant: LastTenantLock::new(last_tenant),
                 parent: ParkingLotRwLock::new(Arc::downgrade(&tree.root)),
                 parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
                 page_key: ParkingLotRwLock::new(Some(prefix_key)),
