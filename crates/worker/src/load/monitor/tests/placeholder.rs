@@ -8440,3 +8440,111 @@ async fn record_running_window_override_without_reported_window_updates_capacity
         "transient union without queued window must not invoke record_running_window"
     );
 }
+
+#[tokio::test]
+async fn queued_window_inherited_by_newer_term_partial_poll_keeps_push_term() {
+    use std::sync::atomic::AtomicU64;
+
+    use crate::load::capacity::serving_window_sum;
+
+    struct TermWriter {
+        registry: Arc<WorkerRegistry>,
+        term: AtomicU64,
+    }
+    impl OverloadWriter for TermWriter {
+        fn version(&self) -> Option<(u64, u64)> {
+            Some((self.term.load(Ordering::SeqCst), 1))
+        }
+        fn write(&self, w: &Arc<dyn Worker>, overloaded: bool, _: (u64, u64)) -> bool {
+            self.registry.set_worker_overloaded(w, overloaded)
+        }
+    }
+    impl LoadConsumer for TermWriter {
+        fn needs_loads(&self) -> bool {
+            true
+        }
+        fn reconcile_in_flight(&self, _: &dyn Worker) {}
+        fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+            Some(self)
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let writer = Arc::new(TermWriter {
+        registry: Arc::clone(&registry),
+        term: AtomicU64::new(1),
+    });
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::clone(&writer),
+        5,
+        false,
+        false,
+    ));
+    let w = worker_with_mode(
+        "grpc://ph-queued-term-fence.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&w)).expect("reg worker");
+
+    let t0 = Instant::now();
+    let push = common::EngineLoad {
+        running_requests: 8,
+        max_running_requests: 16,
+        dp_rank_count: Some(2),
+        dp_rank_mask: None,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&w, 0, &push, t0);
+    monitor.apply_pushed_load(&w, 1, &push, t0 + Duration::from_millis(10));
+
+    writer.term.store(2, Ordering::SeqCst);
+    let asked = t0 + Duration::from_millis(20);
+    let run = monitor.polls.lock().run;
+    let answer = WorkerLoadResponse {
+        dp_rank_count: 2,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(asked),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 8,
+            max_running_requests: 16,
+            sampled_at: Some(asked),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(monitor.publish_polled(
+        run,
+        w.model_id(),
+        std::slice::from_ref(&w),
+        vec![PollAnswer::new(
+            asked,
+            0,
+            Some((2, 1)),
+            vec![(Arc::clone(&w), Some(answer))],
+        )],
+    ));
+
+    let snap = monitor.load_snapshot();
+    let sample = snap.sample_for(&w).expect("partial poll published");
+    let raw: Vec<(i32, bool)> = sample
+        .load
+        .loads
+        .iter()
+        .map(|r| (r.dp_rank, r.verdict_excluded))
+        .collect();
+    assert_eq!(raw, [(0, false), (1, true)]);
+    assert_eq!(sample.running_window, Some(32));
+    assert_eq!(
+        serving_window_sum(&registry, 1),
+        Some(32),
+        "inherited queued window must remain recorded under push term 1"
+    );
+    assert_eq!(
+        serving_window_sum(&registry, 2),
+        None,
+        "partial term-2 poll must not promote queued term-1 window into term 2"
+    );
+}

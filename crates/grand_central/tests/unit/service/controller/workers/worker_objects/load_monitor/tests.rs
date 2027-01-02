@@ -761,6 +761,51 @@ async fn direct_term_jump_fences_stale_poll_and_push_running_windows() {
     replica2.pushed.monitor.flush_pushed_for_test();
     assert_eq!(serving_window_sum(holder2.registry(), 2), Some(220));
     assert!(replica2.stopped().await);
+
+    // Case 3: queued term-1 push window inherited by a partial term-2 poll keeps term 1.
+    let mut replica3 = Replica::new();
+    replica3.register(facts(A));
+    let mut fixed3 = facts(B);
+    fixed3
+        .labels
+        .insert("max_running_requests".to_owned(), "80".to_owned());
+    replica3.register(fixed3);
+    let holder3 = replica3.workers.holder();
+    let worker3 = holder3.registry().get_by_url(A).expect("worker A");
+    let (role3, led3) = watch::channel(Some(1));
+    let loads3 = LoadMonitor::new(&replica3.workers, EVERY, Arc::new(Role(led3)));
+    let monitor3 = &loads3.monitor;
+    let start3 = time::Instant::now().into_std();
+    let rank_push = EngineLoad {
+        max_running_requests: 16,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    monitor3.apply_pushed_load(&worker3, 0, &rank_push, start3);
+    monitor3.apply_pushed_load(&worker3, 1, &rank_push, start3 + Duration::from_millis(10));
+    replica3.store.set_term(2);
+    role3.send_replace(Some(2));
+    replica3.engine.max_running.store(16, SeqCst);
+    poll_group_once_for_test(
+        monitor3,
+        &group(),
+        EVERY,
+        start3 + EVERY + Duration::from_millis(20),
+    )
+    .await;
+    assert_eq!(monitor3.poll_totals().fallbacks, 1);
+    assert_eq!(
+        serving_window_sum(holder3.registry(), 1),
+        Some(112),
+        "partial term-2 poll must still record inherited queued window under term 1"
+    );
+    assert_eq!(
+        serving_window_sum(holder3.registry(), 2),
+        Some(160),
+        "partial term-2 poll must not promote queued term-1 window into term 2"
+    );
+    monitor3.stop().await;
+    assert!(replica3.stopped().await);
 }
 
 fn group() -> WorkerGroupKey {
