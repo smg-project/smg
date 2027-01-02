@@ -3047,6 +3047,34 @@ mod tests {
         assert_eq!(body["loads"][0]["dp_rank"], 0);
     }
 
+    #[tokio::test]
+    async fn http_loads_ignores_stated_num_skipped_waiting_reqs() {
+        let name = "http:loads-ignore-skipped";
+        let _serving = stated_load::register(name, 1);
+        let state = state_of(None, None, name);
+
+        stated_load::replace(name, Some(json!({"num_waiting_reqs": 3})))
+            .expect("valid")
+            .expect("known");
+        let baseline = text_of(loads(State(Arc::clone(&state))).await).await;
+
+        stated_load::replace(
+            name,
+            Some(json!({"num_waiting_reqs": 3, "num_skipped_waiting_reqs": 4})),
+        )
+        .expect("valid")
+        .expect("known");
+        let with_skipped = text_of(loads(State(Arc::clone(&state))).await).await;
+
+        assert_eq!(with_skipped, baseline);
+        let parsed: Value = serde_json::from_str(&with_skipped).expect("json");
+        assert_eq!(parsed["loads"][0]["num_waiting_reqs"], 3);
+        assert!(
+            parsed["loads"][0].get("num_skipped_waiting_reqs").is_none(),
+            "{parsed}"
+        );
+    }
+
     fn token() -> engine::GenEvent {
         engine::GenEvent::Token {
             token_id: 7,

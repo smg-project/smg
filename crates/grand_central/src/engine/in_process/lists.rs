@@ -16,6 +16,7 @@ use super::{InProcess, PoolMembers};
 use crate::engine::view::WorkerId;
 use crate::engine::view::{FixedFacts, Phase};
 
+#[derive(Clone)]
 enum ListMeta {
     Summary(Arc<PoolRoutingSummary>),
     Members(Box<DecodeMembers>),
@@ -111,6 +112,20 @@ impl ListCell {
             Some(ListMeta::Members(members)) => Some(**members),
             _ => None,
         }
+    }
+
+    /// Same list metadata and member index with an empty policy cell.
+    #[must_use]
+    pub fn again(&self) -> Self {
+        Self(
+            OnceLock::new(),
+            self.1.clone(),
+            #[cfg(feature = "follower")]
+            self.2
+                .get()
+                .cloned()
+                .map_or_else(OnceLock::new, OnceLock::from),
+        )
     }
 
     #[inline]
@@ -331,12 +346,37 @@ pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u3
     (runtime << 8) | connection
 }
 
+#[derive(Debug)]
+enum StatedFacts {
+    None,
+    Owned(Box<[FixedFacts]>),
+    Shared(Arc<[FixedFacts]>),
+}
+
+impl StatedFacts {
+    fn as_deref(&self) -> Option<&[FixedFacts]> {
+        match self {
+            Self::None => None,
+            Self::Owned(facts) => Some(facts),
+            Self::Shared(facts) => Some(facts),
+        }
+    }
+
+    fn again(&self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Owned(facts) => Self::Owned(facts.clone()),
+            Self::Shared(facts) => Self::Shared(Arc::clone(facts)),
+        }
+    }
+}
+
 /// [`Self::new`] reads no worker and takes no lock, so it fits under a registry's guard; a list
 /// with facts reads its workers, so build it outside that guard.
 #[derive(Debug)]
 pub struct PublishedList {
     workers: Arc<[Arc<dyn Worker>]>,
-    facts: Option<Box<[FixedFacts]>>,
+    facts: StatedFacts,
     cell: ListCell,
 }
 
@@ -362,7 +402,7 @@ impl PublishedList {
         let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
-            facts: None,
+            facts: StatedFacts::None,
             cell,
         }
     }
@@ -374,7 +414,7 @@ impl PublishedList {
         facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> Self {
         let facts = workers.iter().map(facts_of).collect();
-        Self::stating(workers, facts)
+        Self::stating_shared(workers, facts, None)
     }
 
     /// Workers with `facts` and no summary (nonempty lists never stand); panics if counts differ.
@@ -390,8 +430,26 @@ impl PublishedList {
         facts: Box<[FixedFacts]>,
         summary: Option<Arc<PoolRoutingSummary>>,
     ) -> Self {
+        Self::from_stated(workers, StatedFacts::Owned(facts), summary)
+    }
+
+    /// [`Self::stating_with_summary`] over shared `facts` that [`Self::again`] keeps without copying.
+    #[must_use]
+    pub fn stating_shared(
+        workers: Arc<[Arc<dyn Worker>]>,
+        facts: Arc<[FixedFacts]>,
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
+        Self::from_stated(workers, StatedFacts::Shared(facts), summary)
+    }
+
+    fn from_stated(
+        workers: Arc<[Arc<dyn Worker>]>,
+        facts: StatedFacts,
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
         assert_eq!(
-            facts.len(),
+            facts.as_deref().map_or(0, <[FixedFacts]>::len),
             workers.len(),
             "a list is published with one fact a worker"
         );
@@ -404,8 +462,18 @@ impl PublishedList {
         let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
-            facts: Some(facts),
+            facts,
             cell,
+        }
+    }
+
+    /// Same workers and fixed facts with a fresh [`ListCell`].
+    #[must_use]
+    pub fn again(&self) -> Self {
+        Self {
+            workers: Arc::clone(&self.workers),
+            facts: self.facts.again(),
+            cell: self.cell.again(),
         }
     }
 

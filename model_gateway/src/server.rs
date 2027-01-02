@@ -130,7 +130,7 @@ use crate::{
     server::{
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
-        gateway_count::{count_by_mesh, count_source, CountSource, GatewayCount},
+        gateway_count::{count_by_mesh, count_source, CountSource, GatewayCount, MeshSeek},
         health::{
             liveness_response, spawn_readiness_maintainer, start_probe_listener_with_handle,
             ProbeState,
@@ -2032,9 +2032,23 @@ pub(crate) async fn start_observability_guarded(
 
 struct MeshFeed {
     self_name: String,
-    sought: Box<dyn Fn() -> bool + Send>,
+    sought: Box<dyn Fn() -> MeshSeek + Send>,
     changes: watch::Receiver<u64>,
     members: MemberTable,
+}
+
+impl MeshFeed {
+    fn from_handler(handler: Arc<MeshServerHandler>) -> Self {
+        Self {
+            self_name: handler.self_name.clone(),
+            changes: handler.watch_membership(),
+            members: handler.member_table(),
+            sought: Box::new(move || {
+                let seed = handler.bootstrap_fleet_size();
+                (handler.peers_sought(), seed)
+            }),
+        }
+    }
 }
 
 async fn start_discovery(
@@ -2083,7 +2097,15 @@ async fn start_discovery(
     let mesh = mesh_cluster_state.zip(mesh_feed);
     let mesh = mesh.filter(|_| source == CountSource::Mesh);
     if let Some(((state, feed), tell)) = mesh.zip(tell.clone()) {
-        let count = GatewayCount::new("the mesh", tell);
+        let mut seeded = false;
+        if let Some(bound) = &app_context.auto_bound {
+            if let Some(seed) = (feed.sought)().1 {
+                info!("Admission bound: shared across {seed} gateways, from --mesh-peer-urls");
+                bound.set_gateways(seed);
+                seeded = true;
+            }
+        }
+        let count = GatewayCount::new("the mesh", tell).with_seeded(seeded);
         let handle = count_by_mesh(count, state, feed.self_name, feed.sought, feed.changes);
         let name = "The mesh's count of gateways";
         discovery_tasks.0.push(supervise_discovery(name, handle));
@@ -3048,12 +3070,7 @@ async fn startup_with_inner(
             config.mesh_discovery_config,
             &app_state.context,
             mesh_cluster_state,
-            mesh_handler.clone().map(|handler| MeshFeed {
-                self_name: handler.self_name.clone(),
-                changes: handler.watch_membership(),
-                members: handler.member_table(),
-                sought: Box::new(move || handler.peers_sought()),
-            }),
+            mesh_handler.clone().map(MeshFeed::from_handler),
             mesh_port,
             count_source,
         )

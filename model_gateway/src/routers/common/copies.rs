@@ -5,11 +5,18 @@
 use std::{
     cell::LazyCell,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{
+            AtomicU64, AtomicUsize,
+            Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
+        },
+        Arc, OnceLock,
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::http::{
     header::{AUTHORIZATION, CONTENT_TYPE},
     HeaderMap, HeaderValue,
@@ -20,11 +27,12 @@ use openai_protocol::common::{GenerationRequest as _, SecondSend};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
+    document::{operator::SpecRejected, AppliedSpec, Digest, PolicySpec},
     engine::{
         CacheIndexes, EngineCaches, InProcess, Members, Phase, ShedReason, UnmetDemand, Unplaced,
         WorkerData, TARGET_WORKER,
     },
+    store::StaleGeneration,
 };
 use smg_grpc_client::{is_request_timeout, RequestDeadline};
 use smg_worker::{identity::basic, load::state::LoadReceiver, metrics::writers};
@@ -38,10 +46,11 @@ use super::{
     snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
 };
 use crate::{
+    engine_host::lent_trees::CopyTrees,
     kv_events::event_monitor::KvEventMonitor,
     middleware::{edge_body::BodyFailure, sse_keepalive::names_event_stream},
     observability::metrics::Metrics,
-    policies::{CopyTrees, PolicyRegistry},
+    policies::PolicyRegistry,
     routers::{
         grpc::{self, context, proto_wrapper::ProtoRequest, utils::route_to_endpoint},
         http::{
@@ -65,6 +74,28 @@ const COPY_FALLBACK: Duration = Duration::from_secs(1800);
 const RT: &str = UnmetDemand::Runtime.stage();
 /// Sets by name in the life of the process, because each keeps its engine.
 pub(crate) const MAX_SETS: usize = 64;
+
+const LIVE_SHARDS: usize = 32;
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static SHARD: usize = NEXT_SHARD.fetch_add(1, Relaxed) & (LIVE_SHARDS - 1);
+}
+#[derive(Clone)]
+#[repr(align(64))]
+pub(crate) struct LiveShard {
+    pub(crate) epoch: u64,
+    _end: Arc<watch::Sender<()>>,
+}
+pub(crate) type LiveGuard = Arc<LiveShard>;
+type LiveTable = ([LiveGuard; LIVE_SHARDS], watch::Receiver<()>);
+fn live_table(epoch: u64) -> LiveTable {
+    let (tx, rx) = watch::channel(());
+    let s = LiveShard {
+        epoch,
+        _end: tx.into(),
+    };
+    (std::array::from_fn(|_| Arc::new(s.clone())), rx)
+}
 
 /// `(request, wire, needs_vision, context, timeout)` for a gRPC shadow copy.
 pub(crate) struct GrpcCopy(
@@ -96,9 +127,9 @@ struct MirrorPair {
 }
 
 impl MirrorPair {
-    fn mark_sent(&self) -> bool {
+    fn mark_sent(&self, current: bool) -> bool {
         let mut s = self.state.lock();
-        if *self.cut.borrow() {
+        if *self.cut.borrow() || !current {
             return false;
         }
         s.sent = true;
@@ -233,16 +264,27 @@ impl CopySet {
 
 /// A set's engine, and its own record of the prompts that its workers got.
 type SetEngine = (&'static InProcess, Arc<OnceLock<Arc<CopyTrees>>>);
+type StartSet = Box<dyn Fn(&PolicySpec, AppliedSpec) -> SetEngine + Send + Sync>;
 
-pub(crate) type CopySpecs = Box<dyn Fn(&PolicySpec) -> Option<AppliedSpec> + Send + Sync>;
+pub(crate) type CopySpecs = Box<dyn Fn(&PolicySpec) -> Result<AppliedSpec, String> + Send + Sync>;
+
+struct SwapState {
+    digest: Option<Digest>,
+    pending: Vec<watch::Receiver<()>>,
+    waiter: Option<tokio::task::JoinHandle<()>>,
+}
 
 pub(crate) struct Copies {
-    engine: Box<dyn Fn() -> Option<SetEngine> + Send + Sync>,
+    engine: StartSet,
+    specs: CopySpecs,
+    document: ArcSwapOption<PolicySpec>,
     workers: Arc<WorkerRegistry>,
     /// A set stands as long as the process, as its engine does: its workers can come back.
     sets: RwLock<FxHashMap<Arc<str>, &'static CopySet>>,
-    /// Whether a `shadow` copies to the sets that workers name by their label.
-    pub(crate) to_named_sets: bool,
+    state: AtomicU64,
+    epoch_tx: watch::Sender<u64>,
+    live: ArcSwap<LiveTable>,
+    swap_lock: tokio::sync::Mutex<SwapState>,
 }
 
 #[derive(Default)]
@@ -273,46 +315,214 @@ impl Copies {
     /// The engine that picks a set's workers reads the live engine's worker data, and keeps pins,
     /// turns and sent prompts of its own. A named set's starts with the set's first copy.
     pub(crate) fn of(
-        document: PolicySpec,
+        document: impl Into<Option<PolicySpec>>,
         specs: CopySpecs,
         workers: Arc<WorkerRegistry>,
         loads: Option<LoadReceiver>,
         events: Option<Arc<KvEventMonitor>>,
     ) -> Self {
         let all = Arc::clone(&workers);
-        let by_labels = document.bindings.iter().any(|own| !own.labels.is_empty());
-        let to_named_sets = document.bindings.iter().any(|own| own.labels.is_empty());
-        let engine = move || {
-            let (spec, trees) = (specs(&document)?, Arc::default());
+        let document = document.into();
+        let doc = document.as_ref();
+        let by_labels = doc.is_some_and(|d| d.bindings.iter().any(|own| !own.labels.is_empty()));
+        let (digest, active) = (doc.and_then(|d| d.digest().ok()), u64::from(doc.is_some()));
+        let engine = move |document: &PolicySpec, spec: AppliedSpec| {
+            let trees = Arc::default();
             if spec.needs().sent_prefixes {
-                CopyTrees::lend(&trees, &document, spec.block_size(), &all);
+                CopyTrees::lend(&trees, document, spec.block_size(), &all);
             }
-            let caches = EngineCaches::of(events.clone(), Arc::clone(&trees), false);
+            let caches = EngineCaches::of(events.clone(), Arc::clone(&trees), true);
             let caches = caches.map(|caches| Arc::new(caches) as Arc<dyn CacheIndexes>);
             let members = Arc::clone(&all) as Arc<dyn Members>;
             let data = WorkerData::of(members, loads.clone(), caches);
             let (engine, task) = InProcess::start(spec, data);
             tokio::runtime::Handle::current().spawn(task);
-            Some((engine, trees))
+            (engine, trees)
+        };
+        let swap_state = SwapState {
+            digest,
+            pending: Vec::new(),
+            waiter: None,
         };
         let copies = Self {
             engine: Box::new(engine),
+            specs,
+            document: ArcSwapOption::new(document.map(Arc::new)),
             workers,
             sets: RwLock::default(),
-            to_named_sets,
+            state: AtomicU64::new(active),
+            epoch_tx: watch::channel(0).0,
+            live: ArcSwap::from_pointee(live_table(0)),
+            swap_lock: tokio::sync::Mutex::new(swap_state),
         };
         if by_labels {
             if let Some(set) = copies.set(&Arc::default()) {
-                let _ = set.engine.set((copies.engine)());
+                let _ = set.engine.set(copies.start_set());
             }
         }
         copies
     }
 
+    fn start_set(&self) -> Option<SetEngine> {
+        let doc = self.document.load();
+        let doc = doc.as_deref()?;
+        let spec = (self.specs)(doc)
+            .inspect_err(|e| tracing::warn!("A set of shadow workers gets no copies: {e}"))
+            .ok()?;
+        Some((self.engine)(doc, spec))
+    }
+
+    fn apply_set(
+        &self,
+        document: &PolicySpec,
+        &(engine, ref trees): &SetEngine,
+        spec: AppliedSpec,
+    ) -> bool {
+        let (reads, block) = (spec.needs().sent_prefixes, spec.block_size());
+        let prev = CopyTrees::under(trees, document.clone(), reads, block, &self.workers);
+        let ok = engine.apply(spec).is_ok();
+        match (ok, trees.get(), prev) {
+            (true, Some(o), _) => o.retire(),
+            (false, Some(o), Some(d)) => drop(o.follow(d)),
+            _ => {}
+        }
+        ok
+    }
+
+    fn prepare_sets<'a>(
+        &self,
+        doc: &PolicySpec,
+        sets: &[&'a CopySet],
+        ready: &mut Vec<AppliedSpec>,
+    ) -> Result<Vec<(&'a CopySet, &'a SetEngine)>, SpecRejected> {
+        let running: Vec<_> = sets
+            .iter()
+            .filter_map(|&s| Some((s, s.engine.get()?.as_ref()?)))
+            .collect();
+        let need = running.len().max(1);
+        while ready.len() < need {
+            let spec = (self.specs)(doc)
+                .map_err(|e| SpecRejected::Refused(format!("Grand Central: {e}")))?;
+            ready.push(spec);
+        }
+        for ((_, cur), spec) in running.iter().zip(ready.iter()) {
+            let standing = cur.0.spec().generation();
+            if spec.generation() <= standing {
+                return Err(SpecRejected::Refused(format!(
+                    "Grand Central: copy spec generation {} is not above standing generation {standing}",
+                    spec.generation()
+                )));
+            }
+        }
+        Ok(running)
+    }
+
+    pub(crate) fn to_named_sets(&self) -> bool {
+        let named = |d: &PolicySpec| d.bindings.iter().any(|b| b.labels.is_empty());
+        self.document.load().as_deref().is_some_and(named)
+    }
+
+    pub(crate) fn enter_live(&self) -> LiveGuard {
+        Arc::clone(&self.live.load().0[SHARD.with(|&s| s)])
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.state.load(Acquire) & 1 != 0
+    }
+
+    pub(crate) fn is_active_at(&self, epoch: u64) -> bool {
+        self.state.load(Acquire) == (epoch << 1) | 1
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.state.load(Acquire) >> 1
+    }
+
+    /// Puts `next` in force for the copies around `apply_live`, which puts the live spec in force.
+    /// The paused state is stored before the drain, so a copy placed before it drains and one after
+    /// fails `send_to`'s check; the live table turns only after `apply_live`, so a guard of the new
+    /// epoch was placed under the new spec; copies resume by CAS once every older table's guards
+    /// drop, so a later swap's pause wins.
+    pub(crate) async fn swap(
+        &'static self,
+        next: Option<PolicySpec>,
+        apply_live: impl FnOnce() -> Result<(), StaleGeneration>,
+    ) -> Result<(), SpecRejected> {
+        let next_digest = next.as_ref().map(PolicySpec::digest).transpose()?;
+        let mut locked = self.swap_lock.lock().await;
+        if locked.digest == next_digest {
+            return apply_live().map_err(SpecRejected::from);
+        }
+        let mut ready = Vec::new();
+        if let Some(doc) = &next {
+            let sets: Vec<_> = self.sets.read().values().copied().collect();
+            self.prepare_sets(doc, &sets, &mut ready)?;
+        }
+        let next_epoch = self.epoch() + 1;
+        self.state.store(next_epoch << 1, SeqCst);
+        if let Some(waiter) = locked.waiter.take() {
+            waiter.abort();
+        }
+        self.epoch_tx.send_replace(next_epoch);
+        let sets: Vec<_> = self.sets.read().values().copied().collect();
+        for set in &sets {
+            let _ = set.places.acquire_many(MAX_COPIES as u32).await;
+        }
+        let prepared = match &next {
+            Some(doc) => self.prepare_sets(doc, &sets, &mut ready),
+            None => Ok(Vec::new()),
+        };
+        let applied = match prepared {
+            Ok(running) => apply_live().map(|()| running).map_err(SpecRejected::from),
+            Err(refused) => Err(refused),
+        };
+        let mut ok = applied
+            .as_ref()
+            .map_or_else(|_| locked.digest.is_some(), |_| next.is_some());
+        if let Ok(running) = &applied {
+            if let Some(doc) = &next {
+                let mut named = false;
+                for ((set, cur), spec) in running.iter().copied().zip(ready) {
+                    ok &= self.apply_set(doc, cur, spec);
+                    named |= !set.name.is_empty();
+                }
+                if named {
+                    self.workers.publish_shadow_sets_again();
+                }
+            }
+            if ok || next.is_none() {
+                self.document.store(next.map(Arc::new));
+                locked.digest = next_digest;
+            }
+        }
+        let rx = self.live.swap(Arc::new(live_table(next_epoch))).1.clone();
+        locked.pending.push(rx);
+        locked.pending.retain(|rx| rx.has_changed().is_ok());
+        let (was, now) = (next_epoch << 1, (next_epoch << 1) | 1);
+        if ok && locked.pending.is_empty() {
+            let _ = self.state.compare_exchange(was, now, AcqRel, Acquire);
+            tracing::info!(epoch = next_epoch, "shadow copies resumed");
+        } else if ok {
+            let (pending, count) = (locked.pending.clone(), locked.pending.len());
+            tracing::info!(epoch = next_epoch, pending = count, "shadow copies paused");
+            // No shutdown waits for it: ends once prior live epochs drain or with the runtime.
+            locked.waiter = Some(tokio::runtime::Handle::current().spawn(async move {
+                for mut rx in pending {
+                    let _ = rx.changed().await;
+                }
+                let resumed = self.state.compare_exchange(was, now, AcqRel, Acquire);
+                if resumed.is_ok() {
+                    tracing::info!(epoch = next_epoch, "shadow copies resumed");
+                }
+            }));
+        }
+        applied.map(|_| ())
+    }
+
     /// `None` for a name past the first `MAX_SETS`.
     fn set(&self, name: &Arc<str>) -> Option<&'static CopySet> {
         let full = |sets: &FxHashMap<Arc<str>, _>| {
-            sets.len() - usize::from(sets.contains_key("")) >= MAX_SETS
+            !name.is_empty() && sets.len() - usize::from(sets.contains_key("")) >= MAX_SETS
         };
         let sets = self.sets.read();
         // No set leaves, so a name that finds no room here never gets any.
@@ -379,7 +589,7 @@ impl Copies {
     pub(crate) fn send(
         &'static self,
         sets: Vec<&'static CopySet>,
-        binding: u32,
+        (binding, at): (u32, u64),
         (held, http_stream): (usize, Option<bool>),
         policies: &Arc<PolicyRegistry>,
         slot: &mut Option<LiveMirror>,
@@ -388,7 +598,7 @@ impl Copies {
         let held = u32::try_from(held).unwrap_or(u32::MAX);
         let mut pairs = Vec::new();
         for set in sets {
-            match self.send_to(set, binding, held, http_stream, policies, &copy) {
+            match self.send_to(set, (binding, at), held, http_stream, policies, &copy) {
                 Ok(pair) => pairs.push(pair),
                 Err(reason) => set.dropped(binding, reason),
             }
@@ -399,13 +609,17 @@ impl Copies {
     fn send_to(
         &'static self,
         set: &'static CopySet,
-        binding: u32,
+        (binding, at): (u32, u64),
         held: u32,
         http_stream: Option<bool>,
         policies: &Arc<PolicyRegistry>,
         copy: impl Fn() -> Option<RequestCopy>,
     ) -> Result<Arc<MirrorPair>, &'static str> {
-        let place = set.places.try_acquire().map_err(|_| "too_many")?;
+        let busy = |_| ["worker_changed", "too_many"][usize::from(self.is_active_at(at))];
+        let place = set.places.try_acquire().map_err(busy)?;
+        if self.state.load(SeqCst) != (at << 1) | 1 {
+            return Err("worker_changed");
+        }
         let bytes = set.bytes.try_acquire_many(held);
         let bytes = bytes.map_err(|_| "too_many_bytes")?;
         let inspect = (http_stream == Some(false))
@@ -415,6 +629,7 @@ impl Copies {
         let (mut copy, policies) = (copy().ok_or("unjudged")?, Arc::clone(policies));
         copy.is_stream = http_stream.unwrap_or(false);
         let (cut, cut_rx) = watch::channel(false);
+        let watches = (cut_rx, self.epoch_tx.subscribe(), at);
         let (model, state) = (copy.model.clone(), PairState::default().into());
         let pair = Arc::new(MirrorPair {
             binding,
@@ -430,7 +645,7 @@ impl Copies {
         )]
         tokio::spawn(async move {
             let _place = place;
-            let ran = copy.run(self, &policies, bytes, inspect, Arc::clone(&own), cut_rx);
+            let ran = copy.run(self, &policies, bytes, inspect, Arc::clone(&own), watches);
             if let Err(reason) = ran.await {
                 own.state.lock().dropped = true;
                 set.dropped(binding, reason);
@@ -509,7 +724,7 @@ impl Copies {
                         ..Default::default()
                     })
                 };
-                self.send(sets, copied.binding, cap, policies, &mut slot, make);
+                self.send(sets, (copied.binding, self.epoch()), cap, policies, &mut slot, make);
                 return slot;
             }
             _ => "unjudged",
@@ -524,7 +739,12 @@ impl Copies {
         GrpcCopy(mut req, _, _, _, timeout): GrpcCopy,
         sticky: Option<String>,
         bytes: SemaphorePermit<'static>,
-        (pair, mut cut_rx): (&MirrorPair, watch::Receiver<bool>),
+        (pair, mut cut_rx, mut changed, at): (
+            &MirrorPair,
+            watch::Receiver<bool>,
+            watch::Receiver<u64>,
+            u64,
+        ),
         (hides_first_token, fallback): (bool, Duration),
     ) -> Result<(), &'static str> {
         use grpc::{proto_wrapper::CountedEnd, utils::tonic_ext::TonicStatusExt as _};
@@ -548,10 +768,14 @@ impl Copies {
         let client = tokio::select! {
             biased;
             () = wait_cut(&mut cut_rx) => return Ok(()),
+            _ = changed.wait_for(|&e| e != at) => return Err("worker_changed"),
             () = replaced() => return Err("worker_changed"),
             r = tokio::time::timeout(fallback, dial) => r,
         };
-        let cur = |f: &dyn Fn()| self.workers.with_current_worker(worker, f);
+        let cur = |f: &dyn Fn()| {
+            let run = || (self.epoch() == at).then(f);
+            self.workers.with_current_worker(worker, run).flatten()
+        };
         let mut client = match client {
             Ok(Ok(Some(c))) => (*c).clone(),
             Ok(Err(e)) => {
@@ -575,7 +799,7 @@ impl Copies {
             (placed.ahead(sticky.as_deref()), None, CountedEnd::default());
         drop(sticky);
         let run = async {
-            if !pair.mark_sent() {
+            if !pair.mark_sent(self.epoch() == at) {
                 return Ok(None);
             }
             load = Some(placed.sent(ahead));
@@ -612,6 +836,7 @@ impl Copies {
         let out = tokio::select! {
             biased;
             () = wait_cut(&mut cut_rx) => None,
+            _ = changed.wait_for(|&e| e != at) => return Err("worker_changed"),
             () = replaced() => return Err("worker_changed"),
             r = tokio::time::timeout_at(deadline.at(), run) => Some(r),
         };
@@ -633,7 +858,13 @@ impl Copies {
             return Err("send_failed");
         }
         let (status, end) = match &out {
-            Ok(Ok(None)) => return Ok(()),
+            Ok(Ok(None)) => {
+                return if self.epoch() == at {
+                    Ok(())
+                } else {
+                    Err("worker_changed")
+                };
+            }
             Ok(Err(None)) => return Err("worker_changed"),
             Ok(Ok(Some(end))) => (None, Some(*end)),
             Ok(Err(Some(s))) => (Some(Some(s)), None),
@@ -684,7 +915,7 @@ impl RequestCopy {
         mut bytes: SemaphorePermit<'static>,
         _inspect: Option<SemaphorePermit<'static>>,
         pair: Arc<MirrorPair>,
-        mut cut_rx: watch::Receiver<bool>,
+        (mut cut_rx, mut changed, at): (watch::Receiver<bool>, watch::Receiver<u64>, u64),
     ) -> Result<(), &'static str> {
         use crate::routers::http::{
             answer_times::{states_failure, AnswerTimes},
@@ -695,10 +926,13 @@ impl RequestCopy {
         // the copies' engine sees the same view as the live engine (including `tracestate`).
         self.headers.remove(AUTHORIZATION);
         // A start takes the thread for a while, and live requests run on this one.
-        let start = || async { tokio::task::spawn_blocking(|| (copies.engine)()).await };
+        let start = || async { tokio::task::spawn_blocking(|| copies.start_set()).await };
         let start = || async { start().await.ok().flatten() };
         let started = pair.set.engine.get_or_init(start).await.as_ref();
         let &(engine, _) = started.ok_or("refused")?;
+        if copies.epoch() != at {
+            return Err("worker_changed");
+        }
         let headers = Some(&self.headers);
         let g = self.grpc.as_ref();
         let g_tok = g.map(|g| g.0.token_ids()).filter(|t| !t.is_empty());
@@ -784,7 +1018,7 @@ impl RequestCopy {
             drop((self.routing, self.rid));
             let cfg = (self.hides_first_token, COPY_FALLBACK);
             return copies
-                .send_grpc(&placed, *g, key, bytes, (&pair, cut_rx), cfg)
+                .send_grpc(&placed, *g, key, bytes, (&pair, cut_rx, changed, at), cfg)
                 .await;
         }
         drop((self.routing, self.rid));
@@ -805,7 +1039,7 @@ impl RequestCopy {
         drop(self.headers);
         let mut _load = None;
         let answered = async {
-            if !pair.mark_sent() {
+            if !pair.mark_sent(copies.epoch() == at) {
                 return Ok(None);
             }
             _load = Some(placed.guard_keeping_end(key.as_deref()));
@@ -876,9 +1110,10 @@ impl RequestCopy {
         let answered = tokio::select! {
             biased;
             _ = cut_rx.wait_for(|cut| *cut) => return Ok(()),
+            _ = changed.wait_for(|&epoch| epoch != at) => return Err("worker_changed"),
             () = replaced => return Err("worker_changed"),
             answered = answered => match answered {
-                Ok(None) => return Ok(()),
+                Ok(None) => return if copies.epoch() == at { Ok(()) } else { Err("worker_changed") },
                 Ok(Some(v)) => Ok(v),
                 Err(error) => Err(UpstreamCut::of(&error).status()),
             },
@@ -886,9 +1121,9 @@ impl RequestCopy {
         let (status, end, usage) =
             answered.unwrap_or_else(|status| (status, ("error", None), None));
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
-        let record = || worker.record_outcome(status.as_u16());
+        let record = || (copies.epoch() == at).then(|| worker.record_outcome(status.as_u16()));
         let current = copies.workers.with_current_worker(worker, record);
-        current.ok_or("worker_changed")?;
+        current.flatten().ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
         pair.state.lock().shadow = Some(end);
         if let Some(request_id) = &self.logged_id {

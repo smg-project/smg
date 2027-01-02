@@ -208,7 +208,9 @@ async fn setup_transport(
     let copied = doc.for_copies().expect("copies doc");
     let c = Copies::of(
         copied,
-        Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+        Box::new(move |d| {
+            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+        }),
         Arc::clone(&registry),
         None,
         None,
@@ -261,7 +263,7 @@ fn start_copy_opts(
     let sets = h.copies.sets((0, true), MODEL);
     let mut slot = None;
     h.copies
-        .send(sets, 0, (held, None), &h.policies, &mut slot, || {
+        .send(sets, (0, 0), (held, None), &h.policies, &mut slot, || {
             Some(grpc_copy(&req, rid, hides_first_token, timeout))
         });
     slot
@@ -1783,7 +1785,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
         let sets = h.copies.sets((0, true), MODEL);
         let mut slot = None;
         h.copies
-            .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+            .send(sets, (0, 0), (64, None), &h.policies, &mut slot, || {
                 Some(RequestCopy {
                     model: MODEL.to_owned(),
                     edit: 0,
@@ -1838,7 +1840,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
         let sets = h.copies.sets((0, true), MODEL);
         let mut slot = None;
         h.copies
-            .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+            .send(sets, (0, 0), (64, None), &h.policies, &mut slot, || {
                 Some(RequestCopy {
                     model: MODEL.to_owned(),
                     edit: 0,
@@ -1878,7 +1880,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
         let sets = h.copies.sets((0, true), MODEL);
         let mut slot = None;
         h.copies
-            .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+            .send(sets, (0, 0), (64, None), &h.policies, &mut slot, || {
                 Some(RequestCopy {
                     model: MODEL.to_owned(),
                     edit: 0,
@@ -1987,7 +1989,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
             let sets = h.copies.sets((0, true), MODEL);
             let mut slot = None;
             h.copies
-                .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+                .send(sets, (0, 0), (64, None), &h.policies, &mut slot, || {
                     Some(RequestCopy {
                         model: MODEL.to_owned(),
                         edit: 0,
@@ -2058,7 +2060,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
             let sets = h.copies.sets((0, true), MODEL);
             let mut slot = None;
             h.copies
-                .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+                .send(sets, (0, 0), (64, None), &h.policies, &mut slot, || {
                     Some(RequestCopy {
                         model: MODEL.to_owned(),
                         edit: 0,
@@ -2115,6 +2117,54 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
         .await;
     });
     assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
+}
+
+#[test]
+fn grpc_copy_cancels_on_shadow_swap_without_breaker_charge() {
+    let page = page_of(async {
+        let trial = GatedScheduler {
+            hold_after_first: true,
+            abort_closes_stream: true,
+            ..Default::default()
+        };
+        let h = setup_transport(trial.clone(), None).await;
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
+        let trial_w = h.registry.get_by_url(&trial_url).expect("trial worker");
+        let _live = start_copy(
+            &h,
+            grpc_req("req-swap-cancel", true),
+            None,
+            64,
+            Some(Duration::from_secs(30)),
+        );
+        until("gRPC copy in flight", || {
+            trial.first_sent.load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!((trial_w.load(), free(h.copies).0), (1, 1023));
+
+        let check_w = Arc::clone(&trial_w);
+        let copies = h.copies;
+        let swap = copies.swap(None, move || {
+            assert_eq!(
+                check_w.load(),
+                0,
+                "running gRPC copy must cancel and release load before apply_live"
+            );
+            assert_eq!(free(copies).0, 1024);
+            Ok(())
+        });
+        tokio::time::timeout(Duration::from_secs(10), swap)
+            .await
+            .expect("the swap cancels the copy rather than wait out its 30 s deadline")
+            .expect("swap succeeds");
+        assert!(trial_w.is_available());
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
 }
 
 fn mirror_answer(side: &str, outcome: &str, count: u32) -> String {
@@ -2669,7 +2719,7 @@ fn grpc_copy_records_non_streaming_duration_failures_and_disagreement() {
         let copied = doc.for_copies().expect("copies doc");
         let c = Copies::of(
             copied,
-            Box::new(move |d| AppliedSpec::validate_in(d, &stages, &[]).ok()),
+            Box::new(move |d| AppliedSpec::validate_in(d, &stages, &[]).map_err(|e| e.to_string())),
             Arc::clone(&registry),
             None,
             None,
@@ -2678,7 +2728,7 @@ fn grpc_copy_records_non_streaming_duration_failures_and_disagreement() {
         let sets = copies.sets((0, false), MODEL);
         let mut slot = None;
         let req = grpc_req("req-named", true);
-        copies.send(sets, 0, (64, None), &policies, &mut slot, || {
+        copies.send(sets, (0, 0), (64, None), &policies, &mut slot, || {
             Some(grpc_copy(&req, None, false, Some(Duration::from_secs(10))))
         });
         slot.expect("mirror").finish((
@@ -2999,7 +3049,9 @@ async fn setup_pipeline(
     let copied = doc.for_copies().expect("copies doc");
     let c = Copies::of(
         copied,
-        Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+        Box::new(move |d| {
+            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+        }),
         Arc::clone(&registry),
         None,
         None,
@@ -4092,7 +4144,9 @@ fn grpc_generate_honors_live_workers_passes_prompt_tokens_and_excludes_direct_zm
         let copied = doc.for_copies().expect("copies doc");
         let c = Copies::of(
             copied,
-            Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+            Box::new(move |d| {
+            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+        }),
             Arc::clone(&registry),
             None,
             None,
@@ -4187,7 +4241,9 @@ fn grpc_generate_honors_live_workers_passes_prompt_tokens_and_excludes_direct_zm
         let copied = doc.for_copies().expect("copies doc");
         let c = Copies::of(
             copied,
-            Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+            Box::new(move |d| {
+            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+        }),
             Arc::clone(&registry),
             None,
             None,
@@ -4758,7 +4814,9 @@ fn grpc_copy_over_narrow_window_drops_without_reading_narrow_worker() {
         let copied = doc.for_copies().expect("copies doc");
         let c = Copies::of(
             copied,
-            Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+            Box::new(move |d| {
+            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+        }),
             Arc::clone(&registry),
             None,
             None,
@@ -5101,7 +5159,9 @@ fn grpc_copy_after_refresh_does_not_read_retained_workers() {
             let copied = doc.for_copies().expect("copies doc");
             let c = Copies::of(
                 copied,
-                Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+                Box::new(move |d| {
+            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+        }),
                 Arc::clone(&registry),
                 None,
                 None,
@@ -5377,7 +5437,9 @@ fn grpc_copy_over_narrow_incompatible_engine_drops_as_other_engine() {
         let copied = doc.for_copies().expect("copies doc");
         let c = Copies::of(
             copied,
-            Box::new(move |d| AppliedSpec::validate_in(d, &copy_stages, &[]).ok()),
+            Box::new(move |d| {
+            AppliedSpec::validate_in(d, &copy_stages, &[]).map_err(|e| e.to_string())
+        }),
             Arc::clone(&registry),
             None,
             None,

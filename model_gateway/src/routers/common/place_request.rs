@@ -243,7 +243,7 @@ impl PromptEntry for PlacementInputs<'_> {
 /// Classic encode excludes decodes with no runtime from pairs serving items, so mark them as
 /// lacking vision.
 #[must_use]
-pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
+pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Arc<[FixedFacts]> {
     let stated = |worker: &Arc<dyn Worker>| {
         let worker = worker.as_ref();
         let runtime = worker.metadata().spec.runtime_type;

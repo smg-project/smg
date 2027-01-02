@@ -31,6 +31,7 @@ pub struct Config {
     pub zmq_start_index: u32,
     pub zmq_step_ms: u64,
     pub zmq_lockstep: bool,
+    pub zmq_disable_log_stats: bool,
     pub zmq_add_delay_ms: u64,
     pub model_id: String,
     pub tokenizer_path: String,
@@ -313,6 +314,7 @@ impl Default for Config {
             zmq_start_index: 0,
             zmq_step_ms: 0,
             zmq_lockstep: false,
+            zmq_disable_log_stats: false,
             zmq_add_delay_ms: 0,
             model_id: "mock-model".to_string(),
             tokenizer_path: String::new(),
@@ -412,6 +414,9 @@ impl Config {
                     cfg.zmq_start_index = parse(value(&mut args, &flag)?, &flag)?;
                 }
                 "--zmq-lockstep" => cfg.zmq_lockstep = true,
+                "--zmq-disable-log-stats" => {
+                    cfg.zmq_disable_log_stats = parse(value(&mut args, &flag)?, &flag)?;
+                }
                 "--zmq-add-delay-ms" => {
                     cfg.zmq_add_delay_ms = parse(value(&mut args, &flag)?, &flag)?;
                 }
@@ -694,6 +699,13 @@ impl Config {
                     .to_string(),
             );
         }
+        if cfg.zmq_disable_log_stats && cfg.zmq_count == 0 {
+            return Err(
+                "--zmq-disable-log-stats needs --zmq-count of 1 or more: it applies to vLLM ZMQ \
+                 ranks"
+                    .to_string(),
+            );
+        }
         if cfg.replay.capture.is_some() && cfg.grpc_wire != SchedulerWire::TokenSpeed {
             return Err(format!(
                 "--capture records the request's fields as the tokenspeed wire names them: it \
@@ -865,6 +877,13 @@ impl Config {
                     .into(),
             );
         }
+        if self.zmq_disable_log_stats {
+            return Err(
+                "--zmq-disable-log-stats is not served on --zmq-wire tokenspeed: TokenSpeed has \
+                 no vLLM log_stats"
+                    .into(),
+            );
+        }
         for (bad, flag) in [
             (self.zmq_step_ms > 0, "--zmq-step-ms"),
             (self.zmq_add_delay_ms > 0, "--zmq-add-delay-ms"),
@@ -903,6 +922,13 @@ impl Config {
         if self.zmq_lockstep {
             return Err(
                 "--zmq-lockstep is not served on --zmq-wire sglang: SGLang has no lockstep waves"
+                    .into(),
+            );
+        }
+        if self.zmq_disable_log_stats {
+            return Err(
+                "--zmq-disable-log-stats is not served on --zmq-wire sglang: SGLang has no vLLM \
+                 log_stats"
                     .into(),
             );
         }
@@ -1417,6 +1443,10 @@ pub fn usage() -> String {
        --zmq-add-delay-ms <ms>  how long after reading an add a rank's loop sees it, as an engine's\n\
                                 input thread preprocesses a request first (a wave start lands at\n\
                                 once; default 0)\n\
+       --zmq-disable-log-stats <bool>  on --zmq-wire vllm, omit scheduler_stats and scheduling\n\
+                                events on every batch from the first on (as vLLM\n\
+                                --disable-log-stats; default false; keeps prefill_stats and batch\n\
+                                timestamps)\n\
        --model <id|dir>         advertised model id, or a model directory whose\n\
                                 generation_config.json gives the sampling defaults gRPC\n\
                                 workers report (default mock-model)\n\
@@ -4023,6 +4053,84 @@ mod tests {
         let no_period =
             parse(&[&two[..], &["--zmq-lockstep"]].concat()).expect_err("no step period");
         assert!(no_period.contains("--zmq-step-ms"), "{no_period}");
+    }
+
+    #[test]
+    fn zmq_disable_log_stats_defaults_off_accepts_vllm_and_refuses_other_wires_and_no_zmq() {
+        let base = ["--zmq-handshake", "ipc://unused", "--zmq-count", "1"];
+        assert!(!parse(&base).expect("default off").zmq_disable_log_stats);
+        assert!(
+            parse(&[&base[..], &["--zmq-disable-log-stats", "true"]].concat())
+                .expect("canned vllm accepts true")
+                .zmq_disable_log_stats
+        );
+        assert!(
+            parse(
+                &[
+                    &base[..],
+                    &["--engine", "realistic", "--zmq-disable-log-stats", "true"],
+                ]
+                .concat()
+            )
+            .expect("realistic vllm accepts true")
+            .zmq_disable_log_stats
+        );
+        assert!(
+            !parse(&[&base[..], &["--zmq-disable-log-stats", "false"]].concat())
+                .expect("explicit false")
+                .zmq_disable_log_stats
+        );
+        let bad = parse(&[&base[..], &["--zmq-disable-log-stats", "maybe"]].concat())
+            .expect_err("invalid bool refused");
+        assert!(bad.contains("--zmq-disable-log-stats"), "{bad}");
+
+        let want_ts = "--zmq-disable-log-stats is not served on --zmq-wire tokenspeed: TokenSpeed has no vLLM log_stats";
+        let want_sg = "--zmq-disable-log-stats is not served on --zmq-wire sglang: SGLang has no vLLM log_stats";
+        let want_no_zmq =
+            "--zmq-disable-log-stats needs --zmq-count of 1 or more: it applies to vLLM ZMQ ranks";
+
+        for (wire, want) in [("tokenspeed", want_ts), ("sglang", want_sg)] {
+            let err = parse(
+                &[
+                    &base[..],
+                    &["--zmq-wire", wire, "--zmq-disable-log-stats", "true"],
+                ]
+                .concat(),
+            )
+            .expect_err(&format!("must refuse on {wire}"));
+            assert_eq!(err, want, "{wire}");
+        }
+        let ts_real = parse(
+            &[
+                &base[..],
+                &[
+                    "--zmq-wire",
+                    "tokenspeed",
+                    "--engine",
+                    "realistic",
+                    "--zmq-disable-log-stats",
+                    "true",
+                ],
+            ]
+            .concat(),
+        )
+        .expect_err("must refuse realistic tokenspeed");
+        assert_eq!(ts_real, want_ts);
+
+        for no_zmq in [
+            &["--http-count", "1", "--zmq-disable-log-stats", "true"][..],
+            &[
+                "--grpc-count",
+                "1",
+                "--grpc-base-port",
+                "50000",
+                "--zmq-disable-log-stats",
+                "true",
+            ][..],
+        ] {
+            let err = parse(no_zmq).expect_err("must refuse without ZMQ ranks");
+            assert_eq!(err, want_no_zmq, "{no_zmq:?}");
+        }
     }
 
     #[test]

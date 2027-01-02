@@ -1,5 +1,7 @@
+#[cfg(any(test, feature = "test-util"))]
+use std::sync::atomic::AtomicUsize;
 use std::{
-    fmt,
+    fmt, ptr,
     sync::{
         atomic::{fence, Ordering},
         Arc, OnceLock,
@@ -12,7 +14,11 @@ use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
     identity::running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
-    pd::pairing::{PdPairing, PdPairingMode},
+    pd::{
+        encode::{encode_handoff, EncodeHandoff},
+        pairing::{PdPairing, PdPairingMode},
+        prepared_input,
+    },
     runtime::PoolRoutingSummary,
     worker::ProviderType,
     UNKNOWN_MODEL_ID,
@@ -215,6 +221,84 @@ fn build_http_pd_paired(
     paired
 }
 
+#[derive(Debug)]
+enum PreparedDecodeServed {
+    NoEncoders,
+    NoneInPool,
+    All,
+    Per {
+        served: Box<[bool]>,
+        places: Box<[u32]>,
+    },
+}
+
+fn is_prepared(worker: &dyn Worker) -> bool {
+    encode_handoff(worker.metadata().spec.runtime_type) == Some(EncodeHandoff::PreparedInput)
+}
+
+fn prepared_key<'a>(
+    w: &'a dyn Worker,
+    role: &str,
+) -> Option<(RuntimeType, (&'a str, &'a str, &'a str))> {
+    is_prepared(w)
+        .then(|| w.prepared_input()?.decode_serve_key(role))
+        .flatten()
+        .map(|k| (w.metadata().spec.runtime_type, k))
+}
+
+fn build_prepared_decode_served(
+    encoders: &[Arc<dyn Worker>],
+    decodes: &[Arc<dyn Worker>],
+) -> PreparedDecodeServed {
+    if !decodes.iter().any(|d| is_prepared(d.as_ref())) {
+        return PreparedDecodeServed::All;
+    }
+    let contracts: FxHashSet<_> = encoders
+        .iter()
+        .filter_map(|e| prepared_key(e.as_ref(), "encoder"))
+        .collect();
+    if contracts.is_empty() && decodes.iter().all(|d| is_prepared(d.as_ref())) {
+        return PreparedDecodeServed::NoEncoders;
+    }
+    let is_served = |d: &Arc<dyn Worker>| {
+        !is_prepared(d.as_ref())
+            || (!contracts.is_empty()
+                && prepared_key(d.as_ref(), "decode").is_some_and(|k| contracts.contains(&k)))
+    };
+    let mut partial: Option<(Vec<bool>, Vec<u32>)> = None;
+    for (at, decode) in decodes.iter().enumerate() {
+        let ok = is_served(decode);
+        if !ok && partial.is_none() {
+            let mut flags = Vec::with_capacity(decodes.len());
+            flags.resize(at, true);
+            let kept: Vec<u32> = (0..at).filter_map(|i| u32::try_from(i).ok()).collect();
+            partial = Some((flags, kept));
+        }
+        if let Some((flags, kept)) = &mut partial {
+            flags.push(ok);
+            if ok {
+                if let Ok(place) = u32::try_from(at) {
+                    kept.push(place);
+                }
+            }
+        }
+    }
+    match partial {
+        None => PreparedDecodeServed::All,
+        Some((_, kept)) if kept.is_empty() => {
+            if contracts.is_empty() {
+                PreparedDecodeServed::NoEncoders
+            } else {
+                PreparedDecodeServed::NoneInPool
+            }
+        }
+        Some((flags, kept)) => PreparedDecodeServed::Per {
+            served: flags.into_boxed_slice(),
+            places: kept.into_boxed_slice(),
+        },
+    }
+}
+
 /// A request that names no model is placed under the primary model even where its cards leave that
 /// model out.
 pub(crate) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) -> bool) -> bool {
@@ -378,6 +462,8 @@ pub struct PoolMemberIndex {
     workers: Workers,
     by_url_fingerprint: OnceLock<FxHashMap<u64, usize>>,
     by_address: OnceLock<FxHashMap<usize, usize>>,
+    #[cfg(any(test, feature = "test-util"))]
+    address_probes: AtomicUsize,
 }
 
 impl fmt::Debug for PoolMemberIndex {
@@ -410,6 +496,8 @@ impl PoolMemberIndex {
             workers: Arc::clone(workers),
             by_url_fingerprint: OnceLock::from(by_url_fingerprint),
             by_address: OnceLock::from(by_address),
+            #[cfg(any(test, feature = "test-util"))]
+            address_probes: AtomicUsize::new(0),
         })
     }
 
@@ -420,6 +508,8 @@ impl PoolMemberIndex {
             workers: Arc::clone(workers),
             by_url_fingerprint: OnceLock::new(),
             by_address: OnceLock::new(),
+            #[cfg(any(test, feature = "test-util"))]
+            address_probes: AtomicUsize::new(0),
         })
     }
 
@@ -444,8 +534,23 @@ impl PoolMemberIndex {
         workers: &[Arc<dyn Worker>],
         worker: &Arc<dyn Worker>,
     ) -> Option<usize> {
-        let &place = self.by_address().get(&worker_address(worker))?;
-        Arc::ptr_eq(workers.get(place)?, worker).then_some(place)
+        self.position_of_ref(workers, worker.as_ref())
+    }
+
+    #[inline]
+    fn position_of_ref(&self, workers: &[Arc<dyn Worker>], worker: &dyn Worker) -> Option<usize> {
+        #[cfg(any(test, feature = "test-util"))]
+        self.address_probes.fetch_add(1, Ordering::Relaxed);
+        let addr = ptr::from_ref(worker).cast::<()>().addr();
+        let &place = self.by_address().get(&addr)?;
+        ptr::addr_eq(Arc::as_ptr(workers.get(place)?), ptr::from_ref(worker)).then_some(place)
+    }
+
+    /// Reads and resets the address-map membership probe count for this index.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn take_address_probes(&self) -> usize {
+        self.address_probes.swap(0, Ordering::Relaxed)
     }
 
     /// First worker in `workers` matching `fingerprint`, or `None` if absent or mismatched.
@@ -487,6 +592,7 @@ pub struct RoutingSnapshot {
     pool_member_indexes: [Option<Arc<PoolMemberIndex>>; RoutingPool::COUNT],
     grpc_decode_windows: [Arc<GrpcDecodeWindows>; PdPairingMode::COUNT],
     http_pd_paired: [bool; PdPairingMode::COUNT],
+    prepared_decode_served: PreparedDecodeServed,
     on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
     regular_places: FxHashMap<Box<str>, u32>,
@@ -596,6 +702,10 @@ impl Generation for RoutingSnapshot {
             &pools[RoutingPool::HttpPrefill.index()],
             &pools[RoutingPool::HttpDecode.index()],
         );
+        let prepared_decode_served = build_prepared_decode_served(
+            &pools[RoutingPool::GrpcEncode.index()],
+            &pools[RoutingPool::GrpcDecode.index()],
+        );
         let on_wire = parts
             .into_iter()
             .map(|((pool, wire), part)| {
@@ -640,6 +750,7 @@ impl Generation for RoutingSnapshot {
             pool_member_indexes,
             grpc_decode_windows,
             http_pd_paired,
+            prepared_decode_served,
             on_wire,
             ranks,
             regular_places,
@@ -742,6 +853,54 @@ impl RoutingSnapshot {
     /// Whether any HTTP prefill and HTTP decode worker can pair under `mode`.
     pub fn has_http_pd_pairs(&self, mode: PdPairingMode) -> bool {
         self.http_pd_paired[mode.index()]
+    }
+
+    /// Sorted `GrpcDecode` positions admitted under prepared-input encode serving for this
+    /// generation; `None` means every worker in `GrpcDecode` is admitted.
+    pub fn prepared_decode_places(&self) -> Option<&[u32]> {
+        match &self.prepared_decode_served {
+            PreparedDecodeServed::All => None,
+            PreparedDecodeServed::NoEncoders | PreparedDecodeServed::NoneInPool => Some(&[]),
+            PreparedDecodeServed::Per { places, .. } => Some(places),
+        }
+    }
+
+    /// Position-indexed `GrpcDecode` flags for prepared-input encode serving; `None` means every
+    /// worker in `GrpcDecode` is admitted, and `Some(&[])` means none.
+    pub fn prepared_decode_served_flags(&self) -> Option<&[bool]> {
+        match &self.prepared_decode_served {
+            PreparedDecodeServed::All => None,
+            PreparedDecodeServed::NoEncoders | PreparedDecodeServed::NoneInPool => Some(&[]),
+            PreparedDecodeServed::Per { served, .. } => Some(served),
+        }
+    }
+
+    /// Whether an encoder of this generation prepares input for `worker`; `true` for any worker
+    /// that is not a prepared-input decode. O(1) for this generation's decodes; any other worker
+    /// is checked against every encoder.
+    pub fn prepared_decode_is_served(&self, worker: &dyn Worker) -> bool {
+        if *worker.worker_type() != WorkerType::Decode || !is_prepared(worker) {
+            return true;
+        }
+        let pool = RoutingPool::GrpcDecode.index();
+        let place = || {
+            self.pool_member_indexes[pool]
+                .as_deref()?
+                .position_of_ref(&self.pools[pool], worker)
+        };
+        let kept = match &self.prepared_decode_served {
+            PreparedDecodeServed::NoEncoders => return false,
+            PreparedDecodeServed::NoneInPool => place().map(|_| false),
+            PreparedDecodeServed::All => place().map(|_| true),
+            PreparedDecodeServed::Per { served, .. } => {
+                place().and_then(|at| served.get(at).copied())
+            }
+        };
+        kept.unwrap_or_else(|| {
+            self.pools[RoutingPool::GrpcEncode.index()]
+                .iter()
+                .any(|e| prepared_input::compatible(e.as_ref(), worker))
+        })
     }
 
     /// Running-window bound across paired gRPC decodes on `(runtime, connection)` under `mode`.
@@ -3325,5 +3484,680 @@ mod tests {
             0,
             "a request must read no worker of another bucket"
         );
+    }
+
+    #[test]
+    fn prepared_decode_is_served_is_o1_and_tracks_compatibility_across_generations() {
+        use std::{
+            any::Any,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use crate::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{RoutingState, WorkerMetadata},
+                error::WorkerResult,
+            },
+            pd::prepared_input::{CAPABILITY_LABEL, LAYOUT, VERSION},
+            runtime::{StallReason, WorkerRuntime},
+            test_support::no_health_check,
+            worker::WorkerStatus,
+        };
+
+        #[derive(Debug)]
+        struct CountingPrepared {
+            inner: Arc<dyn Worker>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Worker for CountingPrepared {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.inner.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn is_overloaded(&self) -> bool {
+                self.inner.is_overloaded()
+            }
+            fn set_overloaded(&self, overloaded: bool) -> bool {
+                self.inner.set_overloaded(overloaded)
+            }
+            fn stall_reason(&self) -> Option<StallReason> {
+                self.inner.stall_reason()
+            }
+            fn set_stall(&self, reason: Option<StallReason>) -> bool {
+                self.inner.set_stall(reason)
+            }
+            fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+                self.inner.runtime_state()
+            }
+            fn routing_state(&self) -> RoutingState {
+                self.inner.routing_state()
+            }
+            fn published_available(&self) -> bool {
+                self.inner.published_available()
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.inner.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.inner.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.inner.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.inner.metadata()
+            }
+            fn prepared_input(&self) -> Option<&prepared_input::PreparedInputCapability> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.prepared_input()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.inner.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.inner.engine_connection().await
+            }
+        }
+
+        let cap_json = |role: &str,
+                        rev: &str,
+                        proc_c: &str,
+                        dtype: &str,
+                        emb_backend: &str,
+                        layout: &str,
+                        version: u32,
+                        tp: u32,
+                        topo: &str| {
+            serde_json::json!({
+                "version": version,
+                "role": role,
+                "model_revision": rev,
+                "processor_contract": proc_c,
+                "layout_contract": layout,
+                "embedding_dtype": dtype,
+                "kv_backend": "mooncake",
+                "embedding_backend": emb_backend,
+                "topology_contract": topo,
+                "tp_size": tp,
+                "ready": true,
+            })
+            .to_string()
+        };
+        let make = |url: &str,
+                    wt: WorkerType,
+                    rt: RuntimeType,
+                    cap: Option<String>,
+                    reads: Option<Arc<AtomicUsize>>|
+         -> Arc<dyn Worker> {
+            let mut b = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .worker_type(wt)
+                .runtime_type(rt)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check());
+            if let Some(cap) = cap {
+                b = b.label(CAPABILITY_LABEL, cap);
+            }
+            let inner: Arc<dyn Worker> = Arc::new(b.build());
+            match reads {
+                Some(reads) => Arc::new(CountingPrepared { inner, reads }),
+                None => inner,
+            }
+        };
+
+        let enc_reads = Arc::new(AtomicUsize::new(0));
+        let dec_reads = Arc::new(AtomicUsize::new(0));
+        let ok_dec = make(
+            "grpc://d-ok:8000",
+            WorkerType::Decode,
+            RuntimeType::Sglang,
+            Some(cap_json(
+                "decode",
+                "rev-a",
+                "proc-a",
+                "bf16",
+                "other-emb",
+                LAYOUT,
+                VERSION,
+                1,
+                "single-host-tp1",
+            )),
+            Some(Arc::clone(&dec_reads)),
+        );
+        let bad_rev = make(
+            "grpc://d-rev:8000",
+            WorkerType::Decode,
+            RuntimeType::Sglang,
+            Some(cap_json(
+                "decode",
+                "rev-b",
+                "proc-a",
+                "bf16",
+                "mooncake",
+                LAYOUT,
+                VERSION,
+                1,
+                "single-host-tp1",
+            )),
+            Some(Arc::clone(&dec_reads)),
+        );
+        let bad_dtype = make(
+            "grpc://d-dtype:8000",
+            WorkerType::Decode,
+            RuntimeType::Sglang,
+            Some(cap_json(
+                "decode",
+                "rev-a",
+                "proc-a",
+                "fp16",
+                "mooncake",
+                LAYOUT,
+                VERSION,
+                1,
+                "single-host-tp1",
+            )),
+            Some(Arc::clone(&dec_reads)),
+        );
+        let bad_topo = make(
+            "grpc://d-topo:8000",
+            WorkerType::Decode,
+            RuntimeType::Sglang,
+            Some(cap_json(
+                "decode",
+                "rev-a",
+                "proc-a",
+                "bf16",
+                "mooncake",
+                LAYOUT,
+                VERSION,
+                3,
+                "single-host-tp3",
+            )),
+            Some(Arc::clone(&dec_reads)),
+        );
+        let missing_cap = make(
+            "grpc://d-none:8000",
+            WorkerType::Decode,
+            RuntimeType::Sglang,
+            None,
+            Some(Arc::clone(&dec_reads)),
+        );
+        let vllm_dec = make(
+            "grpc://d-vllm:8000",
+            WorkerType::Decode,
+            RuntimeType::Vllm,
+            None,
+            None,
+        );
+        let prefill = make(
+            "grpc://p-ok:8000",
+            WorkerType::Prefill,
+            RuntimeType::Sglang,
+            None,
+            None,
+        );
+
+        // Empty encode pool: all SGLang decodes unserved, non-SGLang/non-decode allowed, 0 reads.
+        let empty_enc = RoutingSnapshot::of(Arc::from([
+            Arc::clone(&ok_dec),
+            Arc::clone(&vllm_dec),
+            Arc::clone(&prefill),
+        ]));
+        dec_reads.store(0, Ordering::Relaxed);
+        assert_eq!(empty_enc.prepared_decode_places(), Some(&[1][..]));
+        assert!(!empty_enc.prepared_decode_is_served(ok_dec.as_ref()));
+        assert!(empty_enc.prepared_decode_is_served(vllm_dec.as_ref()));
+        assert!(empty_enc.prepared_decode_is_served(prefill.as_ref()));
+        assert_eq!(dec_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            RoutingSnapshot::of(Arc::from([Arc::clone(&vllm_dec)])).prepared_decode_places(),
+            None
+        );
+
+        // Mixed decode pool with vLLM first and 8 encoders: table answers with 0 reads.
+        let mut members: Vec<Arc<dyn Worker>> = vec![
+            Arc::clone(&vllm_dec),
+            Arc::clone(&ok_dec),
+            Arc::clone(&bad_rev),
+            Arc::clone(&bad_dtype),
+            Arc::clone(&bad_topo),
+            Arc::clone(&missing_cap),
+            Arc::clone(&prefill),
+        ];
+        for i in 0..7 {
+            members.push(make(
+                &format!("grpc://e-incompat-{i}:8000"),
+                WorkerType::Encode,
+                RuntimeType::Sglang,
+                Some(cap_json(
+                    "encoder",
+                    "rev-z",
+                    "proc-a",
+                    "bf16",
+                    "mooncake",
+                    LAYOUT,
+                    VERSION,
+                    1,
+                    "single-host-tp1",
+                )),
+                Some(Arc::clone(&enc_reads)),
+            ));
+        }
+        let matching_enc = make(
+            "grpc://e-ok:8000",
+            WorkerType::Encode,
+            RuntimeType::Sglang,
+            Some(cap_json(
+                "encoder",
+                "rev-a",
+                "proc-a",
+                "bf16",
+                "mooncake",
+                LAYOUT,
+                VERSION,
+                1,
+                "single-host-tp1",
+            )),
+            Some(Arc::clone(&enc_reads)),
+        );
+        members.push(Arc::clone(&matching_enc));
+        let mixed = RoutingSnapshot::of(Arc::from(members));
+        enc_reads.store(0, Ordering::Relaxed);
+        dec_reads.store(0, Ordering::Relaxed);
+        assert_eq!(mixed.prepared_decode_places(), Some(&[0, 1][..]));
+        assert_eq!(
+            mixed.prepared_decode_served_flags(),
+            Some(&[true, true, false, false, false, false][..])
+        );
+        let decode_index = mixed
+            .pool_member_index(RoutingPool::GrpcDecode)
+            .expect("decode index");
+        let _ = decode_index.take_address_probes();
+
+        for _ in 0..4 {
+            assert!(mixed.prepared_decode_is_served(ok_dec.as_ref()));
+            assert!(!mixed.prepared_decode_is_served(bad_rev.as_ref()));
+            assert!(!mixed.prepared_decode_is_served(bad_dtype.as_ref()));
+            assert!(!mixed.prepared_decode_is_served(bad_topo.as_ref()));
+            assert!(!mixed.prepared_decode_is_served(missing_cap.as_ref()));
+            assert!(mixed.prepared_decode_is_served(vllm_dec.as_ref()));
+            assert!(mixed.prepared_decode_is_served(prefill.as_ref()));
+        }
+        assert_eq!(decode_index.take_address_probes(), 20);
+        assert_eq!(decode_index.take_address_probes(), 0);
+        assert_eq!(enc_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(dec_reads.load(Ordering::Relaxed), 0);
+
+        // All-served fast path (`PreparedDecodeServed::All`): 0 encoder and 0 decode reads, and
+        // foreign decode workers still check compatibility accurately.
+        let all_served =
+            RoutingSnapshot::of(Arc::from([Arc::clone(&ok_dec), Arc::clone(&matching_enc)]));
+        enc_reads.store(0, Ordering::Relaxed);
+        dec_reads.store(0, Ordering::Relaxed);
+        assert_eq!(all_served.prepared_decode_places(), None);
+        assert_eq!(all_served.prepared_decode_served_flags(), None);
+        assert!(all_served.prepared_decode_is_served(ok_dec.as_ref()));
+        assert_eq!(enc_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(dec_reads.load(Ordering::Relaxed), 0);
+        assert!(!all_served.prepared_decode_is_served(bad_rev.as_ref()));
+
+        // Generation transitions through WorkerRegistry when encoders join and leave.
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        registry.register(Arc::clone(&ok_dec)).expect("decode");
+        let gen1 = registry.model_generation("m").expect("gen 1");
+        assert_eq!(gen1.prepared_decode_places(), Some(&[][..]));
+        assert_eq!(gen1.prepared_decode_served_flags(), Some(&[][..]));
+        assert!(!gen1.prepared_decode_is_served(ok_dec.as_ref()));
+        let wrong_enc = make(
+            "grpc://e-wrong:8000",
+            WorkerType::Encode,
+            RuntimeType::Sglang,
+            Some(cap_json(
+                "encoder",
+                "rev-other",
+                "proc-a",
+                "bf16",
+                "mooncake",
+                LAYOUT,
+                VERSION,
+                1,
+                "single-host-tp1",
+            )),
+            None,
+        );
+        registry.register(wrong_enc).expect("wrong encoder");
+        let gen2 = registry.model_generation("m").expect("gen 2");
+        assert_eq!(gen2.prepared_decode_places(), Some(&[][..]));
+        assert_eq!(gen2.prepared_decode_served_flags(), Some(&[][..]));
+        assert!(!gen2.prepared_decode_is_served(ok_dec.as_ref()));
+        let foreign_other = make(
+            "grpc://d-foreign-other:8000",
+            WorkerType::Decode,
+            RuntimeType::Sglang,
+            Some(cap_json(
+                "decode",
+                "rev-other",
+                "proc-a",
+                "bf16",
+                "mooncake",
+                LAYOUT,
+                VERSION,
+                1,
+                "single-host-tp1",
+            )),
+            None,
+        );
+        assert!(gen2.prepared_decode_is_served(foreign_other.as_ref()));
+        let enc_id = registry
+            .register(Arc::clone(&matching_enc))
+            .expect("matching encoder");
+        let gen3 = registry.model_generation("m").expect("gen 3");
+        assert_eq!(gen3.prepared_decode_places(), None);
+        assert_eq!(gen3.prepared_decode_served_flags(), None);
+        assert!(gen3.prepared_decode_is_served(ok_dec.as_ref()));
+        registry.remove(&enc_id);
+        let gen4 = registry.model_generation("m").expect("gen 4");
+        assert_eq!(gen4.prepared_decode_places(), Some(&[][..]));
+        assert_eq!(gen4.prepared_decode_served_flags(), Some(&[][..]));
+        assert!(!gen4.prepared_decode_is_served(ok_dec.as_ref()));
+    }
+
+    #[test]
+    fn prepared_decode_table_matches_compatible_for_every_contract_clause() {
+        use crate::{
+            pd::prepared_input::{CAPABILITY_LABEL, LAYOUT, VERSION},
+            test_support::no_health_check,
+        };
+
+        let base_cap = |role: &str| {
+            serde_json::json!({
+                "version": VERSION,
+                "role": role,
+                "model_revision": "rev-a",
+                "processor_contract": "proc-a",
+                "layout_contract": LAYOUT,
+                "embedding_dtype": "bf16",
+                "kv_backend": "mooncake",
+                "embedding_backend": "mooncake",
+                "topology_contract": "single-host-tp1",
+                "tp_size": 1,
+                "ready": true,
+            })
+        };
+        let build = |url: &str,
+                     wt: WorkerType,
+                     rt: RuntimeType,
+                     cap: Option<&serde_json::Value>|
+         -> Arc<dyn Worker> {
+            let mut b = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .worker_type(wt)
+                .runtime_type(rt)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check());
+            if let Some(cap) = cap {
+                b = b.label(CAPABILITY_LABEL, cap.to_string());
+            }
+            Arc::new(b.build())
+        };
+
+        type Mutate = fn(&mut serde_json::Value);
+        let mutations: [(&str, Mutate, bool); 9] = [
+            (
+                "different valid topology tp2",
+                |c| {
+                    c["tp_size"] = 2.into();
+                    c["topology_contract"] = "single-host-tp2".into();
+                },
+                true,
+            ),
+            ("wrong role", |c| c["role"] = "prefill".into(), false),
+            ("wrong version", |c| c["version"] = 2.into(), false),
+            (
+                "wrong layout",
+                |c| c["layout_contract"] = "other-layout".into(),
+                false,
+            ),
+            (
+                "invalid topology",
+                |c| {
+                    c["tp_size"] = 3.into();
+                    c["topology_contract"] = "single-host-tp3".into();
+                },
+                false,
+            ),
+            (
+                "mismatched processor",
+                |c| c["processor_contract"] = "proc-b".into(),
+                false,
+            ),
+            (
+                "mismatched dtype",
+                |c| c["embedding_dtype"] = "fp16".into(),
+                false,
+            ),
+            (
+                "mismatched revision",
+                |c| c["model_revision"] = "rev-b".into(),
+                false,
+            ),
+            (
+                "different embedding backend",
+                |c| c["embedding_backend"] = "other-backend".into(),
+                true,
+            ),
+        ];
+
+        for (label, mutate, expected_ok) in mutations {
+            for mutate_encoder in [true, false] {
+                let mut e_cap = base_cap("encoder");
+                let mut d_cap = base_cap("decode");
+                if mutate_encoder {
+                    mutate(&mut e_cap);
+                } else {
+                    mutate(&mut d_cap);
+                }
+                let enc = build(
+                    "grpc://e:8000",
+                    WorkerType::Encode,
+                    RuntimeType::Sglang,
+                    Some(&e_cap),
+                );
+                let dec = build(
+                    "grpc://d:8000",
+                    WorkerType::Decode,
+                    RuntimeType::Sglang,
+                    Some(&d_cap),
+                );
+                let foreign = build(
+                    "grpc://d-foreign:8000",
+                    WorkerType::Decode,
+                    RuntimeType::Sglang,
+                    Some(&d_cap),
+                );
+                let oracle = prepared_input::compatible(enc.as_ref(), dec.as_ref());
+                assert_eq!(oracle, expected_ok, "{label} (encoder={mutate_encoder})");
+                let snap = RoutingSnapshot::of(Arc::from([Arc::clone(&dec), Arc::clone(&enc)]));
+                assert_eq!(
+                    snap.prepared_decode_is_served(dec.as_ref()),
+                    oracle,
+                    "in-pool {label} (encoder={mutate_encoder})"
+                );
+                assert_eq!(
+                    snap.prepared_decode_is_served(foreign.as_ref()),
+                    oracle,
+                    "foreign {label} (encoder={mutate_encoder})"
+                );
+                assert_eq!(
+                    snap.prepared_decode_places(),
+                    if oracle { None } else { Some(&[][..]) },
+                    "places {label} (encoder={mutate_encoder})"
+                );
+            }
+        }
+
+        // Missing capability on either side and a vLLM encoder carrying the prepared label.
+        let enc_ok_cap = base_cap("encoder");
+        let dec_ok_cap = base_cap("decode");
+        for (label, enc, dec, foreign) in [
+            (
+                "missing encoder capability",
+                build(
+                    "grpc://e:8000",
+                    WorkerType::Encode,
+                    RuntimeType::Sglang,
+                    None,
+                ),
+                build(
+                    "grpc://d:8000",
+                    WorkerType::Decode,
+                    RuntimeType::Sglang,
+                    Some(&dec_ok_cap),
+                ),
+                build(
+                    "grpc://d-foreign:8000",
+                    WorkerType::Decode,
+                    RuntimeType::Sglang,
+                    Some(&dec_ok_cap),
+                ),
+            ),
+            (
+                "missing decode capability",
+                build(
+                    "grpc://e:8000",
+                    WorkerType::Encode,
+                    RuntimeType::Sglang,
+                    Some(&enc_ok_cap),
+                ),
+                build(
+                    "grpc://d:8000",
+                    WorkerType::Decode,
+                    RuntimeType::Sglang,
+                    None,
+                ),
+                build(
+                    "grpc://d-foreign:8000",
+                    WorkerType::Decode,
+                    RuntimeType::Sglang,
+                    None,
+                ),
+            ),
+            (
+                "vllm encoder carrying prepared label",
+                build(
+                    "grpc://e:8000",
+                    WorkerType::Encode,
+                    RuntimeType::Vllm,
+                    Some(&enc_ok_cap),
+                ),
+                build(
+                    "grpc://d:8000",
+                    WorkerType::Decode,
+                    RuntimeType::Sglang,
+                    Some(&dec_ok_cap),
+                ),
+                build(
+                    "grpc://d-foreign:8000",
+                    WorkerType::Decode,
+                    RuntimeType::Sglang,
+                    Some(&dec_ok_cap),
+                ),
+            ),
+        ] {
+            let oracle = prepared_input::compatible(enc.as_ref(), dec.as_ref());
+            assert!(!oracle, "{label}");
+            let snap = RoutingSnapshot::of(Arc::from([Arc::clone(&dec), Arc::clone(&enc)]));
+            assert!(!snap.prepared_decode_is_served(dec.as_ref()), "{label}");
+            assert!(
+                !snap.prepared_decode_is_served(foreign.as_ref()),
+                "foreign {label}"
+            );
+            assert_eq!(snap.prepared_decode_places(), Some(&[][..]), "{label}");
+        }
+
+        // Non-prepared decode still admitted when only unusable encoders exist.
+        let vllm_dec = build(
+            "grpc://d-vllm:8000",
+            WorkerType::Decode,
+            RuntimeType::Vllm,
+            None,
+        );
+        let sglang_dec = build(
+            "grpc://d-sglang:8000",
+            WorkerType::Decode,
+            RuntimeType::Sglang,
+            Some(&dec_ok_cap),
+        );
+        let unusable_enc = build(
+            "grpc://e-none:8000",
+            WorkerType::Encode,
+            RuntimeType::Sglang,
+            None,
+        );
+        let mixed_no_usable = RoutingSnapshot::of(Arc::from([
+            Arc::clone(&vllm_dec),
+            Arc::clone(&sglang_dec),
+            Arc::clone(&unusable_enc),
+        ]));
+        assert_eq!(mixed_no_usable.prepared_decode_places(), Some(&[0][..]));
+        assert!(mixed_no_usable.prepared_decode_is_served(vllm_dec.as_ref()));
+        assert!(!mixed_no_usable.prepared_decode_is_served(sglang_dec.as_ref()));
     }
 }

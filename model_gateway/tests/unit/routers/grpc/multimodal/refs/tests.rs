@@ -3186,3 +3186,85 @@ fn resolve_mm_processing_ignores_alias_to_non_ref_worker() {
         "worker-side media ref check must ignore a replacement worker reached only via alias"
     );
 }
+
+#[test]
+fn deepseek_v41_low_detail_falls_back_to_router_while_other_tiers_stay_on_worker() {
+    let mut placeholders = expandable_placeholders();
+    placeholders.set_resizes_low_detail_images(true);
+    let detail_fleet = registry_with(vec![applies_hints_and_detail("grpc://127.0.0.1:9950")]);
+    let inprocess_fleet = registry_with(vec![applies_no_hints("grpc://127.0.0.1:9951")]);
+    let images_with = |details: &[Option<ImageDetail>]| {
+        plan(
+            details
+                .iter()
+                .enumerate()
+                .map(|(i, &detail)| MediaContentPart::ImageUrl {
+                    url: format!("https://a/{i}.png").into(),
+                    detail,
+                    uuid: None,
+                    max_long_side_pixel: None,
+                })
+                .collect(),
+        )
+    };
+    let original = ImageDetail::parse("original");
+    assert_eq!(original, Some(ImageDetail::Auto));
+
+    for mode in [MmProcessingMode::Worker, MmProcessingMode::Auto] {
+        let comps = components(mode);
+        for fleet in [&detail_fleet, &inprocess_fleet] {
+            for details in [
+                vec![Some(ImageDetail::Low)],
+                vec![Some(ImageDetail::Low), Some(ImageDetail::High)],
+                vec![Some(ImageDetail::Low), original],
+            ] {
+                let mut low_plan = images_with(&details);
+                assert_eq!(
+                    resolve_mm_processing_for(
+                        &comps,
+                        fleet,
+                        MODEL,
+                        &mut low_plan,
+                        &placeholders,
+                        false,
+                    ),
+                    Ok(MmProcessing::Router),
+                    "{mode:?} {details:?} must preprocess on router"
+                );
+                assert!(
+                    matches!(
+                        low_plan.parts().first(),
+                        Some(MediaContentPart::ImageUrl {
+                            detail: Some(ImageDetail::Low),
+                            ..
+                        })
+                    ),
+                    "{mode:?} {details:?} must preserve Low detail for router cap"
+                );
+            }
+        }
+
+        for detail in [
+            original,
+            Some(ImageDetail::High),
+            Some(ImageDetail::Auto),
+            None,
+        ] {
+            let mut p = images_with(&[detail]);
+            assert_eq!(
+                resolve_mm_processing_for(
+                    &comps,
+                    &inprocess_fleet,
+                    MODEL,
+                    &mut p,
+                    &placeholders,
+                    false,
+                ),
+                Ok(MmProcessing::Worker),
+                "{mode:?} {detail:?} stays on worker"
+            );
+            let refs = assemble_media_refs(&p).expect("assemble ref");
+            assert_eq!(refs.items[0].detail, None, "{mode:?} {detail:?}");
+        }
+    }
+}

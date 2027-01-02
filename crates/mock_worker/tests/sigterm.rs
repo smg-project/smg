@@ -56,7 +56,7 @@ impl Mock {
             &binary(),
             common::MAX_BIND_ATTEMPTS,
             Duration::from_secs(20),
-            common::free_ports,
+            common::leased_non_ephemeral_ports,
             |&[g, h]| {
                 [
                     "--grpc-base-port",

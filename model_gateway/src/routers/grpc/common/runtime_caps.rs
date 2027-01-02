@@ -67,6 +67,7 @@ pub(crate) enum ImageWireDtypePolicy {
 struct Caps {
     display_name: &'static str,
     has_grpc_wire: bool,
+    supports_decisions: bool,
     pd_mode: Option<PdMode>,
     grpc_pixel_transport: GrpcPixelTransport,
     image_wire_dtype_policy: ImageWireDtypePolicy,
@@ -78,6 +79,7 @@ struct Caps {
 const PLAIN: Caps = Caps {
     display_name: "unknown",
     has_grpc_wire: false,
+    supports_decisions: false,
     pd_mode: None,
     grpc_pixel_transport: GrpcPixelTransport::NotInMessage,
     image_wire_dtype_policy: ImageWireDtypePolicy::Unsupported,
@@ -108,6 +110,10 @@ impl GrpcRuntimeCaps {
 
     pub(crate) const fn has_grpc_wire(&self) -> bool {
         self.caps.has_grpc_wire
+    }
+
+    pub(crate) const fn supports_decisions(&self) -> bool {
+        self.caps.supports_decisions
     }
 
     pub(crate) const fn pd_mode(&self) -> Option<PdMode> {
@@ -185,6 +191,7 @@ grpc_runtime_caps! {
     RuntimeType::Sglang => {
         display_name: "SGLang",
         has_grpc_wire: true,
+        supports_decisions: true,
         pd_mode: Some(pd(PdDispatch::Parallel, PdRendezvous::SglangBootstrap, DpPlacement::RoomResidue)),
         grpc_pixel_transport: GrpcPixelTransport::AlwaysInline,
         image_wire_dtype_policy: ImageWireDtypePolicy::WorkerLabelFloat,

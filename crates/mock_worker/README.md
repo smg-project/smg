@@ -159,9 +159,22 @@ the Python vLLM servicer's `INTERNAL` status with vLLM `v0.35.0`'s
 through `grpc_code_for` in `grpc_servicer/smg_grpc_servicer/vllm/errors.py`) is
 not sent.
 
-Only TokenSpeed reports resident tokens (`num_resident_tokens`) and active
-KV usage (`active_token_usage`) through `GetLoads` and pushed records.
-A canned worker reports these figures only when a test supplies them.
+Only TokenSpeed reports resident tokens (`num_resident_tokens`) through
+`GetLoads` and pushed records (a canned worker reports it only when stated). On
+the vLLM gRPC wire, `GetLoads` and pushed load records populate
+`active_token_usage` from the post-overlay `token_usage` when finite, in
+`0.0..=1.0`, and consistent with running work (`token_usage > 0.0`, or
+`token_usage == 0.0` with `num_running_reqs == 0` — reporting the realistic
+engine's referenced-blocks ratio, `0.0` when idle with a warm prefix cache, and
+`0.0` on an idle canned worker; outside `0.0..=1.0` it is left unset), unless
+`POST /admin/load` states `active_token_usage` (including explicit `null`,
+which leaves it unset). While the real vLLM servicer itself passes `Some(0.0)`
+through when an engine's stats state `num_running_reqs > 0` with
+`kv_cache_usage == 0.0`, the mock derives no value for that pair because its
+canned worker has no block pool and would otherwise report `0.0` for as long as
+it is busy; a test that wants that pair states `active_token_usage: 0` through
+`POST /admin/load`. On the SGLang and TokenSpeed gRPC wires,
+`active_token_usage` is reported only when `POST /admin/load` states it.
 
 TokenSpeed, vLLM and SGLang support the admin fan-out's `FlushCache` (every
 rank's cache cleared at once, `success: true`), `StartProfile` and `StopProfile`
@@ -480,9 +493,9 @@ fields stay `0` (`load: None`).
 
 In both modes, `return_logprob` and sampling fields beyond `max_new_tokens`
 and `n != 1` are ignored, and parse-time validation refuses `--zmq-lockstep`
-(TokenSpeed has no lockstep waves), `--zmq-step-ms`, `--zmq-add-delay-ms`,
-`--worker-type` (`prefill`, `decode`, `encode`), `--script`, and
-`--kv-events-zmq-base-port` on `--zmq-wire tokenspeed`.
+(TokenSpeed has no lockstep waves), `--zmq-disable-log-stats`, `--zmq-step-ms`,
+`--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`, `encode`),
+`--script`, and `--kv-events-zmq-base-port` on `--zmq-wire tokenspeed`.
 
 On `--zmq-wire sglang`, each rank serves canned whole-request traffic following
 the SGLang `v0.5.21` msgpack plugin (`zmq_plugin.py` / `zmq_msgpack.py` over
@@ -532,9 +545,10 @@ request-batch message and output counts (control replies are not counted, as on
 vLLM), and `POST /admin/zmq/zmq:<index>/engine-dead` sends
 `ENGINE_CORE_DEAD` and stops the rank (dropping any pending `flush_cache`).
 Parse-time validation refuses a last rank index (`--zmq-start-index` +
-`--zmq-count` - 1) above `u16::MAX`, `--zmq-lockstep` (SGLang has no lockstep waves), `--engine realistic`,
-`--zmq-step-ms`, `--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`,
-`encode`), `--script`, and `--kv-events-zmq-base-port` on `--zmq-wire sglang`.
+`--zmq-count` - 1) above `u16::MAX`, `--zmq-lockstep` (SGLang has no lockstep
+waves), `--zmq-disable-log-stats`, `--engine realistic`, `--zmq-step-ms`,
+`--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`, `encode`),
+`--script`, and `--kv-events-zmq-base-port` on `--zmq-wire sglang`.
 
 On the default `--zmq-wire vllm` wire, each rank takes `EngineCoreRequest`s and
 pushes `EngineCoreOutputs` with the engine's load as `scheduler_stats`. In its
@@ -566,7 +580,15 @@ prefill rank under `--prefill-engine false`, rejects an `Add` whose raw
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
-of one message per token;
+of one message per token; `--zmq-disable-log-stats <bool>` (default `false`;
+vLLM ZMQ ranks only, refused on `--zmq-wire tokenspeed`, `--zmq-wire sglang`,
+and workers without `--zmq-count`) omits `scheduler_stats` and per-output
+scheduling `events` on every batch from the first on in both realistic and
+canned modes (matching vLLM `--disable-log-stats`) while keeping
+`prefill_stats` and batch timestamps; while it is on, `POST
+/admin/load/zmq:<index>` does not bring `scheduler_stats` back on the ZMQ
+stream (the stated body still stands in `GET /admin/load/zmq:<index>` and on
+other surfaces), and `load-mute` keeps its existing meaning;
 `GET /admin/zmq/zmq:<index>` reads what the rank pushed since it connected,
 the messages that carried request outputs and the outputs in them
 (cumulative; a reset does not clear them). A frontend `Abort` frame cancels
@@ -1152,10 +1174,18 @@ engines do not expose:
   JSON object stand in every load report of the worker, in the place of its
   own counts, until a later statement replaces them all or `DELETE` clears
   them. It takes `num_running_reqs`, `num_waiting_reqs`,
-  `num_waiting_uncached_tokens`, `num_used_tokens`, `max_total_num_tokens`,
-  `max_running_requests`, `token_usage`, `active_token_usage`,
-  `num_resident_tokens` and `values`. Each named value has a `name` and a
-  `value`, with an optional `unit` and `age_ms`. Common fields apply to
+  `num_skipped_waiting_reqs`, `num_waiting_uncached_tokens`, `num_used_tokens`,
+  `max_total_num_tokens`, `max_running_requests`, `token_usage`,
+  `active_token_usage`, `num_resident_tokens` and `values`. On vLLM-dialect
+  ZMQ ranks, `num_skipped_waiting_reqs` sets
+  `scheduler_stats.num_skipped_waiting_reqs` alongside runnable
+  `num_waiting_reqs` (nothing is subtracted, and it defaults to `0` when
+  omitted); gRPC `GetLoads`/pushed records and HTTP `/v1/loads` accept the
+  statement and ignore `num_skipped_waiting_reqs` (they have no such field),
+  while TokenSpeed and SGLang ZMQ ranks take no stated load at all (their
+  `zmq:<index>` names are not registered, so `/admin/load/{worker}` answers
+  `404`). Each named
+  value has a `name` and a `value`, with an optional `unit` and `age_ms`. Common fields apply to
   every rank. An optional `ranks` array has one object per rank, in order,
   whose fields take precedence on that rank. A count is not negative. A
   body it cannot read is answered 400 with the field's name, and what was
@@ -1182,7 +1212,9 @@ script leaves out follow the worker's own load and its configured named values.
 A statement is laid over the report the load hooks leave: a stated field
 shows at once under `load-lag` and `load-freeze`, while `load-fail` still
 fails a poll and `load-mute` still stops the pushed reports. A ZMQ rank
-states its load on its request outputs alone. A canned rank sends no stats
+states its load on its request outputs alone, except that
+`--zmq-disable-log-stats true` suppresses `scheduler_stats` on that ZMQ stream
+even when load is stated. A canned rank sends no stats
 until a test first states its load. From then on every output of a rank
 carries its stats, the stated fields over its own counts, also after
 `DELETE`: a gateway keeps a rank's last stats until the next ones come. An
@@ -1521,6 +1553,44 @@ the resume: see `pause` under the fault hooks). Two sources feed one store:
   line that states one; a call of several choices is held for the longest
   of its answers); `delay_ms` is the pause before every frame but the
   first; `chunk_tokens` the tokens per frame (1 by default).
+
+  An optional `error` object (`{"code": "<non-empty string>", "message":
+  "<string>", "retryable": <bool>}`) may also stand in place of `output_ids`
+  and `output_text` (or beside them): `message` defaults to `"injected"`,
+  `retryable` defaults to `false`, and omitted/`null` `finish_reason` defaults
+  to `"error"` (a non-object, unknown key, wrong type, empty `code`, or any
+  `finish_reason` other than `"error"` is refused). On the ZMQ vLLM wire,
+  `error` attaches vLLM's structured `RequestError` map to the final `Error`
+  frame only (never on earlier frames, and never when a request's `max_tokens`
+  cut turns `finish_reason` into `length`, which drops the cause); scripted
+  ZMQ answers still govern `finished_requests` by the client's
+  `include_finished_set` flag (always set for `abort`), whereas real vLLM's
+  pre-scheduler refusals always name the request in `finished_requests`. HTTP
+  and gRPC workers accept and ignore `error` (just as ZMQ and HTTP ignore
+  `status`): for a token-less `{"error": ...}` answer, HTTP returns empty
+  text/ids with `finish_reason: "error"` and `completion_tokens: 0` on
+  `/v1/completions`, `/v1/chat/completions`, and `/generate` (and 500 on
+  `/v1/messages`, as for any `error` finish), and gRPC returns a single
+  `Complete` frame with `output_ids: []`, `finish_reason: "error"`, and
+  `completion_tokens: 0`.
+
+  Interaction of existing script fields with `"error"` (scripts without
+  `"error"` are unchanged):
+
+  | Field | Beside `"error"` | Behavior |
+  |---|---|---|
+  | `status` | Refused | `"status and error exclude each other"` (`status` is gRPC; `error` is ZMQ) |
+  | `matched_stop` | Refused | `"matched_stop and error exclude each other"` |
+  | `token_id_logprobs` | Refused | `"token_id_logprobs and error exclude each other"` |
+  | `recorded` | Refused | `"recorded and error exclude each other"` |
+  | `logprobs` | Allowed | Sent on every token's frame when the request asks for logprobs, including the last frame's tokens alongside `Error` and the cause; empty/omitted on token-less errors |
+  | `chunks` | Allowed | Splits output tokens across frames when the sizes sum to the output count (all-zero `chunks` emit empty frames only on token-less errors; beside output tokens they fall back to `chunk_tokens`); the last frame carries the last chunk's tokens (if any) together with `Error` and the cause, and earlier frames keep `error: null` |
+  | `chunk_tokens` | Allowed | Groups output tokens into frames of `chunk_tokens` when `chunks` does not apply; the last frame carries its own tokens together with `Error` and the cause, and earlier frames keep `error: null` |
+  | `stall_ms` | Allowed | Holds this request's forwarder task before pushing its first (or only) batch; other requests on the rank continue |
+  | `delay_ms` | Allowed | Waits inside this request's forwarder task before every frame after the first |
+  | `cached_tokens` | Allowed | Reported in `prefill_stats` on the first frame when output tokens are present; omitted with `prefill_stats` on token-less errors |
+  | `prompt_tokens` | Allowed | Overrides prompt length in `prefill_stats` when output tokens are present; omitted with `prefill_stats` on token-less errors |
+  | `completion_tokens` | Allowed | No effect on the ZMQ wire (stored for HTTP and gRPC only) |
 - `POST /admin/script/{worker}` on the admin API, with one such answer or an
   array of them: the answers the worker's next requests get, in order
   (`all`: whichever worker gets the request). An answer with a `key` or
