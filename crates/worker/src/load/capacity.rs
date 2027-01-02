@@ -6,6 +6,7 @@ use std::sync::{
 };
 
 use futures::FutureExt as _;
+use rustc_hash::FxHashMap;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
@@ -13,6 +14,7 @@ use crate::{
     labels::shadow_set,
     registry::{event::WorkerEvent, snapshot::any_model_shown, Generation, WorkerRegistry},
     worker::WorkerType,
+    UNKNOWN_MODEL_ID,
 };
 
 /// One awaited event plus `MAX_COALESCED_EVENTS - 1` immediately ready events.
@@ -78,7 +80,7 @@ impl Default for CapacityTrackerSettings {
     }
 }
 
-type WindowObserver = Arc<dyn Fn(Option<u64>) + Send + Sync>;
+type WindowObserver = Arc<dyn Fn((Option<u64>, Vec<(Arc<str>, u64)>)) + Send + Sync>;
 
 /// Tracks aggregate backend capacity derived from a `WorkerRegistry`.
 ///
@@ -147,7 +149,18 @@ impl WorkerCapacity {
         registry: Arc<WorkerRegistry<G>>,
         on_windows: impl Fn(Option<u64>) + Send + Sync + 'static,
     ) -> Arc<Self> {
-        let observer = Some(Arc::new(on_windows) as WindowObserver);
+        Self::spawn_model_windows(registry, move |sum, _| on_windows(sum))
+    }
+
+    /// Spawn a tracker calling `on_windows(single, per_model)` for healthy `Regular`/`Decode`
+    /// windows: `single` is `Some` only for one model bucket (`unknown` counts as a bucket), and
+    /// `per_model` is sorted by model and omits untagged, shared/diverged, and unreported models.
+    pub fn spawn_model_windows<G: Generation>(
+        registry: Arc<WorkerRegistry<G>>,
+        on_windows: impl Fn(Option<u64>, Vec<(Arc<str>, u64)>) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let observer =
+            Some(Arc::new(move |(sum, models)| on_windows(sum, models)) as WindowObserver);
         Self::spawn_with(registry, CapacityTrackerSettings::default(), observer)
     }
 
@@ -165,7 +178,9 @@ impl WorkerCapacity {
         let workers: Vec<_> = live.iter().filter(|w| w.is_healthy()).cloned().collect();
         let mut moves = window_moves(&workers);
         if let Some(cb) = &on_windows {
-            cb(reported_window_sum(&live));
+            cb(reported_fleet_windows(&live, |w| {
+                registry.registered_models(w)
+            }));
         }
         let (initial_capacity, initial_source) = recompute(&settings, &workers);
 
@@ -268,25 +283,72 @@ fn worker_window(w: &dyn Worker) -> Option<u64> {
     Some(window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1) as u64))
 }
 
-pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
-    let (mut sum, mut reported, mut unreported, mut model) = (0u64, 0u64, 0u64, None::<String>);
+#[derive(Default)]
+struct ModelWindow {
+    sum: u64,
+    reported: u64,
+    unreported: u64,
+    shared: bool,
+}
+
+pub(super) fn reported_fleet_windows(
+    workers: &[Arc<dyn Worker>],
+    registered: impl Fn(&Arc<dyn Worker>) -> Option<Arc<[Arc<str>]>>,
+) -> (Option<u64>, Vec<(Arc<str>, u64)>) {
+    let mut by_model: FxHashMap<String, ModelWindow> = FxHashMap::default();
     for w in workers {
         if !matches!(w.worker_type(), WorkerType::Regular | WorkerType::Decode) {
             continue;
         }
-        if any_model_shown(w.as_ref(), &mut |id| {
-            model.get_or_insert_with(|| id.to_owned()) != id
-        }) {
-            return None;
+        let (mut first, mut shared) = (None::<String>, false);
+        let mut record = |id: &str| {
+            if first.get_or_insert_with(|| id.to_owned()) != id {
+                shared = true;
+                by_model.entry(id.to_owned()).or_default().shared = true;
+            }
+            false
+        };
+        any_model_shown(w.as_ref(), &mut record);
+        if let Some(models) = registered(w) {
+            for id in models.iter() {
+                record(id.as_ref());
+            }
         }
+        let acc = by_model.entry(first.unwrap_or_default()).or_default();
+        acc.shared |= shared;
         if w.is_healthy() {
             match worker_window(w.as_ref()) {
-                Some(window) => (sum, reported) = (sum.saturating_add(window), reported + 1),
-                None => unreported += 1,
+                Some(window) => {
+                    (acc.sum, acc.reported) = (acc.sum.saturating_add(window), acc.reported + 1);
+                }
+                None => acc.unreported += 1,
             }
         }
     }
-    (reported > 0).then(|| sum.saturating_add((sum / reported).max(1).saturating_mul(unreported)))
+    let est = |a: ModelWindow| {
+        (!a.shared && a.reported > 0).then(|| {
+            a.sum
+                .saturating_add((a.sum / a.reported).max(1).saturating_mul(a.unreported))
+        })
+    };
+    let named =
+        |(k, v): (String, u64)| (!k.is_empty() && k != UNKNOWN_MODEL_ID).then(|| (Arc::from(k), v));
+    if by_model.len() <= 1 {
+        let one = by_model
+            .into_iter()
+            .next()
+            .and_then(|(k, a)| Some((k, est(a)?)));
+        return (
+            one.as_ref().map(|(_, v)| *v),
+            one.and_then(named).into_iter().collect(),
+        );
+    }
+    let mut models: Vec<(Arc<str>, u64)> = by_model
+        .into_iter()
+        .filter_map(|(k, a)| named((k, est(a)?)))
+        .collect();
+    models.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    (None, models)
 }
 
 /// Collected into a Vec so the registry's internal locks are not held while iterating.
@@ -384,7 +446,7 @@ async fn run_event_loop<G: Generation>(
         #[cfg(test)]
         t.recompute_count.fetch_add(1, Ordering::Relaxed);
         if let Some(cb) = &t.on_windows {
-            cb(reported_window_sum(&live));
+            cb(reported_fleet_windows(&live, |w| r.registered_models(w)));
         }
         let (new_capacity, new_source) = recompute(&settings, &workers);
 
@@ -459,6 +521,10 @@ pub(super) fn recompute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
+        reported_fleet_windows(workers, |_| None).0
+    }
 
     #[test]
     fn test_capacity_source_round_trips_through_u8() {
@@ -1219,5 +1285,391 @@ mod tests {
 
         let rx = tracker.watch();
         assert_eq!(*rx.borrow(), 42);
+    }
+
+    #[test]
+    fn reported_fleet_windows_splits_exclusive_models_and_taints_shared_workers() {
+        use crate::model_card::ModelCard;
+
+        let mk = |url: &str,
+                  wt: WorkerType,
+                  status: WorkerStatus,
+                  models: &[&str],
+                  cap: Option<u16>|
+         -> Arc<dyn Worker> {
+            let mut b = BasicWorkerBuilder::new(url).status(status).worker_type(wt);
+            if !models.is_empty() {
+                b = b.models(
+                    models
+                        .iter()
+                        .map(|m| ModelCard::new(*m))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            if let Some(n) = cap {
+                b = b.label("max_running_requests", n.to_string());
+            }
+            Arc::new(b.build())
+        };
+        let as_vec = |workers: &[Arc<dyn Worker>]| -> (Option<u64>, Vec<(String, u64)>) {
+            let (single, per) = reported_fleet_windows(workers, |_| None);
+            (
+                single,
+                per.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            )
+        };
+
+        let a1 = mk(
+            "http://a1",
+            WorkerType::Regular,
+            WorkerStatus::Ready,
+            &["model-a"],
+            Some(100),
+        );
+        let a2 = mk(
+            "http://a2",
+            WorkerType::Decode,
+            WorkerStatus::Ready,
+            &["model-a"],
+            None,
+        );
+        let a_drain = mk(
+            "http://a3",
+            WorkerType::Regular,
+            WorkerStatus::Draining,
+            &["model-a"],
+            Some(50),
+        );
+        let a_pending = mk(
+            "http://a4",
+            WorkerType::Regular,
+            WorkerStatus::Pending,
+            &["model-a"],
+            Some(50),
+        );
+        let a_prefill = mk(
+            "http://ap",
+            WorkerType::Prefill,
+            WorkerStatus::Ready,
+            &["model-a"],
+            Some(500),
+        );
+        let b1 = mk(
+            "http://b1",
+            WorkerType::Regular,
+            WorkerStatus::Ready,
+            &["model-b"],
+            Some(40),
+        );
+        let b_encode = mk(
+            "http://be",
+            WorkerType::Encode,
+            WorkerStatus::Ready,
+            &["model-b"],
+            Some(300),
+        );
+        let c_unreported = mk(
+            "http://c1",
+            WorkerType::Regular,
+            WorkerStatus::Ready,
+            &["model-c"],
+            None,
+        );
+        let d_only = mk(
+            "http://d1",
+            WorkerType::Regular,
+            WorkerStatus::Ready,
+            &["model-d"],
+            Some(60),
+        );
+        let shared = mk(
+            "http://ab",
+            WorkerType::Regular,
+            WorkerStatus::Ready,
+            &["model-a", "model-b"],
+            Some(100),
+        );
+        let untagged = mk(
+            "http://u1",
+            WorkerType::Regular,
+            WorkerStatus::Ready,
+            &[],
+            Some(80),
+        );
+        let grouped_dp: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://dp-e")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .model(ModelCard::new("model-e"))
+                .discovered_labels(HashMap::from([(
+                    "max_running_requests".to_string(),
+                    "40".to_string(),
+                )]))
+                .label("max_running_requests", "40")
+                .label("dp_size", "2")
+                .build(),
+        );
+
+        assert_eq!(
+            as_vec(&[Arc::clone(&a1), Arc::clone(&a2)]),
+            (Some(200), vec![("model-a".to_owned(), 200)])
+        );
+        assert_eq!(as_vec(&[Arc::clone(&untagged)]), (Some(80), Vec::new()));
+
+        let (single, per) = as_vec(&[
+            Arc::clone(&a1),
+            Arc::clone(&a2),
+            a_drain,
+            a_pending,
+            a_prefill,
+            Arc::clone(&b1),
+            b_encode,
+            c_unreported,
+            grouped_dp,
+        ]);
+        assert_eq!(single, None);
+        assert_eq!(
+            per,
+            vec![
+                ("model-a".to_owned(), 200),
+                ("model-b".to_owned(), 40),
+                ("model-e".to_owned(), 80),
+            ]
+        );
+
+        let (single, per) = as_vec(&[
+            Arc::clone(&a1),
+            Arc::clone(&b1),
+            shared,
+            Arc::clone(&d_only),
+        ]);
+        assert_eq!(single, None);
+        assert_eq!(per, vec![("model-d".to_owned(), 60)]);
+
+        let (single, per) = as_vec(&[Arc::clone(&a1), untagged]);
+        assert_eq!(single, None);
+        assert_eq!(per, vec![("model-a".to_owned(), 100)]);
+
+        let diverged: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://div")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-b"))
+                .label("max_running_requests", "50")
+                .build(),
+        );
+        diverged.set_models(vec![ModelCard::new("model-a")]);
+        let (single, per) = as_vec(&[a1, diverged, d_only]);
+        assert_eq!(single, None);
+        assert_eq!(per, vec![("model-d".to_owned(), 60)]);
+    }
+
+    #[tokio::test]
+    async fn spawn_model_windows_tracks_joins_leaves_refreshes_shadow_and_load_moves() {
+        use std::collections::BTreeMap;
+
+        use crate::{labels::SHADOW_LABEL, model_card::ModelCard};
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let (tx, mut rx) = watch::channel((None::<u64>, BTreeMap::<String, u64>::new()));
+        let _cap =
+            WorkerCapacity::spawn_model_windows(Arc::clone(&registry), move |single, per| {
+                let map = per.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+                let _ = tx.send((single, map));
+            });
+
+        let a1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://a1:8000")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-a"))
+                .label("max_running_requests", "100")
+                .build(),
+        );
+        let a_unhealthy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://a2:8000")
+                .status(WorkerStatus::NotReady)
+                .model(ModelCard::new("model-a"))
+                .label("max_running_requests", "50")
+                .build(),
+        );
+        let shadow_s: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://shadow:8000")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-shadow"))
+                .label("max_running_requests", "500")
+                .label(SHADOW_LABEL, "canary")
+                .build(),
+        );
+        let b1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://b1:8000")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-b"))
+                .build(),
+        );
+
+        let id_a = registry.register(Arc::clone(&a1)).expect("register a1");
+        timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|v| {
+                v.0 == Some(100) && v.1 == BTreeMap::from([("model-a".to_owned(), 100)])
+            }),
+        )
+        .await
+        .expect("single-model sum")
+        .expect("watch open");
+
+        registry.register(shadow_s).expect("register shadow");
+        let id_au = registry
+            .register(Arc::clone(&a_unhealthy))
+            .expect("register unhealthy a2");
+        registry.transition_status(&id_au, WorkerStatus::Ready);
+        timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|v| {
+                v.0 == Some(150) && v.1 == BTreeMap::from([("model-a".to_owned(), 150)])
+            }),
+        )
+        .await
+        .expect("ready a2 adds while shadow stays excluded")
+        .expect("watch open");
+
+        registry.transition_status(&id_au, WorkerStatus::NotReady);
+        timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|v| {
+                v.0 == Some(100) && v.1 == BTreeMap::from([("model-a".to_owned(), 100)])
+            }),
+        )
+        .await
+        .expect("unhealthy a2 excluded")
+        .expect("watch open");
+        registry.remove(&id_au);
+
+        let id_b = registry.register(Arc::clone(&b1)).expect("register b1");
+        timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|v| v.0.is_none() && v.1 == BTreeMap::from([("model-a".to_owned(), 100)])),
+        )
+        .await
+        .expect("multi-model with unreported b1")
+        .expect("watch open");
+
+        b1.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                max_running_requests: 30,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|v| {
+                v.0.is_none()
+                    && v.1
+                        == BTreeMap::from([("model-a".to_owned(), 100), ("model-b".to_owned(), 30)])
+            }),
+        )
+        .await
+        .expect("load move adds model-b")
+        .expect("watch open");
+
+        assert!(registry.refresh_models(
+            &b1,
+            vec![ModelCard::new("model-a"), ModelCard::new("model-b")],
+        ));
+        timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|v| v.0.is_none() && v.1.is_empty()),
+        )
+        .await
+        .expect("refresh making b1 shared taints both models")
+        .expect("watch open");
+
+        registry.remove(&id_b);
+        timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|v| {
+                v.0 == Some(100) && v.1 == BTreeMap::from([("model-a".to_owned(), 100)])
+            }),
+        )
+        .await
+        .expect("removing b1 restores single-model sum")
+        .expect("watch open");
+
+        registry.remove(&id_a);
+        timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|v| v.0.is_none() && v.1.is_empty()),
+        )
+        .await
+        .expect("empty live fleet with shadow remaining")
+        .expect("watch open");
+    }
+
+    #[tokio::test]
+    async fn spawn_model_windows_keeps_registered_models_shared_after_card_refresh() {
+        use crate::model_card::ModelCard;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let ab: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://ab:8000")
+                .status(WorkerStatus::Ready)
+                .models(vec![ModelCard::new("model-a"), ModelCard::new("model-b")])
+                .label("max_running_requests", "100")
+                .build(),
+        );
+        let b1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://b1:8000")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-b"))
+                .label("max_running_requests", "40")
+                .build(),
+        );
+        let d1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://d1:8000")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-d"))
+                .label("max_running_requests", "60")
+                .build(),
+        );
+        let e1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://e1:8000")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-e"))
+                .label("max_running_requests", "20")
+                .build(),
+        );
+
+        registry.register(Arc::clone(&ab)).expect("register ab");
+        registry.register(b1).expect("register b1");
+        registry.register(d1).expect("register d1");
+
+        let (tx, mut rx) = watch::channel((None::<u64>, Vec::<(String, u64)>::new()));
+        let _cap =
+            WorkerCapacity::spawn_model_windows(Arc::clone(&registry), move |single, per| {
+                let items = per.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+                let _ = tx.send((single, items));
+            });
+
+        assert_eq!(*rx.borrow(), (None, vec![("model-d".to_owned(), 60)]));
+
+        assert!(registry.refresh_models(&ab, vec![ModelCard::new("model-a")]));
+        registry.register(e1).expect("register e1");
+
+        timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|v| v.1.iter().any(|(m, _)| m == "model-e")),
+        )
+        .await
+        .expect("refresh and e1 join observed")
+        .expect("watch open");
+
+        assert_eq!(
+            *rx.borrow(),
+            (
+                None,
+                vec![("model-d".to_owned(), 60), ("model-e".to_owned(), 20)],
+            )
+        );
     }
 }

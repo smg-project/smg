@@ -303,7 +303,10 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
                 });
                 registry.remove(&ids[1]).expect("removed");
                 thread::scope(|threads| {
-                    threads.spawn(|| registry.remove_worker_from_model_index("m", &a));
+                    threads.spawn(|| {
+                        let mut update = registry.global_routing_update.lock();
+                        registry.remove_worker_from_model_index(&mut update, "m", &a);
+                    });
                 });
             },
             [(2, 1, false), (1, 1, false)],

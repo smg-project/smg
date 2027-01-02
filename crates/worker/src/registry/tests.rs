@@ -2396,6 +2396,224 @@ fn the_model_count_is_kept_where_a_model_enters_and_leaves_the_index() {
 }
 
 #[test]
+fn indexed_models_summary_tracks_sole_named_model_without_locking_model_index() {
+    use std::sync::mpsc;
+
+    let registry = WorkerRegistry::new();
+    let regular =
+        |url: &str, model: &str| worker_with_model_aliases(url, model, &[], WorkerType::Regular);
+    let untagged = |url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .status(WorkerStatus::Ready)
+                .build(),
+        )
+    };
+
+    assert_eq!(
+        *registry.indexed_models_summary(),
+        IndexedModelsSummary::Empty
+    );
+    assert_eq!(registry.sole_named_model(), None);
+
+    let id_u = registry.register(untagged("http://u:8080")).unwrap();
+    assert_eq!(
+        *registry.indexed_models_summary(),
+        IndexedModelsSummary::OnlyUntagged
+    );
+    assert_eq!(registry.sole_named_model(), None);
+
+    let id_a = registry
+        .register(regular("http://a:8080", "llama"))
+        .unwrap();
+    assert_eq!(
+        *registry.indexed_models_summary(),
+        IndexedModelsSummary::One(Arc::from("llama"))
+    );
+    assert_eq!(registry.sole_named_model().as_deref(), Some("llama"));
+
+    let writing = registry.model_index.get_mut("llama").unwrap();
+    let (said, heard) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| said.send(registry.sole_named_model().map(|m| m.to_string())));
+        let read = heard.recv_timeout(std::time::Duration::from_secs(5));
+        drop(writing);
+        assert_eq!(read, Ok(Some("llama".to_string())));
+    });
+
+    let id_b = registry.register(regular("http://b:8080", "qwen")).unwrap();
+    assert_eq!(
+        *registry.indexed_models_summary(),
+        IndexedModelsSummary::Multiple
+    );
+    assert_eq!(registry.sole_named_model(), None);
+
+    registry.remove(&id_a).unwrap();
+    assert_eq!(
+        *registry.indexed_models_summary(),
+        IndexedModelsSummary::One(Arc::from("qwen"))
+    );
+    assert_eq!(registry.sole_named_model().as_deref(), Some("qwen"));
+
+    let gemma = regular("http://c:8080", "gemma");
+    let id_c = registry.batch_membership_atomic(2, || {
+        assert!(registry.remove(&id_b).is_some());
+        registry.register(Arc::clone(&gemma)).unwrap()
+    });
+    assert_eq!(
+        *registry.indexed_models_summary(),
+        IndexedModelsSummary::One(Arc::from("gemma"))
+    );
+
+    assert!(registry.replace(&id_c, regular("http://c:8080", "mistral")));
+    assert_eq!(
+        *registry.indexed_models_summary(),
+        IndexedModelsSummary::One(Arc::from("mistral"))
+    );
+    assert_eq!(registry.sole_named_model().as_deref(), Some("mistral"));
+
+    registry.remove(&id_u).unwrap();
+    assert_eq!(
+        *registry.indexed_models_summary(),
+        IndexedModelsSummary::One(Arc::from("mistral"))
+    );
+    registry.remove_by_url("http://c:8080").unwrap();
+    assert_eq!(
+        *registry.indexed_models_summary(),
+        IndexedModelsSummary::Empty
+    );
+}
+
+#[test]
+fn indexed_models_summary_updates_under_model_index_shard_guard() {
+    use std::cell::RefCell;
+
+    use parking_lot::Mutex;
+
+    type Observation = (bool, usize, Option<String>);
+    type DropProbe = Arc<dyn Fn() + Send + Sync>;
+
+    thread_local! {
+        static ON_DROP: RefCell<Option<DropProbe>> = const { RefCell::new(None) };
+    }
+
+    struct ResetProbe;
+    impl Drop for ResetProbe {
+        fn drop(&mut self) {
+            ON_DROP.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    struct ProbeGen {
+        members: Arc<[Arc<dyn Worker>]>,
+        on_drop: Option<DropProbe>,
+    }
+
+    impl std::fmt::Debug for ProbeGen {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ProbeGen").finish_non_exhaustive()
+        }
+    }
+
+    impl Drop for ProbeGen {
+        fn drop(&mut self) {
+            if let Some(cb) = self.on_drop.take() {
+                cb();
+            }
+        }
+    }
+
+    impl Generation for ProbeGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self {
+                members,
+                on_drop: None,
+            }
+        }
+
+        fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+            let on_drop = (model_id == "llama" && !members.is_empty())
+                .then(|| ON_DROP.with(|slot| slot.borrow().clone()))
+                .flatten();
+            Some(Self {
+                members: Arc::clone(members),
+                on_drop,
+            })
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let _reset = ResetProbe;
+    let registry = Arc::new(super::WorkerRegistry::<ProbeGen>::new());
+    let observed: Arc<Mutex<Vec<Observation>>> = Arc::default();
+    let reg_weak = Arc::downgrade(&registry);
+    let obs = Arc::clone(&observed);
+    let probe: DropProbe = Arc::new(move || {
+        if let Some(reg) = reg_weak.upgrade() {
+            let has = reg.contains_canonical_model("llama");
+            let len = reg.indexed_model_count();
+            let sole = reg.sole_named_model().map(|m| m.to_string());
+            obs.lock().push((has, len, sole));
+        }
+    });
+    ON_DROP.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&probe)));
+
+    registry.model_index.insert(
+        "llama".to_string(),
+        Arc::new(ProbeGen {
+            members: Arc::from([]),
+            on_drop: Some(Arc::clone(&probe)),
+        }),
+    );
+    let id = registry
+        .register(worker_with_model_aliases(
+            "http://a:8080",
+            "llama",
+            &[],
+            WorkerType::Regular,
+        ))
+        .unwrap();
+    let on_insert = std::mem::take(&mut *observed.lock());
+
+    registry.remove(&id).unwrap();
+    let on_remove = std::mem::take(&mut *observed.lock());
+
+    let id2 = registry
+        .register(worker_with_model_aliases(
+            "http://b:8080",
+            "llama",
+            &[],
+            WorkerType::Regular,
+        ))
+        .unwrap();
+    observed.lock().clear();
+    registry.batch_membership_atomic(2, || {
+        assert!(registry.remove(&id2).is_some());
+        registry
+            .register(worker_with_model_aliases(
+                "http://c:8080",
+                "qwen",
+                &[],
+                WorkerType::Regular,
+            ))
+            .unwrap();
+    });
+    let on_batch_remove = std::mem::take(&mut *observed.lock());
+    assert_eq!(
+        (on_insert, on_remove, on_batch_remove),
+        (
+            vec![(true, 1, Some("llama".to_string()))],
+            vec![(false, 0, None)],
+            vec![(false, 1, Some("qwen".to_string()))],
+        )
+    );
+}
+
+#[test]
 fn test_model_alias_tracks_shared_workers_through_removal() {
     let registry = WorkerRegistry::new();
     let first = worker_with_model_aliases(
@@ -4362,14 +4580,25 @@ fn an_eviction_from_the_index_takes_the_handle_and_not_its_address() {
         )
     };
     let (leaving, newcomer) = (built(), built());
-    registry.add_worker_to_model_index("llama", Arc::clone(&newcomer), WorkerOrigin::Local);
-
-    registry.remove_worker_from_model_index("llama", &leaving);
+    {
+        let mut update = registry.global_routing_update.lock();
+        registry.add_worker_to_model_index(
+            &mut update,
+            "llama",
+            Arc::clone(&newcomer),
+            WorkerOrigin::Local,
+        );
+        registry.remove_worker_from_model_index(&mut update, "llama", &leaving);
+    }
     let llama = registry.get_by_model("llama");
     assert_eq!(llama.len(), 1);
     assert!(Arc::ptr_eq(&llama[0], &newcomer));
 
-    registry.remove_worker_from_model_index("llama", &newcomer);
+    registry.remove_worker_from_model_index(
+        &mut registry.global_routing_update.lock(),
+        "llama",
+        &newcomer,
+    );
     assert!(registry.get_by_model("llama").is_empty());
 }
 
