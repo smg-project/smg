@@ -720,16 +720,7 @@ fn note_probe_address(
     let check_while_live = matches!(write, Write::Ready { address, .. }
         if held.is_some_and(|member| is_confirmed(member) && member.address != *address));
     let held_address = held.map(|held| held.address.clone());
-    let rebinds = matches!(write, Write::Answer { probe, answer }
-    if table.get(&probe.target.name).is_some_and(|target| {
-        (target.address == probe.target.address
-            && alias_member(target).as_deref() == Some(answer.name.as_str()))
-            || matches!(
-                &probe.source,
-                ProbeSource::Restart { alias: Some(alias), .. }
-                    if is_discovered(target) && !is_live(target) && alias == &answer.name
-            )
-    }));
+    let rebinds = matches!(write, Write::Answer { probe, answer } if probe.rebinds(table, answer));
     let credited = match write {
         Write::Answer { probe, answer } => {
             accepted.is_some() || probe.takes(table, self_name, answer)
@@ -759,26 +750,14 @@ fn note_probe_address(
             SocketReports::record(own, format!("{PEER_PROBE}{name}"), &member.address, false);
         }
         Write::Answer { probe, answer } if credited => {
-            if let ProbeSource::Restart { key, .. } = &probe.source {
-                if accepted.is_some() && probe.target.name == name {
-                    SocketReports::checked(own, key);
-                }
+            if let Some(key) = probe.restart_key_of(name).filter(|_| accepted.is_some()) {
+                SocketReports::checked(own, key);
             }
             let pods = NameClaim::pods_at_dial(own, probe);
             if rebinds {
                 NameClaim::bind(own, probe, &answer.name);
-            } else if !pods.is_empty() {
-                let discovery = if is_discovered(probe.target) {
-                    probe.target.name.as_str()
-                } else {
-                    ""
-                };
-                NameClaim::answered(own, &answer.name, &probe.target.address, discovery, pods);
-            } else if is_discovered(probe.target)
-                && answer.name == probe.target.name
-                && answer.status() == NodeStatus::Alive
-            {
-                NameClaim::expire_provisional(own, &probe.target.address, &probe.target.name, &[]);
+            } else {
+                probe.note_answer(own, answer, pods);
             }
         }
         Write::Retire {
@@ -1049,6 +1028,55 @@ impl<'a> Probe<'a> {
         self_name: &str,
     ) -> bool {
         self.outlived(table, self_name, [self.target.name.as_str(); 2])
+    }
+
+    /// Whether `answer` rebinds the table entry this probe dialed to the answering member.
+    fn rebinds(&self, table: &BTreeMap<String, NodeState>, answer: &NodeUpdate) -> bool {
+        table.get(&self.target.name).is_some_and(|target| {
+            (target.address == self.target.address
+                && alias_member(target).as_deref() == Some(answer.name.as_str()))
+                || matches!(
+                    &self.source,
+                    ProbeSource::Restart { alias: Some(alias), .. }
+                        if is_discovered(target) && !is_live(target) && alias == &answer.name
+                )
+        })
+    }
+
+    /// The socket report key of a restart probe whose target is `name`.
+    fn restart_key_of(&self, name: &str) -> Option<&str> {
+        match &self.source {
+            ProbeSource::Restart { key, .. } if self.target.name == name => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Claims `answer.name` at the target's socket for `pods`; with none, once a discovered target
+    /// answers alive under its own name, takes that name off the provisional claims at that socket.
+    fn note_answer(&self, own: &mut NodeState, answer: &NodeUpdate, pods: Vec<String>) {
+        if !pods.is_empty() {
+            let discovery = if is_discovered(self.target) {
+                self.target.name.as_str()
+            } else {
+                ""
+            };
+            NameClaim::answered(own, &answer.name, &self.target.address, discovery, pods);
+        } else if is_discovered(self.target)
+            && answer.name == self.target.name
+            && answer.status() == NodeStatus::Alive
+        {
+            NameClaim::expire_provisional(own, &self.target.address, &self.target.name, &[]);
+        }
+    }
+
+    fn retire_outlived(
+        &self,
+        table: &BTreeMap<String, NodeState>,
+        self_name: &str,
+        answered: Option<&str>,
+    ) -> bool {
+        let probed = self.target.name.as_str();
+        self.outlived(table, self_name, [probed, answered.unwrap_or(probed)])
     }
 
     fn outlived(
@@ -1328,8 +1356,7 @@ pub(crate) fn write_member(
         keep_held_alias(table.get(&entry.name), entry);
     }
     if let Write::Retire { probe, answered } = &write {
-        let probed = probe.target.name.as_str();
-        if probe.outlived(table, self_name, [probed, answered.unwrap_or(probed)]) {
+        if probe.retire_outlived(table, self_name, *answered) {
             return None;
         }
         if probe.live_target().is_none() {
