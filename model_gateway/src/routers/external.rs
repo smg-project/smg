@@ -28,6 +28,7 @@ use smg_worker::{
 
 use super::{
     common::{
+        copies::LiveGuard,
         placement::{charge_provider, CountAtSend, Placed},
         worker_selection::WorkerSelector,
     },
@@ -53,11 +54,16 @@ impl GatewayWorker {
         Arc::new(Self(worker))
     }
 
-    pub(crate) fn placed(placed: &Placed, headers: Option<&HeaderMap>) -> Arc<dyn ExternalWorker> {
+    pub(crate) fn placed(
+        placed: &Placed,
+        headers: Option<&HeaderMap>,
+        live: Option<LiveGuard>,
+    ) -> Arc<dyn ExternalWorker> {
         let guard = placed.guard(extract_routing_key(headers));
         Arc::new(PlacedWorker {
             worker: Self(Arc::clone(placed.worker())),
             _guard: guard,
+            _live: live,
             count: parking_lot::Mutex::new(placed.take_count()),
         })
     }
@@ -121,6 +127,7 @@ impl ExternalWorker for GatewayWorker {
 struct PlacedWorker {
     worker: GatewayWorker,
     _guard: WorkerLoadGuard,
+    _live: Option<LiveGuard>,
     count: parking_lot::Mutex<CountAtSend>,
 }
 

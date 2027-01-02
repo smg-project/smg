@@ -1107,7 +1107,7 @@ pub struct PoolAffinity {
     reading: AtomicBool,
     rows: OnceLock<Arc<ListRows>>,
     trees: AtomicU8,
-    later: OnceLock<Box<[PoolAffinity]>>,
+    later: OnceLock<crate::sync_barrier::SyncBox<Box<[PoolAffinity]>>>,
     by: u16,
 }
 
@@ -5908,12 +5908,14 @@ impl PoolAffinity {
         let later = self.later.get_or_init(|| {
             let sets = 2..=spec.engine().most_rows();
             let rows = self.rows.get_or_init(Arc::default);
-            sets.map(|by| Self {
-                by,
-                rows: OnceLock::from(Arc::clone(rows)),
-                ..Self::default()
-            })
-            .collect()
+            let boxed: Box<[Self]> = sets
+                .map(|by| Self {
+                    by,
+                    rows: OnceLock::from(Arc::clone(rows)),
+                    ..Self::default()
+                })
+                .collect();
+            crate::sync_barrier::SyncBox::new(boxed)
         });
         later.get(usize::from(rows) - 2).unwrap_or(self)
     }

@@ -303,6 +303,8 @@ fn test_parse_detail() {
     assert_eq!(parse_detail("DEFAULT"), Some(ImageDetail::Auto));
     assert_eq!(parse_detail("LOW"), Some(ImageDetail::Low));
     assert_eq!(parse_detail("high"), Some(ImageDetail::High));
+    assert_eq!(parse_detail("original"), Some(ImageDetail::Auto));
+    assert_eq!(parse_detail("ORIGINAL"), Some(ImageDetail::Auto));
     assert_eq!(parse_detail("unknown"), None);
 }
 

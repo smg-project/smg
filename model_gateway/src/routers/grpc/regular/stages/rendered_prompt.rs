@@ -69,6 +69,17 @@ pub(crate) async fn prepare_rendered_prompt(
         ctx.state.encode_outputs,
         Some(EncodeOutputs::PreparedInput(_))
     ) {
+        if let Some(media) = media.as_ref() {
+            if media.placeholders.resizes_low_detail_images()
+                && multimodal::plan_has_low_detail(&media.plan)
+            {
+                return Err(error::bad_request(
+                    "multimodal_low_detail_unsupported_in_prepared_input",
+                    "detail \"low\" is not supported for this model on this deployment; send \
+                     the image with detail \"auto\", \"high\", or \"original\", or omit detail",
+                ));
+            }
+        }
         return Ok(RenderedPrompt {
             token_ids,
             multimodal_intermediate: None,
@@ -153,12 +164,15 @@ pub(crate) async fn prepare_rendered_prompt(
             )
             .await
             {
-                Ok(output) => {
+                Ok(mut output) => {
                     debug!(
                         function = stage,
                         expanded_tokens = output.expanded_token_ids.len(),
                         "Multimodal processing complete"
                     );
+                    if mm_components.processing != MmProcessingMode::Router {
+                        output.intermediate.set_mm_hash_salt("router-default");
+                    }
                     token_ids = output.expanded_token_ids;
                     multimodal_intermediate = Some(output.intermediate);
                 }

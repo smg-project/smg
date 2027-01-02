@@ -513,7 +513,7 @@ A queue at its `size` sheds the same way, while the other queues still take tick
 A queue's `limit_percent` is the percent of each worker's ceiling under which a request of its bands passes.
 What the queue leaves over that part stays free for the bands above, and no queue states more than the queue above it.
 
-A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band.
+A queue may state `starvation_threshold_ms` too: once its first ticket has waited that long, one aged bypass per interval goes ahead of higher bands.
 Such a ticket is judged by each worker's whole ceiling, whatever its queue's `limit_percent`.
 
 A queue that ages may also state `order`.
@@ -758,16 +758,16 @@ A queue states what the scheduler keeps for the priorities it holds:
   The later queues count the tickets that wait, each by its band.
   A queue over its later `size` takes no new ticket until enough of them leave.
 
-- Once the first ticket of a queue's bands has waited the queue's `starvation_threshold_ms`, it is starved.
-  Only that ticket is asked its age: a ticket behind it in the queue waits.
-  Where a worker has capacity again, the starved tickets are tried first, the lowest band's before the others.
+- Once a queue's first ticket has waited `starvation_threshold_ms`, it is starved.
+  Only that ticket is asked its age: tickets behind it wait.
+  At most one aged bypass per queue promotes per `starvation_threshold_ms`, lowest band first.
 
-- A starved ticket that finds a worker with capacity takes its turn ahead of every higher band, and ahead of a request that arrives.
-  Where none does, the order goes on without them.
+- Once per queue per `starvation_threshold_ms`, a starved ticket with capacity takes its turn ahead of higher bands and arrivals.
+  Where none does, or during cooldown, the order goes on without bypassing.
   A starved turn that is taken up counts as `aged` among the tickets' ends.
 
-- A starved ticket uses each worker's whole ceiling.
-  It skips both its queue's `limit_percent` and the size check of `first-fit` or `best-fit`.
+- Without higher-band competition, a starved ticket that fits its queue's `limit_percent` and size check books there and rechecks on return.
+  Otherwise, once per interval, it uses each worker's whole ceiling and skips both its queue's `limit_percent` and the size check of `first-fit` or `best-fit`.
 
 - A queue that states no threshold does not age.
   A threshold stands under its queue's `timeout_ms`, since a ticket ends at that wait.
@@ -825,7 +825,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   While such a ticket is the queue's earliest, the ring gives no turn.
 
 - Under `smallest-first`, after each aged or half-timeout turn at a queue's head, up to 3 smaller tickets may go before the next arrival-order turn.
-  Where a higher queue waits or arrives, only tickets that also reached `starvation_threshold_ms` may interleave ahead of it.
+  Where a higher queue waits or arrives, only an aged ticket may interleave, subject to the queue's aged rate cap.
 
 - Under `first-fit`, `best-fit` and `tenant-fair`, no ticket passes one that waited half of its queue's `timeout_ms`, rounded up to a whole millisecond.
   Past that age those orders go by arrival until that ticket leaves.
@@ -2913,17 +2913,18 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 **When something changes.**
 
-- A live edit of `percent` or `live_workers` takes force at the next request.
-  So does an edit of what no copy is placed by: the live `labels`, an admission, a tenant, or another binding with its profile.
+- A live edit of a `shadow` takes force with no restart.
+  An edit can add one, take it out, swap the two sets, or change its `labels`, `match`, profile, sessions, `view` or `index`.
 
-- A gateway reads the rest at its start: restart it to take such an edit.
-  It refuses an edit that adds a `shadow`, takes one out or changes its `labels`.
+- An edit of `percent`, `live_workers`, or what no copy is placed by takes force at the next request and leaves running copies alone.
 
-- It also refuses one that changes the binding's `match`, profile or sessions rule, or a part that all bindings share, as the `view` or the `index`.
+- Any other edit of a `shadow` pauses new copies, closes running ones with no breaker outcome (counted as `worker_changed`), and resumes once old live requests end.
+  Long streams and realtime sessions placed before the edit hold back that resume; the log writes `shadow copies paused` and `shadow copies resumed`.
+
+- A gateway orders this within itself alone.
+  To swap two sets that `labels` name under several gateways, take the `shadow` out on every gateway first, and then write the new one.
 
 - A flush of a worker's cache clears its prefixes from the copies' own record of sent prompts too.
-
-- To swap two sets that `labels` name, take the `shadow` out on every gateway first, and then write the new one.
 
 - A worker registered again with other labels gets no new copy, and the copies it runs end within about a second, with no outcome on its breaker.
   Drain a live worker before you give it the labels of the `shadow`, or `smg.ai/shadow`: its live requests may still run there.

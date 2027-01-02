@@ -156,7 +156,7 @@ fn build_requeue_router(
     }
     let engine = engine_under(&router.worker_registry, spec);
     router.policy_registry.set_engine(engine);
-    router.policy_registry.single_pool_holds().set_enabled(true);
+    router.policy_registry.single_pool_holds().set_enabled(true, false);
     let registered = router
         .worker_registry
         .get_by_url(url)
@@ -1307,7 +1307,7 @@ async fn streaming_failed_head_with_stalled_body_fails_over_and_settles_500_with
         router.max_buffered_request_bytes = 1024;
         let engine = engine_under(&router.worker_registry, &spec);
         router.policy_registry.set_engine(engine);
-        router.policy_registry.single_pool_holds().set_enabled(true);
+        router.policy_registry.single_pool_holds().set_enabled(true, false);
         tokio::task::yield_now().await;
 
         let tenant = caller_meta("low");
@@ -1370,7 +1370,7 @@ async fn streaming_failed_head_with_stalled_body_fails_over_and_settles_500_with
     router.max_buffered_request_bytes = 1024;
     let engine = engine_under(&router.worker_registry, &spec);
     router.policy_registry.set_engine(engine);
-    router.policy_registry.single_pool_holds().set_enabled(true);
+    router.policy_registry.single_pool_holds().set_enabled(true, false);
     tokio::task::yield_now().await;
 
     let tenant = caller_meta("low");
@@ -1479,7 +1479,7 @@ async fn forwarded_rid_in_transcription_systemone_and_decisions_returns_503_with
         router.max_buffered_request_bytes = 1024;
         let engine = engine_under(&router.worker_registry, &spec);
         router.policy_registry.set_engine(engine);
-        router.policy_registry.single_pool_holds().set_enabled(true);
+        router.policy_registry.single_pool_holds().set_enabled(true, false);
         let router = Arc::new(router);
         tokio::task::yield_now().await;
 
@@ -1722,7 +1722,7 @@ async fn requeued_http_victim_sends_shadow_copy_only_once() {
     )]
     tokio::spawn(task);
     router.policy_registry.set_engine(engine);
-    router.policy_registry.single_pool_holds().set_enabled(true);
+    router.policy_registry.single_pool_holds().set_enabled(true, false);
     let copied = spec.for_copies().expect("shadow spec has copies");
     let copies_workers = Arc::clone(&router.worker_registry);
     let copy_specs = Box::new(move |own: &PolicySpec| Some(spec_of(own, &copy_stages)));
@@ -1901,7 +1901,7 @@ fn transcription_relay_finishing_before_watcher_polls_discards_breaker_credit_on
                         StatusCode::OK,
                         &relay_worker_inner,
                         end,
-                        guard,
+                        (guard, None),
                         outcome,
                         Charges::default(),
                         Instant::now(),
@@ -2080,7 +2080,7 @@ async fn stalled_streaming_400_stays_preemptible_on_chat_and_transcription() {
         router.max_buffered_request_bytes = 1024;
         let engine = engine_under(&router.worker_registry, &spec);
         router.policy_registry.set_engine(engine);
-        router.policy_registry.single_pool_holds().set_enabled(true);
+        router.policy_registry.single_pool_holds().set_enabled(true, false);
         let router = Arc::new(router);
         tokio::task::yield_now().await;
 
@@ -2248,7 +2248,7 @@ fn empty_502_transcription_charges_breaker_before_exposing_eof() {
                     StatusCode::BAD_GATEWAY,
                     &relay_worker_inner,
                     end,
-                    guard,
+                    (guard, None),
                     outcome,
                     Charges::default(),
                     Instant::now(),
@@ -2379,7 +2379,7 @@ fn evicted_transcription_reset_records_worker_error_alongside_breaker_charge() {
                         StatusCode::OK,
                         &relay_worker_inner,
                         end,
-                        guard,
+                        (guard, None),
                         outcome,
                         Charges::default(),
                         Instant::now(),

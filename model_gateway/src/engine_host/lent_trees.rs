@@ -1,14 +1,68 @@
 use std::time::{Duration, Instant};
 
-use kv_index::{ModelPlacements, ModelTrees};
+use kv_index::{ModelPlacements, ModelTrees, TokenTree, Tree};
 use smg_grand_central::engine::{self, LentTree, TreeHost, TreeWord};
 use tracing::{debug, error, warn};
 
-use super::{
-    cache_aware::{evict_trees, CacheAwarePolicy},
-    normalize_model_key,
-};
+use super::normalize_model_key;
 use crate::{kv_events::event_monitor::KvEventMonitor, observability::metrics::Metrics};
+
+fn string_tree_totals(tree: &Tree) -> (usize, usize) {
+    let counts = tree.get_tenant_char_count();
+    (counts.values().sum(), counts.len())
+}
+
+fn token_tree_totals(tree: &TokenTree) -> (usize, usize) {
+    let counts = tree.get_tenant_token_counts();
+    (counts.values().sum(), counts.len())
+}
+
+pub(crate) fn evict_trees(trees: &ModelTrees, max_tree_size: usize, ttl: Duration) {
+    trees.evict_idle(ttl, Instant::now());
+    let mut total_size: usize = 0;
+    let mut string_hashed: usize = 0;
+    trees.evict_string_trees(max_tree_size, |model_id, tree| {
+        let (size, tenants) = string_tree_totals(tree);
+        total_size += size;
+        string_hashed += tree.hashed_paths();
+        Metrics::set_cache_tree_chars(model_id, size);
+        Metrics::set_cache_tree_tenants(model_id, "string", tenants);
+
+        debug!(
+            "String tree eviction completed for model {}, max_size: {}",
+            model_id, max_tree_size
+        );
+    });
+    let mut total_tokens: usize = 0;
+    let mut token_hashed: usize = 0;
+    trees.evict_token_trees(max_tree_size, |model_id, tree| {
+        let (tokens, tenants) = token_tree_totals(tree);
+        total_tokens += tokens;
+        token_hashed += tree.hashed_paths();
+        Metrics::set_cache_tree_tokens(model_id, tokens);
+        Metrics::set_cache_tree_tenants(model_id, "token", tenants);
+
+        debug!(
+            "Token tree eviction completed for model {}, max_size: {}",
+            model_id, max_tree_size
+        );
+    });
+    // DO NOT call tree.snapshot() here: it clones all edge text every cycle.
+    tracing::info!(
+        "Tree memory: string_trees={} models / {} chars with 1024 a node / {} hashed paths, \
+         token_trees={} models / {} tokens / {} hashed paths",
+        trees.string_tree_count(),
+        total_size,
+        string_hashed,
+        trees.token_tree_count(),
+        total_tokens,
+        token_hashed,
+    );
+}
+
+pub(crate) fn sweep_placement_index(index: &ModelPlacements, ttl: Duration, now: Instant) -> usize {
+    index.sweep(ttl, now, Metrics::set_cache_placement_entries)
+}
 
 pub(crate) type LentTrees = engine::LentTrees<Host>;
 
@@ -32,7 +86,7 @@ impl<const SHOWN: bool> TreeHost for Host<SHOWN> {
 
     fn sweep(&self, maps: &ModelPlacements, ttl: Duration, now: Instant) {
         if SHOWN {
-            CacheAwarePolicy::sweep_placement_index(maps, ttl, now);
+            sweep_placement_index(maps, ttl, now);
         } else {
             maps.sweep(ttl, now, |_, _| {});
         }
@@ -106,5 +160,5 @@ impl<const SHOWN: bool> TreeHost for Host<SHOWN> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/policies/lent_trees/tests.rs"]
+#[path = "../../tests/unit/engine_host/lent_trees/tests.rs"]
 mod tests;

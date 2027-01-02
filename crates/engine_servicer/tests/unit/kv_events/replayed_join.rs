@@ -312,7 +312,7 @@ async fn replayed_mark_holds_across_load_sourced_catchup_and_multichunk_snapshot
     assert_eq!(snap_lab.relay.counts().snapshots_built, 1);
 
     const MAX_SNAPSHOT_CHUNKS: u32 = 16;
-    for (stream, post_cut_replayed) in [(&mut first, false), (&mut late, true)] {
+    for stream in [&mut first, &mut late] {
         let mut expected_count = None;
         let mut chunk_count = 0u32;
         let mut saw_unstamped_chunk = false;
@@ -340,7 +340,7 @@ async fn replayed_mark_holds_across_load_sourced_catchup_and_multichunk_snapshot
             let batch = read(stream).await;
             assert_eq!(batch.sequence_number, expected);
             assert!(batch.load.is_none());
-            assert_eq!(batch.replayed, post_cut_replayed);
+            assert!(batch.replayed);
         }
         let refresh = timeout(Duration::from_millis(50), stream.next())
             .await

@@ -227,7 +227,18 @@ impl RankLoads for State {
     ) -> Option<(smg_grpc_client::common_proto::EngineLoad, Sample)> {
         // A connected rank reads its own entry (zero-filled until its first load tail); a rank past
         // the connected ones gets no record, an encode worker none at all.
-        let (load, reported) = info::rank_load_with_status(self, dp_rank)?;
+        let client = self.shared.live_engine().ok()?;
+        if self.encode_role.is_some() {
+            return None;
+        }
+        let ranks = self.managed_ranks();
+        let (load, reported) = info::rank_load_for_shared(
+            &self.shared,
+            client,
+            self.model.max_running_requests,
+            &ranks,
+            dp_rank,
+        )?;
         Some((
             record_with_queue(&load, load.num_waiting_uncached_tokens, reported),
             reported,

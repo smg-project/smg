@@ -1490,16 +1490,18 @@ async fn watch_membership_advances_when_initial_peer_search_ends_without_a_peer(
     let (listener, addr) = bind_node().await;
     let handler = mesh_run!("solo", listener, addr, vec![dead]);
     assert!(!handler.peers_sought());
+    assert_eq!(handler.bootstrap_fleet_size().map(NonZeroU32::get), Some(2));
     let mut watch = handler.watch_membership();
 
     tokio::time::timeout(ROUND_PERIOD * 20, async {
-        while !handler.peers_sought() {
+        while handler.bootstrap_fleet_size().is_some() {
             watch.changed().await.expect("watch open");
         }
     })
     .await
     .expect("watch woke once initial peer search finished");
     assert!(handler.peers_sought());
+    assert_eq!(handler.bootstrap_fleet_size(), None);
 
     handler.shutdown();
 }

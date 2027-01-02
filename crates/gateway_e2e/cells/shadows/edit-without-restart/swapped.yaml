@@ -1,5 +1,4 @@
-# A worker's context length is its label: 65536 is the live set, 32768 the
-# set that gets the copies.
+# Swaps the two sets: 32768 live, 65536 trial.
 apiVersion: smg.policy/v1
 view:
   labels: [max_model_len=65536, max_model_len=32768]
@@ -7,6 +6,6 @@ profiles:
   current: { filter: [healthy], pick: round-robin }
 bindings:
   - match: { model: "*" }
-    labels: [max_model_len=65536]
+    labels: [max_model_len=32768]
     profile: current
-    shadow: { labels: [max_model_len=32768], percent: 100 }
+    shadow: { labels: [max_model_len=65536], percent: 100 }

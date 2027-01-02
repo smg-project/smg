@@ -2794,6 +2794,27 @@ impl<G: Generation> WorkerRegistry<G> {
         self.publish_global_again(self.global_routing_update.lock());
     }
 
+    /// Publish every named shadow set's generation again over its same workers.
+    pub fn publish_shadow_sets_again(&self) {
+        let _drain = DrainPromotionsGuard::new(self);
+        let _write = self.atomic_gate.enter_write();
+        let mut update = self.global_routing_update.lock();
+        if update.staging_indexes() {
+            update.changed = true;
+            if !update.atomic_batch {
+                self.publish_global(update);
+            }
+            return;
+        }
+        if update.changed || update.cards_changed || update.has_pending_index_work() {
+            self.publish_global(update);
+            return;
+        }
+        let previous = self.replace_shadow_sets_again();
+        drop(update);
+        drop(previous);
+    }
+
     fn model_value(model_id: &str, members: Arc<[Arc<dyn Worker>]>) -> Arc<G> {
         Arc::new(G::of_model(model_id, &members).unwrap_or_else(|| G::of(members)))
     }
@@ -3999,6 +4020,22 @@ impl<G: Generation> WorkerRegistry<G> {
         let published = published.into_iter();
         let published = published.map(|(model, sets)| (model, Arc::new(sets)));
         self.shadow_sets.store(Arc::new(published.collect()));
+    }
+
+    fn replace_shadow_sets_again(&self) -> Option<Arc<FxHashMap<String, Arc<ShadowSets<G>>>>> {
+        let current = self.shadow_sets.load();
+        if current.is_empty() {
+            return None;
+        }
+        let mut published = FxHashMap::default();
+        for (model, sets) in current.iter() {
+            let next = sets.iter().map(|(name, set)| {
+                let g = set.again_model(model).unwrap_or_else(|| set.again());
+                (Arc::clone(name), Arc::new(g))
+            });
+            published.insert(model.clone(), Arc::new(next.collect()));
+        }
+        Some(self.shadow_sets.swap(Arc::new(published)))
     }
 
     /// The sets of shadow workers that serve `model_id`, or `None` where it has none.

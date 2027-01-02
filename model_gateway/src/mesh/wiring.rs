@@ -16,13 +16,13 @@ use tracing::debug;
 
 use super::adapters::{
     tree_sync::{
-        AgedRepairEntry, PeerList, TreeRepairPage, TreeSyncAdapter, REPAIR_PAGE_PREFIX,
-        REPAIR_REQUEST_PREFIX, TENANT_DELTA_PREFIX,
+        AgedRepairEntry, PeerList, TreeHandle, TreeKind, TreeRepairPage, TreeSyncAdapter,
+        REPAIR_PAGE_PREFIX, REPAIR_REQUEST_PREFIX, TENANT_DELTA_PREFIX,
     },
     WorkerSyncAdapter,
 };
 use crate::{
-    policies::{as_cache_aware, CacheAwarePolicy, PolicyRegistry, TreeHandle, TreeKind},
+    policies::{as_cache_aware, CacheAwarePolicy, PolicyRegistry},
     routers::common::snapshot::WorkerRegistry,
 };
 

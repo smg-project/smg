@@ -25,6 +25,7 @@ pub mod wasm;
 #[path = "../../tests/unit/middleware/test_support.rs"]
 pub(crate) mod test_support;
 
+pub(crate) use auth::ServingAuthLayer;
 pub use auth::{auth_middleware, deny_all_middleware, key_fingerprint, AuthConfig};
 pub use body_limit::{RequestBodyLimit, RequestBodyLimitLayer};
 pub use body_timeout::{RequestBodyTimeoutLayer, RequestBodyTimeouts};
@@ -49,6 +50,7 @@ pub use tenant_resolution::{
 };
 pub use token_bucket::TokenBucket;
 pub use wasm::wasm_middleware;
+pub(crate) use wasm::WasmLayer;
 
 pub use crate::tenant::{
     resolve_admin_target_tenant_id, resolve_admin_target_tenant_key, AuthenticatedTenantId,

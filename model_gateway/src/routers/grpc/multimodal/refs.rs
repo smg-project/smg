@@ -521,6 +521,12 @@ pub(crate) fn resolve_mm_processing_for(
     // `detail` stays on the wire only for families whose spec resizes source media by it (e.g.
     // MiniMax-M3) and worker-only models; other known-spec families ignore it on both pipelines.
     let detail_relevant = placeholders.resizes_source_images() || placeholders.is_worker_only();
+    // Preprocess `detail="low"` on the router for low-detail-capped specs (e.g. DeepSeek-V4.1) so
+    // pre-upgrade `mm_item_detail` workers never serve full resolution and no fleet scan is added.
+    let low_detail_fallback = components.processing != MmProcessingMode::Router
+        && placeholders.resizes_low_detail_images()
+        && plan_has_low_detail(plan)
+        && router_serves(plan, placeholders);
     let (resolved, reason) = match components.processing {
         MmProcessingMode::Router => (MmProcessing::Router, "config"),
         MmProcessingMode::Worker => {
@@ -528,7 +534,9 @@ pub(crate) fn resolve_mm_processing_for(
             hints.detail &= detail_relevant;
             let hinted = hints.any();
             let pin = media_refs_pipeline_pin(plan, placeholders);
-            if hinted
+            if low_detail_fallback {
+                (MmProcessing::Router, "detail_fallback")
+            } else if hinted
                 && (pins_sglang
                     || !fleet_applies_media_hints(
                         components,
@@ -587,7 +595,11 @@ pub(crate) fn resolve_mm_processing_for(
             }
         }
         MmProcessingMode::Auto => {
-            if plan.is_forwardable() {
+            if !plan.is_forwardable() {
+                (MmProcessing::Router, "plan_not_forwardable")
+            } else if low_detail_fallback {
+                (MmProcessing::Router, "detail_fallback")
+            } else {
                 let needs_detail = detail_relevant && plan_has_detail(plan);
                 // Every registered worker, healthy or not: a health flap must
                 // not flip a model between modes request to request.
@@ -667,8 +679,6 @@ pub(crate) fn resolve_mm_processing_for(
                 } else {
                     (MmProcessing::Router, "auto_mixed")
                 }
-            } else {
-                (MmProcessing::Router, "plan_not_forwardable")
             }
         }
     };
@@ -990,6 +1000,23 @@ impl PlanHints {
     fn any(self) -> bool {
         self.sizing || self.detail
     }
+}
+
+fn part_has_low_detail(part: &MediaContentPart) -> bool {
+    matches!(
+        part,
+        MediaContentPart::ImageUrl {
+            detail: Some(ImageDetail::Low),
+            ..
+        } | MediaContentPart::ImageBase64 {
+            detail: Some(ImageDetail::Low),
+            ..
+        }
+    )
+}
+
+pub(crate) fn plan_has_low_detail(plan: &MediaPlan) -> bool {
+    plan.parts().iter().any(part_has_low_detail)
 }
 
 pub(crate) fn plan_has_detail(plan: &MediaPlan) -> bool {

@@ -120,13 +120,15 @@ use crate::{
         basic::{try_http_client, ConnectionMode, Worker},
         endpoint::Endpoint,
         metadata::http_route_url,
-        running_window::{StatedWindow, WindowAccumulator},
+        running_window::{stated_running_window, StatedWindow, WindowAccumulator},
     },
     labels::shadow_set,
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
-        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, PlaceholderObserve},
+        state::{
+            LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, PlaceholderObserve, PollWindow,
+        },
     },
     metrics::writers::Metrics,
     registry::{
@@ -582,6 +584,10 @@ fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
 }
 
 pub(super) type PollStamp = (Option<(u64, u64)>, Instant);
+const DEFER_SNAPSHOT: u8 = 1;
+pub(super) const DEFER_VERDICT: u8 = 2;
+type RemapKey = ((Option<(u64, u64)>, Option<Instant>), u64);
+type BatchDemoted = FxHashMap<usize, Option<bool>>;
 type PolledRankWidth = (Weak<dyn Worker>, RankCoverage);
 
 #[derive(Clone, Copy, Default)]
@@ -667,13 +673,23 @@ fn carries_per_rank_telemetry(is_grpc: bool, load: &WorkerLoadResponse) -> bool 
     is_grpc || load.has_absolute_token_data()
 }
 
-/// A non-empty answer needs absolute token capacity, so ratio-only `/metrics` scrapes and
-/// zero-capacity partial gRPC replies cannot shrink an established width or retract pushed ranks.
+fn is_placeholder_only_poll(load: &WorkerLoadResponse) -> bool {
+    !load.loads.is_empty() && load.loads.iter().all(|row| row.is_placeholder)
+}
+
+fn clear_deferred(reports: &mut FxHashMap<String, PushedFile>, w: &Arc<dyn Worker>) {
+    if let Some(f) = reports.get_mut(w.url()).filter(|f| f.pushed_by(w)) {
+        f.samples.iter_mut().for_each(|s| s.deferred = 0);
+    }
+}
+
+/// A non-empty answer needs absolute token capacity and a real row, so ratio-only `/metrics`
+/// scrapes, zero-capacity partial gRPC replies, and placeholder-only polls cannot shrink ranks.
 fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
     if load.loads.is_empty() {
         load.dp_rank_count <= 0
     } else {
-        load.has_absolute_token_data() && load.lists_every_rank()
+        !is_placeholder_only_poll(load) && load.has_absolute_token_data() && load.lists_every_rank()
     }
 }
 
@@ -697,9 +713,11 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 #[derive(Default)]
 struct MergedPoll {
     pushed: usize,
-    added_pushed: bool,
-    dropped_from_verdict: bool,
+    excluded_complete: bool,
+    added_current: bool,
     replayed_push: bool,
+    placeholder_preserved: bool,
+    queued_window: Option<StatedWindow>,
     pushed_ranks: Vec<i32>,
     placeholder_observe: Vec<PlaceholderObserve>,
 }
@@ -708,10 +726,12 @@ struct MergedPoll {
 struct PollMerge {
     carries_capacity: bool,
     replayed_push: bool,
+    keep_demoted: bool,
     revision: u64,
     freshness: Option<Arc<[Option<Instant>]>>,
     report_fresh: Option<Instant>,
     transient_window: bool,
+    poll_window: PollWindow,
     has_pushed: bool,
     placeholder_observe: Vec<PlaceholderObserve>,
 }
@@ -788,17 +808,17 @@ impl PushedFile {
             .unwrap_or(0)
     }
 
-    fn current_advertised_dp_ranks(&self) -> usize {
+    fn advertised_dp_ranks_for(&self, version: Option<(u64, u64)>) -> usize {
         self.samples
             .iter()
-            .filter(|sample| !sample.is_excluded())
+            .filter(|sample| sample.counts_for_verdict(version))
             .map(|sample| sample.verification.verified_width())
             .max()
             .unwrap_or(0)
     }
 
     fn is_conflicting_remap_union(&self, load: &WorkerLoadResponse) -> bool {
-        let advertised = self.current_advertised_dp_ranks();
+        let advertised = self.advertised_dp_ranks_for(None);
         advertised > 0 && load.current_ranks().count() > advertised
     }
 
@@ -810,8 +830,9 @@ impl PushedFile {
         &self,
         load: &mut WorkerLoadResponse,
         poll_stamp: Option<PollStamp>,
+        version: Option<(u64, u64)>,
     ) {
-        let advertised = self.current_advertised_dp_ranks();
+        let advertised = self.advertised_dp_ranks_for(version);
         if advertised == 0 || current_ranks_window_known(load) {
             return;
         }
@@ -827,11 +848,11 @@ impl PushedFile {
                     .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
                     .ok()
                     .map_or_else(
-                        || (poll_stamp.map_or((None, None), |(v, t)| (v, Some(t))), 0),
-                        |i| {
-                            let s = self.samples[i];
-                            ((s.version, s.received.or(s.asked)), s.seq)
+                        || {
+                            let s = poll_stamp.filter(|_| !row.is_placeholder);
+                            (s.map_or((None, None), |(v, t)| (v, Some(t))), 0)
                         },
+                        |i| self.samples[i].remap_key(),
                     );
                 (idx, key)
             })
@@ -849,9 +870,9 @@ impl PushedFile {
             } else if top_stamp > cut_stamp {
                 stamp <= cut_stamp
             } else if next_seq < cut_seq {
-                seq < cut_seq
+                stamp < cut_stamp || seq < cut_seq
             } else {
-                top_seq > cut_seq && seq <= cut_seq
+                stamp < cut_stamp || (top_seq > cut_seq && seq <= cut_seq)
             };
             if excluded {
                 load.loads[idx].verdict_excluded = true;
@@ -1004,7 +1025,9 @@ impl PushedFile {
                 let mut row = polled.clone();
                 let sampled = *row.sampled_at.get_or_insert(received);
                 rows.insert(pos, row);
-                let s = RankSample::polled((sampled, asked), ver, 0, RankVerification::Unattested);
+                let mut s =
+                    RankSample::polled((sampled, asked), ver, 0, RankVerification::Unattested);
+                s.remap_key = polled.is_placeholder.then_some(((None, None), 0));
                 self.samples.insert(pos, s);
             }
         }
@@ -1019,6 +1042,13 @@ impl PushedFile {
                 .loads
                 .iter()
                 .all(|filed| load.loads.iter().any(|row| row.dp_rank == filed.dp_rank))
+    }
+
+    fn queued_window(&self) -> Option<StatedWindow> {
+        let ok = self.queued && self.samples.iter().all(|s| !s.is_excluded());
+        (ok && !self.is_conflicting_remap_union(&self.report))
+            .then(|| stated_running_window(&self.report))
+            .filter(|w| !matches!(w, StatedWindow::Incomplete))
     }
 
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
@@ -1037,10 +1067,14 @@ impl PushedFile {
         self.stamp(&mut load, timestamp);
         let transient = self.is_conflicting_remap_union(&load);
         if transient {
-            self.exclude_superseded_remap_ranks(&mut load, None);
+            self.exclude_superseded_remap_ranks(&mut load, None, None);
             if let Some(at) = NewestSample::of(load.current_ranks()) {
                 load.sampled_at = Some(at);
             }
+        }
+        let mut any_pub = false;
+        for (r, s) in load.loads.iter().zip(&mut self.samples) {
+            any_pub |= !r.verdict_excluded && std::mem::take(&mut s.deferred) & DEFER_SNAPSHOT != 0;
         }
         let freshness = self.freshness_for(&load);
         let report_fresh = freshness.as_deref().and_then(|fresh| {
@@ -1067,6 +1101,7 @@ impl PushedFile {
             freshness,
             report_fresh,
         );
+        let outcome = outcome.with_poll_context(transient && !any_pub, (None, None));
         Some(if transient {
             outcome.transient_window()
         } else {
@@ -1098,7 +1133,7 @@ impl PushedFile {
         }
         load.timestamp.clone_from(&self.report.timestamp);
         "pushed".clone_into(&mut load.version);
-        load.sampled_at = self.report.sampled_at;
+        load.sampled_at = NewestSample::of(load.current_ranks()).or(self.report.sampled_at);
         load.aggregate = None;
         load.source = LoadReportSource::Events;
     }
@@ -1124,29 +1159,76 @@ impl PushedFile {
         stated.truncate(kept);
     }
 
+    fn rank_idx(&self, dp_rank: i32) -> Option<usize> {
+        let loads = &self.report.loads;
+        loads.binary_search_by_key(&dp_rank, |r| r.dp_rank).ok()
+    }
+
+    fn row_counts(&self, dp_rank: i32, ver: Option<(u64, u64)>) -> bool {
+        self.rank_idx(dp_rank)
+            .is_none_or(|i| self.samples[i].counts_for_verdict(ver))
+    }
+
+    pub(super) fn has_deferred(&self, rows: &[SchedulerLoadSnapshot], mask: u8) -> bool {
+        let hit = |i: usize| !self.samples[i].is_excluded() && self.samples[i].deferred & mask != 0;
+        rows.iter()
+            .any(|r| !r.verdict_excluded && self.rank_idx(r.dp_rank).is_some_and(hit))
+    }
+
+    pub(super) fn clear_deferred_for(&mut self, rows: &[SchedulerLoadSnapshot], mask: u8) {
+        for r in rows.iter().filter(|r| !r.verdict_excluded) {
+            if let Some(i) = self.rank_idx(r.dp_rank) {
+                self.samples[i].deferred &= !mask;
+            }
+        }
+    }
+
     fn for_verdict<'a>(
         &self,
         report: &'a WorkerLoadResponse,
         version: Option<(u64, u64)>,
+        remap_stamp: Option<PollStamp>,
     ) -> Cow<'a, WorkerLoadResponse> {
-        if self
-            .samples
-            .iter()
-            .all(|sample| sample.counts_for_verdict(version))
+        let foreign = |s: &RankSample| !s.is_excluded() && !s.belongs_to(version);
+        if version.is_some() && remap_stamp.is_some() && self.samples.iter().any(foreign) {
+            return Cow::Owned(self.remap_for_verdict(report, (version, remap_stamp)));
+        }
+        if report.loads.iter().all(|row| !row.verdict_excluded)
+            && self.samples.iter().all(|s| s.counts_for_verdict(version))
         {
             return Cow::Borrowed(report);
         }
         let current = |row: &&SchedulerLoadSnapshot| {
-            self.report
-                .loads
-                .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
-                .ok()
-                .is_none_or(|i| self.samples[i].counts_for_verdict(version))
+            !row.verdict_excluded && self.row_counts(row.dp_rank, version)
         };
         Cow::Owned(WorkerLoadResponse {
             loads: report.loads.iter().filter(current).cloned().collect(),
             ..Default::default()
         })
+    }
+
+    fn remap_for_verdict(
+        &self,
+        report: &WorkerLoadResponse,
+        (ver, at): (Option<(u64, u64)>, Option<PollStamp>),
+    ) -> WorkerLoadResponse {
+        let keep = |r: &&SchedulerLoadSnapshot| self.row_counts(r.dp_rank, ver);
+        let mut load = WorkerLoadResponse::default();
+        let rows = &mut load.loads;
+        rows.extend(report.loads.iter().filter(keep).cloned());
+        rows.iter_mut().for_each(|r| r.verdict_excluded = false);
+        self.exclude_superseded_remap_ranks(&mut load, at, ver);
+        load.loads.retain(|row| !row.verdict_excluded);
+        load
+    }
+
+    fn pushed_for_verdict(&self, ver: Option<(u64, u64)>) -> Cow<'_, WorkerLoadResponse> {
+        let adv = self.advertised_dp_ranks_for(ver);
+        let c = |s: &&RankSample| s.counts_for_verdict(ver);
+        if adv > 0 && self.samples.iter().filter(c).count() > adv {
+            return Cow::Owned(self.remap_for_verdict(&self.report, (ver, None)));
+        }
+        self.for_verdict(&self.report, ver, None)
     }
 
     fn sync_sampled_at(&mut self, fallback: Instant) {
@@ -1286,17 +1368,27 @@ struct RankSample {
     asked: Option<Instant>,
     seq: u64,
     unpublished: bool,
+    deferred: u8,
     used: Option<Instant>,
     total: Option<Instant>,
     observe_at: Option<Instant>,
     /// Its record states a servicer of this rank alone.
     alone: bool,
     excluded: Option<PollStamp>,
+    remap_key: Option<RemapKey>,
     pushed_width: usize,
     verification: RankVerification,
 }
 
 impl RankSample {
+    fn remap_key(&self) -> RemapKey {
+        if self.is_excluded() {
+            return ((None, None), 0);
+        }
+        let at = self.received.or(self.asked);
+        self.remap_key.unwrap_or(((self.version, at), self.seq))
+    }
+
     fn belongs_to(&self, version: Option<(u64, u64)>) -> bool {
         self.version == version
     }
@@ -1341,11 +1433,13 @@ impl RankSample {
             asked: Some(asked),
             seq: 0,
             unpublished: false,
+            deferred: 0,
             used: Some(at),
             total: Some(at),
             observe_at: None,
             alone: false,
             excluded: None,
+            remap_key: None,
             pushed_width,
             verification,
         }
@@ -1362,7 +1456,9 @@ impl RankSample {
         self.fresh = (fresh > at).then_some(fresh);
         self.asked = None;
         self.unpublished = true;
+        self.deferred = DEFER_SNAPSHOT | DEFER_VERDICT;
         self.excluded = None;
+        self.remap_key = None;
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
         let total = kept.contains(LoadTelemetry::TOTAL_TOKENS);
@@ -1737,11 +1833,13 @@ impl<G: Generation> WorkerMonitor<G> {
         // Keep the receipt and its row under the same lock.
         if let Some(classic) = &self.classic {
             let reading = if worker.metadata().overload.is_enabled() {
-                file.for_verdict(&file.report, version)
+                file.pushed_for_verdict(version)
             } else {
                 Cow::Borrowed(&file.report)
             };
-            classic.record_at(worker, dp_rank, &reading, received_at, version);
+            let demoted = !file.has_deferred(&reading.loads, DEFER_VERDICT)
+                && self.published_demoted(worker, None) == Some(true);
+            classic.record_at(worker, dp_rank, &reading, received_at, (version, demoted));
         } else {
             self.sink
                 .record(worker, dp_rank, report, received_at, sampled_at);
@@ -2061,9 +2159,12 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             0
         };
+        let queued_window = file.queued_window();
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
+        let placeholder_only_poll = is_placeholder_only_poll(load);
         let mut pushed = 0;
+        let (mut added_current, mut placeholder_preserved) = (false, false);
         let mut replayed_push = true;
         let mut excluded = false;
         let mut cutoff = NewestSample::default();
@@ -2084,9 +2185,13 @@ impl<G: Generation> WorkerMonitor<G> {
             };
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
             let keep_excluded = slot.is_some() && sample.excluded.is_some_and(|(v, _)| v > version);
-            if !keep_excluded && !sample.keeps_rank(version, newer) {
+            let keep_ph = placeholder_only_poll && slot.is_some() && sample.received.is_some();
+            let preserve_placeholder = keep_ph && !sample.is_excluded() && !row.is_placeholder;
+            placeholder_preserved |= preserve_placeholder;
+            if !keep_excluded && !sample.keeps_rank(version, newer) && !preserve_placeholder {
                 if let Some(i) = slot {
                     let polled_row = &load.loads[i];
+                    let prev_key = polled_row.is_placeholder.then(|| sample.remap_key());
                     row.clone_from(polled_row);
                     let at = *row.sampled_at.get_or_insert(received);
                     let pushed_width =
@@ -2098,6 +2203,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     let verification = sample.verification.on_poll(polled_verified_width);
                     let asked = sample.same_version_poll(version, asked);
                     *sample = RankSample::polled((at, asked), version, pushed_width, verification);
+                    sample.remap_key = prev_key;
                     return true;
                 }
                 if !newer && !leaving {
@@ -2128,6 +2234,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(i) = slot {
                 load.loads[i].clone_from(row);
             } else {
+                added_current |= !row.verdict_excluded;
                 let at = load.loads.iter().position(|r| r.dp_rank > row.dp_rank);
                 load.loads
                     .insert(at.unwrap_or(load.loads.len()), row.clone());
@@ -2138,8 +2245,8 @@ impl<G: Generation> WorkerMonitor<G> {
         self.unqueue(file);
         file.queued = false;
         let same_members = load.loads.len() == listed;
-        let verified = !stale_version && same_members && width.verified;
-        let remapped = verified
+        let can_remap = !stale_version
+            && width.verified
             && !width.complete
             && file.pusher.dp_rank().is_none()
             && width.polled
@@ -2148,18 +2255,20 @@ impl<G: Generation> WorkerMonitor<G> {
                     .expected
                     .max(file.advertised_pushed_dp_ranks())
             && (width.polled >= on_file || file.confirms_pushed_set(&width));
+        let remapped = same_members && can_remap;
         if remapped {
             file.retain_rows(|row, _| width.ranks & rank_bit(row.dp_rank) != 0);
         }
         let retained = file.report.loads.len();
         let departed = retained < on_file;
+        let mut cov = file.coverage;
+        let reset_width = !stale_version && (width.complete || departed);
         if file.pusher.dp_rank().is_none() {
             let ranks = if same_members {
                 width.ranks
             } else {
                 rank_mask(load)
             };
-            let reset_width = !stale_version && (width.complete || departed);
             file.coverage.observe(&width, ranks, reset_width, remapped);
             if !stale_version && listed > 0 && pushed < load.loads.len() {
                 file.coverage.reading = file.coverage.reading.max(Some((version, asked)));
@@ -2208,6 +2317,18 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
+        let min_ranks = usize::try_from(load.dp_rank_count).unwrap_or(0).max(1);
+        let mut excluded_complete = !same_members && !added_current && listed >= min_ranks;
+        excluded_complete &= load.current_ranks().count() == listed
+            && !(outside && (!can_remap || pushed > load.loads.len() - listed));
+        let grpc = *file.pusher.connection_mode() == ConnectionMode::Grpc;
+        let has_tok = || load.current_ranks().any(|r| r.max_total_num_tokens > 0);
+        if excluded_complete && file.pusher.dp_rank().is_none() && (grpc || has_tok()) {
+            cov.observe(&width, width.ranks, reset_width, can_remap);
+            let floor = cov.floor().max(file.advertised_pushed_dp_ranks());
+            excluded_complete = !load.current_ranks().any(|r| r.is_placeholder)
+                && (can_remap || listed >= floor.max(file.report.loads.len()));
+        }
         if outside && (!remapped || pushed > 0) {
             let more = i32::try_from(load.loads.len() + 1).unwrap_or(i32::MAX);
             load.dp_rank_count = load.dp_rank_count.max(more);
@@ -2217,9 +2338,11 @@ impl<G: Generation> WorkerMonitor<G> {
         replayed_push &= pushed > 0 && pushed == load.loads.len() && !excluded && !departed;
         MergedPoll {
             pushed,
-            added_pushed: !same_members,
-            dropped_from_verdict: excluded || departed,
+            excluded_complete,
+            added_current,
             replayed_push,
+            placeholder_preserved,
+            queued_window,
             pushed_ranks,
             placeholder_observe,
         }
@@ -2332,7 +2455,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut outcomes = Vec::with_capacity(engines.len());
         let mut group_loads = Vec::new();
         let mut timestamp = None;
+        let (mut batch_demoted, mut remaining) = (BatchDemoted::default(), engines.len());
         for answer in engines {
+            remaining -= 1;
             let mut engine = answer.engine;
             engine.retain(|(worker, response)| {
                 if !self.load_state.is_current_incarnation(worker) {
@@ -2356,16 +2481,25 @@ impl<G: Generation> WorkerMonitor<G> {
                 true
             });
             let times = (answer.asked, answer.received);
-            let merged =
-                self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
+            let state = (&failures, Some(&batch_demoted));
+            let merged = self.merge_poll(&mut reports, &mut engine, times, answer.version, state);
+            let track_batch = remaining > 0 && self.classic.is_some();
             for ((worker, response), merge) in engine.into_iter().zip(merged) {
+                let key = Arc::as_ptr(&worker).addr();
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
+                    clear_deferred(&mut reports, &worker);
+                    if track_batch {
+                        let d = self.published_demoted(&worker, Some(&batch_demoted));
+                        batch_demoted.insert(key, (push.is_some() || d.is_some()).then_some(true));
+                    }
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
                     outcomes.push((worker, outcome));
                     continue;
                 };
                 if load.current_ranks().next().is_none() {
+                    clear_deferred(&mut reports, &worker);
+                    let _ = track_batch.then(|| batch_demoted.insert(key, Some(true)));
                     outcomes.push((worker, LoadOutcome::Empty));
                     continue;
                 }
@@ -2379,11 +2513,17 @@ impl<G: Generation> WorkerMonitor<G> {
                 if merge.transient_window {
                     report = report.transient_window();
                 }
-                if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
+                let retired = failures.contains_key(&key);
+                if track_batch {
+                    let d = self.published_demoted(&worker, Some(&batch_demoted)) == Some(true);
+                    batch_demoted.insert(key, Some(retired || (merge.keep_demoted && d)));
+                }
+                if retired {
                     report = report.retired();
                 } else if merge.replayed_push {
                     report = report.replayed();
                 }
+                report = report.with_poll_context(merge.keep_demoted, merge.poll_window);
                 outcomes.push((Arc::clone(&worker), report));
                 group_loads.push((worker, load, merge.carries_capacity));
             }
@@ -2397,8 +2537,10 @@ impl<G: Generation> WorkerMonitor<G> {
         // Kept under `pushed_reports`: a retirement either fences this poll above or forgets
         // these ranks after the write, so the classic sink's tick below gets no reports.
         if let Some(classic) = &self.classic {
+            let snap = self.load_state.snapshot();
             let polled: Vec<_> = group_loads
                 .iter()
+                .filter(|(w, _, _)| snap.sample_for(w).is_some())
                 .map(|(w, r, cap)| PolledReport {
                     worker: w,
                     report: r,
@@ -2443,7 +2585,8 @@ impl<G: Generation> WorkerMonitor<G> {
         self.tell_failure(engine, polled_at);
         let times = (polled_at, Instant::now());
         let mut reports = self.pushed_reports.lock();
-        self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
+        let empty = FxHashMap::default();
+        self.merge_poll(&mut reports, engine, times, version, (&empty, None))
             .into_iter()
             .map(|merge| merge.carries_capacity)
             .collect()
@@ -2464,13 +2607,25 @@ impl<G: Generation> WorkerMonitor<G> {
         told
     }
 
+    fn published_demoted(&self, w: &Arc<dyn Worker>, batch: Option<&BatchDemoted>) -> Option<bool> {
+        if let Some(&state) = batch.and_then(|b| b.get(&Arc::as_ptr(w).addr())) {
+            return state;
+        }
+        let snap = self.load_state.snapshot();
+        match snap.update_for(w)? {
+            super::state::LoadUpdate::Withdrawn(_) => Some(true),
+            super::state::LoadUpdate::Sample(s) if s.starting => None,
+            super::state::LoadUpdate::Sample(_) => Some(snap.report_for_worker(w).is_none()),
+        }
+    }
+
     fn merge_poll(
         &self,
         reports: &mut FxHashMap<String, PushedFile>,
         engine: &mut [MemberAnswer],
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
-        retired: &FxHashMap<usize, u64>,
+        (retired, batch): (&FxHashMap<usize, u64>, Option<&BatchDemoted>),
     ) -> Vec<PollMerge> {
         if self.classic.is_none() && engine.iter().all(|(_, response)| response.is_none()) {
             return vec![PollMerge::default(); engine.len()];
@@ -2515,6 +2670,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let mut merged = MergedPoll::default();
             let mut carries_capacity = false;
             let mut transient_window = false;
+            let (mut remap_poll, mut keep_demoted) = (false, false);
             let mut has_pushed = false;
             let mut poll_sampled_at = received;
             if let Some(load) = response {
@@ -2555,15 +2711,16 @@ impl<G: Generation> WorkerMonitor<G> {
                             load.dp_rank_count_unverified = false;
                         }
                         let all_pushed = merged.pushed > 0 && merged.pushed == load.loads.len();
-                        let union_push = merged.added_pushed || all_pushed;
-                        transient_window = union_push
-                            && load.dp_rank_count_unverified
+                        let r = merged.added_current || all_pushed || merged.placeholder_preserved;
+                        remap_poll = r && load.dp_rank_count_unverified;
+                        transient_window = remap_poll
                             && file
                                 .as_deref()
                                 .is_some_and(|file| file.is_conflicting_remap_union(load));
                         if transient_window {
                             if let Some(file) = file.as_deref() {
-                                file.exclude_superseded_remap_ranks(load, Some((version, asked)));
+                                let at = Some((version, asked));
+                                file.exclude_superseded_remap_ranks(load, at, None);
                                 if all_pushed {
                                     if let Some(at) = NewestSample::of(load.current_ranks()) {
                                         load.sampled_at = Some(at);
@@ -2577,6 +2734,9 @@ impl<G: Generation> WorkerMonitor<G> {
                                 }
                             }
                         }
+                        let no_def = |f: &PushedFile| !f.has_deferred(&load.loads, DEFER_SNAPSHOT);
+                        keep_demoted =
+                            merged.placeholder_preserved && file.as_deref().is_none_or(no_def);
                         has_pushed =
                             file.is_some() && (merged.pushed > 0 || pushed_count || file_floored);
                     }
@@ -2604,13 +2764,17 @@ impl<G: Generation> WorkerMonitor<G> {
                             });
                     (f.revision, freshness, report_fresh)
                 });
+            let excl = (!transient_window && merged.excluded_complete)
+                .then_some(!merged.pushed_ranks.is_empty());
             capacity.push(PollMerge {
                 carries_capacity,
                 replayed_push: merged.replayed_push,
+                keep_demoted,
                 revision,
                 freshness,
                 report_fresh,
                 transient_window,
+                poll_window: (excl, merged.queued_window),
                 has_pushed,
                 placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
             });
@@ -2631,10 +2795,16 @@ impl<G: Generation> WorkerMonitor<G> {
                 let waiting = load.total_waiting_reqs();
                 liveness::on_load_poll(worker, state.as_deref(), waiting);
             }
+            let is_retired = retired.contains_key(&Arc::as_ptr(worker).addr());
             if let Some(classic) = &self.classic {
-                if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
-                    classic.judge_poll(worker, load, file.as_deref(), &merged, version);
+                if version.is_some() || !is_retired {
+                    let d = keep_demoted && self.published_demoted(worker, batch) == Some(true);
+                    let stamp = (version, remap_poll.then_some(asked), is_retired || d);
+                    classic.judge_poll(worker, load, file.as_deref_mut(), &merged, stamp);
                 }
+            }
+            if let Some(f) = file.filter(|_| !is_retired) {
+                f.clear_deferred_for(&load.loads, !0);
             }
         }
         capacity
@@ -2688,6 +2858,10 @@ impl<G: Generation> WorkerMonitor<G> {
     /// A join takes its own queued push under the same lock as the flusher.
     fn publish_ready(&self, workers: impl IntoIterator<Item = Arc<dyn Worker>>, rebuild: bool) {
         let mut reports = self.pushed_reports.lock();
+        if rebuild {
+            let all = reports.values_mut().flat_map(|f| &mut f.samples);
+            all.for_each(|s| s.deferred *= u8::from(s.unpublished));
+        }
         let mut timestamp = None;
         let starts = workers
             .into_iter()

@@ -1,6 +1,6 @@
 name: Classify a comment-only pull request
 
-# Called by every benchmark-*.yml. A pull request that edits nothing but comments in Rust
+# Called by the PR benchmark workflows. A pull request that edits nothing but comments in Rust
 # sources builds the program its base built, so a benchmark has nothing to measure and would
 # hold a runner for up to two hours. The benchmark jobs skip where this says `true`, and run
 # on anything else: the label ci:full, a verdict of no, a script that failed, or no verdict.
@@ -10,11 +10,18 @@ name: Classify a comment-only pull request
 on:
   workflow_call:
     inputs:
+      gateway-benches:
+        description: Select gateway benchmarks using the same base as the verdict
+        type: boolean
+        default: false
       runs-on:
         description: "The runner for the verdict: a benchmark on its own pool passes that pool's label"
         type: string
-        default: ubuntu-latest
+        default: ubuntu-24.04-arm
     outputs:
+      plan:
+        description: Gateway benchmarks grouped by Cargo features
+        value: ${{ jobs.classify.outputs.plan }}
       comment-only:
         description: "'true' when the pull request edits nothing but comments"
         value: ${{ jobs.classify.outputs.comment-only }}
@@ -31,9 +38,12 @@ jobs:
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
     outputs:
+      plan: ${{ steps.gateway.outputs.plan }}
       comment-only: ${{ steps.comment-only.outputs.comment-only }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ inputs.gateway-benches && 2 || 1 }}
 
       # These two steps are PR Test's (pr-test-rust.yml, detect-changes), word for word:
       # scripts/tests/test_benchmarks_skip_comment_only.py holds them equal.
@@ -65,3 +75,12 @@ jobs:
             echo "$verdict"
           fi
           echo "comment-only=$comment_only" >> "$GITHUB_OUTPUT"
+
+      - name: Group the selected gateway benchmarks by Cargo features
+        id: gateway
+        if: inputs.gateway-benches && steps.comment-only.outputs.comment-only != 'true'
+        env:
+          BASE: ${{ steps.change-base.outputs.base }}
+        run: |
+          python3 -m pip install pyyaml
+          python3 scripts/ci_gateway_benches.py "$BASE" >> "$GITHUB_OUTPUT"

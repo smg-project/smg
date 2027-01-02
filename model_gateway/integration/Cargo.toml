@@ -67,7 +67,10 @@ tracing-subscriber.workspace = true
 uuid = { workspace = true, features = ["serde", "fast-rng"] }
 
 # Workspace crates
-engine-zmq-client = { workspace = true, features = ["mock-engine"] }
+# Match the `test-util` features `smg`'s dev-dependencies enable through
+# `engine-servicer`, so `cargo test -p smg --doc --features smg/test-util` reuses `libsmg.rlib`.
+engine-zmq-adapter = { workspace = true, features = ["test-util"] }
+engine-zmq-client = { workspace = true, features = ["mock-engine", "test-util"] }
 kv-index.workspace = true
 llm-multimodal = { workspace = true, features = ["hf-hub"] }
 llm-tokenizer.workspace = true
@@ -78,7 +81,7 @@ smg-auth.workspace = true
 smg-data-connector.workspace = true
 smg-external-router.workspace = true
 smg-grand-central = { workspace = true, features = ["in-process", "operator", "follower", "test-util"] }
-smg-grpc-client.workspace = true
+smg-grpc-client = { workspace = true, features = ["engine-port", "test-util"] }
 smg-mcp.workspace = true
 smg-mesh.workspace = true
 smg-rl.workspace = true

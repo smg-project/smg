@@ -2,6 +2,7 @@ use std::{
     collections::{hash_map::Entry, HashMap},
     future::Future,
     hash::Hash,
+    num::NonZeroU32,
     panic::AssertUnwindSafe,
     sync::Arc,
 };
@@ -58,6 +59,7 @@ struct FetchKey {
 enum FetchSettings {
     Image {
         config: ImageFetchConfig,
+        model_cap: Option<NonZeroU32>,
         minimax_cap: Option<u32>,
         sglang: bool,
     },
@@ -253,6 +255,7 @@ pub struct AsyncMultiModalTracker {
     image_transparency: TransparencyPolicy,
     minimax_image_resize: bool,
     minimax_sglang_resize: bool,
+    low_detail_image_long_side: Option<NonZeroU32>,
     drain_on_error: bool,
 }
 
@@ -269,6 +272,7 @@ impl AsyncMultiModalTracker {
             image_transparency: TransparencyPolicy::KeepAlpha,
             minimax_image_resize: false,
             minimax_sglang_resize: false,
+            low_detail_image_long_side: None,
             drain_on_error: false,
         }
     }
@@ -296,6 +300,12 @@ impl AsyncMultiModalTracker {
     /// Select SGLang's MiniMax image geometry and Pillow resize kernel.
     pub fn with_minimax_sglang_resize(mut self, enabled: bool) -> Self {
         self.minimax_sglang_resize = enabled;
+        self
+    }
+
+    /// Cap the long side of `detail="low"` images before decoding and preprocessing.
+    pub fn with_low_detail_image_long_side(mut self, cap: Option<NonZeroU32>) -> Self {
+        self.low_detail_image_long_side = cap;
         self
     }
 
@@ -505,6 +515,9 @@ impl AsyncMultiModalTracker {
         let minimax_cap = (self.minimax_image_resize || sglang).then_some(
             max_long_side_pixel.unwrap_or_else(|| minimax_resize::image_detail_long_side(detail)),
         );
+        let model_cap = (minimax_cap.is_none() && detail == ImageDetail::Low)
+            .then_some(self.low_detail_image_long_side)
+            .flatten();
         let config = ImageFetchConfig {
             detail,
             max_long_side_pixel: if minimax_cap.is_some() {
@@ -519,12 +532,15 @@ impl AsyncMultiModalTracker {
             uuid,
             FetchSettings::Image {
                 config,
+                model_cap,
                 minimax_cap,
                 sglang,
             },
             source,
             move |connector, source| async move {
-                let frame = connector.fetch_image_from(&source, config).await?;
+                let frame = connector
+                    .fetch_image_from(&source, config, model_cap)
+                    .await?;
                 let frame = if let Some(cap) = minimax_cap {
                     if sglang {
                         minimax_resize::image_for_runtime(frame, cap, true)?
@@ -929,6 +945,7 @@ mod repeat_tests {
     fn image_settings() -> FetchSettings {
         FetchSettings::Image {
             config: ImageFetchConfig::default(),
+            model_cap: None,
             minimax_cap: None,
             sglang: false,
         }
@@ -1266,6 +1283,133 @@ mod repeat_tests {
             .expect("the request carries images")
     }
 
+    fn deepseek_v41_tracker() -> AsyncMultiModalTracker {
+        use crate::registry::{test_helpers::TestTokenizer, ModelMetadata, ModelRegistry};
+
+        let registry = ModelRegistry::new();
+        let spec = registry
+            .lookup(&ModelMetadata {
+                model_id: "DeepSeek-V4.1-Flash-1214",
+                tokenizer: &TestTokenizer::new(&[]),
+                config: &serde_json::json!({"model_type": "deepseek_v41"}),
+            })
+            .expect("DeepSeek V4.1 spec");
+        tracker().with_low_detail_image_long_side(spec.low_detail_image_long_side())
+    }
+
+    fn image_bytes(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(width, height)
+            .write_to(&mut bytes, format)
+            .expect("encode");
+        bytes.into_inner()
+    }
+
+    #[tokio::test]
+    async fn deepseek_v41_low_detail_caps_pixels_and_keeps_original_unscaled() {
+        let bytes = image_bytes(1024, 768, image::ImageFormat::Png);
+        let original_detail = ImageDetail::parse("original").expect("parse original");
+        assert_eq!(original_detail, ImageDetail::Auto);
+        let mut deepseek = deepseek_v41_tracker();
+        for detail in [
+            ImageDetail::Low,
+            ImageDetail::High,
+            ImageDetail::Auto,
+            original_detail,
+        ] {
+            deepseek.enqueue_image(MediaSource::InlineBytes(bytes.clone()), detail, None, None);
+        }
+        let items = images(deepseek).await;
+        let [TrackedMedia::Image(low), TrackedMedia::Image(high), TrackedMedia::Image(auto), TrackedMedia::Image(original)] =
+            items.as_slice()
+        else {
+            panic!("four image slots");
+        };
+        assert_ne!(low.hash, high.hash);
+        assert_eq!(auto.hash, high.hash);
+        assert!(Arc::ptr_eq(auto, original));
+        assert_eq!(high.size(), crate::types::ImageSize::new(1024, 768));
+        assert_eq!(low.size(), crate::types::ImageSize::new(512, 384));
+        let decoded = low.image().expect("low pixels");
+        assert_eq!((decoded.width(), decoded.height()), (512, 384));
+        let wire_low = low.resized_wire_bytes().expect("low wire png");
+        assert_ne!(wire_low.as_ptr(), low.raw_bytes.as_ptr());
+        let decoded_wire = image::load_from_memory(&wire_low).expect("decode wire png");
+        assert_eq!((decoded_wire.width(), decoded_wire.height()), (512, 384));
+        let wire_high = high.resized_wire_bytes().expect("high wire bytes");
+        assert_eq!(wire_high.as_ptr(), high.raw_bytes.as_ptr());
+
+        let small = image_bytes(320, 240, image::ImageFormat::Png);
+        let mut capped = deepseek_v41_tracker();
+        capped.enqueue_image(
+            MediaSource::InlineBytes(small),
+            ImageDetail::Low,
+            None,
+            None,
+        );
+        capped.enqueue_image(
+            MediaSource::InlineBytes(bytes.clone()),
+            ImageDetail::Low,
+            None,
+            Some(252),
+        );
+        capped.enqueue_image(
+            MediaSource::InlineBytes(bytes.clone()),
+            ImageDetail::Low,
+            None,
+            Some(1008),
+        );
+        capped.enqueue_image(
+            MediaSource::InlineBytes(image_bytes(32, 32, image::ImageFormat::Bmp)),
+            original_detail,
+            None,
+            None,
+        );
+        let capped_items = images(capped).await;
+        let [TrackedMedia::Image(kept), TrackedMedia::Image(stricter), TrackedMedia::Image(looser), TrackedMedia::Image(bmp)] =
+            capped_items.as_slice()
+        else {
+            panic!("four image slots");
+        };
+        assert_eq!(kept.size(), crate::types::ImageSize::new(320, 240));
+        assert_eq!(
+            kept.resized_wire_bytes().expect("kept wire").as_ptr(),
+            kept.raw_bytes.as_ptr()
+        );
+        assert_eq!(stricter.size(), crate::types::ImageSize::new(252, 189));
+        assert_eq!(looser.size(), crate::types::ImageSize::new(512, 384));
+        assert_eq!(bmp.size(), crate::types::ImageSize::new(32, 32));
+
+        let mut bad_client_cap = deepseek_v41_tracker();
+        bad_client_cap.enqueue_image(
+            MediaSource::InlineBytes(bytes.clone()),
+            ImageDetail::Low,
+            None,
+            Some(100),
+        );
+        assert!(matches!(
+            bad_client_cap.finalize().await,
+            Err(MultiModalError::Media(
+                MediaConnectorError::InvalidMaxLongSidePixel {
+                    value: 100,
+                    factor: 28,
+                }
+            ))
+        ));
+
+        let mut plain = tracker();
+        plain.enqueue_image(
+            MediaSource::InlineBytes(bytes),
+            ImageDetail::Low,
+            None,
+            None,
+        );
+        let items = images(plain).await;
+        assert!(
+            matches!(items.as_slice(), [TrackedMedia::Image(frame)] if frame.size() == high.size())
+        );
+    }
+
     #[tokio::test]
     async fn the_tracker_s_transparency_policy_reaches_the_frame_and_its_hash() {
         use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -1388,11 +1532,13 @@ mod repeat_tests {
         assert_eq!(
             FetchSettings::Image {
                 config: image,
+                model_cap: None,
                 minimax_cap: None,
                 sglang: false
             },
             FetchSettings::Image {
                 config: ImageFetchConfig::default(),
+                model_cap: None,
                 minimax_cap: None,
                 sglang: false
             }
@@ -1400,6 +1546,7 @@ mod repeat_tests {
         assert_ne!(
             FetchSettings::Image {
                 config: image,
+                model_cap: None,
                 minimax_cap: None,
                 sglang: false
             },
@@ -1408,6 +1555,7 @@ mod repeat_tests {
                     detail: ImageDetail::High,
                     ..image
                 },
+                model_cap: None,
                 minimax_cap: None,
                 sglang: false
             }

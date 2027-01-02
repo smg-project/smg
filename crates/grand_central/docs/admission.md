@@ -593,7 +593,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   Each pool that counts sends reserves one place for the ticket until placement.
   Limits that count sends decide how many workers have room for a turn.
   For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
-  On return, a non-starved `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
+  On return, a `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
+  An aged bypass skips that recheck, while a starved turn booked under its band's mark takes it too.
   An oversized part under `share` below 1 skips that recheck; a refused return waits again or is refused if the queue is full.
 
 - A turn puts nothing on a worker and names no worker.
@@ -811,9 +812,8 @@ This section is a host's own process.
   A host may drop a pool's list before a request asks the next.
   A host that hands its lists (`ModelLists::pools_of`) has the engine take the next one itself: once a second, and while a request waits every 100 ms and at a join or a leave.
   It takes those of each phase that a binding of the model places, but no list that counts no worker, and no pair with such a side.
-  An SMG gateway deciding for itself in single-router regular or multi-router (IGW) mode hands a canonical model's regular single list when one regular wire serves it alone.
-  The model must have no provider worker, no HTTP prefill worker, and no held HTTP prefill token count.
-  Pairs, encoders, mixed models (both regular wires, or regular beside HTTP prefill) and controllers hand none yet.
+  An SMG gateway deciding for itself hands a canonical model's unambiguous regular single list (one regular wire, no provider worker, no HTTP prefill worker or held HTTP prefill token count) and its unambiguous pair list (HTTP or gRPC, plus gRPC encoders when the EPD router is mounted and encoders stand, with no provider worker or held other-wire pair).
+  Mixed models on conflicting wires within a phase (both regular wires, regular beside HTTP prefill, or both HTTP and gRPC pairs) and controllers hand none yet.
 
 - **Between two lists of a host that hands none**, the pool counts no worker.
   One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.
@@ -942,7 +942,7 @@ Decision 57 gave the block these three parts.
 | `priority` | A table from a band to its queue, built where the spec is applied. | One lookup of its queue. | It reads the band on each ask. |
 | `size`, `timeout_ms` | A count of tickets by queue. A ticket states its wait already. | One compare where a ticket is issued. | It keeps one count for the fleet, and the wait runs on the gateway's clock. With no controller each gateway counts alone. |
 | `limit_percent` | One percent for each level, nine at the most, fixed where the spec is applied: no entry of the hold. A worker's word keeps one bit for each level. | One read of its band's level, in the latch and in each pool's count. Without the word, a passing request is tested for nothing. | A band's mark on a worker is one number for the fleet. With no controller each gateway takes it inside its `share`. |
-| `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | For each queue that ages: one read of the order and one compare of its first ticket's age, where an order is woken or a request arrives behind a ticket. | It ages a ticket by its own clock, from the ticket's filing. |
+| `starvation_threshold_ms` | A ticket keeps its arrival, and each waiting order keeps the last aged bypass's time per ageing queue. | For each queue that ages: one cooldown check, one read of the order and a compare of its first ticket's age. | It ages a ticket by its own clock from the filing, and paces one aged bypass per queue per interval. With no controller each gateway paces alone. |
 | `max_priority` | A cap by tenant. | One lookup to cut the requested band before matching. | It cuts the number its gateway sends. |
 | `can_preempt` | A list, by band, of the placed requests that may be put out, for the bands under a queue with the right. | One listing and one un-listing for a request that may be put out. An arrival that would wait reads the counts, and looks at 32 requests at the most. | It chooses among its leases, and tells the gateway that holds the one it names. |
 | `preemptible` | One word for each queue: how far a put-out reaches into its requests. | Nothing more. Under `before_first_byte` a request leaves the list at its first byte, and under `always` it stays listed. | It keeps `never`, and reads `always` as `before_first_byte`. |
@@ -982,16 +982,18 @@ Decision 57 gave the block these three parts.
 - **A queue's ceiling counts every band's use.**
   The priority scheduler holds back only a reserve's unused part: it counts each class's slots and can preempt.
   A pool's reports state no band, and only `can_preempt` puts a request out.
-  So a queue's bands stop at their ceiling whoever fills the load limit, but for a starved ticket.
+  So a queue's bands stop at their ceiling whoever fills the load limit, but for an eligible starved ticket.
 
 - **Ageing.**
   A queue's first ticket in the order is starved once it has waited the queue's threshold.
-  The scheduler tries starved tickets first, starting with the lowest band.
-  It checks each worker's whole ceiling and skips the queue's size test.
+  Each ageing queue gets at most one aged bypass per `starvation_threshold_ms`, lowest band first.
+  Without higher-band competition, a starved ticket tries its band's mark and size test first; an aged bypass uses each worker's whole ceiling and skips the size test.
 
-- **A starved ticket that finds a worker with capacity** goes ahead of every higher band, and ahead of an arriving request.
-  Where none does, the order goes on without them.
+- **Once per queue per `starvation_threshold_ms`, a starved ticket** that finds capacity goes ahead of higher bands and arrivals.
+  Where none does, or during cooldown, the order goes on without bypassing.
   Where a starved turn at an arrival leaves waiters in the order, `InProcess::run` or `Gateways::run` wakes that order off the request path.
+  Under `first-fit` and `best-fit` without a clean fit summary, an arrival leaves the starved ticket to that wake unless a full queue can hold it.
+  A full queue refreshes a dirty exact summary off the file lock to try normal fit first, and bypasses only when needed and allowed.
   Its turn counts as `aged` where an ask takes it up, in the place of `turn`.
 
 - **No timer ages a ticket.**
@@ -1030,10 +1032,10 @@ Decision 57 gave the block these three parts.
   It has waited its queue's threshold, and ageing gave it that turn.
 
 - **A starved ticket** that stands first in its order may put a request out too.
-  It looks as it takes its turn: at each worker's whole ceiling, whatever its queue's `limit_percent`, and with no test of its size.
+  When its queue's aged interval is open, it reads each worker's whole ceiling and skips the size test.
   So where a worker has capacity under its whole ceiling, it puts nobody out.
   Where a load limit reads `request.` metrics, `first-fit` and `best-fit` keep the size test for that look.
-  While another starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
+  While another eligible starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
 
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.

@@ -2066,7 +2066,7 @@ pub struct SchedulerLoadSnapshot {
     /// from a pushed `EngineLoad`. `WorkerMonitor` keeps it only when the record states that rank
     /// alone (`Some(0)` is zero backlog; `None` is polled, omitted, multi-rank, or unattributable);
     /// excluded rows stay on file while `LoadSnapshot::has_prefill_pending` skips them, and a newer
-    /// poll listing the rank replaces the row with `None`. Never serialized.
+    /// poll listing the rank clears it unless placeholder-only over a non-excluded pushed real row.
     #[serde(skip)]
     #[schemars(skip)]
     pub prefill_pending_tokens: Option<u32>,
