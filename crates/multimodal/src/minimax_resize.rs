@@ -296,18 +296,20 @@ pub(crate) fn image_for_runtime(
         dimensions(size.width, size.height, cap)?
     };
     budget(u64::from(w) * u64::from(h), IMAGE_MAX_TOTAL_PIXELS, "image")?;
-    Ok(Arc::new(
-        ImageFrame::encoded(
-            frame.raw_bytes.clone(),
-            frame.detail,
-            frame.source.clone(),
-            resized_hash(&frame.hash, w, h, sglang),
-            ImageSize::new(w, h),
-            None,
-        )
-        .with_transparency(frame.transparency())
-        .with_header_orientation(frame.header_orientation)
-        .with_minimax_resize()
-        .with_minimax_sglang_resize(sglang),
-    ))
+    let resized = frame.is_resized() || (w, h) != (size.width, size.height);
+    let mut out = ImageFrame::encoded_with_resize(
+        frame.raw_bytes.clone(),
+        frame.detail,
+        frame.source.clone(),
+        resized_hash(&frame.hash, w, h, sglang),
+        ImageSize::new(w, h),
+        None,
+        false,
+    )
+    .with_transparency(frame.transparency())
+    .with_header_orientation(frame.header_orientation);
+    if resized {
+        out = out.with_minimax_resize().with_minimax_sglang_resize(sglang);
+    }
+    Ok(Arc::new(out))
 }

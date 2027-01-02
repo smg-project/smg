@@ -143,6 +143,93 @@ fn the_raw_file_transport_shares_each_frames_bytes_with_the_request() {
     );
 }
 
+#[tokio::test]
+async fn the_raw_file_transport_reencodes_low_detail_resized_frames_for_trtllm() {
+    use std::num::NonZeroU32;
+
+    use llm_multimodal::{
+        AsyncMultiModalTracker, MediaConnector, MediaConnectorConfig, MediaContentPart,
+        TrackedMedia,
+    };
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1024, 768)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("encode png");
+    let connector = MediaConnector::new(
+        crate::server::http_client_builder(),
+        MediaConnectorConfig::default(),
+    )
+    .expect("connector");
+    let mut tracker = AsyncMultiModalTracker::new(Arc::new(connector))
+        .with_low_detail_image_long_side(NonZeroU32::new(512));
+    tracker
+        .push_part(MediaContentPart::ImageData {
+            data: png.into_inner(),
+            mime_type: Some("image/png".into()),
+            uuid: None,
+            detail: Some(ImageDetail::Low),
+        })
+        .expect("push part");
+    let mut output = tracker.finalize().await.expect("finalize");
+    let Some(TrackedMedia::Image(frame)) = output
+        .data
+        .remove(&Modality::Image)
+        .and_then(|mut items| items.pop())
+    else {
+        panic!("expected image frame");
+    };
+    let mut intermediate = single_image_intermediate();
+    intermediate.media = MediaBatch::Images(vec![Arc::clone(&frame), Arc::clone(&frame)]);
+    let data = assemble_trtllm(intermediate).expect("assemble trtllm");
+    assert_eq!(data.image_data.len(), 2);
+    assert_eq!(
+        data.image_data[0].as_ptr(),
+        data.image_data[1].as_ptr(),
+        "repeated Arc<ImageFrame> slots must share one encoded PNG buffer"
+    );
+    assert_ne!(data.image_data[0].as_ptr(), frame.raw_bytes.as_ptr());
+    let decoded = image::load_from_memory(&data.image_data[0]).expect("decode trtllm png");
+    assert_eq!((decoded.width(), decoded.height()), (512, 384));
+}
+
+#[test]
+fn vllm_assembly_partitions_mm_hashes_when_salt_is_set() {
+    let base_assembly = VllmAssembly {
+        encoder_dtype: "bfloat16".into(),
+        device_normalizes: false,
+        shm_enabled: false,
+        shm_min_bytes: 0,
+        mm_hash_salt: None,
+    };
+    let plain = assemble_vllm_batches_with(
+        MultimodalIntermediate::try_new(vec![single_image_intermediate()]).unwrap(),
+        &base_assembly,
+    )
+    .expect("plain vllm assembly");
+
+    let mut fallback_intermediate =
+        MultimodalIntermediate::try_new(vec![single_image_intermediate()]).unwrap();
+    fallback_intermediate.set_mm_hash_salt("router-default");
+    let fallback = assemble_vllm_batches_with(fallback_intermediate, &base_assembly)
+        .expect("fallback vllm assembly");
+
+    let kwargs_assembly = VllmAssembly {
+        mm_hash_salt: Some(Cow::Borrowed("kwargs-min-pixels-65536")),
+        ..base_assembly
+    };
+    let kwargs = assemble_vllm_batches_with(
+        MultimodalIntermediate::try_new(vec![single_image_intermediate()]).unwrap(),
+        &kwargs_assembly,
+    )
+    .expect("kwargs vllm assembly");
+
+    assert_eq!(plain.mm_hashes, ["hash-a"]);
+    assert_ne!(fallback.mm_hashes, plain.mm_hashes);
+    assert_ne!(kwargs.mm_hashes, plain.mm_hashes);
+    assert_ne!(kwargs.mm_hashes, fallback.mm_hashes);
+}
+
 #[test]
 fn a_single_whole_item_moves_its_encoder_input_into_the_same_payload() {
     use crate::routers::grpc::proto_wrapper::TokenSpeedTensorStorage;
@@ -713,6 +800,7 @@ fn a_qwen3_vl_video_batch_assembles_with_its_own_sizes_key() {
             device_normalizes: false,
             shm_enabled: false,
             shm_min_bytes: 0,
+            mm_hash_salt: None,
         },
     )
     .expect("vLLM assembly of a video batch");
@@ -1034,6 +1122,7 @@ fn nemotron_audio_reaches_vllm_with_native_lengths_and_prompt_bindings() {
                 device_normalizes,
                 shm_enabled: false,
                 shm_min_bytes: 0,
+                mm_hash_salt: None,
             },
         )
         .unwrap();
@@ -1925,6 +2014,7 @@ fn a_mixed_size_batch_is_refused_by_a_worker_that_normalizes_on_device() {
         device_normalizes: true,
         shm_enabled: false,
         shm_min_bytes: 0,
+        mm_hash_salt: None,
     };
     let normalizes_on_host = VllmAssembly {
         device_normalizes: false,
@@ -2007,6 +2097,7 @@ fn deepseek_v41_images_reach_a_worker_that_normalizes_on_device_as_bytes() {
         device_normalizes: true,
         shm_enabled: false,
         shm_min_bytes: 0,
+        mm_hash_salt: None,
     };
     assert_eq!(normalizes_on_device.image_wire_dtype(), None);
     let assembled = assemble_vllm(intermediate, &normalizes_on_device)

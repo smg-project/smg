@@ -1705,7 +1705,7 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
             worker_reply(res),
             &relay_worker,
             end,
-            guard,
+            (guard, None),
             outcome,
             Charges::default(),
             Instant::now(),

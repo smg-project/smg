@@ -17,7 +17,7 @@ use smg_worker::{
         WorkerJob, WorkerJobAsker,
     },
     registry::WorkerId,
-    workflow::{find_workers_by_url, RemovalSelection},
+    workflow::{find_workers_by_url, RemovalSelection, WorkerRemovalRequest},
 };
 use tracing::{debug, info, warn};
 use wfaas::{
@@ -465,17 +465,21 @@ async fn run_worker_removal(
         .wait_for_completion(instance_id, &label, removal_wait())
         .await;
 
-    // Only URL jobs can carry a pending registration's mark or group reservation.
+    // Only URL jobs can carry a pending registration's mark or an unused reservation.
     // The registrations the job waited for have ended, even if the removal failed.
     if let RemovalSelection::ByUrl(Some(pins)) = selection {
         if !marks.is_empty() {
-            for (id, _) in pins.iter().filter(|(_, revision)| revision.is_none()) {
-                marks.remove(&WorkerId::from_string(id.clone()));
+            for (pin, _) in pins.iter().filter(|(_, revision)| revision.is_none()) {
+                let id = WorkerRemovalRequest::reservation_pin_id(pin).unwrap_or(pin);
+                marks.remove(&WorkerId::from_string(id.to_owned()));
             }
         }
         let registry = &context.worker_registry;
         let named = registry.get_id_by_url_or_reservation(url);
-        if let Some(id) = named.filter(|id| pins.get(id.as_str()) == Some(&None)) {
+        let unguarded = |pin: &str| pins.get(pin) == Some(&None);
+        if let Some(id) = named.filter(|id| {
+            unguarded(id.as_str()) || unguarded(&WorkerRemovalRequest::reservation_pin(id))
+        }) {
             if find_workers_by_url(registry, url).is_empty() {
                 registry.release_reservation_if_id(url, &id);
             }
@@ -606,6 +610,15 @@ impl JobHost for AppContext {
     }
 
     async fn execute(self: &Arc<Self>, job: &Job, run: &JobRun<'_>) -> Result<String, String> {
+        self.execute_with_admission(job, run, None).await
+    }
+
+    async fn execute_with_admission(
+        self: &Arc<Self>,
+        job: &Job,
+        run: &JobRun<'_>,
+        admission_id: Option<u64>,
+    ) -> Result<String, String> {
         let context = self;
         match job {
             Job::AddWorker {
@@ -637,6 +650,7 @@ impl JobHost for AppContext {
                 workflow_data.expected_pool_tls_digest = *expected_pool_tls_digest;
                 workflow_data.host_notes.registration_deadline =
                     tokio::time::Instant::now().checked_add(timeout_duration);
+                workflow_data.host_notes.registration_admission = admission_id;
                 let instance_id = engines
                     .worker_registration
                     .start_workflow(WorkflowId::new("worker_registration"), workflow_data)

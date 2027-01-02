@@ -1585,6 +1585,123 @@ fn publish_again_uses_generation_again_while_membership_and_card_refreshes_use_o
 }
 
 #[test]
+fn publish_shadow_sets_again_republishes_only_shadow_sets() {
+    thread_local! {
+        static OF: Cell<usize> = const { Cell::new(0) };
+        static AGAIN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Debug)]
+    struct Split {
+        members: Arc<[Arc<dyn Worker>]>,
+        shared: Arc<()>,
+    }
+
+    impl Generation for Split {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            OF.set(OF.get() + 1);
+            Self {
+                members,
+                shared: Arc::new(()),
+            }
+        }
+
+        fn again(&self) -> Self {
+            AGAIN.set(AGAIN.get() + 1);
+            Self {
+                members: Arc::clone(&self.members),
+                shared: Arc::clone(&self.shared),
+            }
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let registry = WorkerRegistry::<Split>::new();
+    registry
+        .register(ready_worker("http://live:8000", "m"))
+        .expect("register live");
+    let shadow = BasicWorkerBuilder::<NoConnector>::new("http://trial:8000")
+        .models(vec![ModelCard::new("m")])
+        .label(SHADOW_LABEL, "canary")
+        .build();
+    registry
+        .register(Arc::new(shadow) as Arc<dyn Worker>)
+        .expect("register shadow");
+
+    let m1 = registry.model_generation("m").expect("live model");
+    let g1 = registry.global_generation();
+    let s1 = Arc::clone(
+        registry
+            .shadow_sets("m")
+            .expect("shadow sets")
+            .get("canary")
+            .expect("canary set"),
+    );
+    let (of_before, again_before) = (OF.get(), AGAIN.get());
+    registry.publish_again();
+    assert_eq!(OF.get() - of_before, 0, "publish_again does not call of");
+    assert_eq!(
+        AGAIN.get() - again_before,
+        2,
+        "publish_again rebuilds live model and global via again without touching shadow sets"
+    );
+    let m2 = registry.model_generation("m").expect("live model");
+    let g2 = registry.global_generation();
+    let s2 = Arc::clone(
+        registry
+            .shadow_sets("m")
+            .expect("shadow sets")
+            .get("canary")
+            .expect("canary set"),
+    );
+    assert!(!Arc::ptr_eq(&m1, &m2));
+    assert!(!Arc::ptr_eq(&g1, &g2));
+    assert!(
+        Arc::ptr_eq(&s1, &s2),
+        "publish_again must retain named shadow sets unchanged"
+    );
+
+    let (of_before, again_before) = (OF.get(), AGAIN.get());
+    registry.publish_shadow_sets_again();
+    assert_eq!(
+        OF.get() - of_before,
+        0,
+        "publish_shadow_sets_again does not call of"
+    );
+    assert_eq!(
+        AGAIN.get() - again_before,
+        1,
+        "publish_shadow_sets_again rebuilds only named shadow sets via again"
+    );
+    let s3 = Arc::clone(
+        registry
+            .shadow_sets("m")
+            .expect("shadow sets")
+            .get("canary")
+            .expect("canary set"),
+    );
+    assert!(
+        Arc::ptr_eq(&m2, &registry.model_generation("m").expect("live model")),
+        "publish_shadow_sets_again must not touch live model snapshots"
+    );
+    assert!(
+        Arc::ptr_eq(&g2, &registry.global_generation()),
+        "publish_shadow_sets_again must not touch global snapshot"
+    );
+    assert!(
+        !Arc::ptr_eq(&s2, &s3),
+        "publish_shadow_sets_again must install a fresh Generation for shadow_sets"
+    );
+    assert!(
+        Arc::ptr_eq(&s1.shared, &s3.shared),
+        "shadow_sets rebuild keeps member-derived state via again"
+    );
+}
+
+#[test]
 fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fleet() {
     use std::{sync::mpsc, thread, time::Duration};
 

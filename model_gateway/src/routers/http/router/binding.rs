@@ -76,10 +76,12 @@ impl CopyDispatch {
         registry.is_current_http_dispatch(self.placed().worker(), &self.0.dispatch)
     }
 
-    pub(crate) fn record_outcome(&self, registry: &WorkerRegistry, status: u16) -> Option<()> {
-        let worker = self.placed().worker();
-        registry
-            .with_current_http_dispatch(worker, &self.0.dispatch, || worker.record_outcome(status))
+    pub(crate) fn with_current<R>(
+        &self,
+        registry: &WorkerRegistry,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        registry.with_current_http_dispatch(self.placed().worker(), &self.0.dispatch, f)
     }
 }
 

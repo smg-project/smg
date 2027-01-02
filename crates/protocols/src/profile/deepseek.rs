@@ -43,6 +43,9 @@ use crate::{
     common::{invalid, Tool, ToolChoice, ToolChoiceValue},
 };
 
+/// Official DeepSeek Chat Completions maximum number of `stop` sequences.
+pub(super) const MAX_CHAT_STOP_SEQUENCES: usize = 16;
+
 const V41_MODELS: [&str; 3] = [
     "deepseek-v4.1-flash",
     "deepseek-v4.1-flash-1017",

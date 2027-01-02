@@ -2514,3 +2514,106 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
         folded.take_back(sent, indices);
     }
 }
+
+#[tokio::test]
+async fn deepseek_v41_responses_input_image_preserves_detail_and_resizes_low() {
+    use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+    use llm_multimodal::{vision::DeepseekV41Processor, PreProcessorConfig, TransparencyPolicy};
+    use llm_tokenizer::mock::MockTokenizer;
+
+    use crate::routers::grpc::multimodal::{
+        media_plan_chat, process_multimodal_plan, MultimodalComponents, MultimodalConfigRegistry,
+        MultimodalModelConfig, MultimodalSettings,
+    };
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1024, 768)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("encode png");
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        BASE64_STANDARD.encode(png.into_inner())
+    );
+
+    let config_registry = Arc::new(MultimodalConfigRegistry::new());
+    config_registry.insert(
+        "tok".to_string(),
+        Arc::new(MultimodalModelConfig::new(
+            serde_json::json!({
+                "model_type": "deepseek_v41",
+                "image_token_id": 129264
+            }),
+            PreProcessorConfig::default(),
+            None,
+        )),
+    );
+    let components =
+        MultimodalComponents::new(config_registry, None, None, &MultimodalSettings::default())
+            .expect("multimodal components");
+    let tokenizer = MockTokenizer::new().with_tokens(&[("<｜deepseek_image｜>", 129264)]);
+    let processor = DeepseekV41Processor::new();
+    let expected_low = processor.plan_image_grid(512, 384).n_llm_h
+        * (processor.plan_image_grid(512, 384).n_llm_w + 1)
+        + 2;
+    let expected_full = processor.plan_image_grid(1024, 768).n_llm_h
+        * (processor.plan_image_grid(1024, 768).n_llm_w + 1)
+        + 2;
+    assert_ne!(expected_low, expected_full);
+
+    for (detail, expected_detail, expected_tokens) in [
+        (Some("low"), Some("low"), expected_low),
+        (Some("original"), Some("original"), expected_full),
+        (Some("high"), Some("high"), expected_full),
+        (Some("auto"), Some("auto"), expected_full),
+        (None, None, expected_full),
+    ] {
+        let mut part = serde_json::json!({"type": "input_image", "image_url": data_url});
+        if let Some(detail) = detail {
+            part["detail"] = serde_json::json!(detail);
+        }
+        let req = items_request(
+            "DeepSeek-V4.1-Flash-1214",
+            serde_json::json!([{"type": "message", "role": "user", "content": [part]}]),
+        );
+        let chat = responses_to_chat(&req).expect("convert responses image request");
+        let Some(ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        }) = chat.messages.first()
+        else {
+            panic!("expected user parts");
+        };
+        assert!(
+            matches!(
+                parts.as_slice(),
+                [ContentPart::ImageUrl { image_url }]
+                    if image_url.detail.as_deref() == expected_detail
+            ),
+            "detail {detail:?}: {parts:?}"
+        );
+
+        let plan = media_plan_chat(&chat.messages, &chat.other);
+        let output = process_multimodal_plan(
+            plan,
+            "DeepSeek-V4.1-Flash-1214",
+            &tokenizer,
+            vec![1, 129264, 2],
+            &components,
+            "tok",
+            "unused",
+            None,
+            None,
+            None,
+            TransparencyPolicy::KeepAlpha,
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("detail {detail:?} failed: {err:#}"));
+        assert_eq!(
+            output.expanded_token_ids.len(),
+            expected_tokens + 2,
+            "detail {detail:?}"
+        );
+    }
+}

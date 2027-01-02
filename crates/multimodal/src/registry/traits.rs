@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::OnceLock};
+use std::{collections::HashMap, num::NonZeroU32, sync::OnceLock};
 
 use serde_json::Value;
 use thiserror::Error;
@@ -290,6 +290,13 @@ pub trait ModelProcessorSpec: Send + Sync {
     /// fetch and marks the frame as sized for the processor.
     fn resizes_source_images(&self) -> bool {
         false
+    }
+
+    /// Long-side pixel cap applied to `detail="low"` images before preprocessing, alongside any
+    /// client `max_long_side_pixel` (the smaller wins); `None` adds no cap. Ignored when
+    /// [`Self::resizes_source_images`] is true, whose tiers size `low` instead.
+    fn low_detail_image_long_side(&self) -> Option<NonZeroU32> {
+        None
     }
 
     /// `false` when the processor reads no such selector or the engine's boundary rule is unknown:

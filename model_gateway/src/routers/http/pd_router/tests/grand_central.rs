@@ -1243,3 +1243,173 @@ async fn a_fan_out_that_sends_no_prefill_is_heard_as_its_release_and_its_decode(
         assert_eq!((prefill.load(), decode.load()), (0, 0), "{decode_pick:?}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn select_pd_pair_arms_http_pair_hold_while_ticket_waits() {
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
+
+    use crate::routers::common::placement::hold::{engine_under, holding_spec};
+
+    const MODEL: &str = "m";
+    let router = pd_router_without_engine();
+    let prefill = BasicWorkerBuilder::new("http://127.0.0.1:29701")
+        .connection_mode(ConnectionMode::Http)
+        .worker_type(WorkerType::Prefill)
+        .runtime_type(RuntimeType::Sglang)
+        .models(vec![ModelCard::new(MODEL)])
+        .status(WorkerStatus::Ready)
+        .health_config(no_health_check())
+        .build();
+    let decode = BasicWorkerBuilder::new("http://127.0.0.1:29702")
+        .connection_mode(ConnectionMode::Http)
+        .worker_type(WorkerType::Decode)
+        .runtime_type(RuntimeType::Sglang)
+        .models(vec![ModelCard::new(MODEL)])
+        .status(WorkerStatus::Ready)
+        .health_config(no_health_check())
+        .build();
+    let prefill_id = router
+        .worker_registry
+        .register(Arc::new(prefill))
+        .expect("prefill");
+    router
+        .worker_registry
+        .register(Arc::new(decode))
+        .expect("decode");
+
+    let engine = engine_under(&router.worker_registry, &holding_spec(60_000, true));
+    router.policy_registry.set_engine(engine);
+    router
+        .policy_registry
+        .single_pool_holds()
+        .set_enabled(false, true);
+
+    let full = router
+        .select_pd_pair(
+            MODEL,
+            PlacementInputs::default(),
+            None,
+            placement::Stated::nothing,
+            None,
+        )
+        .expect("first pair fills prefill");
+    let full_guards = (full.0.into_guard(None), full.1.into_guard(None));
+    assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
+
+    let hold = placement::RequestHold::default();
+    assert!(router
+        .select_pd_pair(
+            MODEL,
+            PlacementInputs {
+                hold: Some(&hold),
+                ..Default::default()
+            },
+            None,
+            placement::Stated::nothing,
+            None,
+        )
+        .is_err());
+    assert!(hold.waits());
+    assert_eq!(router.policy_registry.single_pool_holds().tracked(), (1, 1));
+    assert!(router
+        .policy_registry
+        .single_pool_holds()
+        .has_other_pair(MODEL, PdWire::Grpc));
+    assert!(!router
+        .policy_registry
+        .single_pool_holds()
+        .has_other_pair(MODEL, PdWire::Http));
+
+    router
+        .worker_registry
+        .remove(&prefill_id)
+        .expect("remove prefill");
+    assert!(router
+        .policy_registry
+        .single_pool_holds()
+        .has_other_pair(MODEL, PdWire::Grpc));
+
+    let wait = placement::turn(hold, &router.policy_registry).expect("wait");
+    drop((wait, full_guards));
+    assert_eq!(router.policy_registry.single_pool_holds().tracked(), (0, 0));
+}
+
+#[tokio::test]
+async fn sequential_http_prefill_connect_failure_keeps_uncontacted_decode_untried() {
+    use smg_worker::test_support::RefusedAddress;
+
+    use crate::config::{PolicyConfig, PowerOfTwoLoadMetric};
+
+    for use_engine in [true, false] {
+        let mut router = if use_engine {
+            least_busy_retry_router()
+        } else {
+            PDRouter {
+                policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::PowerOfTwo {
+                    load_metric: PowerOfTwoLoadMetric::LeastRequests,
+                })),
+                ..quick_retry_router()
+            }
+        };
+        router.retry_config.max_retries = 2;
+
+        let dead_prefill = RefusedAddress::reserve();
+        let dead_decode = RefusedAddress::reserve();
+        let p1_url = healthy_stub(Shape::Sequential, PdSide::Prefill).await;
+        let (d0_url, d0_seen) =
+            spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
+
+        let [p0, d0] = sequential_pair(format!("http://127.0.0.1:{}", dead_prefill.port()), d0_url);
+        let [p1, d1] = sequential_pair(p1_url, format!("http://127.0.0.1:{}", dead_decode.port()));
+        for worker in [&p0, &p1, &d0, &d1] {
+            router
+                .worker_registry
+                .register_or_replace(Arc::clone(worker));
+        }
+        keep_busy(&router, p1.url());
+        keep_busy(&router, d1.url());
+
+        let response = chat_through(&router, false).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "use_engine={use_engine}: uncontacted D0 must stay untried after P0 connect failure"
+        );
+        assert_eq!(
+            d0_seen.lock().unwrap().len(),
+            1,
+            "use_engine={use_engine}: D0 must serve attempt 1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sequential_http_decode_connect_failure_excludes_decode() {
+    use smg_worker::test_support::RefusedAddress;
+
+    let mut router = least_busy_retry_router();
+    router.retry_config.max_retries = 2;
+
+    let dead_decode = RefusedAddress::reserve();
+    let p0_url = healthy_stub(Shape::Sequential, PdSide::Prefill).await;
+    let (d1_url, d1_seen) =
+        spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
+
+    let [p0, d0] = sequential_pair(p0_url, format!("http://127.0.0.1:{}", dead_decode.port()));
+    let [_, d1] = sequential_pair(p0.url().to_owned(), d1_url);
+    for worker in [&p0, &d0, &d1] {
+        router
+            .worker_registry
+            .register_or_replace(Arc::clone(worker));
+    }
+    keep_busy(&router, d1.url());
+
+    let response = chat_through(&router, false).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "failed decode connect must exclude D0 and move to D1"
+    );
+    assert_eq!(d1_seen.lock().unwrap().len(), 1);
+}

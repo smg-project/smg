@@ -944,7 +944,8 @@ fn aged_smallest_first_interleaves_short_requests_instead_of_fifo_collapse() {
         wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
         let turned = next_turned(&tickets, &all, &mut seen);
         order.push(turned);
-        aged_flags.push(tickets.reserved_room(turned, GatewayId::LOCAL).is_some());
+        assert_eq!(tickets.reserved_room(turned, GatewayId::LOCAL), None);
+        aged_flags.push(tickets.file.lock().tickets[&turned].counts == Counts::Aged);
     }
     assert_eq!(
         order,
@@ -1119,8 +1120,17 @@ fn interleave_respects_limit_percent_and_falls_back_to_aged_head() {
     assert_eq!(stands(&tickets, e1), Some(Wait::Now), "whole ceiling");
     assert_eq!(
         stands(&tickets, e2),
+        None,
+        "second aged head waits for next starvation interval"
+    );
+    assert_eq!(stands(&tickets, m1), None, "cannot exceed limit_percent");
+    assert_eq!(spec.pool().booked.get(), 3);
+
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(
+        stands(&tickets, e2),
         Some(Wait::Now),
-        "fallback whole ceiling"
+        "fallback whole ceiling in next interval"
     );
     assert_eq!(stands(&tickets, m1), None, "cannot exceed limit_percent");
     assert_eq!(spec.pool().booked.get(), 4);
@@ -1151,10 +1161,12 @@ fn interleave_never_lets_young_lower_band_jump_ahead_of_higher_band() {
     let spec = make_spec();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let young = now + Duration::from_millis(400);
+    let younger = now + AGE + Duration::from_millis(400);
     let e1 = filed(&tickets, &spec, &of_size(-100, 1, 20_000), now);
     let e2 = filed(&tickets, &spec, &of_size(-100, 2, 20_000), now);
-    let m_young = filed(&tickets, &spec, &of_size(-100, 3, 200), young);
+    let m_young = filed(&tickets, &spec, &of_size(-100, 3, 200), younger);
     let h1 = filed(&tickets, &spec, &of_size(-10, 4, 200), young);
+    let h2 = filed(&tickets, &spec, &of_size(-10, 5, 200), young);
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
@@ -1162,15 +1174,24 @@ fn interleave_never_lets_young_lower_band_jump_ahead_of_higher_band() {
     spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(
-        stands(&tickets, e2),
+        stands(&tickets, h1),
         Some(Wait::Now),
-        "young mouse waits behind h1"
+        "higher band goes during aged cooldown"
     );
+    assert_eq!(stands(&tickets, e2), None);
     assert_eq!(stands(&tickets, m_young), None);
     spec.pool().free.set(3);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
     assert_eq!(
-        stands(&tickets, h1),
+        stands(&tickets, e2),
+        Some(Wait::Now),
+        "young mouse waits behind h2 while aged e2 promotes in next interval"
+    );
+    assert_eq!(stands(&tickets, m_young), None);
+    spec.pool().free.set(4);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(
+        stands(&tickets, h2),
         Some(Wait::Now),
         "higher band goes before young mouse"
     );
@@ -1180,17 +1201,32 @@ fn interleave_never_lets_young_lower_band_jump_ahead_of_higher_band() {
     let tickets = Tickets::default();
     let e1 = filed(&tickets, &spec, &of_size(-100, 11, 20_000), now);
     let e2 = filed(&tickets, &spec, &of_size(-100, 12, 20_000), now);
-    let m_young = filed(&tickets, &spec, &of_size(-100, 13, 200), young);
+    let m_young = filed(&tickets, &spec, &of_size(-100, 13, 200), younger);
+    let h0 = filed(&tickets, &spec, &of_size(-10, 10, 200), young);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, e1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, h0), None);
+    assert!(tickets.give_up(h0, &spec, now + AGE));
     spec.pool().free.set(2);
     let h_arr = tickets.admit(&of_size(-10, 14, 200), spec.pool(), &spec, now + AGE);
-    assert!(matches!(h_arr, Admitted::Held { .. }));
+    assert!(
+        matches!(
+            h_arr,
+            Admitted::Arrived {
+                booked: Some(_),
+                ..
+            }
+        ),
+        "higher arrival passes during aged cooldown: {h_arr:?}"
+    );
+    spec.pool().free.set(3);
+    let h_arr2 = tickets.admit(&of_size(-10, 15, 200), spec.pool(), &spec, now + AGE + AGE);
+    assert!(matches!(h_arr2, Admitted::Held { .. }));
     assert_eq!(
         stands(&tickets, e2),
         Some(Wait::Now),
-        "aged e2 goes ahead of h_arr"
+        "aged e2 goes ahead of h_arr2 in next interval"
     );
     assert_eq!(
         stands(&tickets, m_young),
@@ -1204,23 +1240,41 @@ fn interleave_never_lets_young_lower_band_jump_ahead_of_higher_band() {
     let e2 = filed(&tickets, &spec, &of_size(-100, 22, 20_000), now);
     let m_aged = filed(&tickets, &spec, &of_size(-100, 23, 200), now);
     let h1 = filed(&tickets, &spec, &of_size(-10, 24, 200), young);
+    let h2 = filed(&tickets, &spec, &of_size(-10, 25, 200), young);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, e1), Some(Wait::Now));
     spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(
+        stands(&tickets, h1),
+        Some(Wait::Now),
+        "higher band goes while aged cooldown is active"
+    );
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(
         stands(&tickets, m_aged),
         Some(Wait::Now),
-        "aged smaller ticket interleaves"
+        "aged smaller ticket interleaves in next interval"
     );
     assert!(tickets.reserved_room(m_aged, GatewayId::LOCAL).is_some());
-    spec.pool().free.set(3);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, e2), Some(Wait::Now));
     spec.pool().free.set(4);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, h1), Some(Wait::Now));
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(
+        stands(&tickets, h2),
+        Some(Wait::Now),
+        "aged smaller interleave also starts cooldown so higher band goes next"
+    );
+    spec.pool().free.set(5);
+    wake(
+        &tickets,
+        ADMISSION,
+        MODEL,
+        spec.pool(),
+        now + AGE + AGE + AGE,
+    );
+    assert_eq!(stands(&tickets, e2), Some(Wait::Now));
 }
 
 #[test]
@@ -1385,4 +1439,92 @@ fn drained_smallest_first_band_clears_interleave_credits_while_other_band_waits(
         "draining a band by turn cleared leftover credits"
     );
     assert_eq!(stands(&tickets, s1), None);
+}
+
+#[test]
+fn aged_cooldown_resets_stale_interleave_credits_for_young_successor_behind_higher_band() {
+    let make = || {
+        let entries = [
+            BandTerms {
+                bands: (0, 100),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 16,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -100),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 500,
+                queue_size: 16,
+                queue_order: QueueOrder::SmallestFirst,
+                limit_percent: 100,
+            },
+        ];
+        let pool = Pool {
+            entries: BandEntries::of(entries).over([100, -100]),
+            top: 100,
+            largest: Cell::new(u32::MAX),
+            terms: Terms {
+                queue_size: 64,
+                queue_timeout: Duration::from_secs(30),
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        Spec::default().with(ADMISSION, MODEL, pool)
+    };
+
+    let t0 = Instant::now();
+    let t300 = t0 + Duration::from_millis(300);
+    let t500 = t0 + AGE;
+    let t1000 = t500 + AGE;
+
+    let spec = make();
+    let tickets = Tickets::default();
+    let l1 = filed(&tickets, &spec, &of_size(-100, 1, 20_000), t0);
+    let h1 = filed(&tickets, &spec, &of_size(100, 2, 100), t0);
+    let l2 = filed(&tickets, &spec, &of_size(-100, 3, 20_000), t300);
+    let s1 = filed(&tickets, &spec, &of_size(-100, 4, 400), t300);
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t500);
+    assert_eq!(stands(&tickets, l1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, h1), None);
+    assert_eq!(stands(&tickets, l2), None);
+    assert_eq!(stands(&tickets, s1), None);
+
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t1000);
+    assert_eq!(
+        stands(&tickets, l2),
+        Some(Wait::Now),
+        "young successor reset interleave credits during cooldown so l2 goes ahead of smaller s1"
+    );
+    assert_eq!(stands(&tickets, s1), None);
+    assert_eq!(stands(&tickets, h1), None);
+
+    let spec = make();
+    let tickets = Tickets::default();
+    let l1 = filed(&tickets, &spec, &of_size(-100, 11, 20_000), t0);
+    let l_aged = filed(&tickets, &spec, &of_size(-100, 12, 20_000), t0);
+    let h1 = filed(&tickets, &spec, &of_size(100, 13, 100), t0);
+    let l3 = filed(&tickets, &spec, &of_size(-100, 14, 20_000), t300);
+    let s2 = filed(&tickets, &spec, &of_size(-100, 15, 400), t300);
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t500);
+    assert_eq!(stands(&tickets, l1), Some(Wait::Now));
+    assert!(tickets.give_up(l_aged, &spec, t500 + Duration::from_millis(50)));
+
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t1000);
+    assert_eq!(
+        stands(&tickets, l3),
+        Some(Wait::Now),
+        "exposing a young head mid-cooldown must also reset interleave credits before rejecting bypass"
+    );
+    assert_eq!(stands(&tickets, s2), None);
+    assert_eq!(stands(&tickets, h1), None);
 }

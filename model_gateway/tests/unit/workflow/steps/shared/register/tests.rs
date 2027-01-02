@@ -274,7 +274,7 @@ fn direct_write(
     workers: &[Arc<dyn Worker>],
     mode: WorkerRegistrationMode,
 ) -> WorkflowResult<HashSet<String>> {
-    write_batch(registry, workers, &mode, None, None, None, None)
+    write_batch(registry, workers, &mode, None, BatchCommit::default())
 }
 
 #[test]

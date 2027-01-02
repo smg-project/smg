@@ -1,3 +1,5 @@
+use smg_worker::identity::basic::ConnectionMode;
+
 use super::*;
 
 type Case = (
@@ -64,5 +66,85 @@ fn mode_maps_to_stage_params() {
             "multimodal_wire_pools {m:?}"
         );
         assert_eq!(m.pixels_go_to(), pixels, "pixels_go_to {m:?}");
+    }
+}
+
+#[test]
+fn grpc_mode_maps_connection_and_routing_modes() {
+    let routing_modes: [(&str, RoutingMode, Option<Mode>); 6] = [
+        (
+            "regular",
+            RoutingMode::Regular {
+                worker_urls: Vec::new(),
+            },
+            Some(Mode::Regular),
+        ),
+        (
+            "prefill_decode",
+            RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            Some(Mode::PrefillDecode),
+        ),
+        (
+            "encode_prefill_decode",
+            RoutingMode::EncodePrefillDecode {
+                encode_urls: Vec::new(),
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            Some(Mode::EncodePrefillDecode),
+        ),
+        (
+            "openai",
+            RoutingMode::OpenAI {
+                worker_urls: Vec::new(),
+            },
+            None,
+        ),
+        (
+            "anthropic",
+            RoutingMode::Anthropic {
+                worker_urls: Vec::new(),
+            },
+            None,
+        ),
+        (
+            "gemini",
+            RoutingMode::Gemini {
+                worker_urls: Vec::new(),
+            },
+            None,
+        ),
+    ];
+
+    for (connection_mode, expects_grpc_pipeline) in [
+        (ConnectionMode::Http, false),
+        (ConnectionMode::Grpc, true),
+        (ConnectionMode::Zmq, true),
+    ] {
+        for (name, mode, expected_when_grpc_pipeline) in &routing_modes {
+            let cfg = RouterConfig {
+                connection_mode,
+                mode: mode.clone(),
+                ..RouterConfig::default()
+            };
+            let expected = if expects_grpc_pipeline {
+                *expected_when_grpc_pipeline
+            } else {
+                None
+            };
+            assert_eq!(
+                grpc_mode(&cfg),
+                expected,
+                "connection_mode={connection_mode:?} routing_mode={name}"
+            );
+        }
     }
 }

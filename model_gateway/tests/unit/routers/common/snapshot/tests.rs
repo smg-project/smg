@@ -847,12 +847,16 @@ fn fleet_and_model_keep_the_same_dispatch_gate_across_policy_and_card_refreshes(
     original.fill_hash_ring(None);
     registry.publish_again();
     let fleet = registry.global_generation();
-    assert!(Arc::ptr_eq(&original.routing, &fleet.routing));
-    assert!(Arc::ptr_eq(&served, fleet.served_models.as_ref().unwrap()));
-    assert!(!fleet.hash_ring_is_filled());
+    assert!(std::ptr::eq(original.routing(), fleet.routing()));
+    assert!(Arc::ptr_eq(&served, &registry.served_models()));
     let model = registry.get_routing_snapshot("model");
-    assert!(Arc::ptr_eq(&original_model.routing, &model.routing));
-    assert!(!model.hash_ring_is_filled());
+    assert!(std::ptr::eq(original_model.routing(), model.routing()));
+    for (before, after) in [(&original, &fleet), (&original_model, &model)] {
+        assert!(Arc::ptr_eq(
+            before.hash_ring().unwrap(),
+            after.hash_ring().unwrap()
+        ));
+    }
     check();
     assert!(registry.refresh_models(
         &worker,
@@ -1383,4 +1387,9 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
         .lent(RoutingPool::GrpcPipelineRegular)
         .summary()
         .is_none());
+}
+
+#[test]
+fn snapshot_keeps_cache_line_alignment() {
+    assert!(align_of::<ModelWorkerSnapshot>() >= 128);
 }

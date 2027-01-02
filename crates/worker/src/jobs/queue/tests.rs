@@ -1204,7 +1204,7 @@ async fn a_registration_whose_job_panics_is_no_longer_counted() {
 
 fn uncounted<H: JobHost>() -> HeldCount<H> {
     HeldCount {
-        queue: Weak::new(),
+        queue: SyncWeak::default(),
         count: None,
     }
 }
@@ -1407,7 +1407,12 @@ async fn after_a_panic_a_removal_still_waits_for_another_counted_registration() 
     let url = Work::Other("panics").key();
     let _other = ActiveRegGuard::acquire(&queue.active_registrations, url);
     release.send(()).unwrap();
-    let count = || queue.active_registrations.get(url).map(|count| *count);
+    let count = || {
+        queue
+            .active_registrations
+            .get(url)
+            .map(|active| active.admissions.len())
+    };
     tokio::time::timeout(Duration::from_secs(5), async {
         while count() != Some(1) {
             tokio::task::yield_now().await;
@@ -1556,7 +1561,7 @@ fn a_panic_that_takes_the_runtime_down_keeps_the_removal_and_frees_the_url() {
     left("the runtime shut down");
 
     let held = HeldCount {
-        queue: Arc::downgrade(&queue),
+        queue: SyncWeak::from_weak(Arc::downgrade(&queue)),
         count: Some(ActiveRegGuard::acquire(&queue.active_registrations, url)),
     };
     let panicked = std::thread::spawn(move || {
@@ -1974,7 +1979,7 @@ fn wait_for_locked_status(
 fn race_retry_while_status_locked(
     queue: &JobQueue<Script<Work>>,
     url: &str,
-    pin_count: Ref<'_, String, usize>,
+    pin_count: Ref<'_, String, ActiveKey>,
 ) {
     let lock_result = wait_for_locked_status(&queue.status_map, url, &["failed"]);
     assert!(
@@ -2487,4 +2492,124 @@ async fn a_dropped_host_still_delivers_its_reason_to_submit_and_wait() {
         Err(JobOutcomeError::Failed("Script dropped".to_string()))
     );
     assert!(queue.outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn active_registration_ids_track_each_admission_independently() {
+    struct AdmissionHost {
+        seen: mpsc::UnboundedSender<(&'static str, Option<u64>)>,
+    }
+
+    #[async_trait]
+    impl JobHost for AdmissionHost {
+        type Job = Work;
+        const NAME: &'static str = "AdmissionHost";
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            Err("queue invokes execute_with_admission".to_string())
+        }
+
+        async fn execute_with_admission(
+            self: &Arc<Self>,
+            job: &Work,
+            _run: &JobRun<'_>,
+            admission_id: Option<u64>,
+        ) -> Result<String, String> {
+            let (Work::Other(name) | Work::Removal(name) | Work::Told(name, _)) = *job;
+            let _ = self.seen.send((name, admission_id));
+            Ok(String::new())
+        }
+    }
+
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let host = Arc::new(AdmissionHost { seen: seen_tx });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    let url = "http://worker:8000";
+    assert!(queue.active_registration_ids(url).is_empty());
+
+    let first = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let ids = queue.active_registration_ids(url);
+    assert_eq!(ids.len(), 1);
+    let id1 = ids[0];
+
+    let overlap = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let ids = queue.active_registration_ids(url);
+    assert_eq!(ids.len(), 2);
+    let id2 = *ids.iter().find(|&&id| id != id1).expect("second admission");
+    drop(overlap);
+    assert_eq!(queue.active_registration_ids(url), [id1]);
+
+    let third = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let ids = queue.active_registration_ids(url);
+    assert_eq!(ids.len(), 2);
+    let id3 = *ids.iter().find(|&&id| id != id1).expect("third admission");
+    assert_ne!(id3, id2);
+    drop(first);
+    assert_eq!(queue.active_registration_ids(url), [id3]);
+    drop(third);
+    assert!(queue.active_registration_ids(url).is_empty());
+
+    let next = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let ids = queue.active_registration_ids(url);
+    assert_eq!(ids.len(), 1);
+    assert_ne!(ids[0], id1);
+    assert_ne!(ids[0], id2);
+    assert_ne!(ids[0], id3);
+    drop(next);
+    assert!(queue.active_registration_ids(url).is_empty());
+
+    let key = Work::Other("post").key();
+    assert!(queue.claim_if_idle(&Work::Other("post")));
+    let claimed_ids = queue.active_registration_ids(key);
+    assert_eq!(claimed_ids.len(), 1);
+    let post_id = claimed_ids[0];
+
+    queue
+        .submit_and_wait(Work::Other("startup"), Duration::from_secs(5))
+        .await
+        .expect("overlapping startup completes");
+    let (first_name, first_admission) =
+        tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .expect("startup runs")
+            .expect("channel open");
+    assert_eq!(first_name, "startup");
+    let startup_id = first_admission.expect("startup receives its own admission id");
+    assert_ne!(
+        startup_id, post_id,
+        "overlapping submit must not inherit the idle-claimed registration's admission id"
+    );
+    assert_eq!(
+        queue.active_registration_ids(key),
+        [post_id],
+        "completing the overlapping startup must retire its own admission and keep post_id active"
+    );
+
+    queue
+        .submit_claimed(Work::Other("post"))
+        .await
+        .expect("claimed POST submit succeeds");
+    let (second_name, second_admission) =
+        tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .expect("POST runs")
+            .expect("channel open");
+    assert_eq!(second_name, "post");
+    assert_eq!(
+        second_admission,
+        Some(post_id),
+        "submit_claimed must receive the admission id recorded by claim_if_idle"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue.has_registration_in_flight(key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("registrations drain");
+    assert!(queue.active_registration_ids(key).is_empty());
 }

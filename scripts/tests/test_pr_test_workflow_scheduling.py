@@ -254,12 +254,10 @@ def test_a_change_of_any_guarded_workflow_or_action_runs_this_suite() -> None:
 
 @pytest.mark.parametrize("name", SHORT_CHECKS)
 def test_no_short_check_queues_behind_a_benchmark_workflow(name: str) -> None:
-    """Jobs queue per label, and the `benchmark-*` workflows hold theirs for up to two hours."""
+    """Every x86_64 hosted label shares one queue, which `benchmark-*` holds for up to two hours."""
     jobs = yaml.safe_load((WORKFLOW.parent / name).read_text())["jobs"]
     for job_name in SHORT_CHECKS[name]:
-        assert jobs[job_name]["runs-on"] == "ubuntu-24.04", job_name
-    for job_name, job in jobs.items():
-        assert "ubuntu-latest" not in str(job.get("runs-on")), job_name
+        assert jobs[job_name]["runs-on"] == "ubuntu-24.04-arm", job_name
 
 
 def test_the_rust_lint_and_test_jobs_build_without_the_rust_cache(workflow: dict) -> None:

@@ -34,6 +34,7 @@ use crate::{
     workflow::{
         data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode},
         steps::REGISTRATION_COMMIT_TIMEOUT,
+        WorkflowEngines,
     },
 };
 
@@ -254,19 +255,25 @@ pub(crate) fn let_go_unserved(app_context: &AppContext, models: impl IntoIterato
     }
 }
 
+#[derive(Default)]
+struct BatchCommit<'a> {
+    deadline: Option<Instant>,
+    cancellation: Option<(
+        &'a wfaas::InMemoryStore<crate::workflow::WorkerWorkflowData>,
+        wfaas::WorkflowInstanceId,
+    )>,
+    registered_ids: Option<&'a Mutex<Vec<WorkerId>>>,
+    notify_admission: Option<(&'a WorkflowEngines, u64)>,
+}
+
 fn write_batch(
     registry: &Arc<WorkerRegistry>,
     workers: &[Arc<dyn Worker>],
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
-    registered_ids: Option<&Arc<Mutex<Vec<WorkerId>>>>,
-    job_deadline: Option<Instant>,
-    cancellation: Option<(
-        &wfaas::InMemoryStore<crate::workflow::WorkerWorkflowData>,
-        wfaas::WorkflowInstanceId,
-    )>,
+    commit: BatchCommit<'_>,
 ) -> WorkflowResult<HashSet<String>> {
-    let _writes = if let Some(end) = job_deadline {
+    let _writes = if let Some(end) = commit.deadline {
         let remaining = end.saturating_duration_since(Instant::now());
         #[cfg(test)]
         let _ = registration_hold::BEFORE_WRITE_LOCK.try_with(|ready| ready.send(()));
@@ -283,11 +290,11 @@ fn write_batch(
     };
     // DELETE cancels the run, not the step future. Admit all ranks together
     // after both waits; cancellation after this point uses the recorded IDs.
-    if let Some((store, id)) = cancellation {
+    if let Some((store, id)) = commit.cancellation {
         if store.is_cancelled_now(id)? {
             return Err(WorkflowError::Cancelled(id));
         }
-        if job_deadline.is_some_and(|end| Instant::now() >= end) {
+        if commit.deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(step_failed(
                 "Registration deadline elapsed before batch commit".to_owned(),
             ));
@@ -309,8 +316,11 @@ fn write_batch(
     registry.batch_membership(workers.len(), || {
         for worker in workers {
             let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
-            if let Some(ids) = registered_ids {
+            if let Some(ids) = commit.registered_ids {
                 ids.lock().push(worker_id.clone());
+            }
+            if let Some((engines, admission)) = commit.notify_admission {
+                engines.note_acquired(&worker_id, admission);
             }
             #[cfg(test)]
             registration_hold::after_register(worker.url());
@@ -375,10 +385,9 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             None
         };
         let record_ids = create_only && context.data.asker() == WorkerJobAsker::Api;
+        let engines = app_context.workflow_engines.get();
         let cancellation = if record_ids && contended && context.attempt() != 0 {
-            let engines = app_context
-                .workflow_engines
-                .get()
+            let engines = engines
                 .ok_or_else(|| step_failed("Workflow engines not initialized".to_owned()))?;
             Some((
                 engines.worker_registration.state_store(),
@@ -387,14 +396,24 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         } else {
             None
         };
+        let notify_admission = match registration_mode {
+            WorkerRegistrationMode::ReplaceById { .. } => None,
+            _ => engines.zip(context.data.registration_admission()),
+        };
         let left_models = write_batch(
             &app_context.worker_registry,
             workers,
             &registration_mode,
             context.data.expected_pool_tls_digest(),
-            record_ids.then(|| context.data.registered_ids()).flatten(),
-            commit_deadline,
-            cancellation,
+            BatchCommit {
+                deadline: commit_deadline,
+                cancellation,
+                registered_ids: record_ids
+                    .then(|| context.data.registered_ids())
+                    .flatten()
+                    .map(Arc::as_ref),
+                notify_admission,
+            },
         )?;
         drop(publication);
         after_write(workers, context.data.symphony_table());

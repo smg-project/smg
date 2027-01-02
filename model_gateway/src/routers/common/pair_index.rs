@@ -192,7 +192,7 @@ impl PdPairIndex {
             let index = matches
                 .then(|| self.generation.pool_member_index(kind).cloned())
                 .flatten();
-            PublishedList::stating_with_summary(Arc::clone(pool), stated_facts(pool), summary)
+            PublishedList::stating_shared(Arc::clone(pool), stated_facts(pool), summary)
                 .with_member_index(index)
         };
         self.published.get_or_init(|| Published {
@@ -228,6 +228,47 @@ impl PdPairIndex {
             generation: Arc::new(RoutingSnapshot::of(Arc::from([]))),
             published: OnceLock::new(),
         }
+    }
+}
+
+/// Remembers up to two recent decode-list answers by partner-list identity and key. Each answer
+/// must cover the whole list and depend only on that list and key while the cache lives.
+pub(crate) struct LastList<'a, K, T>([Option<(&'a Workers, K, T)>; 2]);
+
+impl<'a, K: Copy + PartialEq, T: Copy> LastList<'a, K, T> {
+    pub(crate) const fn new() -> Self {
+        Self([None, None])
+    }
+
+    pub(crate) fn get(&mut self, list: &Workers, key: K) -> Option<T> {
+        for slot in 0..2 {
+            let Some((asked, of, answer)) = self.0[slot] else {
+                continue;
+            };
+            if Arc::ptr_eq(asked, list) && of == key {
+                if slot == 1 {
+                    self.0.swap(0, 1);
+                }
+                return Some(answer);
+            }
+        }
+        None
+    }
+
+    /// Exposed alongside `get` for walks that may exit early and must skip caching a partial scan.
+    /// Store only a complete whole-list answer whose other inputs stay fixed while the cache lives.
+    pub(crate) fn set(&mut self, list: &'a Workers, key: K, answer: T) {
+        self.0[1] = self.0[0];
+        self.0[0] = Some((list, key, answer));
+    }
+
+    pub(crate) fn get_or_ask(&mut self, list: &'a Workers, key: K, ask: impl FnOnce() -> T) -> T {
+        if let Some(answer) = self.get(list, key) {
+            return answer;
+        }
+        let answer = ask();
+        self.set(list, key, answer);
+        answer
     }
 }
 

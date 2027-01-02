@@ -19,6 +19,7 @@ use crate::engine::LoadSnapshot;
 pub(crate) struct Fields {
     pub(crate) num_running_reqs: Option<i32>,
     pub(crate) num_waiting_reqs: Option<i32>,
+    pub(crate) num_skipped_waiting_reqs: Option<i32>,
     num_waiting_uncached_tokens: Option<i32>,
     pub(crate) num_used_tokens: Option<i32>,
     pub(crate) max_total_num_tokens: Option<i32>,
@@ -71,6 +72,9 @@ impl Fields {
         match key {
             "num_running_reqs" => self.num_running_reqs = Some(count(key, value)?),
             "num_waiting_reqs" => self.num_waiting_reqs = Some(count(key, value)?),
+            "num_skipped_waiting_reqs" => {
+                self.num_skipped_waiting_reqs = Some(count(key, value)?);
+            }
             "num_waiting_uncached_tokens" => {
                 self.num_waiting_uncached_tokens = Some(count(key, value)?);
             }
@@ -407,6 +411,7 @@ mod tests {
                     ..own
                 }
             );
+            assert_eq!(fields.num_skipped_waiting_reqs, None);
             assert_eq!(fields.active_token_usage, Some(Some(0.5)));
             assert_eq!(fields.into_values()[0].name, "from-flag");
         }
@@ -506,6 +511,7 @@ mod tests {
         for field in [
             "num_running_reqs",
             "num_waiting_reqs",
+            "num_skipped_waiting_reqs",
             "num_waiting_uncached_tokens",
             "num_used_tokens",
             "max_total_num_tokens",
@@ -513,8 +519,16 @@ mod tests {
             "num_resident_tokens",
         ] {
             let refused = replace(worker, Some(json!({field: -1}))).expect_err(field);
-            assert!(refused.contains(field), "{refused}");
+            assert_eq!(refused, format!("{field}: a count is not negative, got -1"));
         }
+        assert_eq!(
+            replace(worker, Some(json!({"num_skipped_waiting_reqs": "bad"}))).expect_err("string"),
+            "num_skipped_waiting_reqs: invalid type: string \"bad\", expected i32"
+        );
+        assert_eq!(
+            replace(worker, Some(json!({"num_skipped_waiting_reqs": null}))).expect_err("null"),
+            "num_skipped_waiting_reqs: invalid type: null, expected i32"
+        );
         assert_eq!(
             status(worker),
             Some(json!({"worker": worker, "stated": null}))

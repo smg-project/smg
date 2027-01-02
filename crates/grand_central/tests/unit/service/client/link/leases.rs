@@ -1031,3 +1031,143 @@ fn unanswered_forgets_lazily_preserves_eviction_order_and_compacts() {
     assert!(compacted.oldest_first.capacity() <= 2 * UNANSWERED);
     assert!(compacted.contains(&id_of(0)) && compacted.contains(&id_of(2 * UNANSWERED)));
 }
+
+#[tokio::test]
+async fn a_mirror_lease_is_listed_chosen_without_live_pins_and_survives_unread_completion_hand_back(
+) {
+    let mut peer = Peer::session(
+        Link::idle(),
+        Endpoint::from_static(NOWHERE),
+        Welcome {
+            protocol: 4,
+            ..welcome(8, GRACE)
+        },
+    );
+    assert_eq!(opened_with(&mut peer).await, (0, 0));
+    let link = peer.link.clone();
+
+    // Live keyed ask pins key 41 -> worker 70; mirror keyed ask uses key 99 -> worker 80.
+    let _ = taken(&mut peer, 1, keyed(7, 41, &[70])).await;
+    link.queue_frame(sent(7, 0));
+    let _ = within(peer.reports.next()).await.expect("live dispatch");
+
+    let mirror_req = DecideRequest {
+        mirror: true,
+        ..request(2)
+    };
+    let mut mirror_ask = Box::pin(link.ask(mirror_req.clone(), WAIT));
+    assert!(poll(mirror_ask.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(mirror_req));
+    peer.answer(2, WELCOME_TERM, keyed(8, 99, &[80, 81]));
+    let _ = within(mirror_ask).await.expect("mirror decision");
+    link.queue_frame(sent(8, 1));
+    let _ = within(peer.reports.next()).await.expect("mirror dispatch");
+
+    let ((lease_count, pin_count), listed, pins) = paged(&link, 4);
+    assert_eq!((lease_count, pin_count), (2, 1));
+    assert_eq!(
+        pins.iter()
+            .map(|p| (p.key, p.worker_id, p.dp_rank))
+            .collect::<Vec<_>>(),
+        vec![(41, 70, 1)],
+        "mirror dispatch must never write a live session pin"
+    );
+    let mirror_listed = |listed: &[LeaseAssertion], id: u64, when: &str| {
+        let matches = |a: &&LeaseAssertion| a.lease.as_ref().is_some_and(|l| l.id == id);
+        let copy = listed.iter().find(matches);
+        let copy = copy.unwrap_or_else(|| panic!("{when}: the copy's lease {id} is listed"));
+        assert!(copy.chosen && copy.dispatched, "{when}: {copy:?}");
+        assert_eq!((copy.worker_id, copy.dp_rank), (81, 1), "{when}");
+        let key = copy.lease.as_ref().map(|lease| lease.session_key);
+        assert_eq!(key, Some(0), "{when}: a copy states no session key");
+    };
+    let listed_ids = |listed: &[LeaseAssertion]| -> Vec<u64> {
+        listed
+            .iter()
+            .filter_map(|a| a.lease.as_ref().map(|l| l.id))
+            .collect()
+    };
+    mirror_listed(&listed, 8, "dispatched");
+
+    // The copy's end is queued and its session closes before the transport reads it.
+    link.queue_frame(completed(8));
+    peer.end_session().await;
+    drop(peer);
+    mirror_listed(&paged(&link, 4).1, 8, "behind the first hand-back");
+
+    // The next session's start queues the replay behind its Welcome, and the hold rides with it.
+    let mut next = Peer::session(
+        link.clone(),
+        Endpoint::from_static(NOWHERE),
+        Welcome {
+            protocol: 4,
+            ..welcome(8, GRACE)
+        },
+    );
+    assert_eq!(
+        said(&link, 4).0,
+        1,
+        "the queued replay holds the copy's lease"
+    );
+    assert_eq!(opened_with(&mut next).await, (2, 2));
+    next.end_session().await;
+    drop(next);
+    mirror_listed(&paged(&link, 4).1, 8, "behind the second hand-back");
+
+    // Reconnecting and consuming the replayed Completed leaves only live lease 7 listed after close.
+    let mut consumed = Peer::session(
+        link.clone(),
+        Endpoint::from_static(NOWHERE),
+        Welcome {
+            protocol: 4,
+            ..welcome(8, GRACE)
+        },
+    );
+    assert_eq!(opened_with(&mut consumed).await, (2, 2));
+    let replayed = within(consumed.reports.next()).await.expect("replayed end");
+    assert_eq!(replayed.frame, Some(completed(8)));
+    consumed.end_session().await;
+    drop(consumed);
+    assert_eq!(
+        listed_ids(&paged(&link, 4).1),
+        vec![7],
+        "consumed copy Completed must not return to HelloPage after session close"
+    );
+
+    // Overflow eviction: a full line drops an unread copy's end and its hold with it.
+    let mut overflow = Peer::session(
+        link.clone(),
+        Endpoint::from_static(NOWHERE),
+        Welcome {
+            protocol: 4,
+            ..welcome(8, GRACE)
+        },
+    );
+    assert_eq!(opened_with(&mut overflow).await, (1, 1));
+    let mirror_req2 = DecideRequest {
+        mirror: true,
+        ..request(3)
+    };
+    let mut mirror_ask2 = Box::pin(link.ask(mirror_req2.clone(), WAIT));
+    assert!(poll(mirror_ask2.as_mut()).is_pending());
+    assert_eq!(within(overflow.requests.next()).await, Some(mirror_req2));
+    overflow.answer(3, WELCOME_TERM, keyed(9, 99, &[80, 81]));
+    let _ = within(mirror_ask2).await.expect("second mirror decision");
+    link.queue_frame(sent(9, 1));
+    let _ = within(overflow.reports.next())
+        .await
+        .expect("second mirror dispatch");
+    link.queue_frame(completed(9));
+    overflow.end_session().await;
+    drop(overflow);
+    mirror_listed(&paged(&link, 4).1, 9, "before line overflow");
+    for lease in (100..).take(LINE) {
+        link.queue_frame(gone(lease));
+    }
+    assert_eq!(link.frames_dropped(), 1);
+    assert_eq!(
+        listed_ids(&paged(&link, 4).1),
+        vec![7],
+        "the dropped end took the copy's lease"
+    );
+}

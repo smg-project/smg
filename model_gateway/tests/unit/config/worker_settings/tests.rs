@@ -87,6 +87,7 @@ fn the_registration_settings_carry_what_the_creation_reads() {
 fn gateway_config(protection: bool, waiting: Option<usize>, token: Option<f64>) -> RouterConfig {
     RouterConfig {
         worker_overload_protection: protection,
+        grand_central: false,
         worker_overload_waiting_requests: waiting,
         worker_overload_token_usage: token,
         ..RouterConfig::default()
@@ -95,7 +96,12 @@ fn gateway_config(protection: bool, waiting: Option<usize>, token: Option<f64>) 
 
 #[test]
 fn protection_is_on_by_default_on_both_signals() {
-    let thresholds = RouterConfig::default().worker_overload_thresholds();
+    assert_eq!(RouterConfig::default().worker_overload_thresholds(), None);
+    let classic = RouterConfig {
+        grand_central: false,
+        ..RouterConfig::default()
+    };
+    let thresholds = classic.worker_overload_thresholds();
     assert_eq!(
         thresholds,
         Some(OverloadThresholds {

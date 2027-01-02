@@ -8,10 +8,15 @@ use smg_grpc_client::vllm_proto as vllm;
 use tokio::time::Instant;
 use tonic::Status;
 
-use super::{encoder_cache, media::process_media_refs, trace::RequestTrace, State};
+use super::{
+    encoder_cache,
+    media::{ec_transfer_params_sent, process_media_refs},
+    trace::RequestTrace,
+    State,
+};
 use crate::{
     choice::{Plain, Shape, StopMatched},
-    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe},
+    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe, QueuedTokens},
     stop_match::RequestStops,
     stream::{Choices, RequestStream},
     BoxStream,
@@ -34,12 +39,6 @@ pub(super) async fn generate(
 const NO_ENCODER_CACHE: &str = "ec_transfer_params_json sent but this worker runs no \
                                 encoder-cache connector; check this worker's \
                                 supports_ec_transfer label";
-
-pub(super) fn ec_transfer_params_sent(req: &vllm::GenerateRequest) -> bool {
-    req.ec_transfer_params_json
-        .as_deref()
-        .is_some_and(|params| !params.is_empty())
-}
 
 pub(super) const REQUEST_LINE_TARGET: &str = "engine_servicer::request";
 
@@ -87,14 +86,14 @@ fn queued_tokens(
     has_flag: bool,
     prompt: u32,
     model: &super::VllmModelInfo,
-) -> u32 {
+) -> QueuedTokens {
     if has_flag
         && engine_zmq_adapter::may_pull_remote_prefill(&model.kv_connector, &model.kv_role)
         && engine_zmq_adapter::allows_remote_prefill(req)
     {
-        prompt.min(model.pd_local_tail.max(1))
+        QueuedTokens::Uncached(prompt.min(model.pd_local_tail.max(1)))
     } else {
-        prompt
+        QueuedTokens::Prompt(prompt)
     }
 }
 
@@ -311,6 +310,11 @@ async fn submit(
             return Err(status);
         }
     };
+    let probe = if state.model.log_stats == Some(false) {
+        PrefillProbe::armed(Instant::now())
+    } else {
+        PrefillProbe::default()
+    };
     let rank = subs
         .iter()
         .find(|sub| sub.index() == 0)
@@ -318,7 +322,10 @@ async fn submit(
         .map_or(0, |sub| {
             state.shared.engine.rank_for_engine(sub.engine_id())
         });
-    state.shared.loads.submitted(rank, &request_id, queued);
+    state
+        .shared
+        .loads
+        .submitted_queued(rank, &request_id, queued);
     let loads = PendingGuard::new(Arc::clone(state), &request_id);
     let metrics = state.shared.metrics.request(
         arrival,
@@ -330,11 +337,11 @@ async fn submit(
     let mut choices = Choices::new();
     for sub in subs {
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);
-        // The prefill sample comes from the engine's timing, so the probe stays unarmed.
+        // Armed only when engine stats are off; otherwise engine timing supplies the sample.
         let load = ChoiceLoad::new(
             state.shared.engine.rank_for_engine(sub.engine_id()),
             sub.index(),
-            PrefillProbe::default(),
+            probe,
         );
         choices.push(StopMatched::new(
             Plain::new(

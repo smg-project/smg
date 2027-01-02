@@ -25,6 +25,9 @@ pub mod vllm;
 pub struct EngineLoad {
     pub num_running: u64,
     pub num_waiting: u64,
+    /// Deferred waiting requests (such as vLLM `WAITING_FOR_REMOTE_KVS`) kept out of
+    /// `num_waiting` while still counting as engine-side work for idle checks and DP routing.
+    pub num_skipped_waiting: u64,
     /// A ratio: `1.0` is a full cache, not 100.
     pub kv_cache_usage: f64,
     pub active_kv_usage: Option<f64>,
@@ -92,6 +95,8 @@ pub(crate) fn finished_request_ids<O: EngineOutput>(outputs: &[O]) -> Vec<FrameS
     ids
 }
 
+pub use self::kv_transfer::{StepMetrics, StepTelemetry};
+
 /// One decoded engine tick: the per-request outputs plus the piggybacked load signal and any
 /// out-of-band finished ids.
 pub struct EngineBatch<O> {
@@ -105,6 +110,8 @@ pub struct EngineBatch<O> {
     pub kv_transfer: Option<Box<KvTransferStats>>,
     /// The tick's cached prompt tokens by source, if any (`None` on most ticks: hence boxed).
     pub cache_hits: Option<Box<CacheHits>>,
+    pub preemptions: u64,
+    pub eager_step: Option<bool>,
     /// Wave-control notification from a lockstep engine group (`None` on every
     /// ordinary tick).
     pub wave: Option<WaveEvent>,
@@ -120,6 +127,8 @@ impl<O> Default for EngineBatch<O> {
             load: None,
             kv_transfer: None,
             cache_hits: None,
+            preemptions: 0,
+            eager_step: None,
             wave: None,
             utility: None,
         }
@@ -203,6 +212,13 @@ pub trait EngineProtocol: Send + Sync + 'static {
     /// column the engine does not declare stays unset.
     fn read_layout(_ready: &EngineCoreReadyResponse) -> Self::Layout {
         Self::Layout::default()
+    }
+    /// Negotiates the shared output layout across connected ranks; defaults to requiring equality.
+    fn shared_layout(layouts: &[Self::Layout]) -> Self::Layout {
+        match layouts.first() {
+            Some(first) if layouts.iter().all(|layout| layout == first) => first.clone(),
+            _ => Self::Layout::default(),
+        }
     }
     /// Decode one output message (frame 0 plus ordered aux frames) into a batch, reading the
     /// optional output columns where `layout` puts them.

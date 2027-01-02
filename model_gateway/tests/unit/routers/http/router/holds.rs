@@ -798,7 +798,7 @@ async fn a_held_turn_binds_on_resume_and_keeps_that_registration_through_bufferi
         let carried = caller.extension::<HandedBack>().expect("a handback");
         {
             let state = carried.state.lock();
-            let Some(HandedBackOutcome::Placed(selected)) = &state.outcome else {
+            let Some(HandedBackOutcome::Placed(selected, _)) = &state.outcome else {
                 panic!("the resumed ticket must place before handing back");
             };
             assert!(Arc::ptr_eq(selected.target().worker(), &worker));
@@ -4095,7 +4095,10 @@ fn check_single_pool_hold(transcription: bool) {
         streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
     let engine = engine_under(&router.worker_registry, &holding_spec(WAIT_MS, false));
     router.policy_registry.set_engine(engine);
-    router.policy_registry.single_pool_holds().set_enabled(true);
+    router
+        .policy_registry
+        .single_pool_holds()
+        .set_enabled(true, false);
     let own = placement::OwnPlacer(Some(engine));
 
     let select = |hold: Option<&placement::RequestHold>| {

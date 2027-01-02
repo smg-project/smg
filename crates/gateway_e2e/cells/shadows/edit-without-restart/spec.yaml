@@ -1,0 +1,10 @@
+# Starts with no shadow: 65536 is the live set.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  current: { filter: [healthy], pick: round-robin }
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: current

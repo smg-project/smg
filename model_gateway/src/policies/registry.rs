@@ -32,26 +32,29 @@ use tracing::{debug, info, warn};
 use super::{
     as_bucket, as_cache_aware, get_healthy_worker_indices,
     manual::{ExecutionBranch, PinState},
-    normalize_model_key, DPRankLoadPolicy, LentTrees, LoadBalancingPolicy, ManualConfig,
-    ManualPolicy, PolicyFactory, SelectWorkerInfo, WorkerRole,
+    normalize_model_key, DPRankLoadPolicy, LoadBalancingPolicy, ManualConfig, ManualPolicy,
+    PolicyFactory, SelectWorkerInfo, WorkerRole,
 };
 use crate::{
     config::types::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
         DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
     },
-    engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels},
+    engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels, lent_trees::LentTrees},
     kv_events::event_monitor::KvEventMonitor,
     mesh::adapters::TreeSyncAdapter,
+    middleware::TokenBucket,
     observability::{cache_trace, metrics::Metrics},
     routers::common::{
         copies::Copies,
         header_utils::{
             extract_routing_key_hint_named, parse_routing_tokens_hint, ROUTING_KEY_HINT_MAX_BYTES,
         },
+        pair_index::PdWire,
         place_request::Callers,
         snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
     },
+    sync_barrier::SyncArc,
 };
 
 /// What a gateway under a controller asks its controller through: the one
@@ -236,7 +239,7 @@ impl TextNeeds {
 pub struct PolicyRegistry {
     host: EngineHost,
 
-    model_policies: Arc<DashMap<String, Arc<dyn LoadBalancingPolicy>, FxBuildHasher>>,
+    model_policies: SyncArc<DashMap<String, Arc<dyn LoadBalancingPolicy>, FxBuildHasher>>,
 
     /// Only ever set, and set before the policy is published; the completion sink reports to no
     /// policy while it reads no.
@@ -250,28 +253,31 @@ pub struct PolicyRegistry {
 
     encode_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
 
-    kv_event_monitor: Arc<RwLock<Option<Arc<KvEventMonitor>>>>,
+    kv_event_monitor: SyncArc<RwLock<Option<Arc<KvEventMonitor>>>>,
 
-    load_rx: Arc<RwLock<Option<LoadReceiver>>>,
+    load_rx: SyncArc<RwLock<Option<LoadReceiver>>>,
 
-    mesh_tree_sync: Arc<RwLock<Option<Arc<TreeSyncAdapter>>>>,
+    mesh_tree_sync: SyncArc<RwLock<Option<Arc<TreeSyncAdapter>>>>,
 
     dp_rank_policy: Arc<OnceLock<Arc<dyn DPRankLoadPolicy>>>,
 
     /// `None` in a registry made for Grand Central, whatever the settings say.
-    routing_key_sticky: Option<Arc<ManualPolicy>>,
+    routing_key_sticky: Option<SyncArc<Arc<ManualPolicy>>>,
 
     classic: bool,
 
     made_or_asked: Arc<AtomicUsize>,
 }
 
-/// Tracks in-flight and held `Phase::Single` asks per model and pool when multiple single-phase
-/// router families are mounted, so upkeep withholds conflicting pools.
+const SINGLE_HOLDS: u8 = 1 << 0;
+const PAIR_HOLDS: u8 = 1 << 1;
+
+/// Tracks in-flight and held asks per model and pool when multiple router families share a phase,
+/// so upkeep withholds conflicting pools within that phase.
 #[derive(Debug, Default)]
 pub(crate) struct SinglePoolHolds {
-    enabled: AtomicBool,
-    counts: DashMap<Arc<str>, [usize; 3], FxBuildHasher>,
+    enabled: AtomicU8,
+    counts: DashMap<Arc<str>, [usize; Self::SLOTS], FxBuildHasher>,
 }
 
 #[must_use]
@@ -282,6 +288,9 @@ pub(crate) struct ArmedSlot(Arc<str>, usize);
 pub(crate) struct SinglePoolHold(Arc<SinglePoolHolds>, ArmedSlot);
 
 impl SinglePoolHolds {
+    const FIRST_PAIR: usize = 3;
+    const SLOTS: usize = Self::FIRST_PAIR + PdWire::COUNT;
+
     fn slot(pool: RoutingPool) -> Option<usize> {
         match pool {
             RoutingPool::HttpRegular => Some(0),
@@ -291,22 +300,33 @@ impl SinglePoolHolds {
         }
     }
 
-    pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
+    pub(crate) fn set_enabled(&self, single: bool, pair: bool) {
+        let mask = (u8::from(single) * SINGLE_HOLDS) | (u8::from(pair) * PAIR_HOLDS);
+        self.enabled.store(mask, Ordering::Release);
     }
 
     #[must_use = "the slot stays counted until it goes to keep or release"]
     pub(crate) fn arm(&self, model: &str, pool: RoutingPool) -> Option<ArmedSlot> {
-        if !self.enabled.load(Ordering::Acquire) {
+        self.arm_slot(model, SINGLE_HOLDS, Self::slot(pool)?)
+    }
+
+    #[must_use = "the slot stays counted until it goes to keep or release"]
+    pub(crate) fn arm_pair(&self, model: &str, wire: PdWire) -> Option<ArmedSlot> {
+        self.arm_slot(model, PAIR_HOLDS, Self::FIRST_PAIR + wire.index())
+    }
+
+    fn arm_slot(&self, model: &str, bit: u8, slot: usize) -> Option<ArmedSlot> {
+        if self.enabled.load(Ordering::Acquire) & bit == 0 {
             return None;
         }
-        let slot = Self::slot(pool)?;
         let key = if let Some(mut entry) = self.counts.get_mut(model) {
             entry[slot] += 1;
             Arc::clone(entry.key())
         } else {
             let key: Arc<str> = Arc::from(model);
-            self.counts.entry(Arc::clone(&key)).or_insert([0; 3])[slot] += 1;
+            self.counts
+                .entry(Arc::clone(&key))
+                .or_insert([0; Self::SLOTS])[slot] += 1;
             key
         };
         // Pairs with `has_other`'s fence so this shard write cannot reorder past the caller's
@@ -326,22 +346,39 @@ impl SinglePoolHolds {
     fn unarm(&self, model: &str, slot: usize) {
         let removed = self.counts.remove_if_mut(model, |_, counts| {
             counts[slot] -= 1;
-            counts == &[0; 3]
+            counts == &[0; Self::SLOTS]
         });
         drop(removed);
     }
 
     pub(crate) fn has_other(&self, model: &str, allowed: RoutingPool) -> bool {
-        let Some(slot) = Self::slot(allowed) else {
-            return false;
-        };
-        if !self.enabled.load(Ordering::Acquire) {
+        Self::slot(allowed)
+            .is_some_and(|slot| self.has_other_in(model, SINGLE_HOLDS, 0..Self::FIRST_PAIR, slot))
+    }
+
+    pub(crate) fn has_other_pair(&self, model: &str, allowed: PdWire) -> bool {
+        self.has_other_in(
+            model,
+            PAIR_HOLDS,
+            Self::FIRST_PAIR..Self::SLOTS,
+            Self::FIRST_PAIR + allowed.index(),
+        )
+    }
+
+    fn has_other_in(
+        &self,
+        model: &str,
+        bit: u8,
+        range: std::ops::Range<usize>,
+        slot: usize,
+    ) -> bool {
+        if self.enabled.load(Ordering::Acquire) & bit == 0 {
             return false;
         }
         fence(Ordering::SeqCst);
         self.counts
             .get(model)
-            .is_some_and(|e| e.iter().enumerate().any(|(i, &c)| i != slot && c != 0))
+            .is_some_and(|e| range.into_iter().any(|i| i != slot && e[i] != 0))
     }
 
     #[cfg(test)]
@@ -371,15 +408,15 @@ pub struct EngineHost {
 
     pair_text_needs: Arc<AtomicU8>,
 
-    default_policy_config: PolicyConfig,
+    default_policy_config: SyncArc<PolicyConfig>,
 
-    engine: Arc<OnceLock<&'static InProcess>>,
-    pub(crate) copies: Arc<OnceLock<&'static Copies>>,
+    engine: SyncArc<OnceLock<&'static InProcess>>,
+    pub(crate) copies: SyncArc<OnceLock<&'static Copies>>,
 
-    controller: Arc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
+    controller: SyncArc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
     controller_answer_wait: Duration,
 
-    lent_trees: Arc<OnceLock<Arc<LentTrees>>>,
+    lent_trees: SyncArc<Arc<OnceLock<Arc<LentTrees>>>>,
     keep_lent_sent: Arc<AtomicBool>,
 
     routing_key_override: bool,
@@ -390,16 +427,18 @@ pub struct EngineHost {
     pd_pairing_mode: PdPairingMode,
     under_controller: bool,
     supplied_document: bool,
-    rings: Arc<KeptRings>,
-    labels: Arc<labels::Labels>,
-    callers: Arc<Callers>,
+    rings: SyncArc<Arc<KeptRings>>,
+    labels: SyncArc<labels::Labels>,
+    callers: SyncArc<Arc<Callers>>,
     /// The room of the requests this gateway holds on a ticket under a
     /// controller's address ([`Self::wait_place`]): fewer than its bound
     /// on requests in flight (`RouterConfig::hold_room`). `None` where
     /// nothing bounds them here: with that bound off, and with no
-    /// controller, where the spec's own check holds its caps under it.
+    /// controller; bypassed in `wait_place()` while `outer_limiter.is_bypassed()`.
     hold_room: Option<Arc<Semaphore>>,
-    single_pool_holds: Arc<SinglePoolHolds>,
+    /// Outer concurrency limiter checked by `wait_place` to skip `hold_room` while bypassed.
+    outer_limiter: Option<Arc<TokenBucket>>,
+    single_pool_holds: SyncArc<Arc<SinglePoolHolds>>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -521,17 +560,17 @@ impl PolicyRegistry {
         let completion_heard = default_policy.hears_request_complete();
         Self {
             host,
-            model_policies: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            model_policies: SyncArc::new(DashMap::with_hasher(FxBuildHasher)),
             completion_heard: Arc::new(AtomicBool::new(completion_heard)),
             default_policy,
             prefill_policy: Arc::new(OnceLock::new()),
             decode_policy: Arc::new(OnceLock::new()),
             encode_policy: Arc::new(OnceLock::new()),
-            kv_event_monitor: Arc::new(RwLock::new(None)),
-            load_rx: Arc::new(RwLock::new(None)),
-            mesh_tree_sync: Arc::new(RwLock::new(None)),
+            kv_event_monitor: SyncArc::new(RwLock::new(None)),
+            load_rx: SyncArc::new(RwLock::new(None)),
+            mesh_tree_sync: SyncArc::new(RwLock::new(None)),
             dp_rank_policy: Arc::new(OnceLock::new()),
-            routing_key_sticky,
+            routing_key_sticky: routing_key_sticky.map(SyncArc::new),
             classic,
             made_or_asked: Arc::new(AtomicUsize::new(made)),
         }
@@ -541,6 +580,11 @@ impl PolicyRegistry {
     #[must_use]
     pub fn with_pd_pairing_mode(mut self, mode: PdPairingMode) -> Self {
         self.host.pd_pairing_mode = mode;
+        self
+    }
+
+    pub(crate) fn with_outer_limiter(mut self, limiter: Option<Arc<TokenBucket>>) -> Self {
+        self.host.outer_limiter = limiter;
         self
     }
 }
@@ -596,14 +640,14 @@ impl EngineHost {
             text_needs: Arc::default(),
             text_needs_refresh: Arc::new(Mutex::new(())),
             pair_text_needs: Arc::default(),
-            default_policy_config,
-            engine: Arc::new(OnceLock::new()),
-            copies: Arc::default(),
-            controller: Arc::new(OnceLock::new()),
+            default_policy_config: SyncArc::new(default_policy_config),
+            engine: SyncArc::new(OnceLock::new()),
+            copies: SyncArc::default(),
+            controller: SyncArc::new(OnceLock::new()),
             controller_answer_wait: Duration::from_millis(
                 DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS as u64,
             ),
-            lent_trees: Arc::new(OnceLock::new()),
+            lent_trees: SyncArc::new(Arc::new(OnceLock::new())),
             keep_lent_sent: Arc::new(AtomicBool::new(false)),
             routing_key_override: routing_key_override.enabled,
             side_names: Arc::default(),
@@ -611,11 +655,12 @@ impl EngineHost {
             pd_pairing_mode: PdPairingMode::default(),
             under_controller: false,
             supplied_document: false,
-            rings: Arc::new(KeptRings::default()),
-            labels: Arc::default(),
-            callers: Arc::default(),
+            rings: SyncArc::new(Arc::new(KeptRings::default())),
+            labels: SyncArc::default(),
+            callers: SyncArc::default(),
             hold_room: None,
-            single_pool_holds: Arc::default(),
+            outer_limiter: None,
+            single_pool_holds: SyncArc::default(),
         }
     }
 
@@ -631,7 +676,7 @@ impl EngineHost {
         let supplied = config.policy_spec.is_some() || under_controller;
         host.supplied_document = decides && supplied;
         if decides {
-            host.callers = Arc::new(Callers::from_config(config));
+            host.callers = SyncArc::new(Arc::new(Callers::from_config(config)));
         }
         host.under_controller = under_controller;
         let room = |room| Arc::new(Semaphore::new(room));
@@ -993,6 +1038,9 @@ impl EngineHost {
     /// `Ok(None)` where nothing bounds the held requests; `Err` where one more would reach the
     /// gateway's bound on requests in flight, and that request does not wait.
     pub(crate) fn wait_place(&self) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        if self.outer_limiter.as_ref().is_some_and(|b| b.is_bypassed()) {
+            return Ok(None);
+        }
         let room = self.hold_room.clone();
         room.map(Semaphore::try_acquire_owned).transpose()
     }

@@ -36,8 +36,8 @@ use super::{
     mark_non_retryable, placement, record_transport_retry, relay_transcription_stream,
     retry_transport_once, send_with_stale_conn_retry, untraced, worker_reply, CancelRequest,
     CancelTarget, CopyDispatch, CountAtSend, GuardedStream, HttpSelection, InferencePoolScope,
-    Outbound, RelaySource, Router, StreamProgress, StreamRelayMode, TranscriptionAttempt,
-    DATA_PARALLEL_RANK_HEADER, ROUTED_DP_RANK_OVERRIDE_HEADER,
+    LiveGuard, Outbound, RelaySource, Router, StreamProgress, StreamRelayMode,
+    TranscriptionAttempt, DATA_PARALLEL_RANK_HEADER, ROUTED_DP_RANK_OVERRIDE_HEADER,
 };
 use crate::{
     middleware::edge_body::BodyDuties,
@@ -462,7 +462,7 @@ impl RegularUpstream {
         self,
         attempt: &TranscriptionAttempt<'_>,
         placed: &placement::Placed,
-        guard: WorkerLoadGuard,
+        guards: (WorkerLoadGuard, Option<LiveGuard>),
         limit: usize,
     ) -> Response {
         let Self { response, drain } = self;
@@ -470,8 +470,8 @@ impl RegularUpstream {
             relay_transcription_stream(
                 guarded_reply(response, drain.as_ref()),
                 placed.worker(),
-                placement::RequestEnd::of(&guard),
-                guard,
+                placement::RequestEnd::of(&guards.0),
+                guards,
                 attempt.outcome.clone(),
                 attempt.ledger.charges().clone(),
                 attempt.start,

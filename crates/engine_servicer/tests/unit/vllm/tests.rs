@@ -646,19 +646,20 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
     assert_eq!(status, ServingStatus::NotServing as i32);
     assert!(!server.engine_ready());
 
-    let _engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_response())
+    let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_response())
         .await
         .expect("mock engine handshake");
     wait_until(|| server.engine_ready()).await;
     assert!(server.state.trace.get().is_none());
+    let (mut engine_in, mut engine_out) = engine.split();
 
-    let after = client
-        .health_check(vllm::HealthCheckRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
+    let (after, ()) = tokio::join!(
+        client.health_check(vllm::HealthCheckRequest::default()),
+        answer_probe(&mut engine_in, &mut engine_out),
+    );
+    let after = after.unwrap().into_inner();
     assert!(after.healthy);
-    assert_eq!(after.message, "Health");
+    assert_eq!(after.message, "Health check passed");
     for service in ["", SERVICE_NAME] {
         let status = health
             .check(HealthCheckRequest {
@@ -710,14 +711,11 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
         .register("held-probe")
         .expect("the release admits every request");
     drop(admitted);
-    assert!(
-        client
-            .health_check(vllm::HealthCheckRequest::default())
-            .await
-            .unwrap()
-            .into_inner()
-            .healthy
+    let (released, ()) = tokio::join!(
+        client.health_check(vllm::HealthCheckRequest::default()),
+        answer_probe(&mut engine_in, &mut engine_out),
     );
+    assert!(released.unwrap().into_inner().healthy);
 
     server.set_serving(false);
     let draining = client
@@ -734,6 +732,407 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
     assert!(!server.running());
+}
+
+async fn answer_probe(engine_in: &mut MockEngineInput, engine_out: &mut MockEngineOutput) {
+    let probe = recv_add(engine_in).await;
+    assert!(probe.request_id.starts_with("HEALTH_CHECK_"), "{probe:?}");
+    engine_out
+        .send_outputs(&batch(
+            &probe.request_id,
+            vec![7],
+            Some(EngineCoreFinishReason::Length),
+            None,
+        ))
+        .await
+        .expect("probe output");
+}
+
+#[tokio::test]
+async fn health_check_with_times_out_a_wedged_idle_engine_and_aborts_probe() {
+    let mut h = harness(model_info(), None).await;
+    let started = Instant::now();
+    let (frozen, probe) = tokio::join!(
+        info::health_check_with(&h.server.state, Duration::from_secs(1)),
+        recv_add(&mut h.engine_in),
+    );
+    assert!(!frozen.healthy);
+    assert_eq!(frozen.message, "Health check timeout after 1s");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(probe.request_id.starts_with("HEALTH_CHECK_"));
+    assert_eq!(
+        recv_abort(&mut h.engine_in).bounded().await,
+        vec![probe.request_id]
+    );
+
+    let (cancelled, cancelled_id) = tokio::join!(
+        info::health_check_with(&h.server.state, Duration::from_secs(5)),
+        async {
+            let probe = recv_add(&mut h.engine_in).await;
+            h.server.state.shared.registry.cancel_all().expect("cancel");
+            probe.request_id
+        },
+    );
+    assert!(!cancelled.healthy);
+    assert_eq!(cancelled.message, "Health check probe failed");
+    assert_eq!(
+        recv_abort(&mut h.engine_in).bounded().await,
+        vec![cancelled_id]
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let mut emb = harness(pooling_model_info(), None).await;
+    let (emb_frozen, emb_probe) = tokio::join!(
+        info::health_check_with(&emb.server.state, Duration::from_secs(1)),
+        async {
+            answer_supported_tasks(&mut emb.engine_in, &mut emb.engine_out, &["embed"]).await;
+            recv_add(&mut emb.engine_in).await
+        },
+    );
+    assert!(!emb_frozen.healthy, "{}", emb_frozen.message);
+    assert_eq!(emb_frozen.message, "Health check timeout after 1s");
+    assert_eq!(
+        recv_abort(&mut emb.engine_in).bounded().await,
+        vec![emb_probe.request_id]
+    );
+    emb.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let mut err_emb = harness(pooling_model_info(), None).await;
+    let (emb_failed, ()) = tokio::join!(
+        info::health_check_with(&err_emb.server.state, Duration::from_secs(5)),
+        async {
+            let call = match err_emb.engine_in.recv().await.expect("inbound") {
+                EngineInbound::Utility(call) => call,
+                other => panic!("expected the supported-tasks call, got {other:?}"),
+            };
+            assert_eq!(call.method, "get_supported_tasks");
+            err_emb
+                .engine_out
+                .send_utility_reply(0, call.call_id, Err("runner wedged".to_string()))
+                .await
+                .expect("utility error reply");
+        },
+    );
+    assert!(!emb_failed.healthy, "{}", emb_failed.message);
+    assert_eq!(emb_failed.message, "Health check probe failed");
+    err_emb
+        .server
+        .stop(Duration::from_secs(5))
+        .expect("clean stop");
+}
+
+#[tokio::test]
+async fn health_check_reports_draining_if_drain_begins_mid_probe() {
+    let mut h = harness(model_info(), None).await;
+    let (client, server, engine_in, engine_out) = (
+        &mut h.client,
+        &h.server,
+        &mut h.engine_in,
+        &mut h.engine_out,
+    );
+    let (answer, ()) = tokio::join!(
+        client.health_check(vllm::HealthCheckRequest::default()),
+        async {
+            let probe = recv_add(engine_in).await;
+            server.set_serving(false);
+            engine_out
+                .send_outputs(&batch(
+                    &probe.request_id,
+                    vec![7],
+                    Some(EngineCoreFinishReason::Length),
+                    None,
+                ))
+                .await
+                .expect("probe output");
+        },
+    );
+    let answer = answer.expect("health check").into_inner();
+    assert!(!answer.healthy, "{}", answer.message);
+    assert_eq!(answer.message, "Draining");
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn health_check_uses_state_health_probe_timeout() {
+    if std::env::var(HEALTH_CHECK_TIMEOUT_ENV).as_deref() != Ok("1") {
+        let this = std::env::current_exe().expect("this executable");
+        let child = std::process::Command::new(this)
+            .args([
+                "--exact",
+                "vllm::tests::health_check_uses_state_health_probe_timeout",
+            ])
+            .env(HEALTH_CHECK_TIMEOUT_ENV, "1")
+            .output()
+            .expect("the run with VLLM_HEALTH_CHECK_TIMEOUT=1");
+        let said = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "stdout:\n{said}\nstderr:\n{stderr}"
+        );
+        return;
+    }
+
+    let mut h = harness(model_info(), None).await;
+    assert_eq!(HEALTH_CHECK_TIMEOUT_ENV, "VLLM_HEALTH_CHECK_TIMEOUT");
+    assert_eq!(h.server.state.health_probe_timeout, Duration::from_secs(1));
+    let started = Instant::now();
+    let (frozen, probe) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            h.client.health_check(vllm::HealthCheckRequest::default()),
+        ),
+        recv_add(&mut h.engine_in),
+    );
+    let frozen = frozen
+        .expect("HealthCheck RPC must honor VLLM_HEALTH_CHECK_TIMEOUT=1")
+        .expect("health check rpc")
+        .into_inner();
+    assert!(!frozen.healthy, "{}", frozen.message);
+    assert_eq!(frozen.message, "Health check timeout after 1s");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(
+        recv_abort(&mut h.engine_in).bounded().await,
+        vec![probe.request_id]
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn wedged_non_pd_vllm_health_check_times_out_and_aborts_probe() {
+    let mut h = harness(model_info(), None).await;
+    let mut call = Box::pin(h.client.health_check(vllm::HealthCheckRequest::default()));
+    let probe = tokio::select! {
+        res = &mut call => panic!("wedged idle worker must not pass health check: {res:?}"),
+        probe = tokio::time::timeout(Duration::from_secs(5), recv_add(&mut h.engine_in)) => {
+            probe.expect("probe reached the engine")
+        }
+    };
+    assert!(probe.request_id.starts_with("HEALTH_CHECK_"), "{probe:?}");
+    assert_eq!(probe.prompt_token_ids, Some(vec![0]));
+    let params = probe.sampling_params.as_ref().expect("sampling params");
+    assert_eq!(params.max_tokens, 1);
+    assert!(params.temperature.abs() < f32::EPSILON);
+    drop(call);
+    assert_eq!(
+        recv_abort(&mut h.engine_in).bounded().await,
+        vec![probe.request_id]
+    );
+    wait_until(|| h.server.state.shared.registry.len() == 0).await;
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn healthy_idle_and_busy_vllm_health_check_passes_without_counting_load_or_metrics() {
+    use engine_zmq_client::protocol::vllm::output::{EngineCoreEvent, EngineCoreEventType};
+
+    let mut h = metrics_harness(model_info(), None).await;
+    let state = Arc::clone(&h.server.state);
+    let mut info_client = h.client.clone();
+    let (client, engine_in, engine_out) = (&mut h.client, &mut h.engine_in, &mut h.engine_out);
+    let (answer, probed) = tokio::join!(
+        client.health_check(vllm::HealthCheckRequest::default()),
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let probe = recv_add(engine_in).await;
+            assert_eq!(
+                state.shared.registry.active(),
+                0,
+                "a probe in flight is not an active request"
+            );
+            let server_info = info_client
+                .get_server_info(vllm::GetServerInfoRequest::default())
+                .await
+                .expect("get_server_info while probe is pending")
+                .into_inner();
+            assert_eq!(
+                server_info.active_requests, 0,
+                "GetServerInfo must not count an in-flight health probe"
+            );
+            engine_out
+                .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                    engine_index: 0,
+                    timestamp: 10.5,
+                    outputs: vec![EngineCoreOutput {
+                        request_id: probe.request_id.clone().into(),
+                        new_token_ids: vec![7],
+                        finish_reason: Some(EngineCoreFinishReason::Length),
+                        events: Some(vec![EngineCoreEvent {
+                            r#type: EngineCoreEventType::Scheduled,
+                            timestamp: 10.0,
+                        }]),
+                        prefill_stats: Some(PrefillStats {
+                            num_prompt_tokens: 1,
+                            num_cached_tokens: 0,
+                            num_computed_tokens: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    finished_requests: Some(BTreeSet::from([probe.request_id])),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+        }),
+    );
+    probed.expect("probe reached the engine");
+    let answer = answer.expect("health check").into_inner();
+    assert!(answer.healthy, "{}", answer.message);
+    assert_eq!(answer.message, "Health check passed");
+
+    let loads = &h.server.state.shared.loads;
+    assert_eq!((loads.pending(), loads.prefill_samples(0)), (0, 0));
+    let estimate = loads.estimate(0, 0);
+    assert_eq!(
+        (estimate.cache_hit_rate, estimate.gen_throughput),
+        (0.0, 0.0)
+    );
+    let metrics = &h.server.state.shared.metrics;
+    assert_eq!(
+        (
+            metrics.prompt_tokens_total(),
+            metrics.generation_tokens_total()
+        ),
+        (0, 0)
+    );
+    let body = scrape(&h.server);
+    for reason in ["stop", "length", "abort", "cut", "error"] {
+        assert_eq!(
+            sample(
+                &body,
+                "smg_servicer_requests_total",
+                &format!("finish_reason=\"{reason}\""),
+            ),
+            0.0,
+            "no request ended as {reason}"
+        );
+    }
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (client, engine_in, engine_out) = (&mut h.client, &mut h.engine_in, &mut h.engine_out);
+    let (busy, second_id) = tokio::join!(
+        client.health_check(vllm::HealthCheckRequest::default()),
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let second = recv_add(engine_in).await;
+            assert!(second.request_id.starts_with("HEALTH_CHECK_"));
+            engine_out
+                .send_outputs(&batch(
+                    "other",
+                    vec![9],
+                    Some(EngineCoreFinishReason::Stop),
+                    None,
+                ))
+                .await
+                .unwrap();
+            second.request_id
+        }),
+    );
+    let second_id = second_id.expect("second probe reached the engine");
+    let busy = busy.expect("busy health check").into_inner();
+    assert!(busy.healthy, "{}", busy.message);
+    assert_eq!(busy.message, "Health check passed");
+    assert_eq!(
+        recv_abort(&mut h.engine_in).bounded().await,
+        vec![second_id]
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn embedding_vllm_health_check_probes_with_uncounted_embed_request() {
+    let mut h = harness(pooling_model_info(), None).await;
+    let state = Arc::clone(&h.server.state);
+    let (client, engine_in, engine_out) = (&mut h.client, &mut h.engine_in, &mut h.engine_out);
+    let (answer, probed) = tokio::join!(
+        client.health_check(vllm::HealthCheckRequest::default()),
+        tokio::time::timeout(Duration::from_secs(2), async {
+            answer_supported_tasks(engine_in, engine_out, &["embed"]).await;
+            let probe = recv_add(engine_in).await;
+            assert_eq!(
+                state.shared.registry.active(),
+                0,
+                "an embed probe in flight is not an active request"
+            );
+            assert!(probe.request_id.starts_with("HEALTH_CHECK_"));
+            assert_eq!(probe.prompt_token_ids, Some(vec![0]));
+            assert_eq!(probe.pooling_params, Some(PoolingParams::embed()));
+            engine_out
+                .send_outputs(&pooled_batch(&probe.request_id, vec![0.5]))
+                .await
+                .unwrap();
+        }),
+    );
+    probed.expect("embed probe reached the engine");
+    let answer = answer.expect("embed health check").into_inner();
+    assert!(answer.healthy, "{}", answer.message);
+    assert_eq!(answer.message, "Health check passed");
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn disaggregated_vllm_roles_answer_health_without_a_probe() {
+    for (kv_role, kv_connector, runs_mooncake, ec_role) in [
+        ("kv_producer", "", false, ""),
+        ("kv_consumer", "", false, ""),
+        ("kv_both", "NixlConnector", false, ""),
+        ("kv_both", "MooncakeConnector", true, ""),
+        ("kv_both", "MoRIIOConnector", false, ""),
+        ("kv_both", "MultiConnector", true, ""),
+        ("", "", false, "ec_producer"),
+    ] {
+        let mut model = model_info();
+        model.kv_role = kv_role.to_string();
+        model.kv_connector = kv_connector.to_string();
+        model.runs_mooncake = runs_mooncake;
+        model.ec_role = ec_role.to_string();
+        let mut h = harness(model, None).await;
+        let shallow = tokio::select! {
+            res = h.client.health_check(vllm::HealthCheckRequest::default()) => {
+                res.expect("shallow health check").into_inner()
+            }
+            inbound = h.engine_in.recv() => {
+                panic!(
+                    "disaggregated worker ({kv_role:?}, {kv_connector:?}, \
+                     runs_mooncake={runs_mooncake}, {ec_role:?}) must not receive a probe: \
+                     {inbound:?}"
+                );
+            }
+        };
+        assert!(
+            shallow.healthy,
+            "{kv_role:?} {kv_connector:?} runs_mooncake={runs_mooncake} {ec_role:?}"
+        );
+        assert_eq!(
+            shallow.message, "Health check passed (disaggregation worker; shallow probe)",
+            "{kv_role:?} {kv_connector:?} runs_mooncake={runs_mooncake} {ec_role:?}"
+        );
+        assert_engine_idle(&mut h.engine_in).await;
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
+}
+
+#[tokio::test]
+async fn kv_both_offload_connectors_run_active_health_probe() {
+    for kv_connector in [
+        "LMCacheConnectorV1",
+        "OffloadingConnector",
+        "MultiConnector",
+    ] {
+        let mut model = model_info();
+        model.kv_role = "kv_both".to_string();
+        model.kv_connector = kv_connector.to_string();
+        let mut h = harness(model, None).await;
+        let (client, engine_in, engine_out) = (&mut h.client, &mut h.engine_in, &mut h.engine_out);
+        let (answer, probed) = tokio::join!(
+            client.health_check(vllm::HealthCheckRequest::default()),
+            tokio::time::timeout(Duration::from_secs(2), answer_probe(engine_in, engine_out)),
+        );
+        probed.expect("offload kv_both worker must send an active health probe");
+        let answer = answer.expect("health check").into_inner();
+        assert!(answer.healthy, "{kv_connector}: {}", answer.message);
+        assert_eq!(answer.message, "Health check passed", "{kv_connector}");
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
 }
 
 #[tokio::test]
@@ -2665,20 +3064,36 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
 }
 
 #[tokio::test]
-async fn remote_kv_waiting_load_is_reported_per_rank() {
+async fn deferred_waiting_is_excluded_from_runnable_waiting_load_per_rank() {
     let mut model = model_info();
     model.data_parallel_size = 2;
     let (mut h, _rank1_in, mut rank1_out) = two_rank_harness(model).await;
     let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
-    for (runnable, deferred) in [(0_u64, 4_u64), (3, 4), (0, 0)] {
-        let expected_total = i32::try_from(runnable + deferred).unwrap();
-        let expected_record_total = u32::try_from(expected_total).unwrap();
+    h.server
+        .state
+        .shared
+        .loads
+        .submitted(1, &Arc::from("older-unstarted"), 4_000);
+    h.server
+        .state
+        .shared
+        .loads
+        .submitted(1, &Arc::from("newer-unstarted"), 500);
+    for (runnable, deferred, usage, expected_queued_tokens) in [
+        (0_u64, 4_u64, 0.25_f64, 0_i32),
+        (1, 4, 0.50, 500),
+        (0, 0, 0.125, 0),
+    ] {
+        let expected_waiting = i32::try_from(runnable).unwrap();
+        let expected_record_waiting = u32::try_from(runnable).unwrap();
+        let expected_record_tokens = u32::try_from(expected_queued_tokens).unwrap();
         rank1_out
             .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
                 engine_index: 1,
                 scheduler_stats: Some(SchedulerStats {
                     num_waiting_reqs: runnable,
                     num_skipped_waiting_reqs: deferred,
+                    kv_cache_usage: usage,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2691,7 +3106,7 @@ async fn remote_kv_waiting_load_is_reported_per_rank() {
                     .get_loads()
                     .loads
                     .iter()
-                    .any(|load| load.dp_rank == 1 && load.num_waiting_reqs == expected_total)
+                    .any(|load| load.dp_rank == 1 && (load.token_usage - usage).abs() < 1e-9)
             })
         })
         .await;
@@ -2709,9 +3124,15 @@ async fn remote_kv_waiting_load_is_reported_per_rank() {
                 .find(|load| load.dp_rank == rank)
                 .unwrap_or_else(|| panic!("rank {rank}'s entry: {loads:?}"))
         };
-        assert_eq!(by_rank(1).num_waiting_reqs, expected_total);
+        assert_eq!(by_rank(1).num_waiting_reqs, expected_waiting);
+        assert_eq!(by_rank(1).num_total_reqs, expected_waiting);
+        assert_eq!(
+            by_rank(1).num_waiting_uncached_tokens,
+            expected_queued_tokens
+        );
         let record = kv_events::LoadSource::load(&source, Some(1)).unwrap();
-        assert_eq!(record.waiting_requests, expected_record_total);
+        assert_eq!(record.waiting_requests, expected_record_waiting);
+        assert_eq!(record.waiting_uncached_tokens, Some(expected_record_tokens));
         assert_eq!(by_rank(0).num_waiting_reqs, 0);
         assert_eq!(
             kv_events::LoadSource::load(&source, Some(0)).map(|record| record.waiting_requests),
@@ -6092,9 +6513,14 @@ const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_e2e_request_latency_seconds Seconds from a request's arrival at the servicer to the end of its stream.
 # HELP smg_servicer_generation_tokens_total Generated tokens streamed to callers.
 # HELP smg_servicer_inter_token_latency_seconds Seconds between consecutive output chunks of a choice, per token when a chunk carries several (servicer clock; sampled above a pending-observation bound).
-# HELP smg_servicer_metrics_dropped_total Observations the pressure sampler dropped, by family.
+# HELP smg_servicer_kv_transfer_bytes_total KV transfer bytes moved.
+# HELP smg_servicer_kv_transfer_duration_seconds Seconds per completed KV connector transfer.
+# HELP smg_servicer_kv_transfer_expired_total KV-expired requests.
+# HELP smg_servicer_kv_transfer_failures_total Failed KV transfers.
+# HELP smg_servicer_metrics_dropped_total Observations dropped above a pending bound, by family.
 # HELP smg_servicer_metrics_scrape_seconds How long the last scrape took to render.
 # HELP smg_servicer_metrics_scrapes_total Scrapes answered, by HTTP status code.
+# HELP smg_servicer_preemptions_total Engine request preemptions.
 # HELP smg_servicer_prompt_tokens_cached_by_source_total Prompt tokens found cached at admission, by the cache tier that supplied them, as vLLM's vllm:prompt_tokens_cached_by_source: device, host, disk, p2p or external_unspecified (no tier named, one this servicer does not know, or a vLLM before 0.32).
 # HELP smg_servicer_prompt_tokens_cached_total Prompt tokens the engine served from its prefix cache.
 # HELP smg_servicer_prompt_tokens_total Prompt tokens as the engine reported them at each request's first output.
@@ -6114,9 +6540,14 @@ const GOLDEN_SCRAPE: &str = r#"
 # TYPE smg_servicer_e2e_request_latency_seconds histogram
 # TYPE smg_servicer_generation_tokens_total counter
 # TYPE smg_servicer_inter_token_latency_seconds histogram
+# TYPE smg_servicer_kv_transfer_bytes_total counter
+# TYPE smg_servicer_kv_transfer_duration_seconds histogram
+# TYPE smg_servicer_kv_transfer_expired_total counter
+# TYPE smg_servicer_kv_transfer_failures_total counter
 # TYPE smg_servicer_metrics_dropped_total counter
 # TYPE smg_servicer_metrics_scrape_seconds gauge
 # TYPE smg_servicer_metrics_scrapes_total counter
+# TYPE smg_servicer_preemptions_total counter
 # TYPE smg_servicer_prompt_tokens_cached_by_source_total counter
 # TYPE smg_servicer_prompt_tokens_cached_total counter
 # TYPE smg_servicer_prompt_tokens_total counter
@@ -6138,10 +6569,17 @@ smg_servicer_e2e_request_latency_seconds_sum{model="served",wire="vllm",rank="0"
 smg_servicer_generation_tokens_total{model="served",wire="vllm",rank="0"} 8
 smg_servicer_inter_token_latency_seconds_count{model="served",wire="vllm",rank="0"} 2
 smg_servicer_inter_token_latency_seconds_sum{model="served",wire="vllm",rank="0"} <v>
+smg_servicer_kv_transfer_bytes_total{model="served",wire="vllm",rank="0"} 0
+smg_servicer_kv_transfer_duration_seconds_count{model="served",wire="vllm",rank="0"} 0
+smg_servicer_kv_transfer_duration_seconds_sum{model="served",wire="vllm",rank="0"} <v>
+smg_servicer_kv_transfer_expired_total{model="served",wire="vllm",rank="0"} 0
+smg_servicer_kv_transfer_failures_total{model="served",wire="vllm",rank="0"} 0
 smg_servicer_metrics_dropped_total{model="served",wire="vllm",family="inter_token_latency"} 0
+smg_servicer_metrics_dropped_total{model="served",wire="vllm",family="kv_transfer_duration"} 0
 smg_servicer_metrics_scrape_seconds{model="served",wire="vllm"} <v>
 smg_servicer_metrics_scrapes_total{model="served",wire="vllm",code="200"} 0
 smg_servicer_metrics_scrapes_total{model="served",wire="vllm",code="500"} 0
+smg_servicer_preemptions_total{model="served",wire="vllm",rank="0"} 0
 smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="device"} 0
 smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="host"} 0
 smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="p2p"} 0
@@ -6396,6 +6834,701 @@ async fn without_a_metrics_endpoint_the_cached_prompt_tokens_are_not_kept() {
     })
     .await;
     assert!(client.take_cache_hits().is_empty());
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+fn wire_step_with_cudagraph_and_kv(
+    outputs: Vec<EngineCoreOutput>,
+    running: u64,
+    runtime_mode: Option<&str>,
+    kv_connector_stats: Option<rmpv::Value>,
+) -> Vec<Bytes> {
+    use engine_zmq_client::codec::encode_msgpack;
+    use rmpv::Value;
+
+    let base = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: running,
+            num_waiting_reqs: 0,
+            num_skipped_waiting_reqs: 0,
+            kv_cache_usage: 0.25,
+        }),
+        ..Default::default()
+    });
+    let encoded = encode_msgpack(&base).expect("encode base step");
+    let mut envelope = rmpv::decode::read_value(&mut encoded.as_slice()).expect("decode value");
+    let Value::Array(fields) = &mut envelope else {
+        panic!("batch envelope is an array");
+    };
+    let Value::Map(stats) = &mut fields[2] else {
+        panic!("scheduler_stats is a map");
+    };
+    if let Some(mode) = runtime_mode {
+        stats.push((
+            Value::from("cudagraph_stats"),
+            Value::Map(vec![
+                (Value::from("num_unpadded_tokens"), Value::from(16u64)),
+                (Value::from("num_padded_tokens"), Value::from(16u64)),
+                (Value::from("num_paddings"), Value::from(0u64)),
+                (Value::from("runtime_mode"), Value::from(mode)),
+            ]),
+        ));
+    }
+    if let Some(kv) = kv_connector_stats {
+        stats.push((Value::from("kv_connector_stats"), kv));
+    }
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &envelope).expect("re-encode step");
+    vec![Bytes::from(bytes)]
+}
+
+#[tokio::test]
+async fn the_scrape_and_loads_expose_preemptions_eager_steps_and_kv_transfers() {
+    use engine_zmq_client::protocol::vllm::output::{EngineCoreEvent, EngineCoreEventType};
+    use rmpv::Value;
+
+    let mut h = metrics_harness(model_info(), None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+
+    // Step 1: graphed step ("FULL"), 2 preemptions across outputs, KV transfer batch.
+    let kv_report = Value::Map(vec![
+        (
+            Value::from("transfer_duration"),
+            Value::Array(vec![Value::from(0.01f64), Value::from(0.03f64)]),
+        ),
+        (
+            Value::from("bytes_transferred"),
+            Value::Array(vec![Value::from(1024u64), Value::from(3072u64)]),
+        ),
+        (
+            Value::from("num_failed_transfers"),
+            Value::Array(vec![Value::from(1u64)]),
+        ),
+        (
+            Value::from("num_kv_expired_reqs"),
+            Value::Array(vec![Value::from(1u64), Value::from(1u64)]),
+        ),
+    ]);
+    let step1 = wire_step_with_cudagraph_and_kv(
+        vec![
+            EngineCoreOutput {
+                request_id: "p1".into(),
+                new_token_ids: vec![1],
+                events: Some(vec![
+                    EngineCoreEvent {
+                        r#type: EngineCoreEventType::Queued,
+                        timestamp: 1.0,
+                    },
+                    EngineCoreEvent {
+                        r#type: EngineCoreEventType::Preempted,
+                        timestamp: 2.0,
+                    },
+                ]),
+                ..Default::default()
+            },
+            EngineCoreOutput {
+                request_id: "p2".into(),
+                new_token_ids: vec![2],
+                events: Some(vec![EngineCoreEvent {
+                    r#type: EngineCoreEventType::Preempted,
+                    timestamp: 2.5,
+                }]),
+                ..Default::default()
+            },
+        ],
+        2,
+        Some("FULL"),
+        Some(kv_report),
+    );
+    h.engine_out.send_frames(step1).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 2)
+    })
+    .await;
+
+    // Step 2: eager fallback step ("NONE"), 1 preemption, no KV transfer.
+    let step2 = wire_step_with_cudagraph_and_kv(
+        vec![EngineCoreOutput {
+            request_id: "p3".into(),
+            new_token_ids: vec![3],
+            events: Some(vec![EngineCoreEvent {
+                r#type: EngineCoreEventType::Preempted,
+                timestamp: 3.0,
+            }]),
+            ..Default::default()
+        }],
+        3,
+        Some("NONE"),
+        None,
+    );
+    h.engine_out.send_frames(step2).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 3)
+    })
+    .await;
+
+    // Repeated scrapes stay monotonic without double-counting or stealing take_kv_transfer().
+    for body in [scrape(&h.server), scrape(&h.server)] {
+        assert_eq!(
+            sample(&body, "smg_servicer_preemptions_total", "rank=\"0\""),
+            3.0
+        );
+        assert_eq!(
+            sample(&body, "smg_servicer_eager_steps_total", "rank=\"0\""),
+            1.0
+        );
+        assert_eq!(
+            sample(
+                &body,
+                "smg_servicer_kv_transfer_duration_seconds_count",
+                "rank=\"0\""
+            ),
+            2.0
+        );
+        let dur_sum = sample(
+            &body,
+            "smg_servicer_kv_transfer_duration_seconds_sum",
+            "rank=\"0\"",
+        );
+        assert!((dur_sum - 0.04).abs() < 1e-9, "dur_sum={dur_sum}");
+        assert_eq!(
+            sample(&body, "smg_servicer_kv_transfer_bytes_total", "rank=\"0\""),
+            4096.0
+        );
+        assert_eq!(
+            sample(
+                &body,
+                "smg_servicer_kv_transfer_failures_total",
+                "rank=\"0\""
+            ),
+            1.0
+        );
+        assert_eq!(
+            sample(
+                &body,
+                "smg_servicer_kv_transfer_expired_total",
+                "rank=\"0\""
+            ),
+            2.0
+        );
+    }
+
+    // log_engine_stats's take_kv_transfer() still holds the raw transfer samples.
+    let taken = client.take_kv_transfer();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        taken[0].1.samples("transfer_duration"),
+        Some(&[0.01, 0.03][..])
+    );
+
+    // Both GetLoads and pushed EngineLoad.values carry identical (name, unit, value) signals.
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let pushed = h
+        .server
+        .state
+        .rank_load(Some(0))
+        .expect("pushed EngineLoad");
+    fn fields(values: &[common::NamedValue]) -> Vec<(&str, &str, f64, bool)> {
+        values
+            .iter()
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.unit.as_str(),
+                    e.value,
+                    e.age_ms.is_some(),
+                )
+            })
+            .collect()
+    }
+    assert_eq!(fields(&polled.loads[0].values), fields(&pushed.values));
+    let named: BTreeMap<&str, (&str, f64)> = pushed
+        .values
+        .iter()
+        .map(|entry| (entry.name.as_str(), (entry.unit.as_str(), entry.value)))
+        .collect();
+    assert_eq!(named.get("preemptions_total"), Some(&("requests", 3.0)));
+    assert_eq!(named.get("eager_steps_total"), Some(&("steps", 1.0)));
+    assert_eq!(named.get("eager_step"), Some(&("flag", 1.0)));
+    assert_eq!(
+        named.get("kv_transfer_bytes_total"),
+        Some(&("bytes", 4096.0))
+    );
+    assert_eq!(
+        named.get("kv_transfer_failures_total"),
+        Some(&("transfers", 1.0))
+    );
+    assert_eq!(
+        named.get("kv_transfer_expired_total"),
+        Some(&("requests", 2.0))
+    );
+    let (unit, latency_ms) = *named
+        .get("kv_transfer_latency_ms")
+        .expect("kv_transfer_latency_ms");
+    assert_eq!(unit, "ms");
+    assert!((latency_ms - 20.0).abs() < 1e-9, "latency_ms={latency_ms}");
+
+    // Step 3: back to CUDA graph ("PIECEWISE"): eager_step flips to 0.0 while total stays 1.0.
+    let step3 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, Some("PIECEWISE"), None);
+    h.engine_out.send_frames(step3).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+    let pushed_after = h
+        .server
+        .state
+        .rank_load(Some(0))
+        .expect("pushed after step 3");
+    let named_after: BTreeMap<&str, f64> = pushed_after
+        .values
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.value))
+        .collect();
+    assert_eq!(named_after.get("eager_step"), Some(&0.0));
+    assert_eq!(named_after.get("eager_steps_total"), Some(&1.0));
+    assert_eq!(named_after.get("preemptions_total"), Some(&3.0));
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn without_the_engines_statistics_step_telemetry_is_absent_from_scrape_and_loads() {
+    let mut model = model_info();
+    model.log_stats = Some(false);
+    let mut h = metrics_harness(model, None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    let step = wire_step_with_cudagraph_and_kv(Vec::new(), 1, Some("NONE"), None);
+    h.engine_out.send_frames(step).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+    assert!(client.take_step_metrics().is_empty());
+    let body = scrape(&h.server);
+    for family in [
+        "smg_servicer_preemptions_total",
+        "smg_servicer_eager_steps_total",
+        "smg_servicer_kv_transfer_duration_seconds",
+        "smg_servicer_kv_transfer_bytes_total",
+        "smg_servicer_kv_transfer_failures_total",
+        "smg_servicer_kv_transfer_expired_total",
+        "family=\"kv_transfer_duration\"",
+    ] {
+        assert!(!body.contains(family), "{family} must be absent");
+    }
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    assert!(polled.loads[0].values.is_empty());
+    assert!(h.server.state.rank_load(Some(0)).unwrap().values.is_empty());
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn without_a_metrics_endpoint_step_metrics_are_not_buffered_while_load_values_emit() {
+    let mut h = harness(model_info(), None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    let step = wire_step_with_cudagraph_and_kv(Vec::new(), 2, Some("NONE"), None);
+    h.engine_out.send_frames(step).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 2)
+    })
+    .await;
+    assert!(client.take_step_metrics().is_empty());
+    let pushed = h.server.state.rank_load(Some(0)).expect("pushed");
+    let named: BTreeMap<&str, f64> = pushed
+        .values
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.value))
+        .collect();
+    assert_eq!(named.get("preemptions_total"), Some(&0.0));
+    assert_eq!(named.get("eager_steps_total"), Some(&1.0));
+    assert_eq!(named.get("eager_step"), Some(&1.0));
+    assert!(!named.contains_key("kv_transfer_latency_ms"));
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn step_telemetry_last_seen_values_report_growing_age_ms_on_both_load_paths() {
+    use rmpv::Value;
+
+    let mut h = harness(model_info(), None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    let kv_report = Value::Map(vec![
+        (
+            Value::from("transfer_duration"),
+            Value::Array(vec![Value::from(0.02f64)]),
+        ),
+        (
+            Value::from("bytes_transferred"),
+            Value::Array(vec![Value::from(1024u64)]),
+        ),
+    ]);
+    let step1 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, Some("NONE"), Some(kv_report));
+    h.engine_out.send_frames(step1).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let step2 = wire_step_with_cudagraph_and_kv(Vec::new(), 2, None, None);
+    h.engine_out.send_frames(step2).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 2)
+    })
+    .await;
+
+    let age_of = |values: &[common::NamedValue], name: &str| {
+        values
+            .iter()
+            .find(|v| v.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .age_ms
+    };
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let pushed = h.server.state.rank_load(Some(0)).expect("pushed");
+    for values in [&polled.loads[0].values, &pushed.values] {
+        for counter in [
+            "preemptions_total",
+            "eager_steps_total",
+            "kv_transfer_bytes_total",
+            "kv_transfer_failures_total",
+            "kv_transfer_expired_total",
+        ] {
+            assert_eq!(age_of(values, counter), None, "{counter} has no age_ms");
+        }
+        let eager_age = age_of(values, "eager_step").expect("eager_step age_ms");
+        let kv_age = age_of(values, "kv_transfer_latency_ms").expect("kv_transfer_latency_ms age");
+        assert!(eager_age >= 70, "eager_age={eager_age}");
+        assert!(kv_age >= 70, "kv_age={kv_age}");
+    }
+    let polled_eager_first = age_of(&polled.loads[0].values, "eager_step").expect("eager_step age");
+    let polled_kv_first =
+        age_of(&polled.loads[0].values, "kv_transfer_latency_ms").expect("kv age");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let polled_later = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads later")
+        .into_inner();
+    let polled_eager_later =
+        age_of(&polled_later.loads[0].values, "eager_step").expect("later eager_step age");
+    let polled_kv_later =
+        age_of(&polled_later.loads[0].values, "kv_transfer_latency_ms").expect("later kv age");
+    assert!(
+        polled_eager_later > polled_eager_first,
+        "GetLoads eager_step age must grow without a new batch: {polled_eager_first} -> {polled_eager_later}"
+    );
+    assert!(
+        polled_kv_later > polled_kv_first,
+        "GetLoads kv_transfer_latency_ms age must grow without a new batch: {polled_kv_first} -> {polled_kv_later}"
+    );
+
+    let idle_step = wire_step_with_cudagraph_and_kv(Vec::new(), 0, None, None);
+    h.engine_out.send_frames(idle_step).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 0 && load.active_token_usage == Some(0.0))
+    })
+    .await;
+    let pushed_idle_first = h
+        .server
+        .state
+        .rank_load(Some(0))
+        .expect("pushed idle first");
+    assert_eq!(
+        pushed_idle_first.age_ms, 0,
+        "confirmed idle rank reads zero age"
+    );
+    let idle_eager_first =
+        age_of(&pushed_idle_first.values, "eager_step").expect("idle eager_step age");
+    let idle_kv_first =
+        age_of(&pushed_idle_first.values, "kv_transfer_latency_ms").expect("idle kv age");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let pushed_idle = h.server.state.rank_load(Some(0)).expect("pushed idle");
+    assert_eq!(pushed_idle.age_ms, 0, "confirmed idle rank reads zero age");
+    let idle_eager_later = age_of(&pushed_idle.values, "eager_step").expect("idle eager_step age");
+    let idle_kv_later = age_of(&pushed_idle.values, "kv_transfer_latency_ms").expect("idle kv age");
+    assert!(
+        idle_eager_later > idle_eager_first,
+        "confirmed-idle eager_step age must grow: {idle_eager_first} -> {idle_eager_later}"
+    );
+    assert!(
+        idle_kv_later > idle_kv_first,
+        "confirmed-idle kv_transfer_latency_ms age must grow: {idle_kv_first} -> {idle_kv_later}"
+    );
+    assert!(
+        idle_eager_later >= 180,
+        "idle heartbeat must not reset eager_step age: {idle_eager_later}"
+    );
+    assert!(
+        idle_kv_later >= 180,
+        "idle heartbeat must not reset kv_transfer_latency_ms age: {idle_kv_later}"
+    );
+
+    let fail_only = Value::Map(vec![(
+        Value::from("num_failed_transfers"),
+        Value::Array(vec![Value::from(1u64)]),
+    )]);
+    let step4 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, Some("FULL"), Some(fail_only));
+    h.engine_out.send_frames(step4).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let pushed_refreshed = h.server.state.rank_load(Some(0)).expect("refreshed");
+    let eager_reset = age_of(&pushed_refreshed.values, "eager_step").expect("reset eager_step");
+    let kv_kept = age_of(&pushed_refreshed.values, "kv_transfer_latency_ms").expect("kept kv age");
+    assert_eq!(
+        eager_reset, 0,
+        "a busy rank's value age starts at its sample instant"
+    );
+    assert!(
+        kv_kept >= 140,
+        "fail-only kv stats must keep old latency age: {kv_kept}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn configured_kv_connector_emits_no_kv_transfer_load_values_before_first_report() {
+    use rmpv::Value;
+
+    let mut model = model_info();
+    model.kv_connector = "NixlConnector".into();
+    let mut h = harness(model, None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    let step1 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, None, None);
+    h.engine_out.send_frames(step1).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let pushed = h.server.state.rank_load(Some(0)).expect("pushed");
+    for values in [&polled.loads[0].values, &pushed.values] {
+        for name in [
+            "kv_transfer_latency_ms",
+            "kv_transfer_bytes_total",
+            "kv_transfer_failures_total",
+            "kv_transfer_expired_total",
+        ] {
+            assert!(
+                !values.iter().any(|v| v.name == name),
+                "{name} must stay absent before the engine reports kv_connector_stats"
+            );
+        }
+    }
+
+    let fail_only = Value::Map(vec![(
+        Value::from("num_failed_transfers"),
+        Value::Array(vec![Value::from(1u64)]),
+    )]);
+    let step2 = wire_step_with_cudagraph_and_kv(Vec::new(), 2, None, Some(fail_only));
+    h.engine_out.send_frames(step2).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 2)
+    })
+    .await;
+    let after = h.server.state.rank_load(Some(0)).expect("pushed after");
+    let named: BTreeMap<&str, f64> = after
+        .values
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.value))
+        .collect();
+    assert_eq!(named.get("kv_transfer_bytes_total"), Some(&0.0));
+    assert_eq!(named.get("kv_transfer_failures_total"), Some(&1.0));
+    assert_eq!(named.get("kv_transfer_expired_total"), Some(&0.0));
+    assert!(!named.contains_key("kv_transfer_latency_ms"));
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn kv_transfer_duration_overflow_increments_metrics_dropped_total() {
+    use rmpv::Value;
+
+    let mut h = metrics_harness(model_info(), None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    for running in [1u64, 2u64] {
+        let kv_report = Value::Map(vec![
+            (
+                Value::from("transfer_duration"),
+                Value::Array(vec![Value::from(0.001f64); 5_000]),
+            ),
+            (
+                Value::from("bytes_transferred"),
+                Value::Array(vec![Value::from(1u64); 5_000]),
+            ),
+        ]);
+        let step = wire_step_with_cudagraph_and_kv(Vec::new(), running, None, Some(kv_report));
+        h.engine_out.send_frames(step).await.unwrap();
+        wait_until(|| {
+            client
+                .get_loads()
+                .loads
+                .iter()
+                .any(|load| load.num_running_reqs == running as i32)
+        })
+        .await;
+    }
+
+    let body = scrape(&h.server);
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_kv_transfer_duration_seconds_count",
+            "rank=\"0\""
+        ),
+        8_192.0
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_metrics_dropped_total",
+            "family=\"kv_transfer_duration\""
+        ),
+        1_808.0
+    );
+    assert_eq!(
+        sample(&body, "smg_servicer_kv_transfer_bytes_total", "rank=\"0\""),
+        10_000.0
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn eager_steps_prometheus_family_is_absent_until_cudagraph_stats_arrives() {
+    use rmpv::Value;
+
+    let mut h = metrics_harness(model_info(), None).await;
+    let client = h.server.state.shared.engine().expect("connected");
+    let kv_only = Value::Map(vec![(
+        Value::from("num_failed_transfers"),
+        Value::Array(vec![Value::from(1u64)]),
+    )]);
+    let step1 = wire_step_with_cudagraph_and_kv(Vec::new(), 1, None, Some(kv_only));
+    h.engine_out.send_frames(step1).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+    let before = scrape(&h.server);
+    assert_eq!(
+        sample(
+            &before,
+            "smg_servicer_kv_transfer_failures_total",
+            "rank=\"0\""
+        ),
+        1.0
+    );
+    assert!(
+        !before.contains("smg_servicer_eager_steps_total"),
+        "eager_steps_total must stay absent before cudagraph_stats arrives"
+    );
+
+    let step2 = wire_step_with_cudagraph_and_kv(Vec::new(), 2, Some("FULL"), None);
+    h.engine_out.send_frames(step2).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 2)
+    })
+    .await;
+    let graphed = scrape(&h.server);
+    assert_eq!(
+        sample(&graphed, "smg_servicer_eager_steps_total", "rank=\"0\""),
+        0.0
+    );
+
+    let step3 = wire_step_with_cudagraph_and_kv(Vec::new(), 3, Some("NONE"), None);
+    h.engine_out.send_frames(step3).await.unwrap();
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 3)
+    })
+    .await;
+    let eager = scrape(&h.server);
+    assert_eq!(
+        sample(&eager, "smg_servicer_eager_steps_total", "rank=\"0\""),
+        1.0
+    );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -7974,6 +9107,586 @@ async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() 
     assert_eq!(err.message(), "engine is not alive");
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn vllm_get_loads_and_pushed_record_populate_active_token_usage() {
+    let (mut h, _rank1_in, mut rank1_out) = two_rank_harness(model_info()).await;
+
+    for (running, waiting, kv, expected_active) in [
+        (2_u64, 1_u64, 0.25_f64, Some(0.25)),
+        (0, 1, 0.35, Some(0.35)),
+        (1, 0, 0.0, Some(0.0)),
+        (3, 0, 1.0, Some(1.0)),
+        (4, 0, f64::NAN, None),
+        (5, 0, 1.25, None),
+        (6, 0, -0.1, None),
+    ] {
+        rank1_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 1,
+                scheduler_stats: Some(SchedulerStats {
+                    num_running_reqs: running,
+                    num_waiting_reqs: waiting,
+                    kv_cache_usage: kv,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("send rank 1 stats");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let answer = loop {
+            let answer = h
+                .client
+                .get_loads(vllm::GetLoadsRequest::default())
+                .await
+                .expect("GetLoads answers")
+                .into_inner();
+            let rank1 = answer.loads.iter().find(|load| load.dp_rank == 1);
+            if rank1.is_some_and(|load| {
+                let kv_matches = (kv.is_nan() && load.token_usage.is_nan())
+                    || (load.token_usage - kv).abs() < 1e-9;
+                load.num_running_reqs == running as i32
+                    && load.num_waiting_reqs == waiting as i32
+                    && kv_matches
+            }) {
+                break answer;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "rank 1 stats (running={running}, kv={kv}) did not land: {answer:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+
+        let rank0 = answer.loads.iter().find(|load| load.dp_rank == 0).unwrap();
+        assert!(rank0.is_placeholder);
+        assert_eq!(rank0.active_token_usage, None);
+        let pushed_rank0 = h.server.state.rank_load(Some(0)).expect("rank 0 record");
+        assert_eq!(pushed_rank0.active_token_usage, None);
+
+        let rank1 = answer.loads.iter().find(|load| load.dp_rank == 1).unwrap();
+        assert!(!rank1.is_placeholder);
+        assert_eq!(
+            rank1.active_token_usage, expected_active,
+            "GetLoads active_token_usage for running={running}, kv={kv}"
+        );
+        let pushed_rank1 = h.server.state.rank_load(Some(1)).expect("rank 1 record");
+        assert_eq!(
+            pushed_rank1.active_token_usage, expected_active,
+            "pushed EngineLoad active_token_usage for running={running}, kv={kv}"
+        );
+    }
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn prefill_throughput_falls_back_to_servicer_probe_when_scheduled_event_is_absent() {
+    use engine_zmq_client::protocol::vllm::output::{EngineCoreEvent, EngineCoreEventType};
+
+    let mut off_model = model_info();
+    off_model.log_stats = Some(false);
+    let mut h = harness(off_model, None).await;
+    let loads = &h.server.state.shared.loads;
+    for id in ["f1", "f2"] {
+        let mut stream = h
+            .client
+            .generate(generate_request(id, true, Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(recv_add(&mut h.engine_in).await.request_id, id);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        h.engine_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                timestamp: 10.5,
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.into(),
+                    new_token_ids: vec![10],
+                    finish_reason: Some(EngineCoreFinishReason::Length),
+                    prefill_stats: Some(PrefillStats {
+                        num_prompt_tokens: 3,
+                        num_cached_tokens: 1,
+                        num_computed_tokens: 2,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                scheduler_stats: Some(SchedulerStats::default()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        while stream.message().bounded().await.unwrap().is_some() {}
+    }
+    assert_eq!(loads.prefill_samples(0), 2);
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("fallback probe calibrates prefill_throughput when log_stats is Some(false)");
+    assert!(rate > 0.0 && rate <= 500.0, "{rate} tokens per second");
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    assert_eq!(
+        kv_events::LoadSource::load(&source, Some(0))
+            .unwrap()
+            .prefill_throughput,
+        Some(rate)
+    );
+
+    let mut preempted = h
+        .client
+        .generate(generate_request("f-preempt", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(recv_add(&mut h.engine_in).await.request_id, "f-preempt");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            timestamp: 12.0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "f-preempt".into(),
+                new_token_ids: vec![10],
+                finish_reason: Some(EngineCoreFinishReason::Length),
+                events: Some(vec![EngineCoreEvent {
+                    r#type: EngineCoreEventType::Preempted,
+                    timestamp: 11.0,
+                }]),
+                prefill_stats: Some(PrefillStats {
+                    num_prompt_tokens: 3,
+                    num_cached_tokens: 0,
+                    num_computed_tokens: 3,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats::default()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    while preempted.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(
+        loads.prefill_samples(0),
+        2,
+        "preempted request must not fall back to the servicer probe"
+    );
+
+    let mut aborted = h
+        .client
+        .generate(generate_request("f-abort", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(recv_add(&mut h.engine_in).await.request_id, "f-abort");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            timestamp: 13.0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "f-abort".into(),
+                finish_reason: Some(EngineCoreFinishReason::Abort),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats::default()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    while aborted.message().bounded().await.unwrap().is_some() {}
+    assert_eq!(
+        loads.prefill_samples(0),
+        2,
+        "aborted request must not fall back to the servicer probe"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let mut default_h = harness(model_info(), None).await;
+    for id in ["d1", "d2"] {
+        let mut stream = default_h
+            .client
+            .generate(generate_request(id, true, Vec::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(recv_add(&mut default_h.engine_in).await.request_id, id);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        default_h
+            .engine_out
+            .send_outputs(&batch(
+                id,
+                vec![10],
+                Some(EngineCoreFinishReason::Length),
+                Some(SchedulerStats::default()),
+            ))
+            .await
+            .unwrap();
+        while stream.message().bounded().await.unwrap().is_some() {}
+    }
+    assert_eq!(default_h.server.state.shared.loads.prefill_samples(0), 0);
+    let default_loads = default_h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(default_loads.loads[0].prefill_throughput, None);
+    default_h
+        .server
+        .stop(Duration::from_secs(5))
+        .expect("clean stop");
+}
+
+#[tokio::test]
+async fn fallback_prefill_probe_arms_before_submitted_queued_lock_wait() {
+    use std::sync::mpsc;
+
+    let mut off_model = model_info();
+    off_model.log_stats = Some(false);
+    let mut h = harness(off_model, None).await;
+    let loads = &h.server.state.shared.loads;
+
+    for (i, id) in ["lock-1", "lock-2"].into_iter().enumerate() {
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let state = Arc::clone(&h.server.state);
+        let holder = std::thread::spawn(move || {
+            let _guard = state.shared.loads.lock_for_test();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let entered_rx = loads.before_submitted_lock_for_test();
+        let req_fut = h.client.generate(generate_request(id, true, Vec::new()));
+        let release_fut = async {
+            entered_rx
+                .bounded()
+                .await
+                .expect("submitted_queued reached lock");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let released_at = loads.now_secs();
+            release_tx.send(()).unwrap();
+            released_at
+        };
+        let (response, released_at) = tokio::join!(req_fut, release_fut);
+        holder.join().unwrap();
+
+        let mut stream = response.unwrap().into_inner();
+        assert_eq!(recv_add(&mut h.engine_in).await.request_id, id);
+        h.engine_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                timestamp: 10.5,
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.into(),
+                    new_token_ids: vec![10],
+                    finish_reason: Some(EngineCoreFinishReason::Length),
+                    prefill_stats: Some(PrefillStats {
+                        num_prompt_tokens: 3,
+                        num_cached_tokens: 0,
+                        num_computed_tokens: 3,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                scheduler_stats: None,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        while stream.message().bounded().await.unwrap().is_some() {}
+        wait_until(|| h.server.active_requests() == 0 && loads.pending() == 0).await;
+
+        let intervals = loads.prefill_intervals(0);
+        assert_eq!(
+            intervals.len(),
+            i + 1,
+            "{id}: expected a distinct prefill interval for each sequential probe"
+        );
+        let (start, end) = intervals[i];
+        assert!(
+            start < released_at && end > released_at,
+            "{id}: probe [{start:.6}, {end:.6}] must span lock release at {released_at:.6}"
+        );
+    }
+
+    assert_eq!(
+        loads.prefill_samples(0),
+        2,
+        "tracker lock wait must not shorten the fallback prefill interval"
+    );
+    let rate = loads
+        .estimate(0, 0)
+        .prefill_throughput
+        .expect("fallback probe calibrates prefill_throughput across lock wait");
+    assert!(rate > 0.0 && rate <= 100.0, "{rate} tokens per second");
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test(start_paused = true)]
+async fn log_stats_false_returns_immediately_from_log_engine_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut off_model = model_info();
+    off_model.log_stats = Some(false);
+    let (off_state, _, _) =
+        VllmServicerServer::build_parts(config(dir.path(), &handshake, off_model), None, None)
+            .expect("build off state");
+    tokio::time::timeout(Duration::from_secs(1), info::log_engine_stats(off_state))
+        .await
+        .expect("log_engine_stats returns immediately when log_stats is Some(false)");
+
+    let mut on_model = model_info();
+    on_model.log_stats = Some(true);
+    let (on_state, _, _) =
+        VllmServicerServer::build_parts(config(dir.path(), &handshake, on_model), None, None)
+            .expect("build on state");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), info::log_engine_stats(on_state))
+            .await
+            .is_err(),
+        "log_engine_stats keeps ticking when log_stats is Some(true)"
+    );
+}
+
+#[tokio::test]
+async fn log_stats_false_skips_kv_transfer_accumulation() {
+    use engine_zmq_client::protocol::kv_transfer::KvTransferStats;
+
+    let mut model = model_info();
+    model.log_stats = Some(false);
+    let mut h = harness(model, None).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                ..Default::default()
+            }),
+            kv_transfer: Some(Box::new(
+                KvTransferStats::default().with_samples("transfer_duration", vec![0.5]),
+            )),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let client = h.server.state.shared.engine().expect("connected");
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 1)
+    })
+    .await;
+    assert!(
+        client.take_kv_transfer().is_empty(),
+        "kv transfer samples must not accumulate when periodic stats logging is off"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn log_stats_false_pd_decode_still_bounds_queued_tokens() {
+    let mut model = decode_side_on("NixlConnector");
+    model.pd_local_tail = 3;
+    model.log_stats = Some(false);
+    let mut h = harness(model, None).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let dec = h
+        .client
+        .generate(vllm::GenerateRequest {
+            request_id: "pd-dec-log-stats-off".to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 600],
+                },
+            )),
+            kv_transfer_params_json: Some(r#"{"do_remote_prefill":true}"#.to_string()),
+            sampling_params: Some(vllm::SamplingParams {
+                n: 1,
+                max_tokens: Some(4),
+                temperature: Some(0.0),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        })
+        .await
+        .expect("pd decode with log_stats=false")
+        .into_inner();
+    assert_eq!(
+        recv_add(&mut h.engine_in).await.request_id,
+        "pd-dec-log-stats-off"
+    );
+    let loads = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(loads.loads[0].num_waiting_uncached_tokens, 3);
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("pushed load");
+    assert_eq!(pushed.waiting_uncached_tokens, Some(3));
+    assert_eq!(pushed.prefill_pending_tokens, Some(3));
+    drop(dec);
+    assert_eq!(
+        recv_abort(&mut h.engine_in).await,
+        vec!["pd-dec-log-stats-off"]
+    );
+    wait_until(|| h.server.active_requests() == 0).await;
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn pd_decode_local_tail_is_not_double_discounted_by_remote_prefill_hit_rate() {
+    let pd_req = |id: &str| vllm::GenerateRequest {
+        request_id: id.to_string(),
+        input: Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![5; 600],
+            },
+        )),
+        kv_transfer_params_json: Some(r#"{"do_remote_prefill":true}"#.to_string()),
+        sampling_params: Some(vllm::SamplingParams {
+            n: 1,
+            max_tokens: Some(4),
+            temperature: Some(0.0),
+            ..Default::default()
+        }),
+        stream: true,
+        ..Default::default()
+    };
+
+    for log_stats in [Some(false), None] {
+        let mut model = decode_side_on("NixlConnector");
+        model.pd_local_tail = 3;
+        model.log_stats = log_stats;
+        let mut h = harness(model, None).await;
+        let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+        let empty_stats = || (log_stats != Some(false)).then(SchedulerStats::default);
+
+        let mut first = h
+            .client
+            .generate(pd_req("pd-dec-1"))
+            .await
+            .expect("first pd decode")
+            .into_inner();
+        assert_eq!(recv_add(&mut h.engine_in).await.request_id, "pd-dec-1");
+        h.engine_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                timestamp: 10.0,
+                outputs: vec![EngineCoreOutput {
+                    request_id: "pd-dec-1".into(),
+                    new_token_ids: Vec::new(),
+                    ..Default::default()
+                }],
+                scheduler_stats: empty_stats(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        h.engine_out
+            .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                timestamp: 10.1,
+                outputs: vec![EngineCoreOutput {
+                    request_id: "pd-dec-1".into(),
+                    new_token_ids: vec![10],
+                    finish_reason: Some(EngineCoreFinishReason::Stop),
+                    prefill_stats: Some(PrefillStats {
+                        num_prompt_tokens: 600,
+                        num_cached_tokens: 590,
+                        num_computed_tokens: 10,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                scheduler_stats: empty_stats(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        while first.message().bounded().await.unwrap().is_some() {}
+        wait_until(|| h.server.active_requests() == 0).await;
+
+        let second = h
+            .client
+            .generate(pd_req("pd-dec-2"))
+            .await
+            .expect("second pd decode")
+            .into_inner();
+        assert_eq!(recv_add(&mut h.engine_in).await.request_id, "pd-dec-2");
+        if log_stats != Some(false) {
+            h.engine_out
+                .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                    engine_index: 0,
+                    timestamp: 10.2,
+                    scheduler_stats: Some(SchedulerStats {
+                        num_waiting_reqs: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            let client = h.server.state.shared.engine().expect("connected");
+            wait_until(|| {
+                client
+                    .get_loads()
+                    .loads
+                    .iter()
+                    .any(|load| load.num_waiting_reqs == 1)
+            })
+            .await;
+        }
+        let loads = h
+            .client
+            .get_loads(vllm::GetLoadsRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            (loads.loads[0].cache_hit_rate - 590.0 / 600.0).abs() < 1e-9,
+            "log_stats={log_stats:?}: {:?}",
+            loads.loads[0]
+        );
+        assert_eq!(
+            loads.loads[0].num_waiting_uncached_tokens, 3,
+            "log_stats={log_stats:?}"
+        );
+        let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("pushed load");
+        assert_eq!(
+            pushed.waiting_uncached_tokens,
+            Some(3),
+            "log_stats={log_stats:?}"
+        );
+        assert_eq!(
+            pushed.prefill_pending_tokens,
+            Some(3),
+            "log_stats={log_stats:?}"
+        );
+
+        drop(second);
+        assert_eq!(recv_abort(&mut h.engine_in).await, vec!["pd-dec-2"]);
+        wait_until(|| h.server.active_requests() == 0).await;
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
 }
 
 #[tokio::test]

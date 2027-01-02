@@ -7,7 +7,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
     },
 };
 
@@ -113,6 +113,8 @@ const ROUTER_FAMILIES: [RouterFamily; 5] = [
     },
 ];
 
+const GRPC_EPD_FAMILY: usize = 0;
+const GRPC_PD_FAMILY: usize = 1;
 const HTTP_PD_FAMILY: usize = 2;
 const GRPC_REGULAR_FAMILY: usize = 3;
 const HTTP_REGULAR_FAMILY: usize = 4;
@@ -318,9 +320,11 @@ impl Gateway {
             let mounted = self.mounted_families.load(Ordering::Acquire);
             let regular = mounted & ((1 << HTTP_REGULAR_FAMILY) | (1 << GRPC_REGULAR_FAMILY));
             let single = regular | (mounted & (1 << HTTP_PD_FAMILY));
+            let http_pd = mounted & (1 << HTTP_PD_FAMILY) != 0;
+            let grpc_pd = mounted & ((1 << GRPC_PD_FAMILY) | (1 << GRPC_EPD_FAMILY)) != 0;
             policies
                 .single_pool_holds()
-                .set_enabled(regular != 0 && single.count_ones() >= 2);
+                .set_enabled(regular != 0 && single.count_ones() >= 2, http_pd && grpc_pd);
         }
     }
 
@@ -338,6 +342,7 @@ impl Gateway {
             self.policies
                 .as_deref()
                 .map(|p| Arc::clone(p.single_pool_holds())),
+            self.policies.as_ref().map(Arc::downgrade),
         ))
     }
 
@@ -1697,47 +1702,115 @@ struct SingleLists(
     Arc<WorkerRegistry>,
     Arc<AtomicU8>,
     Option<Arc<SinglePoolHolds>>,
+    Option<Weak<PolicyRegistry>>,
 );
+
+impl SingleLists {
+    fn hand_pairs(
+        &self,
+        mounted: u8,
+        model: &str,
+        snapshot: &ModelWorkerSnapshot,
+        hand: &mut dyn FnMut(Phase, &[LentList<'_>]),
+    ) {
+        let has = |family: usize| mounted & (1 << family) != 0;
+        let http_pools = has(HTTP_PD_FAMILY)
+            && !snapshot.pool(RoutingPool::HttpPrefill).is_empty()
+            && !snapshot.pool(RoutingPool::HttpDecode).is_empty();
+        let grpc_pools = (has(GRPC_PD_FAMILY) || has(GRPC_EPD_FAMILY))
+            && !snapshot.pool(RoutingPool::GrpcPrefill).is_empty()
+            && !snapshot.pool(RoutingPool::GrpcDecode).is_empty();
+        if !http_pools && !grpc_pools {
+            return;
+        }
+        let mode = match &self.3 {
+            Some(policies) => match policies.upgrade() {
+                Some(policies) => policies.pd_pairing_mode(),
+                None => return,
+            },
+            None => Default::default(),
+        };
+        let http = http_pools
+            .then(|| {
+                if model == UNKNOWN_MODEL_ID {
+                    if let Some(pairs) = self
+                        .0
+                        .canonical_model_generation(UNKNOWN_MODEL_ID)
+                        .map(|own| own.pd_pairs(PdWire::Http, mode))
+                        .filter(|pairs| pairs.can_pair())
+                    {
+                        return pairs;
+                    }
+                }
+                snapshot.pd_pairs(PdWire::Http, mode)
+            })
+            .filter(|pairs| pairs.can_pair());
+        let grpc = grpc_pools
+            .then(|| snapshot.pd_pairs(PdWire::Grpc, mode))
+            .filter(|pairs| pairs.can_pair());
+        let held = |wire| {
+            self.2
+                .as_ref()
+                .is_some_and(|h| h.has_other_pair(model, wire))
+        };
+        match (http, grpc) {
+            (Some(http), None) if !held(PdWire::Http) => hand(Phase::Prefill, &http.lent().0),
+            (None, Some(grpc)) if !held(PdWire::Grpc) => {
+                let ([prefills, decodes], _) = grpc.lent();
+                if has(GRPC_EPD_FAMILY) && !snapshot.pool(RoutingPool::GrpcEncode).is_empty() {
+                    hand(
+                        Phase::Prefill,
+                        &[prefills, decodes, snapshot.lent(RoutingPool::GrpcEncode)],
+                    );
+                } else {
+                    hand(Phase::Prefill, &[prefills, decodes]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 impl ModelLists for SingleLists {
     // Cell warm-up is not wired here; first use (or upkeep for models with load limits) fills the cell.
     fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
 
     fn hands_pools(&self) -> bool {
-        let mounted = self.1.load(Ordering::Acquire);
-        let has = |family: usize| mounted & (1 << family) != 0;
-        has(HTTP_REGULAR_FAMILY) || has(GRPC_REGULAR_FAMILY)
+        self.1.load(Ordering::Acquire) != 0
     }
 
     fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
         let mounted = self.1.load(Ordering::Acquire);
-        let has = |family: usize| mounted & (1 << family) != 0;
-        if !has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY) {
+        if mounted == 0 {
             return;
         }
         let snapshot = self.0.get_canonical_routing_snapshot(model);
         if snapshot.is_empty() || !snapshot.pool(RoutingPool::External).is_empty() {
             return;
         }
-        if has(HTTP_PD_FAMILY) && !snapshot.pool(RoutingPool::HttpPrefill).is_empty() {
-            return;
+        let has = |family: usize| mounted & (1 << family) != 0;
+        let single_blocked =
+            has(HTTP_PD_FAMILY) && !snapshot.pool(RoutingPool::HttpPrefill).is_empty();
+        if !single_blocked {
+            let http =
+                has(HTTP_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::HttpRegular).is_empty();
+            let grpc = has(GRPC_REGULAR_FAMILY)
+                && !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty();
+            let pool = match (http, grpc) {
+                (true, false) => Some(RoutingPool::HttpRegular),
+                (false, true) => Some(RoutingPool::GrpcPipelineRegular),
+                _ => None,
+            };
+            if let Some(pool) = pool.filter(|&pool| {
+                !self
+                    .2
+                    .as_ref()
+                    .is_some_and(|holds| holds.has_other(model, pool))
+            }) {
+                hand(Phase::Single, &[snapshot.lent(pool)]);
+            }
         }
-        let http = has(HTTP_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::HttpRegular).is_empty();
-        let grpc =
-            has(GRPC_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty();
-        let pool = match (http, grpc) {
-            (true, false) => RoutingPool::HttpRegular,
-            (false, true) => RoutingPool::GrpcPipelineRegular,
-            _ => return,
-        };
-        if self
-            .2
-            .as_ref()
-            .is_some_and(|holds| holds.has_other(model, pool))
-        {
-            return;
-        }
-        hand(Phase::Single, &[snapshot.lent(pool)]);
+        self.hand_pairs(mounted, model, &snapshot, hand);
     }
 }
 

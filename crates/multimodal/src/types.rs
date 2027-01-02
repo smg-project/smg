@@ -52,10 +52,13 @@ pub enum ImageDetail {
 }
 
 impl ImageDetail {
-    /// Parse an OpenAI or MiniMax detail string (`auto`, `default`, `low`, or `high`)
-    /// case-insensitively, mapping `"default"` to [`ImageDetail::Auto`].
+    /// Parse an OpenAI or MiniMax detail string (`auto`, `default`, `original`, `low`, or `high`)
+    /// case-insensitively, mapping `"default"` and `"original"` to [`ImageDetail::Auto`].
     pub fn parse(raw: &str) -> Option<Self> {
-        if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") {
+        if raw.eq_ignore_ascii_case("auto")
+            || raw.eq_ignore_ascii_case("default")
+            || raw.eq_ignore_ascii_case("original")
+        {
             Some(Self::Auto)
         } else if raw.eq_ignore_ascii_case("low") {
             Some(Self::Low)
@@ -217,6 +220,7 @@ pub struct ImageFrame {
     from_pixels: bool,
     minimax_resize: bool,
     minimax_sglang_resize: bool,
+    source_resized: bool,
     pub(crate) header_orientation: Option<image::metadata::Orientation>,
 }
 
@@ -485,6 +489,7 @@ impl ImageFrame {
             from_pixels: true,
             minimax_resize: false,
             minimax_sglang_resize: false,
+            source_resized: false,
             header_orientation: None,
         }
     }
@@ -499,6 +504,28 @@ impl ImageFrame {
         size: ImageSize,
         max_long_side_pixel: Option<u32>,
     ) -> Self {
+        let source_resized = max_long_side_pixel
+            .is_some_and(|cap| crate::media::exceeds_long_side_cap(&raw_bytes, cap));
+        Self::encoded_with_resize(
+            raw_bytes,
+            detail,
+            source,
+            hash,
+            size,
+            max_long_side_pixel,
+            source_resized,
+        )
+    }
+
+    pub(crate) fn encoded_with_resize(
+        raw_bytes: bytes::Bytes,
+        detail: ImageDetail,
+        source: ImageSource,
+        hash: String,
+        size: ImageSize,
+        max_long_side_pixel: Option<u32>,
+        source_resized: bool,
+    ) -> Self {
         Self {
             decoded: OnceCell::new(),
             size,
@@ -511,6 +538,7 @@ impl ImageFrame {
             from_pixels: false,
             minimax_resize: false,
             minimax_sglang_resize: false,
+            source_resized,
             header_orientation: None,
         }
     }
@@ -629,6 +657,23 @@ impl ImageFrame {
 
     pub fn raw_bytes(&self) -> &[u8] {
         &self.raw_bytes
+    }
+
+    /// Whether decoded pixels are resized relative to [`Self::raw_bytes`].
+    pub fn is_resized(&self) -> bool {
+        self.source_resized || self.minimax_resize || self.minimax_sglang_resize
+    }
+
+    /// Encoded bytes matching [`Self::size`]: [`Self::raw_bytes`] when unresized, or a lossless PNG
+    /// of the resized pixels otherwise.
+    pub fn resized_wire_bytes(&self) -> Result<bytes::Bytes, MediaConnectorError> {
+        if !self.is_resized() {
+            return Ok(self.raw_bytes.clone());
+        }
+        let image = self.image()?;
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut encoded, image::ImageFormat::Png)?;
+        Ok(bytes::Bytes::from(encoded.into_inner()))
     }
 
     pub fn source(&self) -> &ImageSource {
@@ -1333,6 +1378,62 @@ mod tests {
         assert!(
             execution::whole_tasks_counted() <= before,
             "a failed call left its photos counted as asked of the pool"
+        );
+    }
+
+    #[test]
+    fn encoded_frame_with_cap_reencodes_resized_wire_bytes_matching_size() {
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(2048, 1024)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .expect("encode RGB fixture");
+        let raw: bytes::Bytes = encoded.into_inner().into();
+        let capped = ImageFrame::encoded(
+            raw.clone(),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            String::new(),
+            ImageSize::new(1008, 504),
+            Some(1008),
+        );
+        assert!(capped.is_resized());
+        let wire = capped.resized_wire_bytes().expect("encode capped wire");
+        assert_ne!(wire.as_ptr(), capped.raw_bytes.as_ptr());
+        let decoded = image::load_from_memory(&wire).expect("decode capped wire");
+        assert_eq!((decoded.width(), decoded.height()), (1008, 504));
+
+        let nonbinding = ImageFrame::encoded(
+            raw.clone(),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            String::new(),
+            ImageSize::new(2048, 1024),
+            Some(3584),
+        );
+        assert!(!nonbinding.is_resized());
+        assert_eq!(
+            nonbinding
+                .resized_wire_bytes()
+                .expect("nonbinding wire")
+                .as_ptr(),
+            nonbinding.raw_bytes.as_ptr()
+        );
+
+        let uncapped = ImageFrame::encoded(
+            raw,
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            String::new(),
+            ImageSize::new(2048, 1024),
+            None,
+        );
+        assert!(!uncapped.is_resized());
+        assert_eq!(
+            uncapped
+                .resized_wire_bytes()
+                .expect("uncapped wire")
+                .as_ptr(),
+            uncapped.raw_bytes.as_ptr()
         );
     }
 }

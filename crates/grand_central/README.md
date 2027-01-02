@@ -8,9 +8,9 @@ It runs inside the SMG gateway, in a standalone controller that several gateways
 
 | Mode | Who chooses the worker | Who keeps the worker list | How to turn it on |
 |---|---|---|---|
-| The gateway's [built-in policies](docs/glossary.md#first-words) | The gateway | The gateway | Nothing: `--grand-central` is `off` by default. |
-| Grand Central in the gateway | Grand Central, inside the gateway | The gateway | `--grand-central on` |
-| Grand Central in a controller: *remote mode*, a preview | The controller, for every gateway; a gateway decides by itself [when no usable answer comes in time](docs/run-as-a-service.md#4-what-the-gateway-still-decides-by-itself). | The controller | `--grand-central on --grand-central-address HOST:PORT` |
+| The gateway's [built-in policies](docs/glossary.md#first-words) | The gateway | The gateway | `--grand-central off` (kept for this release) |
+| Grand Central in the gateway | Grand Central, inside the gateway | The gateway | Nothing: `--grand-central` is `on` by default. |
+| Grand Central in a controller: *remote mode*, a preview | The controller, for every gateway; a gateway decides by itself [when no usable answer comes in time](docs/run-as-a-service.md#4-what-the-gateway-still-decides-by-itself). | The controller | `--grand-central-address HOST:PORT` |
 
 The *worker list* is the set of workers to choose from: whoever keeps it registers or discovers the workers, and checks their health.
 

@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   effective-configuration:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - name: Report effective AMD gates without allocating a GPU

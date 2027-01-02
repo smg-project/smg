@@ -27,8 +27,8 @@ use crate::{
     model_card::ModelCard,
     profile::ProviderProfile,
     routing_marker::{
-        fnv1a, fold_capped, fold_sampled, fold_value, push_marker, FNV_OFFSET, PART_DIGEST_BYTES,
-        PART_MARKERS_A_REQUEST,
+        fnv1a, fold_capped, fold_sampled, fold_url_budgeted, fold_value, push_marker, FNV_OFFSET,
+        MAX_NORMALIZED_URL_BYTES, PART_DIGEST_BYTES, PART_MARKERS_A_REQUEST,
     },
     validated::Normalizable,
 };
@@ -1642,9 +1642,10 @@ fn marked_routing_text(system: Option<&SystemContent>, messages: &[InputMessage]
 #[cold]
 fn push_block_marker(buffer: &mut String, block: MarkedBlock<'_>) {
     let mut budget = PART_DIGEST_BYTES;
+    let mut urls = MAX_NORMALIZED_URL_BYTES;
     let digest = match block {
-        MarkedBlock::Image(image) => fold_image_block(FNV_OFFSET, image, &mut budget),
-        MarkedBlock::Document(doc) => fold_document_block(FNV_OFFSET, doc, &mut budget),
+        MarkedBlock::Image(image) => fold_image_block(FNV_OFFSET, image, &mut budget, &mut urls),
+        MarkedBlock::Document(doc) => fold_document_block(FNV_OFFSET, doc, &mut budget, &mut urls),
         MarkedBlock::ContainerUpload(upload) => {
             fold_container_upload(FNV_OFFSET, upload, &mut budget)
         }
@@ -1655,7 +1656,7 @@ fn push_block_marker(buffer: &mut String, block: MarkedBlock<'_>) {
     push_marker(buffer, digest);
 }
 
-fn fold_image_block(state: u64, image: &ImageBlock, budget: &mut usize) -> u64 {
+fn fold_image_block(state: u64, image: &ImageBlock, budget: &mut usize, urls: &mut usize) -> u64 {
     match &image.source {
         ImageSource::Base64 { media_type, data } => {
             let state = fnv1a(state, b"image_base64");
@@ -1663,7 +1664,9 @@ fn fold_image_block(state: u64, image: &ImageBlock, budget: &mut usize) -> u64 {
             let state = fold_capped(state, media_type, budget, cap);
             fold_sampled(state, data, budget)
         }
-        ImageSource::Url { url } => fold_sampled(fnv1a(state, b"image_url"), url, budget),
+        ImageSource::Url { url } => {
+            fold_url_budgeted(fnv1a(state, b"image_url"), url, budget, urls)
+        }
         ImageSource::File { file_id } => fold_sampled(fnv1a(state, b"image_file"), file_id, budget),
     }
 }
@@ -1672,7 +1675,12 @@ fn fold_container_upload(state: u64, upload: &ContainerUploadParam, budget: &mut
     fold_sampled(fnv1a(state, b"container_upload"), &upload.file_id, budget)
 }
 
-fn fold_document_block(state: u64, doc: &DocumentBlock, budget: &mut usize) -> u64 {
+fn fold_document_block(
+    state: u64,
+    doc: &DocumentBlock,
+    budget: &mut usize,
+    urls: &mut usize,
+) -> u64 {
     let mut state = fnv1a(state, b"document");
     let meta_cap = (*budget / 8).min(64);
     if let Some(title) = &doc.title {
@@ -1689,7 +1697,9 @@ fn fold_document_block(state: u64, doc: &DocumentBlock, budget: &mut usize) -> u
             fold_sampled(state, data, budget)
         }
         DocumentSource::Text { data } => fold_sampled(fnv1a(state, b"doc_text"), data, budget),
-        DocumentSource::Url { url } => fold_sampled(fnv1a(state, b"doc_url"), url, budget),
+        DocumentSource::Url { url } => {
+            fold_url_budgeted(fnv1a(state, b"doc_url"), url, budget, urls)
+        }
         DocumentSource::File { file_id } => {
             fold_sampled(fnv1a(state, b"doc_file"), file_id, budget)
         }
@@ -1726,10 +1736,10 @@ fn fold_document_block(state: u64, doc: &DocumentBlock, budget: &mut usize) -> u
                                 fold_sampled(fnv1a(state, &[0]), &text.text, &mut own)
                             }
                             InputContentBlock::Image(image) => {
-                                fold_image_block(fnv1a(state, &[1]), image, &mut own)
+                                fold_image_block(fnv1a(state, &[1]), image, &mut own, urls)
                             }
                             InputContentBlock::Document(nested) => {
-                                fold_document_block(fnv1a(state, &[2]), nested, &mut own)
+                                fold_document_block(fnv1a(state, &[2]), nested, &mut own, urls)
                             }
                             InputContentBlock::ContainerUpload(upload) => {
                                 fold_container_upload(fnv1a(state, &[3]), upload, &mut own)
@@ -8642,6 +8652,137 @@ mod tests {
         assert!(make(json!(next_turn))
             .routing_text()
             .starts_with(&make(json!(forty(40))).routing_text()));
+    }
+
+    #[test]
+    fn routing_text_ignores_presigned_signatures_on_image_and_document_urls() {
+        let make = |content: Value| -> CreateMessageRequest {
+            serde_json::from_value(json!({
+                "model": "claude-sonnet-4-5-20250929",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": content}]
+            }))
+            .unwrap()
+        };
+        let img = |url: &str| json!({"type": "image", "source": {"type": "url", "url": url}});
+        let doc = |url: &str| json!({"type": "document", "source": {"type": "url", "url": url}});
+
+        for (signed_a, signed_b, unsigned) in [
+            (
+                "https://b.s3.amazonaws.com/p.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=3600&X-Amz-Signature=aaa",
+                "https://b.s3.amazonaws.com/p.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=600&X-Amz-Signature=bbb",
+                "https://b.s3.amazonaws.com/p.png",
+            ),
+            (
+                "https://storage.googleapis.com/b/p.png?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Expires=3600&X-Goog-Signature=111",
+                "https://storage.googleapis.com/b/p.png?GoogleAccessId=svc&Expires=1700000000&Signature=222",
+                "https://storage.googleapis.com/b/p.png",
+            ),
+            (
+                "https://acct.blob.core.windows.net/c/p.png?sv=2022-11-02&sp=r&st=2026-01-01&se=2026-01-02&sig=aaa",
+                "https://acct.blob.core.windows.net/c/p.png?sv=2022-11-02&sp=r&st=2026-01-03&se=2026-01-04&sig=bbb",
+                "https://acct.blob.core.windows.net/c/p.png",
+            ),
+        ] {
+            let expected_img = make(json!([img(unsigned)])).routing_text();
+            assert_eq!(make(json!([img(signed_a)])).routing_text(), expected_img);
+            assert_eq!(make(json!([img(signed_b)])).routing_text(), expected_img);
+
+            let expected_doc = make(json!([doc(unsigned)])).routing_text();
+            assert_eq!(make(json!([doc(signed_a)])).routing_text(), expected_doc);
+            assert_eq!(make(json!([doc(signed_b)])).routing_text(), expected_doc);
+        }
+
+        assert_ne!(
+            make(json!([img(
+                "https://b.s3.amazonaws.com/p.png?versionId=v1&X-Amz-Signature=a"
+            )]))
+            .routing_text(),
+            make(json!([img(
+                "https://b.s3.amazonaws.com/p.png?versionId=v2&X-Amz-Signature=a"
+            )]))
+            .routing_text()
+        );
+        assert_ne!(
+            make(json!([doc("https://example.com/report.pdf?id=1")])).routing_text(),
+            make(json!([doc("https://example.com/report.pdf?id=2")])).routing_text()
+        );
+
+        let count_a: CountMessageTokensRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "messages": [{"role": "user", "content": [img("https://b.s3.amazonaws.com/p.png?X-Amz-Signature=aaa")]}]
+        }))
+        .unwrap();
+        let count_b: CountMessageTokensRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "messages": [{"role": "user", "content": [img("https://b.s3.amazonaws.com/p.png?X-Amz-Signature=bbb")]}]
+        }))
+        .unwrap();
+        assert_eq!(count_a.routing_text(), count_b.routing_text());
+    }
+
+    #[test]
+    fn routing_text_shares_url_normalization_budget_across_nested_document_blocks() {
+        let make_doc = |urls: Vec<String>| -> String {
+            let blocks: Vec<Value> = urls
+                .into_iter()
+                .map(|url| json!({"type": "image", "source": {"type": "url", "url": url}}))
+                .collect();
+            let req: CreateMessageRequest = serde_json::from_value(json!({
+                "model": "claude-sonnet-4-5-20250929",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": [
+                    {"type": "document", "source": {"type": "content", "content": blocks}}
+                ]}]
+            }))
+            .unwrap();
+            req.routing_text()
+        };
+
+        // Small nested signed URLs fit inside the shared 16 KiB marker budget and normalize.
+        let small_unsigned: Vec<String> = (0..4)
+            .map(|i| format!("https://b.s3.amazonaws.com/{i}.png"))
+            .collect();
+        let small_signed: Vec<String> = (0..4)
+            .map(|i| {
+                format!(
+                    "https://b.s3.amazonaws.com/{i}.png?X-Amz-Expires=3600&X-Amz-Signature=s{i}"
+                )
+            })
+            .collect();
+        assert_eq!(make_doc(small_signed), make_doc(small_unsigned));
+
+        // Three ~6 KiB URLs exceed the shared 16 KiB budget on the third child, which falls back
+        // to verbatim sampling while the first two still normalize.
+        let pad = "p".repeat(6000);
+        let u0_a = format!("https://b.s3.amazonaws.com/{pad}/0.png?X-Amz-Signature=aaa");
+        let u0_b = format!("https://b.s3.amazonaws.com/{pad}/0.png?X-Amz-Signature=zzz");
+        let u1 = format!("https://b.s3.amazonaws.com/{pad}/1.png?X-Amz-Signature=bbb");
+        let u2_a = format!("https://b.s3.amazonaws.com/{pad}/2.png?X-Amz-Signature=ccc");
+        let u2_b = format!("https://b.s3.amazonaws.com/{pad}/2.png?X-Amz-Signature=dddddddddd");
+        assert_eq!(
+            make_doc(vec![u0_a.clone(), u1.clone(), u2_a.clone()]),
+            make_doc(vec![u0_b, u1.clone(), u2_a.clone()]),
+            "nested URLs within the shared normalization budget must still normalize"
+        );
+        assert_ne!(
+            make_doc(vec![u0_a.clone(), u1.clone(), u2_a]),
+            make_doc(vec![u0_a, u1, u2_b]),
+            "nested URL past the shared normalization budget must fall back to fold_sampled"
+        );
+
+        // 64 sampled children (8-byte digest share each) still respect the shared budget.
+        let mut sixty_four_a: Vec<String> = (0..64)
+            .map(|i| format!("https://b.s3.amazonaws.com/{pad}/{i:02}.png?X-Amz-Signature=aaa"))
+            .collect();
+        let mut sixty_four_b = sixty_four_a.clone();
+        sixty_four_b[63] =
+            format!("https://b.s3.amazonaws.com/{pad}/63.png?X-Amz-Signature=bbbbbbbbbb");
+        assert_ne!(
+            make_doc(std::mem::take(&mut sixty_four_a)),
+            make_doc(sixty_four_b),
+            "64th nested URL past the shared budget must fall back to fold_sampled"
+        );
     }
 
     #[test]

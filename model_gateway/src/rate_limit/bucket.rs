@@ -9,6 +9,7 @@ use std::{
 use parking_lot::{Mutex, MutexGuard};
 
 use super::policy::ScopeLimits;
+use crate::sync_barrier::SyncBox;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScopeDryRun {
@@ -33,7 +34,7 @@ pub(crate) struct ScopeBucket {
     created_at: Instant,
     /// Nanoseconds since `created_at` at last touch. The sweep reads it without locking `state`.
     last_touched_ns: AtomicU64,
-    successor: OnceLock<Arc<ScopeBucket>>,
+    successor: OnceLock<SyncBox<Arc<ScopeBucket>>>,
 }
 
 impl ScopeBucket {
@@ -62,7 +63,7 @@ impl ScopeBucket {
     }
 
     fn succeeded_by(&self, successor: Arc<ScopeBucket>) {
-        let _first_name_stands = self.successor.set(successor);
+        let _first_name_stands = self.successor.set(SyncBox::new(successor));
     }
 
     /// Read each successor under the lock [`Self::with_limits`] holds when setting it. Refill first
@@ -71,7 +72,7 @@ impl ScopeBucket {
         let mut bucket = Arc::clone(self);
         loop {
             let mut state = bucket.lock_and_refill();
-            let Some(next) = bucket.successor.get().map(Arc::clone) else {
+            let Some(next) = bucket.successor.get().map(|next| Arc::clone(next)) else {
                 bucket.settle_tokens(&mut state, delta);
                 return;
             };

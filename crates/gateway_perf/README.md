@@ -259,12 +259,15 @@ to 8 cores, over the five paths ((max - min) / median of the per-side repeats):
 
 ## The pull-request job (advisory)
 
-`.github/workflows/benchmark-gateway-perf.yml` runs `gateway-perf cpu` on every pull
-request that touches `model_gateway/` or `crates/` (tests and benches excluded): the merge
+`.github/workflows/benchmark-gateway-perf.yml` runs `gateway-perf cpu` on pull
+requests that touch `model_gateway/` or `crates/` (tests, benches, fuzzers, and packages
+neither the default gateway nor the bed links — `model_gateway/integration`,
+`model_gateway/test_harness`, `crates/engine_servicer`, `crates/gateway_api`,
+`crates/gateway_e2e`, `crates/grand_central_perf` — excluded): the merge
 commit's first parent against the pull request, built by the same cargo line (`perf-build`'s),
 on the chat, stream and tools paths, 4,000 requests per cell at half the bed's rates, 3+3 interleaved cells, judged by
 `.github/bench-gates/gateway-perf.toml` (allocation calls, KiB and user instructions at 2 %,
-anonymous RSS at 10 %; the whole RSS, its peak, its file part, CPU time and cycles report only). The
+anonymous RSS at 10 %; the whole RSS, its peak, its file part, CPU time and cycles report only). When both gateway binaries load the same ELF image, no bed or gate file changed, and the pull request does not carry `ci:full`, the job skips the helper builds and the bed run without posting a fresh comment (updating an earlier bot comment if one stands). The
 job copies both gateway binaries right before it measures, so both files are in the
 page cache, written the same way, when the cells start. The job is ADVISORY: the tables go to the step
 summary, to a comment on the pull request when the token may write one, and to the

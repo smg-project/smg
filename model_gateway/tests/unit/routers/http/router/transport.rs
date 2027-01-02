@@ -631,7 +631,7 @@ async fn streaming_transcription(
         scope: None,
     };
     upstream
-        .transcription(&attempt, placed, guard, router.max_payload_size)
+        .transcription(&attempt, placed, (guard, None), router.max_payload_size)
         .await
 }
 

@@ -415,7 +415,7 @@ async fn a_backpressured_transcription_stream_charges_breaker_before_disconnect_
         worker_reply(reqwest::Response::from(upstream)),
         &worker,
         placement::RequestEnd::default(),
-        load_guard,
+        (load_guard, None),
         outcome,
         ledger.charges().clone(),
         Instant::now(),

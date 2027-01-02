@@ -240,6 +240,27 @@ fn http_dispatch_retries_failed_model_and_fleet_builds_with_the_installed_regist
 }
 
 #[test]
+fn shadow_policy_refresh_keeps_the_selected_registration_and_its_fence() {
+    let registry = WorkerRegistry::<Fallible>::new();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://shadow:1")
+            .model(ModelCard::new("m"))
+            .label(crate::labels::SHADOW_LABEL, "trial")
+            .build(),
+    );
+    registry.register(worker.clone()).unwrap();
+    let original = registry.shadow_sets("m").unwrap();
+    let gate = tracked_http_gate(&original["trial"].0, &worker);
+    fence_http(&registry, worker.url());
+    registry.publish_shadow_sets_again();
+    let updated = registry.shadow_sets("m").unwrap();
+    assert!(!Arc::ptr_eq(&original["trial"], &updated["trial"]));
+    let current = tracked_http_gate(&updated["trial"].0, &worker);
+    assert!(Arc::ptr_eq(gate, current));
+    assert!(current.clone().try_reserve().is_none());
+}
+
+#[test]
 fn failed_detach_publication_cannot_poison_surviving_bindings() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 

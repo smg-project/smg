@@ -13,7 +13,8 @@ use smg_grand_central::{
 };
 use tracing::{debug, info, warn};
 
-use crate::{policies::LentTrees, routers::common::snapshot::WorkerRegistry};
+use super::lent_trees::LentTrees;
+use crate::routers::common::snapshot::WorkerRegistry;
 
 /// `labels` maps exact model IDs to policy preset names; the second argument is the generation.
 pub(crate) type Respec = Box<

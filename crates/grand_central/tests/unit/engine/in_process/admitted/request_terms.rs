@@ -2490,7 +2490,7 @@ fn returning_starved_turn_skips_usable_check_under_request_limit() {
                         "priority": -1,
                         "size": 16,
                         "timeout_ms": 600_000,
-                        "starvation_threshold_ms": 5_000,
+                        "starvation_threshold_ms": 1_000,
                         "order": order
                     }]
                 }
@@ -2528,8 +2528,11 @@ fn returning_starved_turn_skips_usable_check_under_request_limit() {
             p.ended(Side::Single, ok);
         }
         assert!(!engine.tickets.turned_for(tickets[0].id, MODEL, 1));
-        engine.sweep(Instant::now() + Duration::from_secs(10));
+        let first_aged = Instant::now() + Duration::from_secs(2);
+        engine.sweep(first_aged);
         assert!(engine.tickets.turned_for(tickets[0].id, MODEL, 1));
+        assert!(!engine.tickets.turned_for(tickets[1].id, MODEL, 1));
+        engine.sweep(first_aged + Duration::from_secs(1));
         assert!(engine.tickets.turned_for(tickets[1].id, MODEL, 1));
         report([10, 0]);
         let placed =

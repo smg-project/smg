@@ -5,6 +5,8 @@ mod control_plane_key_file_startup_test;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod controller_routers_startup_test;
 mod dp_aware_startup_test;
+#[cfg(unix)]
+mod drain_under_load_startup_test;
 mod health_check_knobs_startup_test;
 mod listener_ports_startup_test;
 mod log_dir_startup_test;
@@ -16,6 +18,7 @@ mod policy_spec_watch_startup_test;
 mod prefill_admission_beside_a_spec_startup_test;
 mod priority_scheduler_config_startup_test;
 mod rdma_listen_ip_startup_test;
+mod runtime_worker_threads_startup_test;
 mod secrets_auto_reload_startup_test;
 mod secrets_reload_startup_test;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
