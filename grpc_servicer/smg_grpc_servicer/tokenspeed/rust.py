@@ -692,13 +692,23 @@ def kv_events_unpublishable(server_args: Any, model_config: Any = None) -> str |
     )
 
 
-def _tcp_port(endpoint: str) -> int | None:
+_EXCLUDE_PORT_LABEL = (
+    f"servicer handshake/metrics port ({HANDSHAKE_PORT_ENV} / {METRICS_PORT_FLAG})"
+)
+
+
+def _tcp_raw_port(endpoint: str) -> str | None:
     if not endpoint.startswith("tcp://"):
         return None
     host, raw_port = split_tcp_host_port(endpoint)
     if not host or (":" in host and not endpoint.startswith("tcp://[")):
         return None
-    return parse_tcp_port(raw_port)
+    return raw_port
+
+
+def _is_numeric_port(raw: str) -> bool:
+    digits = raw[1:] if raw[:1] in "+-" else raw
+    return bool(digits) and digits.isascii() and digits.isdigit()
 
 
 def _reserved_port_labels(
@@ -708,7 +718,7 @@ def _reserved_port_labels(
     dist_raw = str(getattr(server_args, "dist_init_addr", None) or "").strip()
     dist = None
     if dist_raw and not positive_int(getattr(server_args, "node_rank", None)):
-        dist = _tcp_port(dist_raw if "://" in dist_raw else f"tcp://{dist_raw}")
+        dist = parse_tcp_port(_tcp_raw_port(dist_raw if "://" in dist_raw else f"tcp://{dist_raw}"))
     raw_boot = getattr(server_args, "disaggregation_bootstrap_port", None)
     boot = () if isinstance(raw_boot, bool) else bootstrap_ports(server_args)
     peer = None if mode == "encode" else getattr(server_args, "peer_prefix_port", None)
@@ -720,10 +730,10 @@ def _reserved_port_labels(
         *(("--metrics-port", p) for p in engine_metrics_ports(server_args)),
         ("--peer-prefix-port", peer),
         ("--dist-init-addr", dist),
-        *(("reserved servicer port", p) for p in exclude),
+        *((_EXCLUDE_PORT_LABEL, p) for p in exclude),
     ):
         if (port := positive_int(raw)) and port <= 65535:
-            if flag != "reserved servicer port" or port not in labels:
+            if flag != _EXCLUDE_PORT_LABEL or port not in labels:
                 labels.setdefault(port, []).append(flag)
     return labels
 
@@ -743,7 +753,16 @@ def validate_kv_events_ports(server_args: Any, *, exclude: Iterable[int | None] 
     dp_size = view.attention_dp_size or 1
     labels, blocks = _reserved_port_labels(server_args, exclude), []
     for field, ep in (("endpoint", cfg.endpoint), ("replay_endpoint", cfg.replay_endpoint)):
-        if (base := _tcp_port(ep)) is None:
+        if (raw_port := _tcp_raw_port(ep)) is None:
+            continue
+        if (base := parse_tcp_port(raw_port, allow_zero=True)) is None:
+            if _is_numeric_port(raw_port):
+                raise ServicerConfigError(
+                    f"--kv-events-config {field}={ep!r} (dp_size={dp_size}) has invalid TCP port "
+                    f"{raw_port!r} (must be 0..65535)"
+                )
+            continue
+        if base == 0:
             continue
         last = base + dp_size - 1
         span = f"{base}..{last}" if dp_size > 1 else str(base)

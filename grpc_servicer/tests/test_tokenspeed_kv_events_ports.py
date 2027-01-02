@@ -23,7 +23,7 @@ import pytest
 pytest.importorskip("smg_grpc_proto")
 
 from smg_grpc_servicer import rust_lifecycle  # noqa: E402
-from smg_grpc_servicer.tokenspeed import rust  # noqa: E402
+from smg_grpc_servicer.tokenspeed import kv_events, rust  # noqa: E402
 
 
 @dataclasses.dataclass
@@ -103,36 +103,40 @@ def test_reserved_ports_and_auto_allocation_cover_peer_prefix_metrics_dist_init_
     monkeypatch.setattr(rust_lifecycle, "_bindable", lambda _port: True)
 
     args = _Args(
-        port=20001,
-        grpc_port=20002,
+        port=20000,
+        grpc_port=20010,
         mapping=_dp(4),
         disaggregation_mode="prefill",
-        disaggregation_bootstrap_port=20003,
-        peer_prefix_port=20010,
+        disaggregation_bootstrap_port=20020,
+        peer_prefix_port=20030,
         enable_metrics=True,
-        metrics_port=20020,
-        dist_init_addr="127.0.0.1:20030",
+        metrics_port=20040,
+        dist_init_addr="127.0.0.1:20050",
     )
     assert set(rust.TokenSpeedLauncher().listener_ports(args)) == {
-        20002,
-        20003,
         20010,
         20020,
         20030,
+        20040,
+        20050,
     }
 
-    # Each candidate below overlaps one distinct reserved port across [base, base + 4).
+    # Reserved ports are spaced 10 apart (> dp_size=4) so each candidate overlaps
+    # exactly one reservation and fails if that single exclusion is missing.
     draws = iter(
         [
-            19998,  # 19998..20001 -> collides with --port (20001)
-            19999,  # 19999..20002 -> collides with --grpc-port (20002)
-            20000,  # 20000..20003 -> collides with --disaggregation-bootstrap-port (20003)
-            20007,  # 20007..20010 -> collides with --peer-prefix-port (20010)
-            20018,  # 20018..20021 -> collides with --metrics-port (20020)
-            20028,  # 20028..20031 -> collides with --dist-init-addr (20030)
+            19997,  # 19997..20000 -> collides only with --port (20000)
+            20007,  # 20007..20010 -> collides only with --grpc-port (20010)
+            20017,  # 20017..20020 -> collides only with --disaggregation-bootstrap-port (20020)
+            20027,  # 20027..20030 -> collides only with --peer-prefix-port (20030)
+            20037,  # 20037..20040 -> collides only with --metrics-port (20040)
+            20047,  # 20047..20050 -> collides only with --dist-init-addr (20050)
             20100,  # clean publisher block 20100..20103
-            20008,  # replay collides with --peer-prefix-port (20010)
-            20029,  # replay collides with --dist-init-addr (20030)
+            20008,  # replay collides only with --grpc-port (20010)
+            20018,  # replay collides only with --disaggregation-bootstrap-port (20020)
+            20028,  # replay collides only with --peer-prefix-port (20030)
+            20048,  # replay collides only with --dist-init-addr (20050)
+            20102,  # replay collides only with publisher block (20100..20103)
             20200,  # clean replay block 20200..20203
         ]
     )
@@ -324,7 +328,7 @@ def test_explicit_kv_events_dp4_colliding_with_bootstrap_port_fails_fast(monkeyp
             {"port": 50051, "mapping": _dp(4)},
             {"enable_kv_cache_events": True, "endpoint": "tcp://*:20005"},
             (20007,),
-            "20007",
+            r"20007.*SMG_TOKENSPEED_SERVICER_HANDSHAKE_PORT / --servicer-metrics-port",
         ),
         (
             {
@@ -417,6 +421,78 @@ def test_explicit_kv_events_endpoint_and_replay_overlap_and_port_overflow(monkey
     )
     with pytest.raises(rust_lifecycle.ServicerConfigError, match="65535..65536"):
         rust.default_kv_events_config(overflow_rep, environ={})
+
+
+@pytest.mark.parametrize(
+    ("dp_size", "cfg_kwargs", "expected_field"),
+    [
+        (1, {"enable_kv_cache_events": True, "endpoint": "tcp://*:65536"}, "endpoint"),
+        (
+            1,
+            {
+                "enable_kv_cache_events": True,
+                "endpoint": "tcp://*:20000",
+                "replay_endpoint": "tcp://*:70000",
+            },
+            "replay_endpoint",
+        ),
+        (1, {"enable_kv_cache_events": True, "endpoint": "tcp://[::]:65536"}, "endpoint"),
+        (1, {"enable_kv_cache_events": True, "endpoint": "tcp://*:-1"}, "endpoint"),
+        (1, {"enable_kv_cache_events": True, "endpoint": f"tcp://*:{'9' * 70}"}, "endpoint"),
+        (4, {"enable_kv_cache_events": True, "endpoint": "tcp://*:65536"}, "endpoint"),
+    ],
+    ids=[
+        "dp1-endpoint-65536",
+        "dp1-replay-70000",
+        "dp1-ipv6-65536",
+        "dp1-negative-port",
+        "dp1-oversized-digits",
+        "dp4-endpoint-65536",
+    ],
+)
+def test_explicit_kv_events_rejects_out_of_range_numeric_tcp_bases(
+    monkeypatch, dp_size, cfg_kwargs, expected_field
+):
+    """Explicit numeric TCP base ports outside 0..65535 fail fast for both
+    endpoint and replay_endpoint, including at DP=1."""
+    _no_model_guard(monkeypatch)
+    args = _Args(mapping=_dp(dp_size), kv_events_config=_kv_cfg(**cfg_kwargs))
+    with pytest.raises(rust_lifecycle.ServicerConfigError, match=expected_field):
+        rust.default_kv_events_config(args, environ={})
+
+
+def test_explicit_kv_events_boundary_port_65535_and_wildcard_at_dp1(monkeypatch):
+    """At DP=1, port 65535 on endpoint or replay_endpoint and non-numeric ZMQ
+    wildcard ports pass cleanly without false rejection."""
+    _no_model_guard(monkeypatch)
+    for cfg in (
+        _kv_cfg(enable_kv_cache_events=True, endpoint="tcp://*:65535"),
+        _kv_cfg(
+            enable_kv_cache_events=True,
+            endpoint="tcp://*:20000",
+            replay_endpoint="tcp://*:65535",
+        ),
+        _kv_cfg(enable_kv_cache_events=True, endpoint="tcp://*:*", replay_endpoint="tcp://*:*"),
+    ):
+        assert (
+            rust.default_kv_events_config(_Args(mapping=_dp(1), kv_events_config=cfg), environ={})
+            is None
+        )
+
+
+def test_quiet_log_is_silent_logger_with_full_interface(caplog):
+    """_QUIET_LOG implements the full logging.Logger API without emitting."""
+    assert isinstance(kv_events._QUIET_LOG, logging.Logger)
+    with caplog.at_level(logging.DEBUG):
+        kv_events._QUIET_LOG.debug("d")
+        kv_events._QUIET_LOG.info("i")
+        kv_events._QUIET_LOG.warning("w")
+        kv_events._QUIET_LOG.error("e")
+        kv_events._QUIET_LOG.critical("c")
+        cfg = _kv_cfg(enable_kv_cache_events=True, endpoint="tcp://*:20005")
+        resolved = kv_events.resolve_kv_events_config(_Args(kv_events_config=cfg), log=False)
+    assert resolved is not None and resolved.endpoint == "tcp://*:20005"
+    assert caplog.records == []
 
 
 @pytest.mark.parametrize(
@@ -531,14 +607,20 @@ def test_serve_rust_rejects_colliding_explicit_kv_events_before_server_bind(monk
         mapping=_dp(4),
         kv_events_config=_kv_cfg(enable_kv_cache_events=True, endpoint="tcp://*:20005"),
     )
-    with pytest.raises(rust_lifecycle.ServicerConfigError, match="20008"):
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError,
+        match=rf"20008.*{rust.HANDSHAKE_PORT_ENV}",
+    ):
         asyncio.run(rust.serve_rust(plain_args))
     assert built == []
 
     # 3. Collision with --servicer-metrics-port / SMG_TOKENSPEED_SERVICER_METRICS_PORT
     monkeypatch.delenv(rust.HANDSHAKE_PORT_ENV, raising=False)
     monkeypatch.setenv(rust.METRICS_PORT_ENV, "20006")
-    with pytest.raises(rust_lifecycle.ServicerConfigError, match="20006"):
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError,
+        match=rf"20006.*{rust.METRICS_PORT_FLAG}",
+    ):
         asyncio.run(rust.serve_rust(plain_args))
     assert built == []
 
