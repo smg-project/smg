@@ -196,16 +196,23 @@ DEV_OPT0_CFG=(
     --config 'profile.dev.package."*".opt-level=0'
     --config 'profile.dev.build-override.opt-level=0'
 )
+MULTIMODAL_OPT_CFG=(
+    --config 'profile.dev.package.llm-multimodal.opt-level=1'
+)
 
 run_commands() {
     local shard=$1 mode=$2 line cargo_args test_args commands needs status=0
     local cfg=()
-    # The `bindings` shard compiles the full gateway + PyO3 dependency graph to
-    # run 25 fast Rust unit tests (<0.1s), so optimizing dependencies and build
-    # scripts dominates the job without saving test runtime.
-    if [ "$shard" = bindings ]; then
-        cfg=("${DEV_OPT0_CFG[@]}")
-    fi
+    case "$shard" in
+        # Cold shards whose build dwarfs their test run: optimizing dependencies
+        # and build scripts costs minutes of build to save seconds of tests.
+        bindings|protocols|grand-central-subsets)
+            cfg=("${DEV_OPT0_CFG[@]}") ;;
+        # Workspace crates default to opt-level 0 in [profile.dev]; opt-level 1
+        # on llm-multimodal speeds its pixel and resampling test loops ~10x.
+        multimodal)
+            cfg=("${MULTIMODAL_OPT_CFG[@]}") ;;
+    esac
     needs=$(shard_row "$shard" | awk '{print $3}')
     # Assigned first: a process substitution would hide a failure of commands_of.
     commands=$(commands_of "$shard")

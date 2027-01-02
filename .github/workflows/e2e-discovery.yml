@@ -77,7 +77,10 @@ jobs:
       - name: Build smg and mock-worker
         run: |
           source "$HOME/.cargo/env"
-          cargo build -p smg -p mock-worker
+          cargo build \
+            --config 'profile.dev.package."*".opt-level=0' \
+            --config 'profile.dev.build-override.opt-level=0' \
+            -p smg -p mock-worker
           # Most of a debug binary is its debug info, which no lane reads.
           strip --strip-debug target/debug/smg target/debug/mock-worker
 
