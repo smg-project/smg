@@ -755,3 +755,59 @@ fn an_unfinished_frame_is_not_searched_from_its_head_again() {
     assert_eq!(dec.searched, 0);
     assert!(dec.flush().is_none());
 }
+
+#[test]
+fn sent_tail_tracks_short_chunks_and_distinguishes_single_crlf_from_blank_line() {
+    let mut short = SentTail::default();
+    assert!(short.on_frame_boundary(), "empty tail starts on boundary");
+    short.note(b"\n");
+    assert!(!short.on_frame_boundary(), "one LF is not a blank line");
+    short.note(b"\n");
+    assert!(
+        short.on_frame_boundary(),
+        "two 1-byte LF chunks complete a blank line"
+    );
+
+    let mut short_text = SentTail::default();
+    short_text.note(b"a");
+    short_text.note(b"b");
+    assert_eq!(short_text.as_slice(), b"ab");
+    assert!(!short_text.on_frame_boundary());
+
+    let mut single_crlf = SentTail::default();
+    single_crlf.note(b"data: {}\r\n");
+    assert!(
+        !single_crlf.on_frame_boundary(),
+        "lone CRLF is not a blank line"
+    );
+    single_crlf.note(b"\r\n");
+    assert!(
+        single_crlf.on_frame_boundary(),
+        "double CRLF across chunks completes a blank line"
+    );
+
+    let mut byte_by_byte = SentTail::default();
+    for b in *b"\r\n\r" {
+        byte_by_byte.note(&[b]);
+        assert!(!byte_by_byte.on_frame_boundary());
+    }
+    byte_by_byte.note(b"\n");
+    assert!(byte_by_byte.on_frame_boundary());
+    byte_by_byte.note(b"");
+    assert!(byte_by_byte.on_frame_boundary());
+}
+
+#[test]
+fn stream_failure_signal_travels_in_response_extensions() {
+    let signal = StreamFailureSignal::default();
+    assert!(!signal.told());
+    let mut response = axum::response::Response::new(Body::empty());
+    signal.carry(&mut response);
+    let carried = response
+        .extensions_mut()
+        .remove::<StreamFailureSignal>()
+        .expect("signal carried in extensions");
+    assert!(!carried.told());
+    signal.tell();
+    assert!(carried.told());
+}

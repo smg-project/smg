@@ -17,6 +17,7 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use smg_external_router::sse::StreamFailureSignal;
 
 use super::{
     logging::SpanDuty,
@@ -45,6 +46,7 @@ pub(crate) struct BodyDuties {
     /// Private: a failure handed through `hand` would be overwritten by `take`, and a carried cell
     /// handed too would sit inside its own mutex, a cycle only `take` breaks.
     failure: Option<BodyFailure>,
+    stream_failure: Option<StreamFailureSignal>,
 }
 
 #[cfg(test)]
@@ -74,31 +76,34 @@ impl BodyDuties {
     }
 
     pub(crate) fn take(response: &mut Response) -> Self {
-        let Some(DutySlot(cell)) = response.extensions_mut().remove::<DutySlot>() else {
-            return Self::default();
-        };
-        match Arc::try_unwrap(cell) {
-            Ok(cell) => {
-                let failed = cell.failed.load(Ordering::Acquire);
-                let mut duties = cell
-                    .duties
-                    .into_inner()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if failed {
-                    let word = BodyFailure::default();
-                    word.tell();
-                    duties.failure = Some(word);
+        let stream_failure = response.extensions_mut().remove::<StreamFailureSignal>();
+        let mut duties = match response.extensions_mut().remove::<DutySlot>() {
+            None => Self::default(),
+            Some(DutySlot(cell)) => match Arc::try_unwrap(cell) {
+                Ok(cell) => {
+                    let failed = cell.failed.load(Ordering::Acquire);
+                    let mut duties = cell
+                        .duties
+                        .into_inner()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if failed {
+                        let word = BodyFailure::default();
+                        word.tell();
+                        duties.failure = Some(word);
+                    }
+                    duties
                 }
-                duties
-            }
-            Err(shared) => {
-                let mut duties = std::mem::take(
-                    &mut *shared.duties.lock().unwrap_or_else(PoisonError::into_inner),
-                );
-                duties.failure = Some(BodyFailure(shared));
-                duties
-            }
-        }
+                Err(shared) => {
+                    let mut duties = std::mem::take(
+                        &mut *shared.duties.lock().unwrap_or_else(PoisonError::into_inner),
+                    );
+                    duties.failure = Some(BodyFailure(shared));
+                    duties
+                }
+            },
+        };
+        duties.stream_failure = stream_failure;
+        duties
     }
 }
 
@@ -144,6 +149,7 @@ pub(crate) struct EdgeBody {
     permit: Option<Box<dyn Permit>>,
     keep_alive: Option<KeepAlive>,
     failure: Option<BodyFailure>,
+    stream_failure: Option<StreamFailureSignal>,
     /// Whether a frame was ever asked for. A body dropped before any poll was never meant to
     /// be sent (the answer to a HEAD request), not cut short by the client.
     polled: bool,
@@ -170,6 +176,7 @@ impl EdgeBody {
             permit: duties.permit.take(),
             keep_alive: duties.keep_alive.take(),
             failure: duties.failure.take(),
+            stream_failure: duties.stream_failure.take(),
             polled: false,
             first_data_out: false,
             ended: false,
@@ -179,6 +186,14 @@ impl EdgeBody {
             body.finished_unpolled();
         }
         body
+    }
+
+    fn body_failed(&self) -> bool {
+        self.failure.as_ref().is_some_and(BodyFailure::told)
+            || self
+                .stream_failure
+                .as_ref()
+                .is_some_and(StreamFailureSignal::told)
     }
 
     fn release(&mut self) {
@@ -191,7 +206,7 @@ impl EdgeBody {
 
     fn finished(&mut self) {
         self.release();
-        if self.failure.as_ref().is_some_and(BodyFailure::told) {
+        if self.body_failed() {
             self.outcome.body_failed();
         } else {
             self.outcome.completed();
@@ -205,7 +220,7 @@ impl EdgeBody {
 
     fn finished_unpolled(&mut self) {
         self.release();
-        if self.failure.as_ref().is_some_and(BodyFailure::told) {
+        if self.body_failed() {
             self.outcome.body_failed();
         } else {
             self.outcome.completed();

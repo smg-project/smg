@@ -5,6 +5,7 @@ use axum::{
     http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
+use bytes::Bytes;
 use futures_util::StreamExt;
 use openai_protocol::{
     chat::ChatCompletionRequest, common::to_value_exact, model_type::Endpoint,
@@ -12,6 +13,7 @@ use openai_protocol::{
 };
 use serde::Serialize;
 use tokio_stream::wrappers::ReceiverStream;
+use tracing::{debug, warn, Instrument as _};
 
 use super::{
     context::{ComponentRefs, RequestContext, WorkerSelection},
@@ -30,7 +32,7 @@ use crate::{
         is_request_timeout, is_retryable_response, request_timeout_response, RetryExecutor,
         REQUEST_TIMEOUT_CODE,
     },
-    sse::{sse_channel, SseEncoder},
+    sse::{sse_channel, SentTail, SseEncoder, StreamFailureSignal},
     tenant::TenantRequestMeta,
     upstream_body,
     worker::{SelectWorkerRequest, WorkerSource},
@@ -79,30 +81,287 @@ struct StreamErrorDetail<'a> {
     code: Option<&'static str>,
 }
 
-/// Last four relayed bytes, enough to spot `\n\n` or `\r\n\r\n` across chunks.
-#[derive(Default)]
-struct SentTail {
-    bytes: [u8; 4],
-    len: usize,
+const DELIMITER_OVERLAP: usize = 3;
+const MAX_PENDING_FRAME_BYTES: usize = 1 << 20;
+
+fn is_event_stream_content_type(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
-impl SentTail {
-    fn note(&mut self, bytes: &[u8]) {
-        let fresh = &bytes[bytes.len().saturating_sub(4)..];
-        let keep = (4 - fresh.len()).min(self.len);
-        let kept_from = self.len - keep;
-        self.bytes.copy_within(kept_from..self.len, 0);
-        self.bytes[keep..keep + fresh.len()].copy_from_slice(fresh);
-        self.len = keep + fresh.len();
+/// Finds the first complete SSE blank-line delimiter in `buf` from `from`, holding back an
+/// ambiguous trailing `\r` at end-of-buffer so split `\r\n\r` + `\n` stays whole.
+fn find_frame_end(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut pos = from;
+    while let Some(rel) = buf
+        .get(pos..)
+        .and_then(|tail| memchr::memchr2(b'\n', b'\r', tail))
+    {
+        let i = pos + rel;
+        let rest = &buf[i..];
+        if rest.starts_with(b"\r\n\r\n") {
+            return Some((i, 4));
+        }
+        if rest.starts_with(b"\r\n\n") || rest.starts_with(b"\n\r\n") || rest.starts_with(b"\r\r\n")
+        {
+            return Some((i, 3));
+        }
+        if rest.starts_with(b"\n\n") {
+            return Some((i, 2));
+        }
+        if rest.starts_with(b"\r\n\r") && rest.len() > 3 {
+            return Some((i, 3));
+        }
+        if (rest.starts_with(b"\n\r") || rest.starts_with(b"\r\r")) && rest.len() > 2 {
+            return Some((i, 2));
+        }
+        pos = i + 1;
+    }
+    None
+}
+
+fn is_done_frame(frame: &[u8]) -> bool {
+    let mut saw_done = false;
+    for line in frame.split(|&b| b == b'\n' || b == b'\r') {
+        if line.is_empty() || line.starts_with(b":") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            let value = rest.strip_prefix(b" ").unwrap_or(rest);
+            if saw_done || value != b"[DONE]" {
+                return false;
+            }
+            saw_done = true;
+        } else if line == b"data" {
+            return false;
+        }
+    }
+    saw_done
+}
+
+enum ReadyFrames {
+    None,
+    One(Bytes),
+    Many(Vec<Bytes>),
+}
+
+impl ReadyFrames {
+    fn push(&mut self, bytes: Bytes) {
+        match std::mem::replace(self, Self::None) {
+            Self::None => *self = Self::One(bytes),
+            Self::One(first) => *self = Self::Many(vec![first, bytes]),
+            Self::Many(mut list) => {
+                list.push(bytes);
+                *self = Self::Many(list);
+            }
+        }
+    }
+}
+
+enum ReadyFramesIter {
+    None,
+    One(Option<Bytes>),
+    Many(std::vec::IntoIter<Bytes>),
+}
+
+impl Iterator for ReadyFramesIter {
+    type Item = Bytes;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::None => None,
+            Self::One(slot) => slot.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+impl IntoIterator for ReadyFrames {
+    type Item = Bytes;
+    type IntoIter = ReadyFramesIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::None => ReadyFramesIter::None,
+            Self::One(bytes) => ReadyFramesIter::One(Some(bytes)),
+            Self::Many(list) => ReadyFramesIter::Many(list.into_iter()),
+        }
+    }
+}
+
+/// Buffers incomplete SSE frames up to `max_pending` so a mid-frame cut drops truncated JSON
+/// while complete chunks forward zero-copy and frames beyond the bound pass through.
+struct FrameBuffer {
+    pending: Vec<u8>,
+    searched: usize,
+    max_pending: usize,
+    streaming_oversized: bool,
+    sent_tail: SentTail,
+    saw_done: bool,
+}
+
+impl FrameBuffer {
+    fn new(max_pending: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            searched: 0,
+            max_pending,
+            streaming_oversized: false,
+            sent_tail: SentTail::default(),
+            saw_done: false,
+        }
+    }
+
+    fn emit(&mut self, bytes: Bytes, out: &mut ReadyFrames) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.sent_tail.note(&bytes);
+        out.push(bytes);
+    }
+
+    fn push(&mut self, mut chunk: Bytes) -> ReadyFrames {
+        let mut out = ReadyFrames::None;
+        while !chunk.is_empty() {
+            if self.streaming_oversized {
+                let tail = self.sent_tail.as_slice();
+                let tail_overlap = tail.len().min(DELIMITER_OVERLAP);
+                let tail_suffix = &tail[tail.len() - tail_overlap..];
+                let head_len = chunk.len().min(4);
+                let mut bridge = [0_u8; DELIMITER_OVERLAP + 4];
+                bridge[..tail_overlap].copy_from_slice(tail_suffix);
+                bridge[tail_overlap..tail_overlap + head_len].copy_from_slice(&chunk[..head_len]);
+                let mut bpos = 0;
+                let mut crossed = None;
+                while let Some((pos, delim_len)) =
+                    find_frame_end(&bridge[..tail_overlap + head_len], bpos)
+                {
+                    if pos + delim_len >= tail_overlap {
+                        crossed = Some((pos + delim_len).saturating_sub(tail_overlap));
+                        break;
+                    }
+                    bpos = pos + delim_len;
+                }
+                if let Some(cut) = crossed {
+                    let finish = chunk.split_to(cut);
+                    self.emit(finish, &mut out);
+                    self.streaming_oversized = false;
+                    continue;
+                }
+                if let Some((pos, delim_len)) = find_frame_end(&chunk, 0) {
+                    let finish = chunk.split_to(pos + delim_len);
+                    self.emit(finish, &mut out);
+                    self.streaming_oversized = false;
+                    continue;
+                }
+                self.emit(chunk, &mut out);
+                break;
+            }
+
+            if self.pending.is_empty() {
+                let mut start = 0;
+                while let Some((end, delim_len)) = find_frame_end(&chunk[start..], 0) {
+                    let frame_end = start + end + delim_len;
+                    if is_done_frame(&chunk[start..frame_end]) {
+                        self.saw_done = true;
+                    }
+                    start = frame_end;
+                }
+                if start == chunk.len() {
+                    self.emit(chunk, &mut out);
+                    break;
+                }
+                if start > 0 {
+                    let complete = chunk.split_to(start);
+                    self.emit(complete, &mut out);
+                }
+                if chunk.len() > self.max_pending {
+                    self.emit(chunk, &mut out);
+                    self.streaming_oversized = true;
+                    break;
+                }
+                self.pending.extend_from_slice(&chunk);
+                self.searched = self.pending.len();
+                break;
+            }
+
+            let room = self.max_pending.saturating_sub(self.pending.len());
+            let take = if chunk.len() <= room {
+                chunk.len()
+            } else {
+                chunk.len().min(room + DELIMITER_OVERLAP)
+            };
+            let part = chunk.split_to(take);
+            self.pending.extend_from_slice(&part);
+
+            let mut start = 0;
+            let mut from = self.searched.saturating_sub(DELIMITER_OVERLAP);
+            while let Some((end, delim_len)) = find_frame_end(&self.pending[start..], from) {
+                let frame_end = start + end + delim_len;
+                if is_done_frame(&self.pending[start..frame_end]) {
+                    self.saw_done = true;
+                }
+                start = frame_end;
+                from = 0;
+            }
+            if start > 0 {
+                let complete = if start == self.pending.len() {
+                    std::mem::take(&mut self.pending)
+                } else {
+                    let rest = self.pending.split_off(start);
+                    std::mem::replace(&mut self.pending, rest)
+                };
+                self.searched = self.pending.len();
+                self.emit(Bytes::from(complete), &mut out);
+                if self.pending.len() > self.max_pending {
+                    let overflow = std::mem::take(&mut self.pending);
+                    self.searched = 0;
+                    self.emit(Bytes::from(overflow), &mut out);
+                    self.streaming_oversized = true;
+                }
+                continue;
+            }
+
+            if self.pending.len() > self.max_pending {
+                let overflow = std::mem::take(&mut self.pending);
+                self.searched = 0;
+                self.emit(Bytes::from(overflow), &mut out);
+                self.streaming_oversized = true;
+                continue;
+            }
+
+            self.searched = self.pending.len();
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Option<Bytes> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        self.searched = 0;
+        let tail = Bytes::from(std::mem::take(&mut self.pending));
+        self.sent_tail.note(&tail);
+        Some(tail)
+    }
+
+    fn discard_pending(&mut self) {
+        self.pending.clear();
+        self.searched = 0;
+    }
+
+    fn saw_done(&self) -> bool {
+        self.saw_done
     }
 
     fn on_frame_boundary(&self) -> bool {
-        let tail = &self.bytes[..self.len];
-        tail.is_empty() || tail.ends_with(b"\n\n") || tail.ends_with(b"\r\n\r\n")
+        self.sent_tail.on_frame_boundary()
     }
 }
 
-fn stream_error_frame(error: &reqwest::Error) -> bytes::Bytes {
+fn stream_error_frame(error: &reqwest::Error) -> Bytes {
     let message = format!("Stream error: {error}");
     let event = StreamErrorEvent {
         error: StreamErrorDetail {
@@ -114,55 +373,139 @@ fn stream_error_frame(error: &reqwest::Error) -> bytes::Bytes {
     let mut encoder = SseEncoder::new();
     encoder
         .encode_data(&event)
-        .unwrap_or_else(|_| bytes::Bytes::from_static(STREAM_ERROR_FALLBACK))
+        .unwrap_or_else(|_| Bytes::from_static(STREAM_ERROR_FALLBACK))
 }
 
-/// Relay an upstream SSE body, closing a mid-stream read error with a `stream_error` event and
-/// `[DONE]` on its own frame without the upstream URL.
-fn relayed_body(resp: reqwest::Response, status: StatusCode) -> Response {
+fn record_stream_error(model: &str, error: &reqwest::Error) {
+    let (error_type, reason) = if is_request_timeout(error) {
+        (
+            metrics_labels::ERROR_TIMEOUT,
+            metrics_labels::REASON_DEADLINE,
+        )
+    } else {
+        (
+            "streaming_error",
+            metrics_labels::REASON_TRANSPORT_DISCONNECT,
+        )
+    };
+    Metrics::record_router_error(
+        metrics_labels::ROUTER_OPENAI,
+        metrics_labels::BACKEND_EXTERNAL,
+        metrics_labels::CONNECTION_HTTP,
+        model,
+        metrics_labels::ENDPOINT_CHAT,
+        error_type,
+        reason,
+    );
+}
+
+/// Relay an upstream streaming body: SSE responses buffer incomplete frames and close mid-stream
+/// read errors with `stream_error` + `[DONE]` (suppressed after `[DONE]`); non-SSE bodies abort.
+fn relayed_body(resp: reqwest::Response, status: StatusCode, model: Arc<str>) -> Response {
     let content_type = resp.headers().get(CONTENT_TYPE).cloned();
+    let upstream_sse = match content_type.as_ref() {
+        Some(ct) => ct.to_str().is_ok_and(is_event_stream_content_type),
+        None => status.is_success(),
+    };
     let stream = resp.bytes_stream();
     let (tx, rx) = sse_channel();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
-    )]
-    tokio::spawn(async move {
+    let failure = upstream_sse.then(StreamFailureSignal::default);
+    let task_failure = failure.clone();
+    let task = async move {
         let mut s = stream;
-        let mut tail = SentTail::default();
+        if !upstream_sse {
+            while let Some(chunk) = s.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        if tx.send(Ok(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let e = e.without_url();
+                        tracing::Span::current().record("otel.status_code", "ERROR");
+                        warn!(model = %model, error = %e, "Upstream chat stream failed mid-body");
+                        record_stream_error(&model, &e);
+                        let _ = tx
+                            .send(Err(std::io::Error::other(format!("Stream error: {e}"))))
+                            .await;
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut frames = FrameBuffer::new(MAX_PENDING_FRAME_BYTES);
+        let mut completed = true;
         while let Some(chunk) = s.next().await {
             match chunk {
                 Ok(bytes) => {
-                    tail.note(&bytes);
-                    if tx.send(Ok(bytes)).await.is_err() {
+                    let mut client_left = false;
+                    for piece in frames.push(bytes) {
+                        if tx.send(Ok(piece)).await.is_err() {
+                            client_left = true;
+                            break;
+                        }
+                    }
+                    if client_left {
+                        completed = false;
                         break;
                     }
                 }
                 Err(e) => {
+                    completed = false;
+                    frames.discard_pending();
                     let e = e.without_url();
-                    if !tail.on_frame_boundary()
-                        && tx
-                            .send(Ok(bytes::Bytes::from_static(b"\n\n")))
-                            .await
-                            .is_err()
+                    if frames.saw_done() {
+                        debug!(
+                            model = %model,
+                            error = %e,
+                            "Upstream chat stream closed with error after [DONE]"
+                        );
+                        break;
+                    }
+                    tracing::Span::current().record("otel.status_code", "ERROR");
+                    warn!(model = %model, error = %e, "Upstream chat stream failed mid-body");
+                    record_stream_error(&model, &e);
+                    if let Some(signal) = &task_failure {
+                        signal.tell();
+                    }
+                    if !frames.on_frame_boundary()
+                        && tx.send(Ok(Bytes::from_static(b"\n\n"))).await.is_err()
                     {
                         break;
                     }
                     if tx.send(Ok(stream_error_frame(&e))).await.is_ok() {
-                        // Receiver dropped means the client already disconnected.
                         let _ = tx.send(Ok(SseEncoder::done())).await;
                     }
                     break;
                 }
             }
         }
-    });
+        if completed {
+            if let Some(tail) = frames.finish() {
+                let _ = tx.send(Ok(tail)).await;
+            }
+        }
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
+    )]
+    tokio::spawn(task.in_current_span());
     let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
     *response.status_mut() = status;
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        content_type.unwrap_or_else(|| HeaderValue::from_static("text/event-stream")),
-    );
+    if let Some(ct) = content_type {
+        response.headers_mut().insert(CONTENT_TYPE, ct);
+    } else if upstream_sse {
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    }
+    if let Some(signal) = failure {
+        signal.carry(&mut response);
+    }
     response
 }
 
@@ -345,7 +688,7 @@ pub(super) async fn route_chat(
                     // identify the operator's account, as on the Responses routes.
                     upstream_body::answer_error(resp, &model_name).await
                 } else if is_streaming {
-                    relayed_body(resp, status)
+                    relayed_body(resp, status, model_name)
                 } else {
                     buffered_body(resp, status).await
                 }

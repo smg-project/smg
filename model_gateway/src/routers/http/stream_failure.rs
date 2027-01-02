@@ -286,30 +286,10 @@ impl RelaySource {
     }
 }
 
-pub(crate) fn on_frame_boundary(tail: &[u8]) -> bool {
-    tail.is_empty() || tail.ends_with(b"\n\n") || tail.ends_with(b"\r\n\r\n")
-}
-
-/// Four inline bytes suffice to detect a blank line even when `\r\n\r\n` spans chunks.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SentTail {
-    bytes: [u8; 4],
-    len: usize,
-}
-
-impl SentTail {
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
+pub(crate) use smg_external_router::sse::{on_frame_boundary, SentTail};
 
 pub(crate) fn note_sent(tail: &mut SentTail, bytes: &[u8]) {
-    let fresh = &bytes[bytes.len().saturating_sub(4)..];
-    let keep = (4 - fresh.len()).min(tail.len);
-    let kept_from = tail.len - keep;
-    tail.bytes.copy_within(kept_from..tail.len, 0);
-    tail.bytes[keep..keep + fresh.len()].copy_from_slice(fresh);
-    tail.len = keep + fresh.len();
+    tail.note(bytes);
 }
 
 #[cfg(test)]

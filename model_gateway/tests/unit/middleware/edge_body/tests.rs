@@ -285,3 +285,26 @@ fn a_producer_failure_told_before_edge_take_is_not_lost() {
         "a told failure stays marked even after the producer handle drops"
     );
 }
+
+#[test]
+fn a_stream_failure_signal_is_taken_with_or_without_other_duties() {
+    for with_duty in [false, true] {
+        let mut response = Response::new(Body::empty());
+        let signal = StreamFailureSignal::default();
+        signal.carry(&mut response);
+        if with_duty {
+            BodyDuties::hand(&mut response, |duties| {
+                duties.head_at = Some(Instant::now());
+            });
+        }
+        let mut duties = BodyDuties::take(&mut response);
+        assert_eq!(duties.head_at.is_some(), with_duty);
+        let taken = duties
+            .stream_failure
+            .take()
+            .expect("stream failure signal taken from extensions");
+        assert!(!taken.told());
+        signal.tell();
+        assert!(taken.told());
+    }
+}

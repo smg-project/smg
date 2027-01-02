@@ -1,4 +1,11 @@
-use std::{borrow::Cow, io};
+use std::{
+    borrow::Cow,
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use axum::body::Body;
 use bytes::{Bytes, BytesMut};
@@ -469,6 +476,56 @@ pub type SseReceiver = mpsc::Receiver<Result<Bytes, io::Error>>;
 
 pub fn sse_channel() -> (SseSender, SseReceiver) {
     mpsc::channel(SSE_CHANNEL_BUFFER)
+}
+
+/// Whether `tail` is empty or ends on an SSE blank-line boundary (`\n\n` or `\r\n\r\n`).
+pub fn on_frame_boundary(tail: &[u8]) -> bool {
+    tail.is_empty() || tail.ends_with(b"\n\n") || tail.ends_with(b"\r\n\r\n")
+}
+
+/// Last four relayed bytes, enough to spot `\n\n` or `\r\n\r\n` across chunks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SentTail {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl SentTail {
+    pub fn note(&mut self, bytes: &[u8]) {
+        let fresh = &bytes[bytes.len().saturating_sub(4)..];
+        let keep = (4 - fresh.len()).min(self.len);
+        let kept_from = self.len - keep;
+        self.bytes.copy_within(kept_from..self.len, 0);
+        self.bytes[keep..keep + fresh.len()].copy_from_slice(fresh);
+        self.len = keep + fresh.len();
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    pub fn on_frame_boundary(&self) -> bool {
+        on_frame_boundary(self.as_slice())
+    }
+}
+
+/// Shared signal carried in response extensions when a relay converts a mid-stream failure into an
+/// SSE error event rather than aborting the body.
+#[derive(Clone, Debug, Default)]
+pub struct StreamFailureSignal(Arc<AtomicBool>);
+
+impl StreamFailureSignal {
+    pub fn carry(&self, response: &mut axum::response::Response) {
+        response.extensions_mut().insert(self.clone());
+    }
+
+    pub fn tell(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn told(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// Build an HTTP response with SSE headers and streaming body from a bounded receiver.
