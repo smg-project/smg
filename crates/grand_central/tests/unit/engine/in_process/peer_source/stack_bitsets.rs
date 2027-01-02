@@ -183,29 +183,33 @@ fn peer_source_matches_across_retries_multi_word_numbers_empty_group_and_long_pr
 
 #[test]
 fn peer_source_tie_breaks_among_equal_depth_holders_across_words() {
+    let readers: Vec<String> = (0..16).map(|i| format!("reader-{i}")).collect();
     for first_number in [64_u32, STACK_WORDS as u32 * 64] {
+        let mut holds: Vec<Holds<'_>> = readers.iter().map(|r| Holds(r, 0, &[])).collect();
+        holds.push(Holds("left", 40, &[]));
+        holds.push(Holds("right", 40, &[]));
         let bed = Bed::over(
             Index {
                 first_number,
                 ..Index::default()
             },
             None,
-            &[
-                Holds("reader", 0, &[]),
-                Holds("left", 40, &[]),
-                Holds("right", 40, &[]),
-            ],
+            &holds,
         );
+        let steady = bed.peer_for(&readers[0], &prompt()).expect("a holder");
+        for _ in 0..16 {
+            assert_eq!(bed.peer_for(&readers[0], &prompt()), Some(steady.clone()));
+        }
         let mut seen = HashSet::new();
-        for _ in 0..64 {
-            let (endpoint, tokens) = bed.peer().expect("a holder");
+        for reader in &readers {
+            let (endpoint, tokens) = bed.peer_for(reader, &prompt()).expect("a holder");
             assert_eq!(tokens, 40 * BLOCK);
             seen.insert(endpoint);
         }
         assert_eq!(
             seen,
             HashSet::from(["left:7100".to_owned(), "right:7100".to_owned()]),
-            "first={first_number}: both equal-depth holders must be drawn"
+            "first={first_number}: both equal-depth holders must be drawn across readers"
         );
     }
 }

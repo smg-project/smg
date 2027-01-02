@@ -311,6 +311,24 @@ fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(
             if reads.domain_label.as_deref() == Some("") {
                 return Err(at().bad("peer_reads.domain_label", "", "a label's key"));
             }
+            if reads.locality_label.as_deref() == Some("") {
+                return Err(at().bad("peer_reads.locality_label", "", "a label's key"));
+            }
+            if !(1..=1_000).contains(&reads.max_source_kv_permille) {
+                let v = reads.max_source_kv_permille;
+                return Err(at().bad("peer_reads.max_source_kv_permille", v, "between 1 and 1000"));
+            }
+            if let Some(idle) = reads.idle_min_tokens {
+                let reason = match () {
+                    () if idle == 0 => Some("above zero"),
+                    () if reads.skip_when_idle => Some("unset when skip_when_idle is true"),
+                    () if idle < reads.min_tokens => Some("at least min_tokens"),
+                    () => None,
+                };
+                if let Some(reason) = reason {
+                    return Err(at().bad("peer_reads.idle_min_tokens", idle, reason));
+                }
+            }
         }
     }
     match overlap(index.keys()) {

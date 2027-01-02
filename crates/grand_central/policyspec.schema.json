@@ -403,6 +403,36 @@
             "null"
           ],
           "minLength": 1
+        },
+        "locality_label": {
+          "description": "A worker label to prefer local peers at equal depth; absent, compares worker host address.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "max_source_kv_permille": {
+          "description": "Skip candidate peers at or above this active KV-cache permille ceiling (1 to 1000).",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 900
+        },
+        "skip_when_idle": {
+          "description": "When `true`, skip peer reads while a complete, verified load report shows the reader idle.",
+          "type": "boolean",
+          "default": false
+        },
+        "idle_min_tokens": {
+          "description": "Higher token floor while a complete, verified load report shows the reader idle (`>= min_tokens`; unset with `skip_when_idle`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
         }
       },
       "additionalProperties": false

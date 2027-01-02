@@ -110,6 +110,11 @@ pub trait LoadSink: Send + Sync {
         true
     }
 
+    /// Whether a reader wants load state for `worker` specifically when `needs_loads` is `false`.
+    fn worker_needs_loads(&self, _worker: &dyn Worker) -> bool {
+        false
+    }
+
     /// A batch of a group's answers ([`GroupTick`]).
     fn tick(&self, _tick: &GroupTick<'_>) {}
 }

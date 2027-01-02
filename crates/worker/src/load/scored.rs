@@ -545,6 +545,18 @@ impl<'a> ScoredRowTable<'a> {
         let cell = page[offset].as_ref()?;
         cell.matches_arc(worker).then_some(&cell.row)
     }
+
+    /// Precomputed scored row for `key`, verified against a worker's trait-object data address.
+    #[inline(always)]
+    pub fn get_by_source(self, key: &LoadKey, source_addr: usize) -> Option<&'a ScoredRow> {
+        let (page_idx, offset) = row_pos(key.slot()?);
+        let cell = self.pages.get(page_idx)?.as_deref()?[offset].as_ref()?;
+        #[cfg(any(test, feature = "test-util"))]
+        if cell.source_addr == 0 {
+            return Some(&cell.row);
+        }
+        (cell.source_addr == source_addr).then_some(&cell.row)
+    }
 }
 
 #[cfg(test)]

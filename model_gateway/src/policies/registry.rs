@@ -1721,6 +1721,10 @@ impl EngineHost {
         engine.map_or_else(Vec::new, |engine| engine.spec().peer_groups(worker))
     }
 
+    pub(crate) fn worker_needs_peer_loads(&self, worker: &dyn Worker) -> bool {
+        !self.peer_groups(worker).is_empty()
+    }
+
     pub(crate) fn clear_cache_for_workers(&self, worker_urls: &[String]) {
         if worker_urls.is_empty() {
             return;
@@ -1972,6 +1976,10 @@ impl LoadConsumer for PolicyRegistry {
         self.needs_backend_loads() || self.get_dp_rank_policy().is_some()
     }
 
+    fn worker_needs_loads(&self, worker: &dyn Worker) -> bool {
+        self.host.worker_needs_peer_loads(worker)
+    }
+
     fn reconcile_in_flight(&self, worker: &dyn Worker) {
         PolicyRegistry::reconcile_in_flight(self, worker);
     }
@@ -2146,6 +2154,63 @@ mod tests {
         let cache_aware = PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096);
         assert_eq!(asked(cache_aware, "round_robin"), (false, false));
         assert_eq!(asked(PolicyConfig::RoundRobin, "cache_aware"), (true, true));
+    }
+
+    #[test]
+    fn round_robin_engine_wants_loads_for_participating_peer_workers_under_conditional_monitoring()
+    {
+        use openai_protocol::model_card::ModelCard;
+        use smg_grand_central::{
+            document::{IndexSpec, PeerReadSpec},
+            stages::StageRegistry,
+        };
+        use smg_worker::{
+            identity::builder::BasicWorkerBuilder, test_support::no_health_check,
+            worker::ConnectionMode,
+        };
+
+        use crate::routers::common::snapshot::{WorkerMonitor, WorkerRegistry};
+
+        let registry = Arc::new(PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        ));
+        let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+        let mut off_reads = PeerReadSpec::default();
+        off_reads.enabled = false;
+        let mut off_index = IndexSpec::default();
+        off_index.peer_reads = Some(off_reads);
+        document.index.insert("off-model".into(), off_index);
+        let catalog = StageRegistry::builtin().naming_peers();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
+        registry.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+        let monitor = WorkerMonitor::new(
+            Arc::new(WorkerRegistry::new()),
+            Arc::clone(&registry),
+            1,
+            false,
+            true,
+        );
+        let build = |url: &str, mode: ConnectionMode, model: &str, peer: bool| -> Arc<dyn Worker> {
+            let mut b = <BasicWorkerBuilder>::new(url)
+                .connection_mode(mode)
+                .models(vec![ModelCard::new(model)])
+                .health_config(no_health_check());
+            if peer {
+                b = b
+                    .label("peer_prefix_endpoints", r#"["peer:7100"]"#)
+                    .label("peer_prefix_identity", "aa");
+            }
+            Arc::new(b.build())
+        };
+        let peer_grpc = build("grpc://w1:9000", ConnectionMode::Grpc, "m", true);
+        let plain_grpc = build("grpc://w2:9000", ConnectionMode::Grpc, "m", false);
+        let http_peer = build("http://w3:8000", ConnectionMode::Http, "m", true);
+        let disabled_peer = build("grpc://w4:9000", ConnectionMode::Grpc, "off-model", true);
+        assert!(monitor.loads_wanted(&[peer_grpc]));
+        assert!(!monitor.loads_wanted(&[plain_grpc]));
+        assert!(!monitor.loads_wanted(&[http_peer]));
+        assert!(!monitor.loads_wanted(&[disabled_peer]));
     }
 
     #[test]

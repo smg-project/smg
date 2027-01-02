@@ -534,6 +534,11 @@ pub trait LoadConsumer: Send + Sync {
     fn polls(&self, _worker: &dyn Worker) -> bool {
         true
     }
+
+    /// Whether a reader wants load state for `worker` specifically when `needs_loads` is `false`.
+    fn worker_needs_loads(&self, _worker: &dyn Worker) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1949,8 +1954,10 @@ impl<G: Generation> WorkerMonitor<G> {
             return true;
         }
         let routing_needs_load = self.sink.needs_loads();
-        let overload_needs_load = asked.any(|w| w.metadata().overload.is_enabled());
-        routing_needs_load || self.engine_metrics || overload_needs_load
+        let worker_needs_load = asked.any(|w| {
+            w.metadata().overload.is_enabled() || self.sink.worker_needs_loads(w.as_ref())
+        });
+        routing_needs_load || self.engine_metrics || worker_needs_load
     }
 
     fn poll_mode_for(
@@ -5171,6 +5178,26 @@ mod native_loads_tests {
         );
         let (_registry, load_aware) = monitor_with(LoadReaders::Aware, true);
         assert!(load_aware.loads_wanted(&[gauge_worker("http://a:8000")]));
+
+        struct PeerWorkerDemand(&'static str);
+        impl LoadConsumer for PeerWorkerDemand {
+            fn needs_loads(&self) -> bool {
+                false
+            }
+            fn reconcile_in_flight(&self, _worker: &dyn Worker) {}
+            fn worker_needs_loads(&self, worker: &dyn Worker) -> bool {
+                worker.url() == self.0
+            }
+        }
+        let peer_mon = WorkerMonitor::new(
+            Arc::new(WorkerRegistry::new()),
+            Arc::new(PeerWorkerDemand("http://peer:8000")),
+            1,
+            false,
+            true,
+        );
+        assert!(peer_mon.loads_wanted(&[gauge_worker("http://peer:8000")]));
+        assert!(!peer_mon.loads_wanted(&[gauge_worker("http://other:8000")]));
     }
 
     #[tokio::test]
