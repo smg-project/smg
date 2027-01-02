@@ -365,3 +365,285 @@ async fn staggered_idle_and_pre_fan_out_ranks_do_not_block_post_fan_out_recovery
         "idle rank and pre-fan-out busy rank must not suppress post-fan-out 0.5 estimation"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn sixty_five_disjoint_fan_out_intervals_preserve_overlap_across_staggered_windows() {
+    let (engine, members) = finding(64);
+    let reg = registry(2);
+    let workers = reg.get_all();
+    (0..4).for_each(|_| workers[0].increment_load());
+    engine.set_registry(handed(&reg));
+
+    let pre_fan_out = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_secs(1)).await;
+
+    let first = engine.hold_fan_out();
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let during_first = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Duration::from_millis(50)).await;
+    drop(first);
+
+    for _ in 0..64 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let guard = engine.hold_fan_out();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        drop(guard);
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+
+    for _ in 0..=12 {
+        let fresh = tokio::time::Instant::now().into_std();
+        let mut reports = HashMap::new();
+        let mut w0 = one_rank_load(0, 0.0, 0.0);
+        w0.loads[0].num_running_reqs = 16;
+        w0.loads[0].sampled_at = Some(during_first);
+        w0.sampled_at = Some(during_first);
+        reports.insert(url(0), w0);
+
+        let mut w1 = one_rank_load(0, 0.0, 0.0);
+        w1.loads[0].num_running_reqs = 0;
+        w1.loads[0].sampled_at = Some(fresh);
+        w1.sampled_at = Some(fresh);
+        reports.insert(url(1), w1);
+
+        publish_reports(engine, &reports);
+        engine.sweep(fresh);
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        128,
+        "sample from the first of 65 disjoint fan-out intervals must stay protected across windows"
+    );
+
+    (0..4).for_each(|_| workers[0].increment_load());
+    for _ in 0..=12 {
+        let fresh = tokio::time::Instant::now().into_std();
+        let mut reports = HashMap::new();
+        let mut w0 = one_rank_load(0, 0.0, 0.0);
+        w0.loads[0].num_running_reqs = 16;
+        w0.loads[0].sampled_at = Some(pre_fan_out);
+        w0.sampled_at = Some(pre_fan_out);
+        reports.insert(url(0), w0);
+
+        let mut w1 = one_rank_load(0, 0.0, 0.0);
+        w1.loads[0].num_running_reqs = 0;
+        w1.loads[0].sampled_at = Some(fresh);
+        w1.sampled_at = Some(fresh);
+        reports.insert(url(1), w1);
+
+        publish_reports(engine, &reports);
+        engine.sweep(fresh);
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        64,
+        "compacted history must keep pre-fan-out samples outside the covered range"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_poll_started_before_fan_out_and_received_during_it_keeps_whole_share() {
+    use std::sync::Arc;
+
+    use smg_worker::{
+        identity::basic::{ConnectionMode, Worker, WorkerType},
+        load::{
+            monitor::poll_group_once_for_test,
+            port::{LoadSink, PollMode, PolledMember, PolledRanks},
+        },
+        model_card::ModelCard,
+        test_support::{no_health_check, BasicWorkerBuilder, WorkerMonitor, WorkerRegistry},
+        worker::{LoadRecord, LoadTelemetry, SchedulerLoadSnapshot, WorkerGroupKey, WorkerStatus},
+    };
+    use tokio::sync::Notify;
+
+    use crate::engine::in_process::{membership::Members, task::tests::take_load_receiver};
+
+    struct PollAllSink;
+    impl LoadSink for PollAllSink {
+        fn record(
+            &self,
+            _: &Arc<dyn Worker>,
+            _: i32,
+            _: &WorkerLoadResponse,
+            _: Instant,
+            _: Instant,
+        ) {
+        }
+        fn poll_mode(&self, _: &Arc<dyn Worker>, _: Instant, _: Duration) -> PollMode {
+            PollMode::Poll
+        }
+        fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
+            PolledRanks::default()
+        }
+        fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
+            Vec::new()
+        }
+        fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
+        fn forget(&self, _: &Arc<dyn Worker>) {}
+        fn reset(&self) {}
+    }
+
+    struct IdlePush;
+    impl LoadRecord for IdlePush {
+        fn age(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn telemetry(&self) -> LoadTelemetry {
+            LoadTelemetry::all()
+        }
+        fn fields(&self) -> SchedulerLoadSnapshot {
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 0,
+                ..Default::default()
+            }
+        }
+        fn values_sent(&self) -> usize {
+            0
+        }
+        fn engine_silence(&self) -> Option<Duration> {
+            None
+        }
+        fn reports_every_step(&self) -> bool {
+            false
+        }
+        fn prefill_pending(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let h_arrived = Arc::clone(&arrived);
+    let h_release = Arc::clone(&release);
+    let app = axum::Router::new().route(
+        "/loads",
+        axum::routing::get(move || {
+            let arrived = Arc::clone(&h_arrived);
+            let release = Arc::clone(&h_release);
+            async move {
+                arrived.notify_one();
+                release.notified().await;
+                axum::Json(json!({
+                    "dp_rank_count": 1,
+                    "loads": [{"dp_rank": 0, "num_running_reqs": 16, "num_waiting_reqs": 0}]
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_url = format!("http://{}", listener.local_addr().unwrap());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server aborted at the end of the test"
+    )]
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let reg = Arc::new(WorkerRegistry::new());
+    let w0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&http_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(no_health_check())
+            .model(ModelCard::new("model-a"))
+            .build(),
+    );
+    w0.set_status(WorkerStatus::Ready);
+    (0..4).for_each(|_| w0.increment_load());
+    let w1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:19901")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .model(ModelCard::new("model-b"))
+            .build(),
+    );
+    w1.set_status(WorkerStatus::Ready);
+    reg.register_or_replace(Arc::clone(&w0));
+    reg.register_or_replace(Arc::clone(&w1));
+
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&reg),
+        Arc::new(PollAllSink),
+        60,
+        false,
+        false,
+    ));
+    let mut rx = monitor.subscribe();
+    let (engine, members) = finding(64);
+    engine.set_registry(Arc::clone(&reg) as Arc<dyn Members>);
+
+    let group_key = WorkerGroupKey {
+        model_id: "model-a".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+
+    let poll_mon = Arc::clone(&monitor);
+    let poll_key = group_key.clone();
+    let poll_started = tokio::time::Instant::now().into_std();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives one HTTP poll concurrently so fan-out starts mid-poll"
+    )]
+    let poll_task = tokio::spawn(async move {
+        poll_group_once_for_test(&poll_mon, &poll_key, Duration::from_secs(10), poll_started).await;
+    });
+    arrived.notified().await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let guard = engine.hold_fan_out();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    release.notify_one();
+    poll_task.await.unwrap();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    drop(guard);
+
+    for _ in 0..=12 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let now = tokio::time::Instant::now().into_std();
+        monitor.apply_pushed_load(&w1, 0, &IdlePush, now);
+        monitor.flush_pushed_for_test();
+        take_load_receiver(engine, &mut rx);
+        engine.sweep(now);
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        128,
+        "HTTP poll started before fan-out and answered during it must not lower share"
+    );
+
+    (0..4).for_each(|_| w0.increment_load());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    release.notify_one();
+    poll_group_once_for_test(
+        &monitor,
+        &group_key,
+        Duration::from_secs(10),
+        tokio::time::Instant::now().into_std(),
+    )
+    .await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let late_guard = engine.hold_fan_out();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    drop(late_guard);
+
+    for _ in 0..=12 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let now = tokio::time::Instant::now().into_std();
+        monitor.apply_pushed_load(&w1, 0, &IdlePush, now);
+        monitor.flush_pushed_for_test();
+        take_load_receiver(engine, &mut rx);
+        engine.sweep(now);
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        64,
+        "HTTP poll completed before a later fan-out must still enforce 0.5 share"
+    );
+    server.abort();
+}

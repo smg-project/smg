@@ -10,7 +10,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use smg_worker::load::inflight::GuardKept;
+use smg_worker::{load::inflight::GuardKept, worker::LoadReportSource};
 use tracing::warn;
 
 use super::{document::InForce, InProcess};
@@ -29,25 +29,28 @@ struct FanOutIntervals {
 #[derive(Debug, Default)]
 pub(super) struct FanOutState(Mutex<FanOutIntervals>);
 
-/// Active fan-out marker held while one gateway request expands into multiple worker sequences.
+/// Fan-out marker held for multi-sequence requests and unread streamed bodies (unknown width).
 #[derive(Debug)]
 pub struct FanOutGuard(Arc<FanOutState>);
 
 impl Drop for FanOutGuard {
     fn drop(&mut self) {
-        let now = tokio::time::Instant::now().into_std();
         let mut g = self.0 .0.lock();
         g.seq = g.seq.wrapping_add(1);
         g.active = g.active.saturating_sub(1);
-        if g.active == 0 {
-            if let Some(start) = g.open_since.take() {
-                g.closed
-                    .retain(|&(_, end)| now.saturating_duration_since(end) <= FAN_OUT_RETAIN);
-                if g.closed.len() == MAX_FAN_OUT_INTERVALS {
-                    g.closed.remove(0);
-                }
-                g.closed.push((start, now.max(start)));
-            }
+        let Some(start) = (g.active == 0).then(|| g.open_since.take()).flatten() else {
+            return;
+        };
+        let now = tokio::time::Instant::now().into_std();
+        g.closed
+            .retain(|&(_, e)| now.saturating_duration_since(e) <= FAN_OUT_RETAIN);
+        g.closed.push((start, now.max(start)));
+        if g.closed.len() > MAX_FAN_OUT_INTERVALS {
+            let i = (0..g.closed.len() - 1)
+                .min_by_key(|&i| g.closed[i + 1].0.saturating_duration_since(g.closed[i].1))
+                .unwrap_or(0);
+            g.closed[i].1 = g.closed[i].1.max(g.closed[i + 1].1);
+            g.closed.remove(i + 1);
         }
     }
 }
@@ -184,7 +187,7 @@ impl FoundShare {
 }
 
 impl InProcess {
-    /// Hold while a request expands into multiple worker sequences so `share: auto` skips lowering.
+    /// Hold for multi-sequence requests or unread streamed bodies (unknown width) to skip lowering.
     #[must_use]
     pub fn hold_fan_out(&self) -> FanOutGuard {
         let state = Arc::clone(self.found_fan_out.get_or_init(Arc::default));
@@ -200,7 +203,7 @@ impl InProcess {
 
     /// Whether the active spec enforces an inferred standalone `share: auto`.
     #[must_use]
-    pub fn finds_share(&self) -> bool {
+    pub fn enforces_found_share(&self) -> bool {
         let doc = self.document.load();
         doc.spec.engine().admitted().is_some_and(|a| a.finds)
     }
@@ -241,11 +244,14 @@ impl InProcess {
                 } else {
                     count += 1;
                     let reqs = r.num_running_reqs.max(0) as u64 + r.num_waiting_reqs.max(0) as u64;
-                    if reqs > 0 {
-                        if let Some((false, _, closed, len)) = &fan_out {
-                            let at = r.sampled_at.unwrap_or(sampled_at);
-                            overlapped |= closed[..*len].iter().any(|&(s, e)| at >= s && at <= e);
+                    if let (Some((false, _, closed, len)), true) = (&fan_out, reqs > 0) {
+                        let lo = r.sampled_at.unwrap_or(sampled_at);
+                        let mut hi = lo;
+                        if r.sampled_at.is_none() && report.source != LoadReportSource::Events {
+                            let cov = kept.1.scored_coverage_for(src.as_ref());
+                            hi = cov.map_or(lo, |(_, at, _)| at.max(lo));
                         }
+                        overlapped |= closed[..*len].iter().any(|&(s, e)| lo <= e && hi >= s);
                     }
                     in_flight = in_flight.saturating_add(reqs);
                 }

@@ -1310,17 +1310,12 @@ impl Router {
             route
         };
 
-        let (mut guard, fans_out) = lease.with_view(|view| {
+        let (guard, fans_out) = lease.with_view(|view| {
             (
                 placed.guard_keeping_end(self.policy_registry.sticky_key(headers, view.rid_key)),
                 view.request.fans_out(),
             )
         });
-        if fans_out {
-            if let Some(engine) = self.policy_registry.engine() {
-                guard = guard.keeping_with_release(Box::new(engine.hold_fan_out()));
-            }
-        }
         *load_guard = Some(guard);
 
         events::RequestSentEvent {
@@ -1349,6 +1344,9 @@ impl Router {
                 if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
                     let worker = worker.as_ref();
                     self.copy_attempt(copies, attempt, served, worker, &body, &mut source);
+                }
+                if fans_out && outbound.is_ok() {
+                    self.hold_fan_out(load_guard, false);
                 }
                 lease.release_dispatch();
                 if let Some(adapter) = decision_adapter.as_mut() {
@@ -2517,6 +2515,16 @@ impl Router {
         }
     }
 
+    fn hold_fan_out(&self, guard: &mut Option<WorkerLoadGuard>, only_enforced: bool) {
+        let Some(e) = self.policy_registry.engine() else {
+            return;
+        };
+        if !only_enforced || e.enforces_found_share() {
+            let keep = |g: WorkerLoadGuard| g.keeping_with_release(Box::new(e.hold_fan_out()));
+            *guard = guard.take().map(keep);
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal streamed HTTP dispatch helper threading route, usage, and optional InferencePool scope"
@@ -2559,6 +2567,7 @@ impl Router {
             api_key.as_ref(),
         );
 
+        self.hold_fan_out(load_guard, true);
         WorkerMetrics::record_worker_request(worker);
         count.count();
         let send = send_with_stale_conn_retry(request_builder);
@@ -3677,9 +3686,6 @@ impl Router {
         // As in `route_typed_request_once`, the guard drops behind the breaker's charge.
         let key = self.policy_registry.sticky_header_key(Some(req.headers()));
         let mut g = Some(placed.guard_keeping_end(key));
-        if let Some(e) = own.0.filter(|e| e.finds_share()) {
-            g = g.map(|g| g.keeping_with_release(Box::new(e.hold_fan_out())));
-        }
         events::RequestSentEvent {
             url: worker.redacted_url(),
         }
@@ -11219,6 +11225,119 @@ mod tests {
         release.notify_one();
         let _ = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         server.abort();
+    }
+
+    #[cfg(feature = "gateway-api")]
+    #[tokio::test]
+    async fn locally_rejected_streamed_http_request_does_not_taint_found_share() {
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                DecisionEngine, InProcess, Members, PlaceRequest, PublishedList, WorkerData,
+                WorkerLists,
+            },
+            stages::StageRegistry,
+        };
+        use smg_worker::{
+            connection::backend_tls::{
+                BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard,
+            },
+            inference_pool::InferencePoolKey,
+            load::state::{one_rank_load, TestFeed},
+        };
+
+        let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+        let pool = InferencePoolKey::new("ml", "llama").unwrap();
+        let v1 = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-v1".to_vec()],
+            sni_hostname: Some("llama.ml.svc".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        let v2 = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-v2".to_vec()],
+            sni_hostname: Some("llama.ml.svc".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        tls_registry.replace(std::collections::HashMap::from([(
+            pool.clone(),
+            Arc::clone(&v1),
+        )]));
+        let policy_guard =
+            PoolTlsPolicyGuard::new(Arc::clone(&tls_registry), pool.clone(), v1.digest());
+
+        let url = "https://127.0.0.1:19943".to_string();
+        let worker = BasicWorkerBuilder::new(url.clone())
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .model(ModelCard::new("model-a"))
+            .http_client_policy_guard(policy_guard)
+            .build();
+        tls_registry.replace(std::collections::HashMap::from([(pool, v2)]));
+
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, vec![worker]);
+        let doc: PolicySpec = serde_json::from_str(
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                "admissions":{"a":{"rate_limits":[{"by":"admission","requests_per_minute":16,"mode":"enforce"}]}},
+                "bindings":[{"match":{"model":"model-a"},"profile":"p","admission":"a"}]}"#,
+        )
+        .expect("valid spec");
+        let stages = StageRegistry::builtin().finding_share();
+        let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+        let mut loads = None;
+        let feed = TestFeed::attached_to(|attached| loads = attached);
+        let members = Arc::clone(&router.worker_registry) as Arc<dyn Members>;
+        let (engine, task) = InProcess::start(spec, WorkerData::of(members, loads, None));
+        router.policy_registry.set_engine(engine);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "drives load feed receipt for the test's InProcess engine"
+        )]
+        let task = tokio::spawn(task);
+        tokio::task::yield_now().await;
+
+        let Ok(rejected) = router
+            .route_streaming_request(streamed_request(&[b"{}"]), "/v1/completions", false)
+            .await
+        else {
+            panic!("streamed completions request must take the unread path");
+        };
+        assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            extract_error_code_from_response(&rejected),
+            "backend_tls_failed"
+        );
+
+        let workers = router.worker_registry.get_all();
+        (0..8).for_each(|_| workers[0].increment_load());
+        let base = tokio::time::Instant::now().into_std() + Duration::from_secs(1);
+        for second in 0..=6 {
+            let at = base + Duration::from_secs(second);
+            let mut reports = std::collections::HashMap::new();
+            let mut report = one_rank_load(0, 0.0, 0.0);
+            report.loads[0].num_running_reqs = 16;
+            report.loads[0].sampled_at = Some(at);
+            report.sampled_at = Some(at);
+            reports.insert(url.clone(), report);
+            feed.publish(&reports);
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            engine.sweep(at);
+        }
+        task.abort();
+
+        let list = PublishedList::new(Arc::from(workers));
+        let asks = PlaceRequest::of("model-a", WorkerLists::Single(list.lent()));
+        let passed = (0..16).filter(|_| engine.place(&asks).is_ok()).count();
+        assert_eq!(
+            passed, 8,
+            "locally rejected unread HTTP request must not suppress the first clean 0.5 window (bucket clamps to 8/min vs 15 at 1.0)"
+        );
     }
 
     #[tokio::test]
