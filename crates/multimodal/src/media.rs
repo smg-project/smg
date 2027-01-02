@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     io::Write,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::{
@@ -674,25 +675,31 @@ impl MediaConnector {
         source: MediaSource,
         cfg: ImageFetchConfig,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
-        self.fetch_image_from(&source.into(), cfg).await
+        self.fetch_image_from(&source.into(), cfg, None).await
     }
 
     pub(crate) async fn fetch_image_from(
         &self,
         source: &FetchSource,
         cfg: ImageFetchConfig,
+        model_long_side_cap: Option<NonZeroU32>,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
         match source {
-            FetchSource::Url(url) => self.fetch_http_image(url, cfg).await,
-            FetchSource::DataUrl(data_url) => self.fetch_data_url(data_url, cfg),
-            FetchSource::Base64 { data, .. } => self.fetch_base64(data, cfg),
+            FetchSource::Url(url) => self.fetch_http_image(url, cfg, model_long_side_cap).await,
+            FetchSource::DataUrl(data_url) => {
+                self.fetch_base64_with_cap(data_url_payload(data_url)?, cfg, model_long_side_cap)
+            }
+            FetchSource::Base64 { data, .. } => {
+                self.fetch_base64_with_cap(data, cfg, model_long_side_cap)
+            }
             FetchSource::InlineBytes(bytes) => Self::image_frame(
                 bytes.clone(),
                 cfg,
+                model_long_side_cap,
                 ImageSource::InlineBytes,
                 self.byte_reservation("image"),
             ),
-            FetchSource::File(path) => self.fetch_file(path, cfg).await,
+            FetchSource::File(path) => self.fetch_file(path, cfg, model_long_side_cap).await,
         }
     }
 
@@ -748,6 +755,7 @@ impl MediaConnector {
         &self,
         url: &str,
         cfg: ImageFetchConfig,
+        model_long_side_cap: Option<NonZeroU32>,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
         let parsed =
             Url::parse(url).map_err(|_| MediaConnectorError::InvalidUrl(url.to_string()))?;
@@ -763,6 +771,7 @@ impl MediaConnector {
         Self::image_frame(
             bytes,
             cfg,
+            model_long_side_cap,
             ImageSource::Url {
                 url: parsed.to_string(),
             },
@@ -770,6 +779,7 @@ impl MediaConnector {
         )
     }
 
+    #[cfg(test)]
     fn fetch_data_url(
         &self,
         data_url: &str,
@@ -778,10 +788,20 @@ impl MediaConnector {
         self.fetch_base64(data_url_payload(data_url)?, cfg)
     }
 
+    #[cfg(test)]
     fn fetch_base64(
         &self,
         data: &str,
         cfg: ImageFetchConfig,
+    ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
+        self.fetch_base64_with_cap(data, cfg, None)
+    }
+
+    fn fetch_base64_with_cap(
+        &self,
+        data: &str,
+        cfg: ImageFetchConfig,
+        model_long_side_cap: Option<NonZeroU32>,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
         let reserve = self.byte_reservation("image");
         let decoded = decode_base64_with_limit(
@@ -790,7 +810,13 @@ impl MediaConnector {
             "image",
             reserve,
         )?;
-        Self::image_frame(decoded.into(), cfg, ImageSource::DataUrl, reserve)
+        Self::image_frame(
+            decoded.into(),
+            cfg,
+            model_long_side_cap,
+            ImageSource::DataUrl,
+            reserve,
+        )
     }
 
     async fn fetch_video_data_url(
@@ -839,12 +865,14 @@ impl MediaConnector {
         &self,
         path: &Path,
         cfg: ImageFetchConfig,
+        model_long_side_cap: Option<NonZeroU32>,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
         let canonical = self.allowed_local_path(path).await?;
         let bytes = read_file_with_limit(&canonical, image_max_input_bytes(), "image").await?;
         Self::image_frame(
             bytes,
             cfg,
+            model_long_side_cap,
             ImageSource::File { path: canonical },
             self.byte_reservation("image"),
         )
@@ -1091,6 +1119,7 @@ impl MediaConnector {
                 max_long_side_pixel,
                 transparency,
             },
+            None,
             source,
             None,
         )
@@ -1100,6 +1129,7 @@ impl MediaConnector {
     fn image_frame(
         bytes: Bytes,
         cfg: ImageFetchConfig,
+        model_long_side_cap: Option<NonZeroU32>,
         source: ImageSource,
         reserve: Option<&ByteReservation<'_>>,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
@@ -1109,20 +1139,33 @@ impl MediaConnector {
             transparency,
         } = cfg;
         validate_max_long_side_pixel(max_long_side_pixel)?;
+        let model_cap = model_long_side_cap.map(NonZeroU32::get);
+        let effective_cap = match (max_long_side_pixel, model_cap) {
+            (Some(client), Some(model)) => Some(client.min(model)),
+            (client, model) => client.or(model),
+        };
         ensure_input_byte_limit(bytes.len(), image_max_input_bytes(), "image")?;
         // The cap and the transparency policy change the decoded pixels, so both are part of the
         // identity the pixel cache and the backend's mm cache key off.
-        let hash = hash_image_with_transparency(&bytes, max_long_side_pixel, transparency);
+        let hash = hash_image_with_transparency(&bytes, effective_cap, transparency);
         // The header is enough to plan the request by; the pixels are decoded
         // when preprocessing first asks for them, which a pixel-cache hit
         // never does.
-        let (size, orientation) =
-            read_image_header(&bytes, max_long_side_pixel, transparency, reserve)?;
+        let (size, orientation, source_resized) =
+            read_image_header(&bytes, effective_cap, transparency, reserve)?;
 
         Ok(Arc::new(
-            ImageFrame::encoded(bytes, detail, source, hash, size, max_long_side_pixel)
-                .with_transparency(transparency)
-                .with_header_orientation(Some(orientation)),
+            ImageFrame::encoded_with_resize(
+                bytes,
+                detail,
+                source,
+                hash,
+                size,
+                effective_cap,
+                source_resized,
+            )
+            .with_transparency(transparency)
+            .with_header_orientation(Some(orientation)),
         ))
     }
 
@@ -7411,7 +7454,7 @@ fn read_image_header(
     max_long_side_pixel: Option<u32>,
     transparency: TransparencyPolicy,
     reserve: Option<&ByteReservation<'_>>,
-) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
+) -> Result<(ImageSize, image::metadata::Orientation, bool), MediaConnectorError> {
     // The same entry the decode reads, so the two agree on an icon.
     let bytes = ico_png_entry(bytes).unwrap_or(bytes);
     // The JPEG decoder copies all it is handed before it reads the header,
@@ -7511,8 +7554,9 @@ fn read_image_header(
             source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes)),
         )?;
     }
+    let source_resized = resized.is_some();
     let (width, height) = resized.unwrap_or((width, height));
-    Ok((ImageSize::new(width, height), orientation))
+    Ok((ImageSize::new(width, height), orientation, source_resized))
 }
 
 #[cfg(test)]
@@ -7526,6 +7570,7 @@ pub(crate) fn encoded_image_size(
         TransparencyPolicy::KeepAlpha,
         None,
     )
+    .map(|(size, orientation, _)| (size, orientation))
 }
 
 /// What the image decoder reads of an encoded image's header, and what its
@@ -8004,6 +8049,14 @@ fn apply_max_long_side_pixel(
         }
         None => image,
     }
+}
+
+pub(crate) fn exceeds_long_side_cap(bytes: &[u8], cap: u32) -> bool {
+    let bytes = ico_png_entry(bytes).unwrap_or(bytes);
+    let header = header_part(bytes)
+        .and_then(|part| header_of(part).ok())
+        .or_else(|| header_of(bytes).ok());
+    header.is_none_or(|header| capped_dimensions(header.size.0, header.size.1, cap).is_some())
 }
 
 fn capped_dimensions(width: u32, height: u32, cap: u32) -> Option<(u32, u32)> {

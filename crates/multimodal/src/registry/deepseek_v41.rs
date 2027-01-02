@@ -7,7 +7,7 @@
 //! span is spliced verbatim — vLLM dropped its compressor-alignment pad
 //! (vllm-project/vllm#56554), so no pad token is prepended.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroU32};
 
 use serde_json::Value;
 
@@ -209,6 +209,10 @@ impl ModelProcessorSpec for DeepseekV41VisionSpec {
     /// expand it itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(modality, Modality::Image)
+    }
+
+    fn low_detail_image_long_side(&self) -> Option<NonZeroU32> {
+        NonZeroU32::new(512)
     }
 
     fn placeholder_token(&self, _metadata: &ModelMetadata) -> RegistryResult<String> {

@@ -794,3 +794,257 @@ async fn in_flight_multimodal_request_survives_config_eviction() {
         "in-flight request must not reinsert an evicted config entry"
     );
 }
+
+#[tokio::test]
+async fn prepared_input_rejects_low_detail_for_low_detail_capped_specs_and_allows_others() {
+    use llm_multimodal::ImageDetail;
+
+    use crate::routers::grpc::{
+        common::stages::encode::plan_prepared_input, context::EncodeOutputs,
+    };
+
+    for (resizes_low, detail, expect_refused) in [
+        (true, Some("low"), true),
+        (true, Some("high"), false),
+        (true, Some("original"), false),
+        (true, None, false),
+        (false, Some("low"), false),
+    ] {
+        let mut image_url = serde_json::json!({"url": "https://a/1.png"});
+        if let Some(detail) = detail {
+            image_url["detail"] = serde_json::json!(detail);
+        }
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": image_url}]
+            }]
+        });
+        let (mut ctx, _) = context_of(WorkerRegistry::new(), body).await;
+        let prepared = plan_prepared_input(&ctx)
+            .expect("plan prepared input")
+            .expect("image produces prepared input");
+        ctx.state.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(prepared)));
+
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(MockTokenizer::new().with_tokens(&[("<｜deepseek_image｜>", 129264)]));
+        let mut placeholders = PlaceholderTokens::default();
+        placeholders.insert(Modality::Image, "<｜deepseek_image｜>".to_string());
+        placeholders.set_resizes_low_detail_images(resizes_low);
+        let parsed_detail = detail.and_then(ImageDetail::parse);
+        let plan = MediaPlan::new([MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail: parsed_detail,
+            uuid: None,
+            max_long_side_pixel: None,
+        }]);
+        let media = media_for(plan, MmProcessingMode::Auto, placeholders);
+        let mut prompt = "<｜deepseek_image｜>".to_string();
+        let result = prepare_rendered_prompt(
+            &mut ctx,
+            &tokenizer,
+            &mut prompt,
+            PromptEncoding::FromText,
+            Some(media),
+            &[],
+            "test",
+        )
+        .await;
+        if expect_refused {
+            let Err(response) = result else {
+                panic!("resizes_low={resizes_low} detail={detail:?} must be refused");
+            };
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let (code, message) = refusal(response).await;
+            assert_eq!(code, "multimodal_low_detail_unsupported_in_prepared_input");
+            assert!(message.contains(r#"detail "low""#), "{message}");
+            assert!(message.contains(r#""auto""#), "{message}");
+            assert!(!message.contains("prepared-input encoders"), "{message}");
+        } else {
+            let rendered = result.unwrap_or_else(|_| {
+                panic!("resizes_low={resizes_low} detail={detail:?} should succeed")
+            });
+            assert!(rendered.multimodal_refs.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn router_mode_salt_stays_stable_across_plain_and_low_detail_prompts() {
+    use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+    use llm_multimodal::{ImageDetail, PreProcessorConfig};
+
+    use crate::routers::grpc::{
+        multimodal::{assemble_multimodal_data, MultimodalModelConfig},
+        proto_wrapper::MultimodalData,
+        regular::stages::testing::mock_backend_client,
+    };
+
+    const MODEL: &str = "DeepSeek-V4.1-Flash-1214";
+    let encode_png = |w, h| {
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(w, h)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        format!("data:image/png;base64,{}", BASE64_STANDARD.encode(png))
+    };
+    let url_a = encode_png(256, 256);
+    let url_b = encode_png(1024, 768);
+
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(MockTokenizer::new().with_tokens(&[("<｜deepseek_image｜>", 129264)]));
+    let smg_registry = || {
+        let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:9831")
+            .model(ModelCard::new(MODEL))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .worker_type(WorkerType::Regular)
+            .label(MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR)
+            .label(MM_ITEM_DETAIL_LABEL, "true")
+            .health_config(no_health_check())
+            .build();
+        registry_with(vec![Arc::new(worker) as Arc<dyn Worker>])
+    };
+    let plain_registry = || {
+        registry_with(vec![grpc_worker(
+            "grpc://127.0.0.1:9832",
+            MODEL,
+            RuntimeType::Vllm,
+            &[],
+        )])
+    };
+
+    let run = |mode: MmProcessingMode,
+               registry: WorkerRegistry,
+               parts: Vec<MediaContentPart>,
+               prompt_text: String| {
+        let tokenizer = Arc::clone(&tokenizer);
+        async move {
+            let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+            let loaded = Arc::clone(&tokenizer);
+            tokenizer_registry
+                .load("tok-ds", MODEL, "unused", || async move { Ok(loaded) })
+                .await
+                .unwrap();
+            let config_registry = Arc::new(MultimodalConfigRegistry::new());
+            config_registry.insert(
+                "tok-ds".to_string(),
+                Arc::new(MultimodalModelConfig::new(
+                    serde_json::json!({"model_type": "deepseek_v41", "image_token_id": 129264}),
+                    PreProcessorConfig::default(),
+                    None,
+                )),
+            );
+            let mut mm = MultimodalComponents::new(
+                config_registry,
+                None,
+                None,
+                &MultimodalSettings::default(),
+            )
+            .unwrap();
+            mm.processing = mode;
+
+            let components = components_over(tokenizer_registry, Arc::new(registry));
+            let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "describe"}]
+            }))
+            .unwrap();
+            let mut ctx = RequestContext::for_chat(Arc::new(req), None, MODEL.into(), components);
+
+            let mut placeholders = PlaceholderTokens::default();
+            placeholders.insert(Modality::Image, "<｜deepseek_image｜>".to_string());
+            placeholders.set_resizes_low_detail_images(true);
+            let media = MediaContext {
+                plan: MediaPlan::new(parts),
+                placeholders,
+                components: Arc::new(mm),
+                tokenizer_id: "tok-ds".to_string(),
+                tokenizer_source: "unused".to_string(),
+                model_config: None,
+            };
+            let mut prompt = prompt_text;
+            prepare_rendered_prompt(
+                &mut ctx,
+                &tokenizer,
+                &mut prompt,
+                PromptEncoding::FromText,
+                Some(media),
+                &[],
+                "test",
+            )
+            .await
+            .unwrap_or_else(|_| panic!("mode={mode:?} should preprocess on router"))
+            .multimodal_intermediate
+            .expect("router intermediate")
+        }
+    };
+
+    let part_a = || MediaContentPart::ImageUrl {
+        url: url_a.clone().into(),
+        detail: None,
+        uuid: None,
+        max_long_side_pixel: None,
+    };
+    let part_b_low = || MediaContentPart::ImageUrl {
+        url: url_b.clone().into(),
+        detail: Some(ImageDetail::Low),
+        uuid: None,
+        max_long_side_pixel: None,
+    };
+
+    let auto_a = run(
+        MmProcessingMode::Auto,
+        plain_registry(),
+        vec![part_a()],
+        "<｜deepseek_image｜>".to_string(),
+    )
+    .await;
+    let auto_ab = run(
+        MmProcessingMode::Auto,
+        plain_registry(),
+        vec![part_a(), part_b_low()],
+        "<｜deepseek_image｜> <｜deepseek_image｜>".to_string(),
+    )
+    .await;
+    assert_eq!(auto_a.mm_hash_salt(), Some("router-default"));
+    assert_eq!(auto_ab.mm_hash_salt(), Some("router-default"));
+
+    let (vllm_client, engine) = mock_backend_client(MODEL).await;
+    let MultimodalData::Vllm(assembled_a) = assemble_multimodal_data(auto_a, &vllm_client, None)
+        .await
+        .expect("assemble [A]")
+    else {
+        panic!("expected vLLM data");
+    };
+    let MultimodalData::Vllm(assembled_ab) = assemble_multimodal_data(auto_ab, &vllm_client, None)
+        .await
+        .expect("assemble [A, low B]")
+    else {
+        panic!("expected vLLM data");
+    };
+    engine.abort();
+    assert_eq!(
+        assembled_a.mm_hashes[0], assembled_ab.mm_hashes[0],
+        "adding a low-detail sibling must preserve A's vLLM cache identifier in auto mode"
+    );
+
+    let worker_low = run(
+        MmProcessingMode::Worker,
+        smg_registry(),
+        vec![part_b_low()],
+        "<｜deepseek_image｜>".to_string(),
+    )
+    .await;
+    assert_eq!(worker_low.mm_hash_salt(), Some("router-default"));
+
+    let router_low = run(
+        MmProcessingMode::Router,
+        smg_registry(),
+        vec![part_b_low()],
+        "<｜deepseek_image｜>".to_string(),
+    )
+    .await;
+    assert_eq!(router_low.mm_hash_salt(), None);
+}
