@@ -1,4 +1,4 @@
-use smg_worker::identity::basic::{ConnectionMode, WorkerType};
+use smg_worker::identity::basic::WorkerType;
 
 use crate::{
     config::types::{RouterConfig, RoutingMode},
@@ -77,18 +77,16 @@ impl Mode {
 }
 
 pub(crate) fn grpc_mode(cfg: &RouterConfig) -> Option<Mode> {
-    // ZMQ reuses the gRPC router pipeline (same ProtoStream/execution stages).
-    if !matches!(
-        cfg.connection_mode,
-        ConnectionMode::Grpc | ConnectionMode::Zmq
-    ) {
+    if !cfg.connection_mode.uses_grpc_pipeline() {
         return None;
     }
     match cfg.mode {
         RoutingMode::Regular { .. } => Some(Mode::Regular),
         RoutingMode::PrefillDecode { .. } => Some(Mode::PrefillDecode),
         RoutingMode::EncodePrefillDecode { .. } => Some(Mode::EncodePrefillDecode),
-        _ => None,
+        RoutingMode::OpenAI { .. } | RoutingMode::Anthropic { .. } | RoutingMode::Gemini { .. } => {
+            None
+        }
     }
 }
 

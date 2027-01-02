@@ -89,6 +89,9 @@ pub(super) struct ReadBaselines {
 
 /// A placeholder's rank, when it was observed, and whether its servicer states that rank alone.
 pub(super) type PlaceholderObserve = (i32, Instant, bool);
+/// Whether a pushed rank fed an excluded-complete poll's window (`None`: not excluded-complete),
+/// and the window the queued push stated.
+pub(super) type PollWindow = (Option<bool>, Option<StatedWindow>);
 
 #[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum LoadOutcome {
@@ -134,6 +137,31 @@ impl LoadOutcome {
     pub(super) fn replayed(mut self) -> Self {
         if let Self::Report(sample, _) = &mut self {
             sample.replayed = true;
+        }
+        self
+    }
+
+    pub(super) fn with_poll_context(mut self, keep: bool, (complete, queued): PollWindow) -> Self {
+        if let Self::Report(s, _) = &mut self {
+            s.keep_demoted = keep;
+            if let Some(pushed) = complete {
+                let mut acc = WindowAccumulator::default();
+                let ranks = s.load.current_ranks();
+                ranks.for_each(|r| acc.push(r.max_running_requests));
+                let w = acc.finish();
+                s.window_incomplete = matches!(w, StatedWindow::Incomplete);
+                if let StatedWindow::Known(n) = w {
+                    s.running_window = NonZeroU32::new(n);
+                    s.retained_window = s.running_window;
+                    s.retained_window_pushed = pushed;
+                }
+            }
+            if s.window_transient || s.running_window.is_none() {
+                s.retained_window_pushed = !matches!(queued, None | Some(StatedWindow::Incomplete));
+                if let Some(StatedWindow::Known(n)) = queued {
+                    s.retained_window = NonZeroU32::new(n);
+                }
+            }
         }
         self
     }
@@ -316,6 +344,7 @@ pub(super) struct Reading {
     placeholder_waiting: bool,
     prefill_pending: bool,
     replayed: bool,
+    keep_demoted: bool,
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
@@ -439,6 +468,7 @@ impl Reading {
             placeholder_waiting,
             prefill_pending,
             replayed: false,
+            keep_demoted: false,
             decode_slot: None,
             decode_mean: None,
             unmeasured_decode: false,
@@ -2326,7 +2356,7 @@ impl<G: Generation> LoadState<G> {
     /// Only the current registration may change a URL's load, and only while Ready unless it
     /// withdraws its own sample, checked under the writer lock; mirror scored changes to the
     /// engine gauges once the watch lock is released. Returns the rank rows of exact push replays
-    /// it left unpublished.
+    /// or withdrawn placeholder-only replays it left unpublished.
     pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
         if outcomes.is_empty() {
             return 0;
@@ -2411,11 +2441,23 @@ impl<G: Generation> LoadState<G> {
                     } else {
                         None
                     };
-                    let earlier = snapshot
+                    let entry = snapshot
                         .entries
                         .get(url)
-                        .filter(|old| old.came_from(&worker))
-                        .and_then(|old| old.sample.as_ref());
+                        .filter(|old| old.came_from(&worker));
+                    let earlier = entry.and_then(|old| old.sample.as_ref());
+                    if report.keep_demoted && entry.is_some() {
+                        use SampleState as S;
+                        match earlier.map(|s| s.state) {
+                            None => {
+                                skipped += report.load.loads.len();
+                                continue;
+                            }
+                            Some(S::AdmissionOnly) => report.state = S::AdmissionOnly,
+                            Some(S::KeptForScoring) => _ = report.retain(Some(now)),
+                            _ => {}
+                        }
+                    }
                     if report.replayed
                         && earlier.is_some_and(|old| same_published_push(old, &report))
                     {
@@ -2434,11 +2476,27 @@ impl<G: Generation> LoadState<G> {
                             None => continue,
                         }
                     }
-                    if !report.window_transient {
-                        worker.record_running_window(&report.load);
-                    }
-                    if let Some(old) = earlier {
+                    let no_complete = !report.window_transient && report.complete_at.is_none();
+                    let mut pre = no_complete.then_some(report.running_window).flatten();
+                    let inherit = report.window_transient || report.running_window.is_none();
+                    if inherit && report.retained_window_pushed {
+                        report.retained_window_pushed = false;
+                        pre = report.retained_window.take();
+                        report.inherit_window(pre.map(|w| (w, true)));
+                    } else if let Some(old) = earlier {
                         report.inherit_window(old.retained_window_origin());
+                    }
+                    if let Some(w) = pre.filter(|_| worker.metadata().running_window.is_none()) {
+                        worker.record_running_window(&WorkerLoadResponse {
+                            dp_rank_count: 1,
+                            loads: vec![SchedulerLoadSnapshot {
+                                max_running_requests: i32::try_from(w.get()).unwrap_or(i32::MAX),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        });
+                    } else if !report.window_transient {
+                        worker.record_running_window(&report.load);
                     }
                     let prev_slot = earlier.and_then(|old| old.baseline_slot);
                     let resolved = earlier.map_or(read.baseline, |old| {
@@ -2883,12 +2941,12 @@ fn same_overlap(old: Option<&[OverlapRank]>, new: Option<&[OverlapRank]>) -> boo
     }
 }
 
-/// Whether a replayed push repeats the live report: rows pair one-to-one by
+/// Whether a replayed push repeats the live or kept-demoted report: rows pair one-to-one by
 /// `dp_rank` in any order, so a rank listed twice on file never matches.
 fn same_published_push(old: &Reading, new: &Reading) -> bool {
     let (ol, nl) = (&old.load, &new.load);
-    old.state == SampleState::Live
-        && new.state == SampleState::Live
+    old.state == new.state
+        && (new.state == SampleState::Live || new.keep_demoted)
         && old.window_transient == new.window_transient
         && old.sampled_at == new.sampled_at
         && same_overlap(old.overlap.as_deref(), new.overlap.as_deref())

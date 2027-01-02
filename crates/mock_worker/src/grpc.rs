@@ -2833,7 +2833,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_recorder_with_a_key_does_not_start() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = kv_zmq::alloc_non_ephemeral_port(1);
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let mut cfg = Config {
             grpc_api_key: Some(ApiKey("made-up-key".to_owned())),
@@ -2853,9 +2854,9 @@ mod tests {
     }
 
     async fn bind_unregistered_listener() -> (TcpListener, std::net::SocketAddr) {
-        let mut held = Vec::new();
         loop {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = kv_zmq::alloc_non_ephemeral_port(1);
+            let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
             let addr = listener.local_addr().expect("local addr");
             let name = format!("grpc:{}", addr.port());
             let prefix = format!("{name}:r");
@@ -2866,7 +2867,6 @@ mod tests {
             if !known {
                 return (listener, addr);
             }
-            held.push(listener);
         }
     }
 
@@ -3690,8 +3690,10 @@ mod tests {
             (answer.status().as_u16(), answer.text().await.expect("text"))
         };
 
-        let listener1 = TcpListener::bind("127.0.0.1:0").await.expect("bind g1");
-        let port = listener1.local_addr().expect("g1 addr").port();
+        let port = kv_zmq::alloc_non_ephemeral_port(1);
+        let listener1 = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("bind g1");
         let worker_name = format!("grpc:{port}");
         let cfg = Arc::new(Config {
             realistic: true,

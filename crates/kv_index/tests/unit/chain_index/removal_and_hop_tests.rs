@@ -31,20 +31,16 @@ fn hashes<const N: usize>(blocks: [StoredBlock; N]) -> [SequenceHash; N] {
 
 fn drain_arena(index: &ChainIndex) {
     leave_words(index, 0);
-    for list in index
-        .arena
-        .free_tables
-        .iter()
-        .chain(&index.arena.free_partials)
-    {
+    index.arena.drain_tables_for_test();
+    for list in &*index.arena.free_partials {
         while list.pop().is_some() {}
     }
 }
 
 fn leave_run_ids(index: &ChainIndex, ids: u32) {
     let end = (RUN_DIR * RUN_CHUNK) as u32;
-    index.slab.next.store(end - ids, Ordering::Relaxed);
-    while index.slab.free.pop().is_some() {}
+    index.slab.set_next_for_test(end - ids);
+    while index.slab.pop_any_free().is_some() {}
 }
 
 /// `v` cuts the run of `blocks` at `at`, and then forgets them all.
@@ -559,8 +555,7 @@ fn a_stale_alias_does_not_trigger_prefix_holder_balancing() {
         }
         index
             .slab
-            .next
-            .store((RUN_DIR * RUN_CHUNK) as u32 - 1, Ordering::Relaxed);
+            .set_next_for_test((RUN_DIR * RUN_CHUNK) as u32 - 1);
         index.apply_removed(w, &[alias.seq_hash, xyz[1].seq_hash], &mut map);
         assert_eq!(index.worker_block_count(w), 2 + usize::from(keep_a));
         assert!(holds(&index, w, xyz[0].content_hash));
@@ -628,12 +623,11 @@ fn a_batch_near_the_caps_matches_the_reference_or_clears_its_worker() {
             removed.extend(named(&mut rng, &maps[0], 0, c));
         }
         if rng.random_bool(0.5) {
-            while index.slab.free.pop().is_some() {}
+            while index.slab.pop_any_free().is_some() {}
         }
-        index.slab.next.store(
-            (RUN_DIR * RUN_CHUNK) as u32 - rng.random_range(0..4),
-            Ordering::Relaxed,
-        );
+        index
+            .slab
+            .set_next_for_test((RUN_DIR * RUN_CHUNK) as u32 - rng.random_range(0..4));
         leave_words(&index, rng.random_range(0..64));
 
         let left = maps[0].len() - removed.len();

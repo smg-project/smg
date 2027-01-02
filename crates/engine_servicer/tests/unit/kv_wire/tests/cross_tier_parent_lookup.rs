@@ -12,7 +12,7 @@ fn remove_on(medium: &str, hashes: &[i64]) -> Value {
 }
 
 fn batch_rank(rank: i32, events: Vec<Value>) -> Value {
-    json!({"ts": 1.0, "events": events, "data_parallel_rank": rank})
+    json!([1.0, events, rank])
 }
 
 fn ns_of(ev: &common::KvCacheEvent) -> (Option<&str>, Option<&str>) {
@@ -67,6 +67,7 @@ fn gpu_to_cpu_to_disk_inherits_lora_salt_and_lora_plus_salt() {
         ns_of(&out[0].events[10]),
         (Some("adapter-b"), Some("salt-b"))
     );
+    assert_eq!(out[1].dp_rank, Some(1));
     assert_eq!(ns_of(&out[1].events[0]), (None, None));
 }
 
@@ -425,5 +426,290 @@ fn cross_tier_parent_digest_verifies_offload_promotion_and_prefers_verified_peer
             unv.counts().hash_unverifiable
         ),
         (3, 0, 1)
+    );
+}
+
+#[test]
+fn gap_unsalted_markers_never_evict_salted_gap_namespaces_or_keep_has_namespaces_set() {
+    let mut n = Normalizer::new();
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![with(
+            store_on("GPU", &[1], None, &[1, 2, 3, 4]),
+            "cache_salt",
+            json!("tenant-a"),
+        )]),
+        0,
+        &mut id,
+    );
+    n.clear_gap_blocks(Some(0));
+    let mut unsalted = Vec::with_capacity(GAP_PARENT_CAP);
+    for i in 0..GAP_PARENT_CAP as i64 {
+        unsalted.push(store_on("GPU", &[10_000 + i], None, &[1, 2, 3, 4]));
+    }
+    let _ = normalize(&mut n, one(unsalted), 1, &mut id);
+    n.clear_gap_blocks(Some(0));
+    let out = normalize(
+        &mut n,
+        one(vec![store_on("GPU", &[2], Some(1), &[5, 6, 7, 8])]),
+        2,
+        &mut id,
+    );
+    assert_eq!(ns_of(&out.events[0]), (None, Some("tenant-a")));
+
+    let _ = normalize(
+        &mut n,
+        one(vec![remove_on("GPU", &[1]), remove_on("GPU", &[2])]),
+        3,
+        &mut id,
+    );
+    assert!(!n.ranks[&0].tiers.values().any(TierState::has_namespaces));
+    n.clear_gap_blocks(Some(0));
+    assert!(n.ranks[&0].tiers.is_empty());
+}
+
+#[test]
+fn unresolved_local_partial_upgrades_from_compatible_live_peer_and_keeps_local_on_conflict() {
+    let (out, _) = normalize_all(vec![one(vec![
+        with(
+            store_on("CPU", &[1000], Some(9000), &[1, 2, 3, 4]),
+            "lora_name",
+            json!("adapter"),
+        ),
+        with(
+            with(
+                store_on("GPU", &[1000], None, &[1, 2, 3, 4]),
+                "lora_name",
+                json!("adapter"),
+            ),
+            "cache_salt",
+            json!("salt-s"),
+        ),
+        store_on("CPU", &[1001], Some(1000), &[5, 6, 7, 8]),
+        with(
+            store_on("CPU", &[1010], Some(9010), &[1, 2, 3, 4]),
+            "lora_name",
+            json!("adapter-a"),
+        ),
+        with(
+            with(
+                store_on("GPU", &[1010], None, &[1, 2, 3, 4]),
+                "lora_name",
+                json!("adapter-b"),
+            ),
+            "cache_salt",
+            json!("salt-b"),
+        ),
+        store_on("CPU", &[1011], Some(1010), &[5, 6, 7, 8]),
+    ])]);
+    assert_eq!(ns_of(&out[0].events[2]), (Some("adapter"), Some("salt-s")));
+    assert_eq!(ns_of(&out[0].events[5]), (Some("adapter-a"), None));
+}
+
+#[test]
+fn compatible_unresolved_duplicate_does_not_demote_resolved_live_copy() {
+    let (out, _) = normalize_all(vec![one(vec![
+        with(
+            store_on("GPU", &[1020, 1021], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            "cache_salt",
+            json!("salt-s"),
+        ),
+        remove_on("GPU", &[1020]),
+        with(
+            store_on("GPU", &[1021], Some(1020), &[5, 6, 7, 8]),
+            "cache_salt",
+            json!("salt-s"),
+        ),
+        store_on("CPU", &[1022], Some(1021), &[9, 10, 11, 12]),
+        with(
+            with(
+                store_on("GPU", &[1025, 1026], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+                "lora_name",
+                json!("adapter"),
+            ),
+            "cache_salt",
+            json!("salt-t"),
+        ),
+        remove_on("GPU", &[1025]),
+        with(
+            store_on("GPU", &[1026], Some(1025), &[5, 6, 7, 8]),
+            "lora_name",
+            json!("adapter"),
+        ),
+        store_on("CPU", &[1027], Some(1026), &[9, 10, 11, 12]),
+    ])]);
+    assert_eq!(ns_of(&out[0].events[3]), (None, Some("salt-s")));
+    assert_eq!(ns_of(&out[0].events[7]), (Some("adapter"), Some("salt-t")));
+}
+
+#[test]
+fn gap_peer_agreement_ignores_unresolved_gap_entries() {
+    let mut n = Normalizer::new();
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![
+            with(
+                with(
+                    store_on("GPU", &[1030], None, &[1, 2, 3, 4]),
+                    "lora_name",
+                    json!("adapter"),
+                ),
+                "cache_salt",
+                json!("salt-s"),
+            ),
+            with(
+                store_on("DISK", &[1030], Some(9030), &[1, 2, 3, 4]),
+                "lora_name",
+                json!("adapter"),
+            ),
+        ]),
+        0,
+        &mut id,
+    );
+    n.clear_gap_blocks(Some(0));
+    let out = normalize(
+        &mut n,
+        one(vec![
+            store_on("CPU", &[1031], Some(1030), &[5, 6, 7, 8]),
+            store_on("DISK", &[1032], Some(1030), &[9, 10, 11, 12]),
+        ]),
+        5,
+        &mut id,
+    );
+    assert_eq!(ns_of(&out.events[0]), (Some("adapter"), Some("salt-s")));
+    assert_eq!(ns_of(&out.events[1]), (Some("adapter"), Some("salt-s")));
+
+    let mut solo = Normalizer::new();
+    let _ = normalize(
+        &mut solo,
+        one(vec![with(
+            store_on("DISK", &[1035], Some(9035), &[1, 2, 3, 4]),
+            "lora_name",
+            json!("adapter"),
+        )]),
+        0,
+        &mut id,
+    );
+    solo.clear_gap_blocks(Some(0));
+    let solo_out = normalize(
+        &mut solo,
+        one(vec![store_on("DISK", &[1036], Some(1035), &[5, 6, 7, 8])]),
+        5,
+        &mut id,
+    );
+    assert_eq!(ns_of(&solo_out.events[0]), (Some("adapter"), None));
+}
+
+#[test]
+fn compatible_inferred_replay_preserves_peer_explicit_gap_namespace() {
+    let mut n = Normalizer::new();
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![with(
+            store_on("GPU", &[1040], None, &[1, 2, 3, 4]),
+            "cache_salt",
+            json!("salt-e"),
+        )]),
+        0,
+        &mut id,
+    );
+    n.clear_gap_blocks(Some(0));
+    let out = normalize(
+        &mut n,
+        one(vec![
+            with(
+                store_on("CPU", &[1040], None, &[1, 2, 3, 4]),
+                "extra_keys",
+                json!([["salt-e"]]),
+            ),
+            remove_on("CPU", &[1040]),
+            store_on("GPU", &[1041], Some(1040), &[5, 6, 7, 8]),
+        ]),
+        5,
+        &mut id,
+    );
+    assert_eq!(ns_of(&out.events[2]), (None, Some("salt-e")));
+}
+
+#[test]
+fn tail_aligned_parentless_window_store_does_not_erase_peer_gap_salt() {
+    let mut n = Normalizer::new();
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![with(
+            with(window(&[1050], None, &[1, 2, 3, 4]), "medium", json!("GPU")),
+            "cache_salt",
+            json!("salt-w"),
+        )]),
+        0,
+        &mut id,
+    );
+    n.clear_gap_blocks(Some(0));
+    let sparse_window = with(
+        window(&[1050], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        "medium",
+        json!("CPU"),
+    );
+    let out = normalize(
+        &mut n,
+        one(vec![
+            sparse_window,
+            with(
+                window(&[1051], Some(1050), &[9, 10, 11, 12]),
+                "medium",
+                json!("GPU"),
+            ),
+            with(
+                window(&[1052], Some(1050), &[13, 14, 15, 16]),
+                "medium",
+                json!("CPU"),
+            ),
+        ]),
+        5,
+        &mut id,
+    );
+    assert_eq!(n.counts().tail_aligned_stores, 1);
+    assert_eq!(ns_of(&out.events[1]), (None, Some("salt-w")));
+    assert_eq!(ns_of(&out.events[2]), (None, Some("salt-w")));
+}
+
+#[test]
+fn parent_digest_prefers_valid_gap_digest_over_mismatched_live_peer_digest() {
+    let tokens: Vec<u32> = (41..=48).collect();
+    let chain = sglang_chain(&tokens, 4, Some(&sglang_salt_seed("gap-dig")));
+    let (s0, s1) = (chain[0].1, chain[1].1);
+    let mut n = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut id = 0;
+    let _ = normalize(
+        &mut n,
+        one(vec![with(
+            store_on("GPU", &[s0], None, &tokens[0..4]),
+            "cache_salt",
+            json!("gap-dig"),
+        )]),
+        0,
+        &mut id,
+    );
+    n.clear_gap_blocks(Some(0));
+    let _ = normalize(
+        &mut n,
+        one(vec![
+            store_on("CPU", &[s0], None, &[99, 99, 99, 99]),
+            store_on("GPU", &[s1], Some(s0), &tokens[4..8]),
+        ]),
+        5,
+        &mut id,
+    );
+    assert_eq!(
+        (
+            n.counts().hash_checked,
+            n.counts().hash_mismatch,
+            n.counts().hash_unverifiable
+        ),
+        (3, 1, 0)
     );
 }
