@@ -128,6 +128,7 @@ const PLAIN: &[&str] = &[
     "disable_circuit_breaker",
     "health_check",
     "enable_igw",
+    "enable_mesh",
     "rl",
     "model_path",
     "tokenizer_path",

@@ -1172,3 +1172,136 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
     }
     assert!(decided > 0, "no pair was decided by its draws");
 }
+
+#[test]
+fn power_of_two_behind_prefix_affinity_keeps_prefix_hits_sticky_and_breaks_cold_herding() {
+    use crate::engine::view::{AffinityFacts, LoadRow, Role};
+
+    let mut spec = PolicySpec::pair_presets("cache_aware", "cache_aware").expect("pair presets");
+    spec.profiles
+        .get_mut("prefill")
+        .expect("prefill profile")
+        .pick = "power-of-two".into();
+    let engine = spec
+        .validate()
+        .expect("cache_aware + power-of-two validates");
+
+    let mut prefills: Vec<Candidate> = (0..12u32)
+        .map(|at| {
+            let mut c = candidate(at, 0);
+            c.id = WorkerId(100 + u64::from(at));
+            c.role = Role::Prefill;
+            c.pair_class = 1;
+            c.has_capacity = true;
+            let (running, queued) = match at {
+                3 => (0, 0),
+                11 => (8, 4),
+                _ => (1, 0),
+            };
+            c.load = Some(LoadRow {
+                running,
+                queued,
+                ..LoadRow::default()
+            });
+            c
+        })
+        .collect();
+    let mut decodes = vec![candidate(0, 0)];
+    decodes[0].id = WorkerId(200);
+    decodes[0].role = Role::Decode;
+    decodes[0].pair_class = 1;
+    decodes[0].has_room = true;
+
+    let decide = |prefills: &[Candidate], affinity: &[AffinityFacts], seed: u64| {
+        let facts = RequestFacts {
+            model: "m",
+            prompt_tokens: 256,
+            seed,
+            ..RequestFacts::default()
+        };
+        let decision = engine.decide_pair(
+            &facts,
+            &PoolFacts::default(),
+            PairPools {
+                prefills,
+                decodes: &decodes,
+                prefill_affinity: affinity,
+                ..PairPools::default()
+            },
+            &Constraints::default(),
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        decision
+            .pick()
+            .expect("a pair pick")
+            .targets
+            .first()
+            .expect("prefill target")
+            .position
+    };
+
+    // 1. Warm prefix hit on worker 7 must remain sticky across every seed.
+    let mut warm = vec![AffinityFacts::default(); prefills.len()];
+    warm[7].overlap_blocks = 16;
+    for seed in 0..64u64 {
+        assert_eq!(
+            decide(&prefills, &warm, seed),
+            7,
+            "seed {seed}: prefix holder must stay sticky under power-of-two"
+        );
+    }
+
+    // 2. Cold/uncached burst across identical snapshots must break herding onto idle worker 3
+    // while still avoiding heavily queued worker 11.
+    let cold = vec![AffinityFacts::default(); prefills.len()];
+    let mut counts = [0u32; 12];
+    for seed in 0..64u64 {
+        counts[decide(&prefills, &cold, seed) as usize] += 1;
+    }
+    let distinct = counts.iter().filter(|&&n| n > 0).count();
+    assert!(
+        counts[3] < 40 && distinct >= 4,
+        "cold bursts must spread across prefills instead of herding onto worker 3: {counts:?}"
+    );
+    assert!(
+        counts[11] < 8,
+        "power-of-two should still avoid heavily queued worker 11: {counts:?}"
+    );
+
+    // 3. Spilled prefix holder must fall back to power-of-two across unspilled workers.
+    prefills[7].in_flight = 200;
+    let mut spilled = [0u32; 12];
+    for seed in 0..64u64 {
+        spilled[decide(&prefills, &warm, seed) as usize] += 1;
+    }
+    assert_eq!(
+        spilled[7], 0,
+        "over-gate prefix holder must spill: {spilled:?}"
+    );
+    let spilled_distinct = spilled.iter().filter(|&&n| n > 0).count();
+    assert!(
+        spilled[3] < 40 && spilled_distinct >= 4,
+        "spilled requests must spread instead of herding onto worker 3: {spilled:?}"
+    );
+
+    // 4. Multiple tied prefix holders remain sticky to the holder set while breaking herding.
+    prefills[7].in_flight = 0;
+    let mut shared = vec![AffinityFacts::default(); prefills.len()];
+    for holder in [1, 3, 7, 9] {
+        shared[holder].overlap_blocks = 16;
+    }
+    let mut shared_counts = [0u32; 12];
+    for seed in 0..64u64 {
+        let picked = decide(&prefills, &shared, seed) as usize;
+        assert!(
+            [1, 3, 7, 9].contains(&picked),
+            "seed {seed}: must stay within deepest prefix holders, picked {picked}"
+        );
+        shared_counts[picked] += 1;
+    }
+    assert!(
+        shared_counts[3] < 48 && shared_counts.iter().filter(|&&n| n > 0).count() >= 3,
+        "tied prefix holders should also break herding onto idle holder 3: {shared_counts:?}"
+    );
+}

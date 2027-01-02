@@ -699,6 +699,7 @@ Under the kind `hash` no tree is asked for.
   Valid sizes are 1 to 64.
 
 - `power-of-two` and `power-of-two-count-first` require a scorer.
+- Beside an affinity scorer such as `prefix-affinity`, `power-of-two` keeps the top affinity tier over all survivors, then draws two from that tier.
 
 - The validator refuses scorers with `manual`.
 

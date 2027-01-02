@@ -528,6 +528,7 @@ fn every_routing_setting_reaches_the_grand_central_crate_under_its_name() {
             mode: ModeSettings::Regular,
             policy: PolicySettings::RoundRobin,
             enable_igw: true,
+            enable_mesh: false,
             connection_mode: ConnectionModeSetting::Grpc,
             policy_spec: Some(document),
             grouped_dp_sticky: Some("hash"),
@@ -1462,4 +1463,78 @@ fn the_default_selection_policy_is_left_out_and_another_is_refused_by_name() {
 fn gateway_request_id_header_is_reserved_on_refusal_blocks() {
     use crate::middleware::request_id::REQUEST_ID;
     assert!(RefusalSpec::is_gateway_reserved(REQUEST_ID.as_str()));
+}
+
+#[test]
+fn mesh_pd_policy_document_respects_controller_supplied_spec_and_regular_mode() {
+    use smg_grand_central::document::PickSpec;
+
+    let sampled_16 = preset("cache_aware").profiles["cache_aware"].pick.clone();
+    let pd_mode = RoutingMode::PrefillDecode {
+        prefill_urls: vec![("grpc://p:1".to_owned(), None)],
+        decode_urls: vec!["grpc://d:2".to_owned()],
+        prefill_policy: None,
+        decode_policy: None,
+    };
+
+    let mesh_pd = RouterConfig {
+        mode: pd_mode.clone(),
+        policy: at_flag_defaults("cache_aware"),
+        enable_mesh: true,
+        ..RouterConfig::default()
+    };
+    let doc = mesh_pd.policy_document().expect("mesh PD document");
+    assert_eq!(doc.profiles["prefill"].pick, PickSpec::from("power-of-two"));
+    assert_eq!(doc.profiles["decode"].pick, sampled_16);
+
+    // Controller-following disables mesh default even if enable_mesh is set on RouterConfig.
+    let controller_pd = RouterConfig {
+        grand_central_address: Some("127.0.0.1:30100".to_owned()),
+        ..mesh_pd.clone()
+    };
+    assert_eq!(
+        controller_pd
+            .policy_document()
+            .expect("controller PD document")
+            .profiles["prefill"]
+            .pick,
+        sampled_16
+    );
+
+    // Supplied policy_spec overrides flags verbatim under enable_mesh without false disagreement.
+    let supplied = PolicySpec::pair_presets("cache_aware", "cache_aware").expect("pair preset");
+    let with_spec = RouterConfig {
+        mode: pd_mode,
+        enable_mesh: true,
+        policy_spec: Some(supplied.clone()),
+        ..RouterConfig::default()
+    };
+    assert_eq!(with_spec.policy_document_in_force(), Ok(supplied));
+
+    // Plain Regular (non-IGW) mode keeps single profile unchanged under enable_mesh.
+    let regular_mesh = RouterConfig {
+        policy: at_flag_defaults("cache_aware"),
+        enable_mesh: true,
+        ..RouterConfig::default()
+    };
+    assert_eq!(
+        regular_mesh
+            .policy_document()
+            .expect("regular mesh document")
+            .profiles["cache_aware"]
+            .pick,
+        sampled_16
+    );
+
+    // IGW mode with enable_mesh switches disaggregated prefill while keeping single unchanged.
+    let igw_mesh = RouterConfig {
+        enable_igw: true,
+        ..regular_mesh
+    };
+    let igw_doc = igw_mesh.policy_document().expect("IGW mesh document");
+    assert_eq!(
+        igw_doc.profiles["prefill"].pick,
+        PickSpec::from("power-of-two")
+    );
+    assert_eq!(igw_doc.profiles["cache_aware"].pick, sampled_16);
 }

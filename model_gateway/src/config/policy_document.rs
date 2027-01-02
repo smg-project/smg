@@ -541,6 +541,7 @@ impl RouterConfig {
             mode,
             policy: policy_settings(&self.policy),
             enable_igw: self.enable_igw,
+            enable_mesh: self.enable_mesh && self.grand_central_address.is_none(),
             connection_mode: match self.connection_mode {
                 ConnectionMode::Http => ConnectionModeSetting::Http,
                 ConnectionMode::Grpc => ConnectionModeSetting::Grpc,

@@ -324,6 +324,20 @@ pub(super) fn written_with<'a>(
                 shared.bound.encode_side = true;
             }
             write_policy(policy, config, profile, &mut shared)?;
+            let prefill_set = match &config.mode {
+                ModeSettings::PrefillDecode { prefill_policy, .. }
+                | ModeSettings::EncodePrefillDecode { prefill_policy, .. } => {
+                    prefill_policy.is_some()
+                }
+                ModeSettings::Regular | ModeSettings::Provider(_) => false,
+            };
+            let load_based = matches!(
+                policy,
+                PolicySettings::CacheAware { .. } | PolicySettings::LeastLoad { .. }
+            );
+            if side == "prefill" && config.enable_mesh && !prefill_set && load_based {
+                profile.pick = "power-of-two".into();
+            }
             if side != ENCODE_SIDE {
                 if matches!(policy, PolicySettings::Manual { .. }) {
                     shared.bound.manual_sides.push(side);

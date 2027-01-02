@@ -903,6 +903,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn enable_mesh(mut self, enable: bool) -> Self {
+        self.config.enable_mesh = enable;
+        self
+    }
+
     pub fn rl(mut self, rl: smg_rl::RlConfig) -> Self {
         self.config.rl = rl;
         self

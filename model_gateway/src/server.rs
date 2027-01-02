@@ -2562,13 +2562,19 @@ fn serve_listeners(
     Ok((data_serving, admin_serving))
 }
 
+fn mesh_router_config(config: &ServerConfig) -> RouterConfig {
+    let mut rc = config.router_config.clone();
+    rc.enable_mesh |= config.mesh_server_config.is_some();
+    rc
+}
+
 async fn build_app_context(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<Arc<AppContext>, String> {
     Ok(Arc::new(
         AppContext::from_config_with_extensions(
-            config.router_config.clone(),
+            mesh_router_config(config),
             config.router_config.request_timeout_secs,
             config.webrtc_bind_addr,
             config.webrtc_stun_server.clone(),
@@ -2591,7 +2597,7 @@ pub(crate) fn policy_spec_checked(
     extensions: Extensions,
 ) -> Result<(), String> {
     let (policy, _, _) = AppContextBuilder::spec_checked(
-        &config.router_config,
+        &mesh_router_config(config),
         stages_of_the_count(config, extensions.policy_stages),
     )?;
     if let Some((_, spec)) = &policy {

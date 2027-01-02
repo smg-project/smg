@@ -33,6 +33,8 @@ pub struct RoutingSettings {
     pub mode: ModeSettings,
     pub policy: PolicySettings,
     pub enable_igw: bool,
+    /// Defaults unset disaggregated prefill pickers under load-based policies to `power-of-two`.
+    pub enable_mesh: bool,
     pub connection_mode: ConnectionModeSetting,
     pub policy_spec: Option<PolicySpec>,
     /// Its spelling in the configuration where the pin is on, and none where it is off.
@@ -68,6 +70,7 @@ impl Default for RoutingSettings {
             mode: ModeSettings::Regular,
             policy: PolicySettings::Random,
             enable_igw: false,
+            enable_mesh: false,
             connection_mode: ConnectionModeSetting::Http,
             policy_spec: None,
             grouped_dp_sticky: None,
@@ -613,6 +616,7 @@ impl RoutingSettings {
         let plain = Self {
             mode: self.mode.with_defaults(),
             enable_igw: self.enable_igw,
+            enable_mesh: self.enable_mesh,
             connection_mode: self.connection_mode,
             ..defaults.clone()
         };
