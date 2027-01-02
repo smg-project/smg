@@ -13,7 +13,7 @@ use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-use crate::worker::WorkerLoadResponse;
+use crate::{sync_barrier::SyncBox, worker::WorkerLoadResponse};
 
 /// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
@@ -89,14 +89,14 @@ impl<T> Drop for StackNode<T> {
 #[derive(Debug)]
 struct PendingStack<T> {
     has_items: AtomicBool,
-    head: ArcSwapOption<StackNode<T>>,
+    head: SyncBox<ArcSwapOption<StackNode<T>>>,
 }
 
-impl<T> Default for PendingStack<T> {
+impl<T: Send + Sync + 'static> Default for PendingStack<T> {
     fn default() -> Self {
         Self {
             has_items: AtomicBool::new(false),
-            head: ArcSwapOption::empty(),
+            head: SyncBox::new(ArcSwapOption::empty()),
         }
     }
 }

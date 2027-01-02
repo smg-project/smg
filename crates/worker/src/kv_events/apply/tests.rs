@@ -1,3 +1,5 @@
+mod differential_fuzz;
+
 use kv_index::{
     compute_content_hash, compute_request_content_hashes, request_prefix_hashes,
     salt::namespaced_request_content_hashes, ChainBlockMap, ChainIndex, ContentHash, GroupViews,

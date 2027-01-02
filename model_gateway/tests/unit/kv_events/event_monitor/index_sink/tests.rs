@@ -10,6 +10,7 @@ use smg_worker::{
 use super::{super::IndexHost, *};
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
+mod cache_hit_regret;
 mod capacity_resync;
 mod connection_reset;
 mod fault_bed;

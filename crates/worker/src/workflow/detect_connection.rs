@@ -1,9 +1,12 @@
+mod transport;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tracing::{debug, info};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
+pub(super) use self::transport::registration_transport;
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
     host::{
@@ -150,24 +153,30 @@ async fn probe_http<H: WorkflowHost>(
 fn record_http<H: WorkflowHost>(
     context: &mut WorkflowContext<WorkerRegistrationWorkflowData<H>>,
     probe: HttpProbe,
-) {
+) -> ConnectionMode {
     context.data.http2 = Some(probe.http2);
     context.data.http_client_handle = Some(probe.slot.client());
     context.data.http_client_slot = Some(probe.slot);
     context.data.http_request_base_url = probe.request_base_url;
     context.data.pool_tls_policy_guard = probe.policy_guard;
+    ConnectionMode::Http
+}
+
+fn record_grpc<H: WorkflowHost>(
+    context: &mut WorkflowContext<WorkerRegistrationWorkflowData<H>>,
+    guard: Option<PoolTlsPolicyGuard>,
+) -> ConnectionMode {
+    context.data.pool_tls_policy_guard = guard;
+    ConnectionMode::Grpc
 }
 
 async fn reach_grpc<H: WorkflowHost>(
     host: &H,
     config: &WorkerSpec,
     timeout: u64,
+    key: Option<&str>,
 ) -> Result<Option<PoolTlsPolicyGuard>, String> {
     let guard = check_plaintext_inference_pool(host, config)?;
-    let key = match ConnectionMode::from_url(&config.url) {
-        Some(ConnectionMode::Grpc) => config.api_key.as_deref(),
-        _ => None,
-    };
     let dial = EngineDial::for_key(key).with_policy_guard(guard.clone());
     try_grpc_reachable_with(
         host.engine_connector().as_ref(),
@@ -212,23 +221,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             .check_key_with_tls(host.engine_connector().supports_tls())
             .map_err(|reason| failed(reason.to_owned()))?;
         let connection_mode = if let Some(connection_mode) = ConnectionMode::from_url(&url) {
-            let result = match connection_mode {
-                ConnectionMode::Http => {
-                    match probe_http(host.as_ref(), &context.data, timeout, KeyTo::Any).await {
-                        Ok(probe) => {
-                            record_http(context, probe);
-                            Ok(())
-                        }
-                        Err(err) => Err(err),
-                    }
-                }
-                ConnectionMode::Grpc => reach_grpc(host.as_ref(), config, timeout)
-                    .await
-                    .map(|guard| context.data.pool_tls_policy_guard = guard),
-                // The host binds the ZMQ sockets and the engine dials in, so there is no endpoint
-                // to probe; an explicit ipc:// URL is taken as reachable.
-                ConnectionMode::Zmq => Ok(()),
-            };
+            let result = registration_transport(connection_mode)
+                .probe_explicit(host.as_ref(), context, timeout)
+                .await;
 
             if let Err(err) = result {
                 return Err(WorkflowError::StepFailed {
@@ -267,8 +262,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                     require_healthy(&answer).map_err(|err| failed(format!("{shown}: {err}")))?;
                     debug!("{shown} detected as gRPC; registered without the host's key");
                     context.data.config.api_key = None;
-                    context.data.pool_tls_policy_guard = guard;
-                    ConnectionMode::Grpc
+                    record_grpc(context, guard)
                 }
                 Ok(_) => {
                     return Err(failed(format!(
@@ -285,26 +279,23 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                             ))
                         })?;
                     debug!("{shown} detected as HTTP");
-                    record_http(context, probe);
-                    ConnectionMode::Http
+                    record_http(context, probe)
                 }
             }
         } else {
             let (http_result, grpc_result) = tokio::join!(
                 probe_http(host.as_ref(), &context.data, timeout, KeyTo::Any),
-                reach_grpc(host.as_ref(), config, timeout)
+                reach_grpc(host.as_ref(), config, timeout, None)
             );
 
             match (http_result, grpc_result) {
                 (Ok(probe), _) => {
                     debug!("{shown} detected as HTTP");
-                    record_http(context, probe);
-                    ConnectionMode::Http
+                    record_http(context, probe)
                 }
                 (_, Ok(guard)) => {
                     debug!("{shown} detected as gRPC");
-                    context.data.pool_tls_policy_guard = guard;
-                    ConnectionMode::Grpc
+                    record_grpc(context, guard)
                 }
                 (Err(http_err), Err(grpc_err)) => {
                     return Err(WorkflowError::StepFailed {

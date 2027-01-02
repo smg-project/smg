@@ -2150,7 +2150,7 @@
           "maximum": 100
         },
         "starvation_threshold_ms": {
-          "description": "After this many milliseconds, the first waiting ticket goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling,\nignoring `limit_percent`. From 1 to under the queue's `timeout_ms`; optional on every order.",
+          "description": "After this many milliseconds, at most one ticket per interval goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling,\nignoring `limit_percent`. From 1 to under the queue's `timeout_ms`; optional on every order.",
           "type": [
             "integer",
             "null"

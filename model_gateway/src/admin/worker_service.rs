@@ -6,8 +6,8 @@ use axum::{
     Json,
 };
 use openai_protocol::worker::{
-    HealthCheckUpdate, WorkerErrorResponse, WorkerInfo, WorkerListOrigin, WorkerSpec, WorkerStatus,
-    WorkerUpdateRequest,
+    HealthCheckUpdate, ResilienceUpdate, WorkerErrorResponse, WorkerInfo, WorkerListOrigin,
+    WorkerSpec, WorkerStatus, WorkerUpdateRequest,
 };
 use serde_json::json;
 use smg_auth::AuditResource;
@@ -35,7 +35,7 @@ use crate::workflow::steps::shared::registration_hold;
 use crate::{
     config::{
         unused_credentials_warning, validate_worker_url, validation::ConfigValidator,
-        CircuitBreakerConfig, RouterConfig,
+        CircuitBreakerConfig, RetryConfig, RouterConfig,
     },
     routers::{
         common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder,
@@ -133,10 +133,10 @@ pub(crate) fn control_character_refusal<'a>(
 /// reserved for discovery; the fields the routers rely on (a positive,
 /// finite cost; a KV block size and a data-parallel size of at least 1; a
 /// rank only with a size and below it; a bootstrap port that is a port); a
-/// probe interval and a probe timeout the health schedule can hold; breaker
-/// overrides at the floors of the global settings. A violation is a
+/// probe interval and a probe timeout the health schedule can hold; breaker and
+/// retry overrides at the floors of the global settings. A violation is a
 /// `400 Bad Request` naming the field.
-fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
+fn validate_spec(spec: &WorkerSpec, base_retry: &RetryConfig) -> Result<(), WorkerServiceError> {
     if spec.url.len() > MAX_WORKER_URL_BYTES {
         return Err(bad_request(format!(
             "url is {} bytes long; at most {MAX_WORKER_URL_BYTES} are accepted",
@@ -155,23 +155,7 @@ fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
     validate_labels(&spec.labels)?;
     validate_cost(spec.cost)?;
     validate_health(&spec.health)?;
-    // A given zero is refused whatever the breaker's switches say; an override left out passes.
-    let breaker = &spec.resilience;
-    ConfigValidator::validate_circuit_breaker(
-        [
-            "resilience.cb_failure_threshold",
-            "resilience.cb_success_threshold",
-            "resilience.cb_timeout_secs",
-            "resilience.cb_window_secs",
-        ],
-        &CircuitBreakerConfig {
-            failure_threshold: breaker.cb_failure_threshold.unwrap_or(1),
-            success_threshold: breaker.cb_success_threshold.unwrap_or(1),
-            timeout_duration_secs: breaker.cb_timeout_secs.unwrap_or(1),
-            window_duration_secs: breaker.cb_window_secs.unwrap_or(1),
-        },
-    )
-    .map_err(|e| bad_request(e.to_string()))?;
+    validate_resilience(&spec.resilience, base_retry)?;
     if spec.kv_block_size == Some(0) {
         return Err(bad_request(
             "kv_block_size must be at least 1 (tokens per KV block)".to_string(),
@@ -213,6 +197,71 @@ fn validate_cost(cost: f32) -> Result<(), WorkerServiceError> {
         return Err(bad_request(format!(
             "cost must be a finite number above 0 (baseline 1.0), not {cost}"
         )));
+    }
+    Ok(())
+}
+
+fn validate_resilience(
+    resilience: &ResilienceUpdate,
+    base_retry: &RetryConfig,
+) -> Result<(), WorkerServiceError> {
+    // A given zero is refused whatever the breaker's switches say; an override left out passes.
+    ConfigValidator::validate_circuit_breaker(
+        [
+            "resilience.cb_failure_threshold",
+            "resilience.cb_success_threshold",
+            "resilience.cb_timeout_secs",
+            "resilience.cb_window_secs",
+        ],
+        &CircuitBreakerConfig {
+            failure_threshold: resilience.cb_failure_threshold.unwrap_or(1),
+            success_threshold: resilience.cb_success_threshold.unwrap_or(1),
+            timeout_duration_secs: resilience.cb_timeout_secs.unwrap_or(1),
+            window_duration_secs: resilience.cb_window_secs.unwrap_or(1),
+        },
+    )
+    .map_err(|e| bad_request(e.to_string()))?;
+    if resilience.max_retries == Some(0) {
+        return Err(bad_request(
+            "resilience.max_retries must be at least 1 (set to 1 to disable retries)".to_string(),
+        ));
+    }
+    if resilience.initial_backoff_ms == Some(0) {
+        return Err(bad_request(
+            "resilience.initial_backoff_ms must be greater than 0".to_string(),
+        ));
+    }
+    if resilience.max_backoff_ms == Some(0) {
+        return Err(bad_request(
+            "resilience.max_backoff_ms must be greater than 0".to_string(),
+        ));
+    }
+    if resilience.initial_backoff_ms.is_some() || resilience.max_backoff_ms.is_some() {
+        let initial = resilience
+            .initial_backoff_ms
+            .unwrap_or(base_retry.initial_backoff_ms);
+        let max = resilience
+            .max_backoff_ms
+            .unwrap_or(base_retry.max_backoff_ms);
+        if max < initial {
+            return Err(bad_request(format!(
+                "resilience.max_backoff_ms ({max}) must be >= resilience.initial_backoff_ms ({initial})"
+            )));
+        }
+    }
+    if let Some(multiplier) = resilience.backoff_multiplier {
+        if !multiplier.is_finite() || multiplier < 1.0 {
+            return Err(bad_request(format!(
+                "resilience.backoff_multiplier must be a finite number >= 1.0, not {multiplier}"
+            )));
+        }
+    }
+    if let Some(jitter) = resilience.jitter_factor {
+        if !(0.0..=1.0).contains(&jitter) {
+            return Err(bad_request(format!(
+                "resilience.jitter_factor must be a finite number between 0.0 and 1.0, not {jitter}"
+            )));
+        }
     }
     Ok(())
 }
@@ -663,7 +712,7 @@ impl WorkerService {
         &self,
         config: WorkerSpec,
     ) -> Result<CreateWorkerResult, WorkerServiceError> {
-        validate_spec(&config)?;
+        validate_spec(&config, &self.router_config.effective_retry_config())?;
         validate_worker_url_request(&config.url)?;
         Self::require_provider_router(&config)?;
 
@@ -793,7 +842,7 @@ impl WorkerService {
         refuse_discovery_owned(existing.as_ref())?;
         let url = existing.url().to_string();
         let shown_url = existing.redacted_url();
-        validate_spec(&config)?;
+        validate_spec(&config, &self.router_config.effective_retry_config())?;
         self.check_key_for(&url, config.api_key.as_deref())?;
         Self::require_provider_router(&config)?;
 

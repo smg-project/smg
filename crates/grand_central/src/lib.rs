@@ -42,6 +42,7 @@ pub mod policies;
 pub mod service;
 pub mod stages;
 pub mod store;
+pub(crate) mod sync_barrier;
 pub mod tracking;
 #[cfg(feature = "worker-host")]
 pub mod worker_host;

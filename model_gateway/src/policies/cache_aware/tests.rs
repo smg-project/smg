@@ -1,4 +1,6 @@
-use kv_index::{compute_content_hash, ContentHash, GroupKind, SequenceHash, StoredBlock};
+use kv_index::{
+    compute_content_hash, ContentHash, GroupKind, SequenceHash, StoredBlock, TokenTree,
+};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus};
 use smg_worker::load::state::TestFeed;
@@ -257,46 +259,6 @@ fn test_cache_aware_with_imbalanced_load() {
         let idx = policy.select_worker(&workers, &info).unwrap();
         assert_eq!(idx, 1); // Should always pick worker2
     }
-}
-
-#[test]
-fn string_tree_totals_sums_tenant_chars() {
-    let tree = Tree::new();
-    assert_eq!(string_tree_totals(&tree), (0, 0));
-
-    tree.insert_text("", "http://w1:8000");
-    assert_eq!(string_tree_totals(&tree), (0, 1));
-
-    // A node counts 1024 beside its chars, for every tenant on it.
-    tree.insert_text("hello", "http://w1:8000");
-    assert_eq!(string_tree_totals(&tree), (5 + 1024, 1));
-
-    tree.insert_text("hello", "http://w2:8000");
-    assert_eq!(string_tree_totals(&tree), (10 + 2 * 1024, 2));
-
-    tree.insert_text("help!", "http://w1:8000");
-    assert_eq!(string_tree_totals(&tree), (12 + 5 * 1024, 2));
-}
-
-#[test]
-fn token_tree_totals_sums_tenant_tokens() {
-    let tree = TokenTree::new();
-    assert_eq!(token_tree_totals(&tree), (0, 0));
-
-    tree.insert_tokens(&[], "http://w1:8000");
-    assert_eq!(token_tree_totals(&tree), (0, 0));
-
-    let page = tree.page_size();
-    let page_a: Vec<u32> = (0..page as u32).collect();
-    tree.insert_tokens(&page_a, "http://w1:8000");
-    assert_eq!(token_tree_totals(&tree), (page, 1));
-
-    tree.insert_tokens(&page_a, "http://w2:8000");
-    assert_eq!(token_tree_totals(&tree), (2 * page, 2));
-
-    let page_b: Vec<u32> = (1000..1000 + page as u32).collect();
-    tree.insert_tokens(&page_b, "http://w1:8000");
-    assert_eq!(token_tree_totals(&tree), (3 * page, 2));
 }
 
 fn waiting_load(waiting_uncached: i32) -> WorkerLoadResponse {
@@ -4681,7 +4643,7 @@ fn sweep_placement_index_drops_expired_and_empty_keys() {
         t0 + Duration::from_secs(120),
     );
 
-    let live = CacheAwarePolicy::sweep_placement_index(
+    let live = sweep_placement_index(
         &policy.placement_index,
         Duration::from_secs(180),
         t0 + Duration::from_secs(200),
@@ -4708,7 +4670,7 @@ fn the_sweep_sets_each_models_placement_gauge() {
     policy.record_placement("n", None, &one, &[16], "http://w1:8000", t0);
     let ttl = Duration::from_secs(180);
     let rendered = render_with_recorder(|| {
-        let live = CacheAwarePolicy::sweep_placement_index(&policy.placement_index, ttl, t0);
+        let live = sweep_placement_index(&policy.placement_index, ttl, t0);
         assert_eq!(live, 3);
     });
     for (model, keys) in [("m", "2"), ("n", "1")] {
@@ -4795,7 +4757,7 @@ fn concurrent_record_and_sweep_keeps_live_placements() {
                     let base = t * 1000 + i * 16;
                     let tokens: Vec<u32> = (base..base + 16).collect();
                     policy.record_placement("m", None, &tokens, &[16], "http://w1:8000", now);
-                    CacheAwarePolicy::sweep_placement_index(&policy.placement_index, ttl, now);
+                    sweep_placement_index(&policy.placement_index, ttl, now);
                 }
             });
         }
@@ -7488,6 +7450,111 @@ fn decisions_with_distinct_images_spread_across_workers_and_keep_affinity() {
         )
         .unwrap();
     assert_eq!(followup_worker, first_worker);
+}
+
+#[test]
+fn chat_conversation_with_resigned_image_url_stays_on_cached_worker() {
+    use openai_protocol::{chat::ChatCompletionRequest, common::GenerationRequest};
+    use serde_json::json;
+
+    let make = |messages: serde_json::Value| -> ChatCompletionRequest {
+        serde_json::from_value(json!({
+            "model": "vlm",
+            "messages": messages,
+        }))
+        .unwrap()
+    };
+
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 0.3,
+        balance_abs_threshold: 32,
+        balance_rel_threshold: 1.5,
+        ..Default::default()
+    });
+    let workers = make_workers(&[
+        "http://w0:8000",
+        "http://w1:8000",
+        "http://w2:8000",
+        "http://w3:8000",
+    ]);
+
+    let s3_url = |turn: usize| {
+        format!(
+            "https://bucket.s3.us-east-1.amazonaws.com/chat/42/photo.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=3600&X-Amz-Signature=sig{turn:04}"
+        )
+    };
+    let turn1 = make(json!([
+        {"role": "system", "content": "you are a concise vision assistant"},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": s3_url(0)}},
+            {"type": "text", "text": "describe every object in this photo"}
+        ]}
+    ]));
+    let turn1_key = turn1.routing_text();
+    let first_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&turn1_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Give the cached worker slight load so a cache miss falls back to an idle worker.
+    workers[first_worker].increment_load();
+    let mut history = vec![
+        json!({"role": "system", "content": "you are a concise vision assistant"}),
+        json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": s3_url(0)}},
+            {"type": "text", "text": "describe every object in this photo"}
+        ]}),
+    ];
+    for turn in 1..6 {
+        history[1] = json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": s3_url(turn)}},
+            {"type": "text", "text": "describe every object in this photo"}
+        ]});
+        history.push(json!({"role": "assistant", "content": format!("reply turn {turn}")}));
+        history.push(json!({"role": "user", "content": format!("follow-up question {turn}")}));
+        let key = make(json!(history)).routing_text();
+        let chosen = policy
+            .select_worker(
+                &workers,
+                &SelectWorkerInfo {
+                    request_text: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            chosen, first_worker,
+            "turn {turn} with re-signed S3 URL must hit the cached worker"
+        );
+    }
+
+    // A distinct non-signature query parameter must not falsely hit the first worker's cache.
+    let other_img = make(json!([
+        {"role": "system", "content": "you are a concise vision assistant"},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://bucket.s3.us-east-1.amazonaws.com/chat/42/photo.jpg?versionId=v2&X-Amz-Signature=sig9999"}},
+            {"type": "text", "text": "describe every object in this photo"}
+        ]}
+    ]));
+    let other_key = other_img.routing_text();
+    let other_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&other_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(
+        other_worker, first_worker,
+        "distinct versionId must miss the cached worker and pick an idle worker"
+    );
 }
 
 /// The class the request's selection tag holds for the worker `info` picks,
