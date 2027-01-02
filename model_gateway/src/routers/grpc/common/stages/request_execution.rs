@@ -13,7 +13,8 @@ use futures::{
     stream::{FuturesUnordered, Stream, StreamExt},
 };
 use smg_grpc_client::{
-    is_transport_failure, media_identity::sglang as media_contract, RequestDeadline,
+    abort_on_drop::DEFERRED_ABORT_MAX_WAIT, is_transport_failure,
+    media_identity::sglang as media_contract, RequestDeadline,
 };
 use smg_worker::{
     health::{liveness, liveness::SideReprieve},
@@ -2673,10 +2674,7 @@ impl Retirement {
     }
 
     fn defer_abort(&self) -> bool {
-        matches!(
-            self,
-            Self::PartnerSilent | Self::HandoffSilent | Self::HandoffCapped(_)
-        )
+        matches!(self, Self::PartnerSilent | Self::HandoffSilent)
     }
 
     fn charges(&self) -> Option<&Charges> {
@@ -2701,7 +2699,17 @@ pub(crate) fn retire_pd_side(
     retirement: Retirement,
 ) {
     tokio::spawn(async move {
-        let result = dispatch.await;
+        let result = match (dispatch.await, &retirement) {
+            (Ok(mut stream), Retirement::HandoffCapped(_)) => {
+                let late = tokio::time::timeout(DEFERRED_ABORT_MAX_WAIT, stream.next()).await;
+                drop(stream.defer_abort_within(Duration::ZERO));
+                let Ok(Some(Err(error))) = late else {
+                    return;
+                };
+                Err(error)
+            }
+            (result, _) => result,
+        };
         if let (Some(charges), Some(status)) = (
             retirement.charges(),
             result.breaker_status().filter(|_| result.is_err()),
@@ -2724,7 +2732,9 @@ pub(crate) fn retire_pd_side(
                 }
             }
             Err(error) if retirement.charges().is_some() => {
-                UpstreamClass::account_dispatch_failure(side.name(), connection, &error);
+                if !matches!(retirement, Retirement::HandoffCapped(_)) {
+                    UpstreamClass::account_dispatch_failure(side.name(), connection, &error);
+                }
                 error!(
                     function = "retire_pd_side",
                     side = side.name(),

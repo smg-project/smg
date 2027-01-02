@@ -1214,12 +1214,8 @@ impl TrackedStream {
                     }
                     None => liveness::on_token_progress_at(&self.worker, now_ms),
                 }
-                if response.is_output() {
-                    if let Some(activity) = &self.activity {
-                        activity.note_decode_output_at(now_ms);
-                    } else if let Some(activity) = self.worker.engine_activity() {
-                        activity.note_decode_output_at(now_ms);
-                    }
+                if let (true, Some(activity)) = (response.is_output(), &self.activity) {
+                    activity.note_decode_output_at(now_ms);
                 }
                 if std::mem::take(&mut self.samples_success) {
                     self.worker.record_outcome(200);
@@ -1711,6 +1707,14 @@ impl ProtoStream {
             Self::Cooled(c) => c.0.holds_ahead(),
             _ => false,
         }
+    }
+
+    pub(crate) fn take_untracked(&mut self) -> Self {
+        let mut stream = std::mem::replace(self, Self::Fanout(FanoutStream::new(Vec::new())));
+        while let Self::Tracked(tracked) = stream {
+            stream = tracked.inner;
+        }
+        stream
     }
 
     fn take_ahead(&mut self) -> Option<(FanoutItem, Instant)> {

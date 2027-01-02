@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
+use metrics_exporter_prometheus::PrometheusBuilder;
 use smg_grpc_client::common_proto as common;
 use smg_worker::{
     health::{
@@ -10,7 +11,7 @@ use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType, NIXL_CONNECTOR},
     load::monitor::{LoadConsumer, WorkerMonitor},
 };
-use tokio::sync::oneshot;
+use tokio::{runtime::Builder as RuntimeBuilder, sync::oneshot};
 
 use super::*;
 use crate::routers::{
@@ -208,6 +209,7 @@ async fn busy_stepping_decode_worker_reprieves_first_response_past_three_seconds
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-busy-stepping-first-response",
             256,
+            Charges::default(),
         ) => res,
         () = stepping => unreachable!(),
     };
@@ -609,6 +611,7 @@ async fn reprieved_dispatch_shares_its_clock_with_first_response() {
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-two-phase-reprieve",
             256,
+            Charges::default(),
         )
         .await
     };
@@ -650,6 +653,7 @@ async fn first_response_stuck_on_stepping_decode_worker_hits_cap_without_trippin
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-first-response-cap",
             256,
+            Charges::default(),
         ) => res.expect_err("stuck first response must terminate at 30 s cap"),
         () = stepping => unreachable!(),
     };
@@ -1051,6 +1055,7 @@ async fn late_poll_dispatch_extension_carries_into_first_response_wait() {
                 metrics_labels::CONNECTION_GRPC,
                 "chatcmpl-late-poll-carry",
                 256,
+                Charges::default(),
             )
             .await
             .expect("first response within carried late-poll extension must succeed")
@@ -1065,53 +1070,86 @@ async fn late_poll_dispatch_extension_carries_into_first_response_wait() {
     server.abort();
 }
 
-#[tokio::test(start_paused = true)]
-async fn late_dispatch_failure_after_stepping_cap_still_charges_breaker() {
-    let workers = vllm_pd_pair(1);
-    let prefill = Arc::clone(workers.prefill_worker().unwrap());
-    let decode = Arc::clone(workers.decode_worker().unwrap());
-    let monitor = monitor_for(&decode);
-    let ledger = AttemptLedger::default();
-    let (dispatch_tx, dispatch_rx) = oneshot::channel::<StreamResult>();
-    let held: SideDispatch =
-        Box::pin(async move { dispatch_rx.await.expect("test sends late dispatch failure") });
+fn decode_worker_errors(rendered: &str) -> f64 {
+    rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_errors_total{"))
+        .filter(|line| line.contains("worker_type=\"decode\""))
+        .filter_map(|line| line.rsplit(' ').next())
+        .filter_map(|value| value.parse::<f64>().ok())
+        .sum()
+}
 
-    let mut bound = bound_now(&prefill);
-    let stepping = async {
-        loop {
-            push_step(&monitor, &decode, Some(37), true);
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    };
-    let status = tokio::select! {
-        res = dispatch_decode_within(
-            Some(&mut bound),
-            held,
-            Some(Arc::clone(&decode)),
-            metrics_labels::CONNECTION_GRPC,
-            "chatcmpl-late-internal-after-cap".to_string(),
-            256,
-            ledger.charges().clone(),
-        ) => failure(res),
-        () = stepping => unreachable!(),
-    };
-    let response =
-        sequential_decode_failure(&status, &workers, &ledger, metrics_labels::CONNECTION_GRPC);
-    assert_decode_silent_504(&response);
-    assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
+#[test]
+fn late_dispatch_failure_after_stepping_cap_still_charges_breaker() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let workers = vllm_pd_pair(1);
+            let prefill = Arc::clone(workers.prefill_worker().unwrap());
+            let decode = Arc::clone(workers.decode_worker().unwrap());
+            let monitor = monitor_for(&decode);
+            let ledger = AttemptLedger::default();
+            let (dispatch_tx, dispatch_rx) = oneshot::channel::<StreamResult>();
+            let held: SideDispatch =
+                Box::pin(
+                    async move { dispatch_rx.await.expect("test sends late dispatch failure") },
+                );
 
-    assert!(
-        dispatch_tx
-            .send(Err(tonic::Status::internal("kv pull failed")))
-            .is_ok(),
-        "retired dispatch task is awaiting result"
-    );
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
+            let mut bound = bound_now(&prefill);
+            let stepping = async {
+                loop {
+                    push_step(&monitor, &decode, Some(37), true);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            };
+            let status = tokio::select! {
+                res = dispatch_decode_within(
+                    Some(&mut bound),
+                    held,
+                    Some(Arc::clone(&decode)),
+                    metrics_labels::CONNECTION_GRPC,
+                    "chatcmpl-late-internal-after-cap".to_string(),
+                    256,
+                    ledger.charges().clone(),
+                ) => failure(res),
+                () = stepping => unreachable!(),
+            };
+            let response = sequential_decode_failure(
+                &status,
+                &workers,
+                &ledger,
+                metrics_labels::CONNECTION_GRPC,
+            );
+            assert_decode_silent_504(&response);
+            assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
+
+            assert!(
+                dispatch_tx
+                    .send(Err(tonic::Status::internal("kv pull failed")))
+                    .is_ok(),
+                "retired dispatch task is awaiting result"
+            );
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert_eq!(
+                decode.circuit_breaker_state(),
+                CircuitState::Open,
+                "real late INTERNAL failure after stepping cap must charge the breaker"
+            );
+        });
+    });
+    let rendered = handle.render();
     assert_eq!(
-        decode.circuit_breaker_state(),
-        CircuitState::Open,
-        "real late INTERNAL failure after stepping cap must charge the breaker"
+        decode_worker_errors(&rendered),
+        1.0,
+        "capped dispatch plus late INTERNAL must count one worker error, not two:\n{rendered}"
     );
 }
 
@@ -1158,6 +1196,7 @@ async fn reprieved_dispatch_at_25s_and_held_first_response_cap_at_30s_total() {
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-shared-cap",
             256,
+            Charges::default(),
         )
         .await
     };
@@ -1179,17 +1218,35 @@ async fn engine_stalled_flag_alone_blocks_reprieve_even_with_fresh_progress() {
     let workers = vllm_pd_pair(1);
     let prefill = Arc::clone(workers.prefill_worker().unwrap());
     let decode = Arc::clone(workers.decode_worker().unwrap());
-    decode
-        .engine_activity()
-        .unwrap()
-        .note_decode_output_at(liveness::now_ms());
-    decode.runtime_state().unwrap().note_engine_stall(true);
+    let act = decode.engine_activity().unwrap();
+    let rt = decode.runtime_state().unwrap();
+    act.note_decode_output_at(liveness::now_ms());
     assert_eq!(decode.stall_reason(), None);
+    assert!(
+        matches!(
+            liveness::decode_side_reprieve(&decode, Duration::from_secs(3), Duration::from_secs(3)),
+            liveness::DecodeSideReprieve::WithinBound(_)
+        ),
+        "fresh output without engine_stalled must grant a reprieve"
+    );
+    rt.note_engine_stall(true);
+    assert_eq!(decode.stall_reason(), None);
+    assert_eq!(
+        liveness::decode_side_reprieve(&decode, Duration::from_secs(3), Duration::from_secs(3)),
+        liveness::DecodeSideReprieve::Silent,
+        "engine_stalled alone must veto reprieve at the same instant"
+    );
 
     let started = tokio::time::Instant::now();
     let mut bound = bound_now(&prefill);
-    let status = failure(
-        dispatch_decode_within(
+    let fresh = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            act.note_decode_output_at(liveness::now_ms());
+        }
+    };
+    let status = tokio::select! {
+        res = dispatch_decode_within(
             Some(&mut bound),
             never_answers(),
             Some(Arc::clone(&decode)),
@@ -1197,13 +1254,13 @@ async fn engine_stalled_flag_alone_blocks_reprieve_even_with_fresh_progress() {
             "chatcmpl-engine-stalled-alone".to_string(),
             256,
             Charges::default(),
-        )
-        .await,
-    );
+        ) => failure(res),
+        () = fresh => unreachable!(),
+    };
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(4),
-        "engine_stalled alone must block reprieve at 3 s bound: {elapsed:?}"
+        "engine_stalled alone must block reprieve at 3 s bound despite fresh output: {elapsed:?}"
     );
     assert!(is_decode_side_silence(&status), "{status:?}");
 }
@@ -1346,4 +1403,171 @@ async fn stepping_pinned_dp_rank_reprieves_while_unpinned_multi_rank_falls_back(
         "unpinned multi-rank worker must not trust step records without rank pin: {elapsed:?}"
     );
     assert!(is_decode_side_silence(&status));
+}
+
+#[tokio::test]
+async fn late_poll_near_cap_clamps_extension_and_keeps_first_response_capped() {
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    let (raw_stream, server) = gated_stream(vec![], gate_rx, vec![chunk(0, "late")], "0").await;
+
+    let workers = vllm_pd_pair(1);
+    let decode = Arc::clone(workers.decode_worker().unwrap());
+    decode
+        .engine_activity()
+        .unwrap()
+        .note_decode_output_at(liveness::now_ms().saturating_sub(2_300));
+
+    let now = Instant::now();
+    let dispatched = now - Duration::from_millis(29_800);
+    let mut bound = DecodeBound {
+        dispatched,
+        deadline: dispatched + Duration::from_millis(28_800),
+        bound: Duration::from_secs(3),
+        capped: false,
+    };
+    let delayed: SideDispatch = Box::pin(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(raw_stream)
+    });
+    let stream = dispatch_decode_within(
+        Some(&mut bound),
+        delayed,
+        Some(Arc::clone(&decode)),
+        metrics_labels::CONNECTION_GRPC,
+        "chatcmpl-late-poll-cap-clamp".to_string(),
+        256,
+        Charges::default(),
+    )
+    .await
+    .expect("headers arrive before the clamped 30 s cap");
+    assert!(
+        bound.deadline <= dispatched + Duration::from_secs(30),
+        "late-poll extension must clamp to the 30 s reprieve cap"
+    );
+    let mut stream = stream.tracked_decode_side(Arc::clone(&decode), None);
+    let status = first_decode_response_within(
+        &mut stream,
+        Some(&mut bound),
+        Some(&decode),
+        metrics_labels::CONNECTION_GRPC,
+        "chatcmpl-late-poll-cap-clamp",
+        256,
+        Charges::default(),
+    )
+    .await
+    .expect_err("held first response must finish at the 30 s cap");
+    assert!(
+        bound.capped,
+        "clamped deadline must judge Capped before the 3 s progress window expires"
+    );
+    let response = sequential_decode_failure(
+        &status,
+        &workers,
+        &AttemptLedger::default(),
+        metrics_labels::CONNECTION_GRPC,
+    );
+    assert_decode_silent_504(&response);
+    assert_eq!(
+        decode.circuit_breaker_state(),
+        CircuitState::Closed,
+        "clamped cap verdict must not falsely charge the breaker"
+    );
+
+    let now = Instant::now();
+    let at_cap_dispatched = now - Duration::from_millis(30_500);
+    let mut at_cap = DecodeBound {
+        dispatched: at_cap_dispatched,
+        deadline: at_cap_dispatched + Duration::from_secs(30),
+        bound: Duration::from_secs(3),
+        capped: false,
+    };
+    decode
+        .engine_activity()
+        .unwrap()
+        .note_decode_output_at(liveness::now_ms().saturating_sub(100));
+    let mut voided = Duration::ZERO;
+    assert_eq!(
+        at_cap.next(&mut voided, &decode, "chatcmpl-late-poll-at-cap"),
+        None,
+        "late poll at or past the 30 s cap must not extend past the cap"
+    );
+    assert!(at_cap.capped);
+    server.abort();
+}
+
+#[test]
+fn late_first_response_failure_after_stepping_cap_charges_breaker_once() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (gate_tx, gate_rx) = oneshot::channel();
+            let (raw_stream, server) = gated_stream(vec![], gate_rx, vec![], "13").await;
+
+            tokio::time::pause();
+            let workers = vllm_pd_pair(1);
+            let prefill = Arc::clone(workers.prefill_worker().unwrap());
+            let decode = Arc::clone(workers.decode_worker().unwrap());
+            let monitor = monitor_for(&decode);
+            let ledger = AttemptLedger::default();
+
+            let mut bound = bound_now(&prefill);
+            let stepping = async {
+                loop {
+                    push_step(&monitor, &decode, Some(37), true);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            };
+            let mut stream = raw_stream
+                .defer_abort_until_first_item()
+                .tracked_decode_side(Arc::clone(&decode), None);
+            let status = tokio::select! {
+                res = first_decode_response_within(
+                    &mut stream,
+                    Some(&mut bound),
+                    Some(&decode),
+                    metrics_labels::CONNECTION_GRPC,
+                    "chatcmpl-first-response-late-internal",
+                    256,
+                    ledger.charges().clone(),
+                ) => res.expect_err("first response must cap at 30 s"),
+                () = stepping => unreachable!(),
+            };
+            assert_eq!(
+                decode.runtime_state().unwrap().tracked_load(),
+                0,
+                "capped retired stream must drop TrackedStream progress ticket at once"
+            );
+            drop(stream);
+            let response = sequential_decode_failure(
+                &status,
+                &workers,
+                &ledger,
+                metrics_labels::CONNECTION_GRPC,
+            );
+            assert_decode_silent_504(&response);
+            assert_eq!(decode.circuit_breaker_state(), CircuitState::Closed);
+
+            assert!(gate_tx.send(()).is_ok());
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                decode.circuit_breaker_state(),
+                CircuitState::Open,
+                "late INTERNAL on capped first-response stream must charge the breaker"
+            );
+            server.abort();
+        });
+    });
+    let rendered = handle.render();
+    assert_eq!(
+        decode_worker_errors(&rendered),
+        1.0,
+        "capped first-response plus late INTERNAL must count one worker error, not two:\n{rendered}"
+    );
 }

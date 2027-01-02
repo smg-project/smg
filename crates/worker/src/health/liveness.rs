@@ -373,25 +373,29 @@ pub enum DecodeSideReprieve {
     Silent,
 }
 
+/// Total reprieve ceiling for a sequential decode `bound`, or `None` when `bound` leaves no headroom.
+pub fn decode_side_reprieve_cap(bound: Duration) -> Option<Duration> {
+    let cap = bound.saturating_mul(10).min(bound.max(WEDGE_BOUND_CAP));
+    (cap > bound).then_some(cap)
+}
+
 /// Judge a sequential decode side past its bound against the worker's steps and token progress.
 pub fn decode_side_reprieve(
-    worker: &Arc<dyn Worker>,
+    w: &Arc<dyn Worker>,
     bound: Duration,
     waited: Duration,
 ) -> DecodeSideReprieve {
-    let (w, act) = (thresholds().1, worker.engine_activity());
-    let win = bound.min(if w.is_zero() { bound } else { w });
-    let bad = matches!(
-        worker.status(),
-        WorkerStatus::NotReady | WorkerStatus::Failed
-    ) || worker.stall_reason().is_some()
-        || worker.runtime_state().is_some_and(|r| r.engine_stalled());
-    let cap = bound.saturating_mul(10).min(bound.max(WEDGE_BOUND_CAP));
+    let (wedge, act) = (thresholds().1, w.engine_activity());
+    let win = bound.min(if wedge.is_zero() { bound } else { wedge });
+    let bad = matches!(w.status(), WorkerStatus::NotReady | WorkerStatus::Failed)
+        || w.stall_reason().is_some()
+        || w.runtime_state().is_some_and(|r| r.engine_stalled());
     let ago = act.as_deref().and_then(EngineActivity::decode_activity_ago);
-    match (!bad && cap > bound).then(|| reprieve(ago, win)).flatten() {
+    let cap = decode_side_reprieve_cap(bound).filter(|_| !bad);
+    match cap.zip(reprieve(ago, win)) {
         None => DecodeSideReprieve::Silent,
-        Some(_) if waited >= cap => DecodeSideReprieve::Capped,
-        Some(left) => DecodeSideReprieve::WithinBound(left.min(cap.saturating_sub(waited))),
+        Some((cap, _)) if waited >= cap => DecodeSideReprieve::Capped,
+        Some((cap, left)) => DecodeSideReprieve::WithinBound(left.min(cap.saturating_sub(waited))),
     }
 }
 
@@ -6220,30 +6224,19 @@ mod tests {
         assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
     }
 
-    fn on_step_report_with(
-        worker: &Arc<dyn Worker>,
-        waiting: i64,
-        running: i32,
-        engine_silence: Option<Duration>,
-        engine_reports_steps: bool,
-        wedge: Duration,
-    ) {
+    fn record_step(worker: &Arc<dyn Worker>, waiting: i64, silence: Duration, wedge: Duration) {
         let state = worker.runtime_state();
         on_load_report_on(
             worker,
             state.as_deref(),
             waiting,
-            Silence::Reported(engine_silence),
-            engine_reports_steps,
+            Silence::Reported(Some(silence)),
+            true,
             None,
             wedge,
         );
-        if running > 0 && engine_reports_steps {
-            if let Some(s) = engine_silence {
-                let ms = u64::try_from(s.as_millis()).unwrap_or(u64::MAX);
-                on_step_report(worker, state.as_deref(), now_ms().saturating_sub(ms));
-            }
-        }
+        let ms = u64::try_from(silence.as_millis()).unwrap_or(u64::MAX);
+        on_step_report(worker, state.as_deref(), now_ms().saturating_sub(ms));
     }
 
     #[tokio::test(start_paused = true)]
@@ -6253,26 +6246,22 @@ mod tests {
         let bound = DEFAULT_WEDGE;
 
         assert_eq!(
+            decode_side_reprieve_cap(bound),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            decode_side_reprieve_cap(Duration::from_secs(30)),
+            Some(WEDGE_BOUND_CAP)
+        );
+        assert_eq!(decode_side_reprieve_cap(WEDGE_BOUND_CAP), None);
+
+        assert_eq!(
             decode_side_reprieve(&w, bound, bound),
             DecodeSideReprieve::Silent,
             "fresh worker without steps or tokens gets no reprieve"
         );
 
-        on_step_report_with(&w, 10, 4, Some(Duration::from_millis(40)), false, bound);
-        assert_eq!(
-            decode_side_reprieve(&w, bound, bound),
-            DecodeSideReprieve::Silent,
-            "reports_steps=false must not grant a step reprieve"
-        );
-
-        on_step_report_with(&w, 10, 0, Some(Duration::from_millis(40)), true, bound);
-        assert_eq!(
-            decode_side_reprieve(&w, bound, bound),
-            DecodeSideReprieve::Silent,
-            "running=0 must not grant a step reprieve"
-        );
-
-        on_step_report_with(&w, 10, 4, Some(Duration::from_millis(40)), true, bound);
+        record_step(&w, 10, Duration::from_millis(40), bound);
         assert_eq!(
             decode_side_reprieve(&w, bound, bound),
             DecodeSideReprieve::WithinBound(Duration::from_millis(2_960)),
@@ -6306,7 +6295,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn decode_side_reprieve_rejects_wedged_unhealthy_and_stale_cold_shape_workers() {
+    async fn decode_side_reprieve_rejects_wedged_unhealthy_and_stale_long_bound_workers() {
         let bound = DEFAULT_WEDGE;
 
         let token_worker = worker();
@@ -6347,29 +6336,28 @@ mod tests {
 
         let stalled = worker();
         stalled.set_status(WorkerStatus::Ready);
-        on_step_report_with(&stalled, 0, 4, Some(Duration::from_millis(20)), true, bound);
-        on_step_report_with(&stalled, 0, 4, Some(bound), true, bound);
+        record_step(&stalled, 0, Duration::from_millis(20), bound);
+        record_step(&stalled, 0, bound, bound);
         assert_eq!(stalled.stall_reason(), Some(StallReason::Wedged));
         assert_eq!(
             decode_side_reprieve(&stalled, bound, Duration::from_secs(30)),
             DecodeSideReprieve::Silent
         );
 
-        let cold_shape = worker();
-        cold_shape.set_status(WorkerStatus::Ready);
-        on_step_report_with(
-            &cold_shape,
-            0,
-            4,
-            Some(Duration::from_millis(20)),
-            true,
-            bound,
-        );
-        tokio::time::advance(Duration::from_secs(10)).await;
+        let long_bound = worker();
+        long_bound.set_status(WorkerStatus::Ready);
+        let mid_bound = Duration::from_secs(30);
+        record_step(&long_bound, 0, Duration::from_millis(20), bound);
         assert_eq!(
-            decode_side_reprieve(&cold_shape, WEDGE_BOUND_CAP, WEDGE_BOUND_CAP),
+            decode_side_reprieve(&long_bound, mid_bound, mid_bound),
+            DecodeSideReprieve::WithinBound(Duration::from_millis(2_980)),
+            "fresh step within the 3 s wedge window reprieves an intermediate 30 s bound"
+        );
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            decode_side_reprieve(&long_bound, mid_bound, mid_bound),
             DecodeSideReprieve::Silent,
-            "cold-shape bound must still judge stepping against wedge window, not 120 s"
+            "an intermediate 30 s bound must still judge stepping against the 3 s wedge window"
         );
     }
 
@@ -6391,14 +6379,7 @@ mod tests {
 
         let old = build("grpc://eng-a:8000");
         old.set_status(WorkerStatus::Ready);
-        on_step_report_with(
-            &old,
-            4,
-            4,
-            Some(Duration::from_millis(25)),
-            true,
-            DEFAULT_WEDGE,
-        );
+        record_step(&old, 4, Duration::from_millis(25), DEFAULT_WEDGE);
         assert!(matches!(
             decode_side_reprieve(&old, DEFAULT_WEDGE, DEFAULT_WEDGE),
             DecodeSideReprieve::WithinBound(_)
@@ -6418,14 +6399,7 @@ mod tests {
     async fn cold_shape_bound_at_wedge_cap_returns_silent_not_capped_when_stepping() {
         let w = worker();
         w.set_status(WorkerStatus::Ready);
-        on_step_report_with(
-            &w,
-            0,
-            4,
-            Some(Duration::from_millis(20)),
-            true,
-            DEFAULT_WEDGE,
-        );
+        record_step(&w, 0, Duration::from_millis(20), DEFAULT_WEDGE);
         assert_eq!(
             decode_side_reprieve(&w, WEDGE_BOUND_CAP, WEDGE_BOUND_CAP),
             DecodeSideReprieve::Silent,

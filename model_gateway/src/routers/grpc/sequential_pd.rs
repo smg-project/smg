@@ -156,16 +156,24 @@ impl DecodeBound {
     }
 
     fn next(&mut self, v: &mut Duration, w: &Arc<dyn Worker>, id: &str) -> Option<Instant> {
+        use liveness::DecodeSideReprieve as Rep;
         let now = tokio::time::Instant::now().into_std();
-        self.deadline = void_round(self.deadline, self.bound, v, w, id).or_else(|| {
-            let waited = now.saturating_duration_since(self.dispatched);
-            let rep = liveness::decode_side_reprieve(w, self.bound, waited);
-            self.capped |= rep == liveness::DecodeSideReprieve::Capped;
-            match rep {
-                liveness::DecodeSideReprieve::WithinBound(m) => now.checked_add(m),
-                liveness::DecodeSideReprieve::Capped | liveness::DecodeSideReprieve::Silent => None,
-            }
-        })?;
+        let cap = liveness::decode_side_reprieve_cap(self.bound)
+            .and_then(|c| self.dispatched.checked_add(c));
+        self.deadline = cap
+            .is_none_or(|c| now < c)
+            .then(|| void_round(self.deadline, self.bound, v, w, id))
+            .flatten()
+            .map(|d| cap.map_or(d, |c| d.min(c)))
+            .or_else(|| {
+                let waited = now.saturating_duration_since(self.dispatched);
+                let rep = liveness::decode_side_reprieve(w, self.bound, waited);
+                self.capped |= rep == Rep::Capped;
+                match rep {
+                    Rep::WithinBound(m) => now.checked_add(m),
+                    Rep::Capped | Rep::Silent => None,
+                }
+            })?;
         Some(self.deadline)
     }
 }
@@ -281,6 +289,7 @@ async fn first_decode_response_within(
     connection: &'static str,
     request_id: &str,
     prompt_tokens: u64,
+    charges: Charges,
 ) -> Result<FirstItem, tonic::Status> {
     let (Some(bound), Some(worker)) = (bound, worker) else {
         return Ok(FirstItem::Response);
@@ -295,6 +304,11 @@ async fn first_decode_response_within(
             break;
         };
         deadline = later;
+    }
+    if bound.capped {
+        let stream = Box::pin(std::future::ready(Ok(stream.take_untracked())));
+        let ret = Retirement::HandoffCapped(charges);
+        retire_pd_side(PdSide::Decode, connection, Arc::clone(worker), stream, ret);
     }
     Err(decode_side_silent(
         worker,
@@ -1193,6 +1207,7 @@ async fn sequential_decode_side(
         sides.decode_label,
         &sides.request_id,
         sides.prompt_tokens,
+        sides.ledger.charges().clone(),
     )
     .await
     {
@@ -1341,6 +1356,7 @@ mod tests {
             metrics_labels::CONNECTION_GRPC,
             "chatcmpl-decode-ended",
             256,
+            Charges::default(),
         )
         .await
         .expect("ended within the bound");
