@@ -669,6 +669,12 @@ impl EncodeLists<'_> {
                 said_apart(&own.scratch);
             }
         });
+        if let Some(v) = verdicts
+            .as_ref()
+            .filter(|v| !cx.overload_lifted && v.has_lifted(7))
+        {
+            v.apply_lifted(into, Some(placed), 3, (spec.engine(), facts, None));
+        }
         if let Some(tried) = tried {
             single::TRIED.set(tried);
         }

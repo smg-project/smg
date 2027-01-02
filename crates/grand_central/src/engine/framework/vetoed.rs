@@ -97,6 +97,36 @@ impl Engine {
         [live, shadow].map(|rule| rule == Some(AllVetoed::Shed))
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn overload_pools(&self, facts: &RequestFacts<'_>, canary: Option<bool>) -> u8 {
+        let entry = self
+            .resolve_placed_of(facts, facts.phase)
+            .map(|(_, e, ..)| e)
+            .or_else(|| canary.and_then(|_| self.pair_first_taker(facts.model)));
+        let Some(e) = entry.filter(|e| e.vetoed == AllVetoed::Steer) else {
+            return 0;
+        };
+        let taken = e
+            .canary
+            .as_ref()
+            .filter(|c| canary.unwrap_or_else(|| c.takes(facts)));
+        let ok = |f: &dyn Filter| !is_limits(f) && tests_veto(f.name(), NotOverloaded.name());
+        let has = |i| self.planned_at(i).hard_filters().any(ok);
+        let b = &e.binding;
+        match b.plan {
+            Plan::Single => u8::from(has(taken.map_or(b.profile, |c| c.profile))),
+            Plan::PdPair => {
+                let [p, d] = taken.map_or_else(|| super::live_sides(b), super::Canary::sides);
+                u8::from(has(p)) | (u8::from(has(d)) << 1)
+            }
+            Plan::Epd { encode } => {
+                let [p, d] = taken.map_or_else(|| super::live_sides(b), super::Canary::sides);
+                let enc = taken.and_then(|c| c.encode).unwrap_or(encode);
+                u8::from(has(p)) | (u8::from(has(d)) << 1) | (u8::from(has(enc)) << 2)
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn shed_when_all_vetoed(&mut self, at: usize) {
         self.set_overload_refusal(at, true, true);

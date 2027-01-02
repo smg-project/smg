@@ -24,6 +24,8 @@ use std::{
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+#[cfg(feature = "in-process")]
+use smg_worker::runtime::PublishedRouting;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
@@ -155,6 +157,11 @@ impl Default for DecisionClock {
 /// `None` where no load limit of the role judges the worker.
 pub(crate) trait WorkerVerdict: std::fmt::Debug + Send + Sync {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool>;
+
+    #[cfg(feature = "in-process")]
+    fn note_lifted(&self, role: Role, pool: &PoolRecords, workers: &[Arc<dyn Worker>]) {
+        let _ = (role, pool, workers);
+    }
 }
 
 /// What one decision reads the live half of its records from: its instant on the engine's clock,
@@ -435,10 +442,72 @@ impl<'a> Live<'a> {
             .is_some_and(|loads| loads.has_placeholder_waiting());
     }
 
+    #[cfg(test)]
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
         self.object_as::<REST>(None, worker.as_ref(), row);
         self.report_and_age(worker, row)
+    }
+
+    #[inline(never)]
+    fn write_in<const REST: bool>(
+        &self,
+        pool: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        worker: &Arc<dyn Worker>,
+        row: &mut Candidate,
+    ) -> bool {
+        self.object_in::<REST>(pool, workers, worker.as_ref(), row);
+        self.report_and_age(worker, row)
+    }
+
+    #[inline(always)]
+    fn object_in<const REST: bool>(
+        &self,
+        pool: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        worker: &dyn Worker,
+        row: &mut Candidate,
+    ) {
+        #[cfg(feature = "in-process")]
+        if !REST && self.verdicts.is_some() {
+            return self.object_judged(pool, workers, worker, row);
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = (pool, workers);
+        self.object_as::<REST>(None, worker, row);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    fn object_judged(
+        &self,
+        pool: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        worker: &dyn Worker,
+        row: &mut Candidate,
+    ) {
+        #[cfg(test)]
+        RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
+        (row.health, row.in_flight) = object_stated(worker);
+        if let Some(v) = self.verdicts {
+            let h = row.health;
+            let vetoed = h.overloaded && h.healthy && !h.breaker_open && !h.stalled && !h.draining;
+            if let Some(overloaded) = v.overloaded(self.role, (row.id, row.dp_rank)) {
+                if !overloaded && vetoed {
+                    v.note_lifted(self.role, pool, workers);
+                }
+                row.health.overloaded = overloaded;
+            }
+        }
+        if let Some(key) = self.counted_key {
+            let in_flight = worker.routing_key_inflight(key);
+            row.session_in_flight = u16::try_from(in_flight).unwrap_or(u16::MAX);
+        }
+        if self.row.sessions() {
+            row.active_sessions = u16::try_from(worker.routing_key_load()).unwrap_or(u16::MAX);
+        }
     }
 
     #[inline(never)]
@@ -1039,6 +1108,26 @@ impl PoolRecords {
     }
 
     #[cfg(feature = "in-process")]
+    #[cold]
+    pub(crate) fn all_worker_overloaded(&self, workers: &[Arc<dyn Worker>]) -> bool {
+        if let Some(s) = self.summary.as_deref().and_then(|s| s.try_snapshot()) {
+            if s.any_available() {
+                return false;
+            }
+            if s.count(PublishedRouting::Other) == 0 {
+                if let Some(v) = s.selection_overloaded(false) {
+                    return v;
+                }
+            }
+        }
+        let mut ok = workers.iter().filter_map(|w| {
+            let s = w.routing_state();
+            s.eligible_ignoring_overload().then_some(s.overloaded)
+        });
+        ok.next() == Some(true) && ok.all(|v| v)
+    }
+
+    #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn both_stand(&self, other: &Self) -> bool {
         match (&self.summary, &other.summary) {
@@ -1478,8 +1567,8 @@ impl PoolRecords {
                 for (at, (r, w)) in rows.iter_mut().zip(workers).enumerate() {
                     all &= match s.and_then(|s| s.get(at)) {
                         Some(st) => live.write_counted(st.as_ref(), w, r),
-                        None if live.rest => live.write::<true>(w, r),
-                        None => live.write::<false>(w, r),
+                        None if live.rest => live.write_in::<true>(self, workers, w, r),
+                        None => live.write_in::<false>(self, workers, w, r),
                     };
                 }
                 return (rows.as_mut_slice(), all);
@@ -1503,7 +1592,7 @@ impl PoolRecords {
                 (Some(s), true) => live.states_over::<true>(rows, workers, s),
                 (Some(s), false) => live.states_over::<false>(rows, workers, s),
                 (None, _) => rows.iter_mut().zip(workers).for_each(|(r, w)| {
-                    live.object_as::<false>(None, w.as_ref(), r);
+                    live.object_in::<false>(self, workers, w.as_ref(), r);
                     aged.then(|| live.stamp(r));
                 }),
             }
@@ -1565,13 +1654,14 @@ impl PoolRecords {
                 match reported {
                     Some(reported) => {
                         let of = of(reported.serial);
+                        let dst = (&mut *rows, &mut *stands);
                         if live.stamps() {
-                            Self::reported_over::<KEEPS, REST, true>(
-                                workers, live, rows, stands, counted, reported, of,
+                            self.reported_over::<KEEPS, REST, true>(
+                                workers, live, dst, counted, reported, of,
                             );
                         } else {
-                            Self::reported_over::<KEEPS, REST, false>(
-                                workers, live, rows, stands, counted, reported, of,
+                            self.reported_over::<KEEPS, REST, false>(
+                                workers, live, dst, counted, reported, of,
                             );
                         }
                         reported.all
@@ -1587,7 +1677,7 @@ impl PoolRecords {
                                 .map(|state| state.as_ref());
                             all &= match state {
                                 Some(state) => live.write_counted(state, worker, &mut row),
-                                None => live.write::<REST>(worker, &mut row),
+                                None => live.write_in::<REST>(self, workers, worker, &mut row),
                             };
                             row
                         }));
@@ -1602,7 +1692,7 @@ impl PoolRecords {
                         live.states_over::<false>(rows, workers, states);
                     } else if !REST {
                         for (row, worker) in rows.iter_mut().zip(workers) {
-                            live.object_as::<REST>(None, worker.as_ref(), row);
+                            live.object_in::<REST>(self, workers, worker.as_ref(), row);
                         }
                     }
                 } else {
@@ -1623,7 +1713,7 @@ impl PoolRecords {
                     } else {
                         rows.extend(self.fixed.iter().zip(workers).map(|(fixed, worker)| {
                             let mut row = *fixed;
-                            live.object_as::<REST>(None, worker.as_ref(), &mut row);
+                            live.object_in::<REST>(self, workers, worker.as_ref(), &mut row);
                             row
                         }));
                     }
@@ -1636,10 +1726,10 @@ impl PoolRecords {
 
     #[inline(always)]
     fn reported_over<const KEEPS: bool, const REST: bool, const AGED: bool>(
+        &self,
         workers: &[Arc<dyn Worker>],
         live: &Live<'_>,
-        rows: &mut Vec<Candidate>,
-        stands: &mut Standing,
+        (rows, stands): (&mut Vec<Candidate>, &mut Standing),
         counted: Option<&[Arc<WorkerRuntime>]>,
         reported: &Reported,
         of: Standing,
@@ -1653,7 +1743,7 @@ impl PoolRecords {
                 live.states_over::<AGED>(rows, workers, states);
             } else {
                 for (row, worker) in rows.iter_mut().zip(workers) {
-                    live.object_as::<REST>(None, worker.as_ref(), row);
+                    live.object_in::<REST>(self, workers, worker.as_ref(), row);
                     if AGED {
                         live.stamp(row);
                     }
@@ -1676,7 +1766,7 @@ impl PoolRecords {
             } else {
                 rows.extend(reported.rows.iter().zip(workers).map(|(reported, worker)| {
                     let mut row = *reported;
-                    live.object_as::<REST>(None, worker.as_ref(), &mut row);
+                    live.object_in::<REST>(self, workers, worker.as_ref(), &mut row);
                     if AGED {
                         live.stamp(&mut row);
                     }
@@ -1751,7 +1841,7 @@ impl PoolRecords {
                     let (Some(row), Some(worker)) = (rows.get_mut(at), workers.get(at)) else {
                         continue;
                     };
-                    live.object_as::<false>(None, worker.as_ref(), row);
+                    live.object_in::<false>(self, workers, worker.as_ref(), row);
                     if stamps {
                         live.stamp(row);
                     }
@@ -1861,12 +1951,15 @@ impl PoolRecords {
         live: &Live<'_>,
         position: u32,
     ) -> Option<Candidate> {
+        if live.loads.is_some() {
+            return self.read_with_loads(workers, live, position);
+        }
+        if live.verdicts.is_some() {
+            return self.read_judged(workers, live, position);
+        }
         let at = position as usize;
         let fixed = self.fixed.get(at)?;
         let worker = workers.get(at)?;
-        if let Some(loads) = live.loads {
-            return self.read_with_loads(fixed, worker, live, loads);
-        }
         #[cfg(test)]
         RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
         if live.rest {
@@ -1878,7 +1971,7 @@ impl PoolRecords {
             return Some(row);
         }
         let (health, in_flight) = object_stated(worker.as_ref());
-        if live.verdicts.is_some() || live.counts_sessions() {
+        if live.counts_sessions() {
             return read_extra_fields(fixed, worker, live, health, in_flight);
         }
         let mut row = *fixed;
@@ -1887,19 +1980,33 @@ impl PoolRecords {
         Some(row)
     }
 
+    #[cold]
     #[inline(never)]
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "matches PoolRecords::read sret layout for a tail call"
-    )]
+    fn read_judged(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        position: u32,
+    ) -> Option<Candidate> {
+        let at = position as usize;
+        let (fixed, worker) = (self.fixed.get(at)?, workers.get(at)?);
+        let mut row = *fixed;
+        debug_assert!(!live.rest, "judged records never rest");
+        live.object_in::<false>(self, workers, worker.as_ref(), &mut row);
+        Some(row)
+    }
+
+    #[inline(never)]
     fn read_with_loads(
         &self,
-        fixed: &Candidate,
-        worker: &Arc<dyn Worker>,
+        workers: &[Arc<dyn Worker>],
         live: &Live<'_>,
-        loads: &Arc<LoadSnapshot>,
+        position: u32,
     ) -> Option<Candidate> {
-        let at = fixed.position as usize;
+        let at = position as usize;
+        let fixed = self.fixed.get(at)?;
+        let worker = workers.get(at)?;
+        let loads = live.loads?;
         let mut row;
         let from_reported =
             if self.reported_snapshot.load(Ordering::Acquire) == Arc::as_ptr(loads) as usize {
@@ -1922,7 +2029,7 @@ impl PoolRecords {
         if live.rest {
             live.object_as::<true>(None, worker.as_ref(), &mut row);
         } else {
-            live.object_as::<false>(None, worker.as_ref(), &mut row);
+            live.object_in::<false>(self, workers, worker.as_ref(), &mut row);
         }
         if from_reported {
             live.age(&mut row);
@@ -2415,10 +2522,12 @@ impl<'a> Singly<'a> {
                         .object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
                 }
             } else {
-                self.live.object_as::<false>(None, worker.as_ref(), row);
+                self.live
+                    .object_in::<false>(self.records, self.workers, worker.as_ref(), row);
             }
         } else {
-            self.live.object_as::<false>(None, worker.as_ref(), row);
+            self.live
+                .object_in::<false>(self.records, self.workers, worker.as_ref(), row);
         }
     }
 

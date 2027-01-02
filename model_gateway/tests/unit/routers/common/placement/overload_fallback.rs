@@ -2607,3 +2607,94 @@ async fn a_pd_pool_in_transport_cooldown_still_forms_a_pair_and_prefers_overload
         );
     }
 }
+
+#[test]
+fn load_limit_veto_lift_records_overload_fallback_metric_and_respects_shed() {
+    use smg_grand_central::document::Admission;
+
+    let make_doc = |shed: bool, limit: u64| {
+        let mut document = PolicySpec::preset("round_robin").expect("preset");
+        let admission: Admission = serde_json::from_value(serde_json::json!({
+            "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "sent.requests" }] }] }
+        }))
+        .expect("admission");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        document.bindings[0]
+            .overload
+            .get_or_insert_default()
+            .shed_when_all_vetoed = shed;
+        document
+    };
+
+    let (registry, workers) = fleet(2);
+    let doc = make_doc(false, 4);
+    let policies = supplied_with(&doc, false);
+    engine_on(&policies, AppliedSpec::validate(&doc).expect("valid"));
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+
+    registry.set_worker_overloaded(&workers[0], true);
+    let placed = metrics::with_local_recorder(&recorder, || {
+        pick(&registry, &policies, PlacementInputs::default())
+    });
+    assert!(workers.iter().any(|w| w.url() == placed.url()));
+    assert_eq!(
+        overload_fallbacks(&handle.render()),
+        0,
+        "mixed pool with a non-overloaded ready worker must not count fallback"
+    );
+
+    registry.set_worker_overloaded(&workers[1], true);
+    let placed = metrics::with_local_recorder(&recorder, || {
+        pick(&registry, &policies, PlacementInputs::default())
+    });
+    assert!(workers.iter().any(|w| w.url() == placed.url()));
+    assert_eq!(
+        overload_fallbacks(&handle.render()),
+        1,
+        "all ready workers vetoed under load limits must increment overload fallback"
+    );
+
+    let (shed_reg, shed_workers) = fleet(1);
+    let shed_doc = make_doc(true, 1);
+    let shed_policies = supplied_with(&shed_doc, false);
+    engine_on(
+        &shed_policies,
+        AppliedSpec::validate(&shed_doc).expect("valid"),
+    );
+    let shed_rec = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let shed_handle = shed_rec.handle();
+    shed_reg.set_worker_overloaded(&shed_workers[0], true);
+    let held = metrics::with_local_recorder(&shed_rec, || {
+        select_single(
+            &shed_reg,
+            &shed_policies,
+            MODEL,
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        )
+    })
+    .expect("load limit under ceiling admits without counting fallback");
+    let guard = held.guard(None);
+    assert_eq!(overload_fallbacks(&shed_handle.render()), 0);
+    let full = metrics::with_local_recorder(&shed_rec, || {
+        select_single(
+            &shed_reg,
+            &shed_policies,
+            MODEL,
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        )
+    });
+    assert!(
+        matches!(full, Err(SingleMiss::Unnamed(Some(ref r))) if matches!(**r, Unnamed::Overloaded(_))),
+        "shed_when_all_vetoed must shed once load limits fill instead of falling back: {full:?}"
+    );
+    assert_eq!(overload_fallbacks(&shed_handle.render()), 0);
+    drop(guard);
+}
