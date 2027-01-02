@@ -352,7 +352,7 @@ impl SessionCache {
         self.bytes += bytes;
         self.entries.push_back(Entry {
             id: id.into(),
-            items: encoded.writer.into_boxed_slice(),
+            items: encoded.into_inner().into_boxed_slice(),
             charge,
         });
     }
@@ -376,6 +376,10 @@ impl<W> JsonLimit<W> {
             written: 0,
             limit,
         }
+    }
+
+    fn into_inner(self) -> W {
+        self.writer
     }
 }
 
@@ -846,7 +850,7 @@ async fn serve(
         } = prepared;
         drop(fields);
         drop(message);
-        let mut body = Request::new(Body::from(payload.writer));
+        let mut body = Request::new(Body::from(payload.into_inner()));
         *body.method_mut() = Method::POST;
         *body.uri_mut() = Uri::from_static("/v1/responses");
         *body.headers_mut() = headers.clone();

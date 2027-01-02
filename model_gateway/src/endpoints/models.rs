@@ -374,6 +374,16 @@ impl ModelList {
             self.positions.get(id).copied()
         })
     }
+
+    /// Both shapes of one model at `row` (the two lists stay aligned by construction).
+    fn row(&self, row: usize) -> Option<(&ModelObject, &messages::ModelInfo)> {
+        self.openai.data.get(row).zip(self.anthropic.get(row))
+    }
+
+    fn rows_of_first(&self, count: usize) -> FxHashMap<String, usize> {
+        let rows = self.openai.data.iter().take(count).enumerate();
+        rows.map(|(row, model)| (model.id.clone(), row)).collect()
+    }
 }
 
 /// Published model lists and lookup table for one fleet (`WorkerRegistryExt::served_models`).
@@ -427,9 +437,7 @@ impl ServedModels {
         let own_ids = models.len();
         let listed = ModelList::of(models.into_values().chain(names.into_values()).collect());
         let with_external = (!members.is_empty()).then(|| ModelList::merged(external, &listed));
-        let own = listed.openai.data.iter().take(own_ids).enumerate();
-        let mut by_name: FxHashMap<String, usize> =
-            own.map(|(row, model)| (model.id.clone(), row)).collect();
+        let mut by_name = listed.rows_of_first(own_ids);
         // An alias answers its model's row, and none where no card of that model stands.
         let aliased: Vec<_> = self_hosted()
             .map(|alias| (&alias.alias, by_name.get(&*alias.canonical_id).copied()))
@@ -448,9 +456,7 @@ impl ServedModels {
     }
 
     fn model(&self, name: &str) -> Option<(&ModelObject, &messages::ModelInfo)> {
-        let row = *self.by_name.get(name)?;
-        let (openai, anthropic) = (&self.listed.openai.data, &self.listed.anthropic);
-        openai.get(row).zip(anthropic.get(row))
+        self.listed.row(*self.by_name.get(name)?)
     }
 }
 

@@ -2,12 +2,12 @@
 
 use tracing::{debug, event, Level};
 
-use super::otel_trace::is_otel_enabled;
+use super::otel_trace::{is_otel_enabled, EVENTS_TARGET};
 
 /// Module path used by CustomOtelFilter to identify events for OTEL export.
 #[inline]
 pub const fn get_module_path() -> &'static str {
-    "smg::observability::events"
+    EVENTS_TARGET
 }
 
 pub trait Event {

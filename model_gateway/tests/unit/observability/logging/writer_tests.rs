@@ -323,18 +323,16 @@ impl Write for SlowFirstWrite {
 #[test]
 fn the_close_waits_for_a_writer_held_past_the_guards_moment() {
     let recording = RecordingSink::default();
-    let (mut writer, sink) = start_sink(
-        Batched::with(
-            SlowFirstWrite {
-                // Over the guard's own wait (`SHUTDOWN_WAIT`, 1 s): only the close waits it out.
-                delay: Some(Duration::from_millis(1_500)),
-                sink: recording.clone(),
-            },
-            Duration::ZERO,
-            BATCH_BYTES,
-        ),
-        "test-log-close-waits",
-    );
+    let (mut writer, sink) = Batched::with(
+        SlowFirstWrite {
+            // Over the guard's own wait (`SHUTDOWN_WAIT`, 1 s): only the close waits it out.
+            delay: Some(Duration::from_millis(1_500)),
+            sink: recording.clone(),
+        },
+        Duration::ZERO,
+        BATCH_BYTES,
+    )
+    .start("test-log-close-waits");
     let line = b"a line logged before the close\n".to_vec();
     writer
         .write_all(&line)
@@ -360,10 +358,8 @@ fn the_close_waits_for_a_writer_held_past_the_guards_moment() {
 #[expect(clippy::print_stdout, reason = "the measurement is the output")]
 fn the_close_returns_as_soon_as_an_idle_writer_has_ended() {
     let recording = RecordingSink::default();
-    let (mut writer, sink) = start_sink(
-        Batched::with(recording.clone(), Duration::ZERO, BATCH_BYTES),
-        "test-log-close-idle",
-    );
+    let (mut writer, sink) =
+        Batched::with(recording.clone(), Duration::ZERO, BATCH_BYTES).start("test-log-close-idle");
     let line = b"a line written long before the close\n".to_vec();
     writer
         .write_all(&line)

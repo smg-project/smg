@@ -244,7 +244,7 @@ impl<W: Write> Write for Batched<W> {
 }
 
 fn install<W: Write + Send + 'static>(sink: W, name: &'static str) -> LossyWriter {
-    let (writer, sink) = start_sink(Batched::new(sink), name);
+    let (writer, sink) = Batched::new(sink).start(name);
     let mut sinks = SINKS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -341,20 +341,20 @@ fn close_sinks(sinks: Vec<Sink>) -> bool {
     ended.iter().all(|ended| ended.wait_until(deadline))
 }
 
-fn start_sink<W: Write + Send + 'static>(
-    batched: Batched<W>,
-    name: &'static str,
-) -> (LossyWriter, Sink) {
-    let ended = Arc::clone(&batched.ended);
-    let (writer, guard) = non_blocking(batched, name);
-    let sink = Sink {
-        name,
-        counter: writer.error_counter(),
-        reported: 0,
-        ended,
-        _guard: guard,
-    };
-    (writer, sink)
+impl<W: Write + Send + 'static> Batched<W> {
+    /// Moves the batch onto its writer thread; the `Sink` learns when that thread drops it.
+    fn start(self, name: &'static str) -> (LossyWriter, Sink) {
+        let ended = Arc::clone(&self.ended);
+        let (writer, guard) = non_blocking(self, name);
+        let sink = Sink {
+            name,
+            counter: writer.error_counter(),
+            reported: 0,
+            ended,
+            _guard: guard,
+        };
+        (writer, sink)
+    }
 }
 
 #[inline]
