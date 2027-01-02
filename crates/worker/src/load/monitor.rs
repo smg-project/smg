@@ -126,7 +126,9 @@ use crate::{
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
-        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, PlaceholderObserve},
+        state::{
+            LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, PlaceholderObserve, PollWindow,
+        },
     },
     metrics::writers::Metrics,
     registry::{
@@ -729,7 +731,7 @@ struct PollMerge {
     freshness: Option<Arc<[Option<Instant>]>>,
     report_fresh: Option<Instant>,
     transient_window: bool,
-    poll_window: (Option<bool>, Option<StatedWindow>),
+    poll_window: PollWindow,
     has_pushed: bool,
     placeholder_observe: Vec<PlaceholderObserve>,
 }
@@ -2162,9 +2164,8 @@ impl<G: Generation> WorkerMonitor<G> {
         let listed = load.loads.len();
         let placeholder_only_poll = is_placeholder_only_poll(load);
         let mut pushed = 0;
-        let mut added_current = false;
+        let (mut added_current, mut placeholder_preserved) = (false, false);
         let mut replayed_push = true;
-        let mut placeholder_preserved = false;
         let mut excluded = false;
         let mut cutoff = NewestSample::default();
         let mut pushed_ranks = Vec::new();
@@ -2260,7 +2261,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let retained = file.report.loads.len();
         let departed = retained < on_file;
-        let cov_before = file.coverage;
+        let mut cov = file.coverage;
         let reset_width = !stale_version && (width.complete || departed);
         if file.pusher.dp_rank().is_none() {
             let ranks = if same_members {
@@ -2323,7 +2324,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let grpc = *file.pusher.connection_mode() == ConnectionMode::Grpc;
         let has_tok = || load.current_ranks().any(|r| r.max_total_num_tokens > 0);
         if excluded_complete && file.pusher.dp_rank().is_none() && (grpc || has_tok()) {
-            let mut cov = cov_before;
             cov.observe(&width, width.ranks, reset_width, can_remap);
             let floor = cov.floor().max(file.advertised_pushed_dp_ranks());
             excluded_complete = !load.current_ranks().any(|r| r.is_placeholder)
@@ -2455,8 +2455,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut outcomes = Vec::with_capacity(engines.len());
         let mut group_loads = Vec::new();
         let mut timestamp = None;
-        let mut batch_demoted = BatchDemoted::default();
-        let mut remaining = engines.len();
+        let (mut batch_demoted, mut remaining) = (BatchDemoted::default(), engines.len());
         for answer in engines {
             remaining -= 1;
             let mut engine = answer.engine;
@@ -2671,8 +2670,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let mut merged = MergedPoll::default();
             let mut carries_capacity = false;
             let mut transient_window = false;
-            let mut remap_poll = false;
-            let mut keep_demoted = false;
+            let (mut remap_poll, mut keep_demoted) = (false, false);
             let mut has_pushed = false;
             let mut poll_sampled_at = received;
             if let Some(load) = response {

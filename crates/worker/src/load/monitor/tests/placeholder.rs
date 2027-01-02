@@ -8089,9 +8089,11 @@ async fn excluded_complete_poll_retained_window_provenance_tracks_contributing_p
 
         monitor.retire_pushed_loads(&w);
         let snap = monitor.load_snapshot();
-        let kept = snap.sample_for(&w).expect(
-            "retiring stream must not withdraw purely polled window after excluded push (flush_step)",
-        );
+        let kept = snap.sample_for(&w).unwrap_or_else(|| {
+            panic!(
+                "retiring stream must not withdraw purely polled window after excluded push (flush_step={flush_step})"
+            )
+        });
         assert_eq!(kept.publication, partial_pub);
         assert_eq!(kept.running_window, Some(16));
         let kept_ranks: Vec<i32> = kept.load.current_ranks().map(|r| r.dp_rank).collect();

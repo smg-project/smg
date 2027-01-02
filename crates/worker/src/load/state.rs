@@ -89,6 +89,8 @@ pub(super) struct ReadBaselines {
 
 /// A placeholder's rank, when it was observed, and whether its servicer states that rank alone.
 pub(super) type PlaceholderObserve = (i32, Instant, bool);
+/// Whether a pushed rank fed an excluded-complete poll's window (`None`: not excluded-complete),
+/// and the window the queued push stated.
 pub(super) type PollWindow = (Option<bool>, Option<StatedWindow>);
 
 #[cfg_attr(test, derive(Clone, Debug))]
