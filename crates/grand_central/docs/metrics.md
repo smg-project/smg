@@ -785,10 +785,10 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
 - A `single`, `prefill` or `decode` load limit has no row between two worker lists.
   A worker that joins or leaves ends the pool's list, and no alert on the rows' values fires in between.
 
-- For a regular single pool, a gateway deciding itself takes the next list within about a second.
-  That holds in single-router and multi-router modes for canonical models on one regular wire without provider workers or HTTP prefills.
+- For a regular single, pair or encoder pool, a gateway deciding itself takes the next list within about a second.
+  That holds in single-router and multi-router modes for canonical models without provider workers on one wire per phase (and without HTTP prefills for regular singles).
 
-- For pairs, encoders, mixed models (both regular wires, or regular beside HTTP prefill) and controllers, rows go until the next request.
+- For mixed models on conflicting wires (both regular wires, regular beside HTTP prefill, or both HTTP and gRPC pairs) and controllers, rows go until the next request.
 
 - A prefill or decode role whose last worker left has no such request.
   The gateway refuses each request for that pair ahead of the engine, so neither role has a row until a worker joins the empty one and a request follows.
