@@ -3,12 +3,10 @@
 
 For every component (a workspace crate or a Python package), since the given tag:
 whether its files changed, whether its version was bumped, and, for a crate, whether
-the workspace root's dependency entry agrees. A component's files include what the
-symlinks under its path point at: a package that ships another directory's files through
-a link (the proto package ships both proto directories' files that way) ships their changes
-too, so they move its version. A version is bumped when no release tag
-``v<x.y.z>`` (the given tag, or one another release line made) carries it with other
-code: the registries take a version once. A crate held at its published version is
+the workspace root's dependency entry agrees. A component's files include the targets of
+its symlinks and any license file it inherits from the workspace. A version is bumped
+when no release tag ``v<x.y.z>`` (the given tag, or one another release line made)
+carries it with other code. Registries take a version once. A crate held at its published version is
 republished when a workspace dependency's new version leaves a requirement its published
 copy carries (cargo's caret): at a patch step, or at its own breaking step when the crate's
 public API carries the dependency. A crate whose wire files changed (the proto files a
@@ -53,6 +51,7 @@ import sys
 import tomllib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 # --- what is checked ----------------------------------------------------------
@@ -310,6 +309,7 @@ class Repo:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+        self._workspace_licenses: dict[str, str | None] = {}
 
     def _run(self, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
         # git's output carries file content (the tag's copy of a version file, the diff,
@@ -341,9 +341,15 @@ class Repo:
         )
 
     def show(self, ref: str, path: str) -> str | None:
-        """A file's text at a ref; None when it is not there."""
+        """Return None only when the revision's tree confirms the file is absent."""
         result = self._run("show", f"{ref}:{path}")
-        return result.stdout if result.returncode == 0 else None
+        if result.returncode == 0:
+            return result.stdout
+        listing = self._run("ls-tree", ref, "--", path)
+        if listing.returncode == 0 and not listing.stdout:
+            return None
+        reason = result.stderr.strip() or f"git show exited {result.returncode}"
+        raise Fatal(f"Cannot read {ref}:{path}: {reason}")
 
     def release_tags(self) -> list[str]:
         """Every release tag (``v<x.y.z>`` or ``v<x.y.z>-rc.<n>``), whichever line made it; a tag
@@ -436,6 +442,29 @@ class Repo:
                             pending.append(found)
         return targets
 
+    def workspace_license_file(self, ref: str) -> str | None:
+        """Read the shared license setting once per revision, including tags before it existed."""
+        if ref not in self._workspace_licenses:
+            root = parse_toml(self.show(ref, "Cargo.toml") or "", "Cargo.toml", ref)
+            package = root.get("workspace", {}).get("package", {})
+            self._workspace_licenses[ref] = package.get("license-file")
+        return self._workspace_licenses[ref]
+
+    @cached_property
+    def workspace_license_paths(self) -> list[str]:
+        """The license file at HEAD and any links Cargo follows from the workspace root."""
+        path = self.workspace_license_file("HEAD")
+        if not isinstance(path, str) or not path or os.path.isabs(path):
+            raise Fatal("Cargo.toml: workspace.package.license-file must be a relative path")
+        target, crossed = self.resolve_path(path)
+        if not target or not self.git("ls-tree", "HEAD", "--", target).startswith(
+            ("100644 blob ", "100755 blob ")
+        ):
+            raise Fatal(
+                f"Cargo.toml: workspace license {path!r} must resolve to a regular file at HEAD"
+            )
+        return [*crossed, target]
+
     def changed_since(self, tag: str, paths: Sequence[str]) -> list[str]:
         """``git diff --name-status`` lines since the tag, renames detected."""
         return self.git("diff", "--name-status", "-M", f"{tag}..HEAD", "--", *paths).splitlines()
@@ -443,9 +472,14 @@ class Repo:
     def diff_since(self, tag: str, paths: Sequence[str]) -> str:
         return self.git("diff", *TEXT_DIFF_OPTIONS, "-M", f"{tag}..HEAD", "--", *paths)
 
-    def commits_since(self, tag: str, paths: Sequence[str]) -> list[tuple[str, str]]:
+    def commits_since(
+        self, tag: str, paths: Sequence[str], *, changed_lines: str | None = None
+    ) -> list[tuple[str, str]]:
         """(subject, body) of every non-merge commit since the tag touching the paths."""
-        log = self.git("log", f"{tag}..HEAD", "--no-merges", "--format=%s%x00%b%x1e", "--", *paths)
+        filters = [*TEXT_DIFF_OPTIONS, f"-G{changed_lines}"] if changed_lines else []
+        log = self.git(
+            "log", f"{tag}..HEAD", "--no-merges", "--format=%s%x00%b%x1e", *filters, "--", *paths
+        )
         entries = (
             entry.lstrip("\n").partition("\x00") for entry in log.split("\x1e") if entry.strip()
         )
@@ -533,10 +567,26 @@ def version_file_has_other_changes(repo: Repo, tag: str, file: str) -> bool:
     return False
 
 
+def inherits_workspace_license(repo: Repo, component: Component) -> bool:
+    if component.kind != "crate":
+        return False
+    package = manifest_at(repo, "HEAD", component).get("package", {})
+    return package.get("license-file") == {"workspace": True}
+
+
+def license_path_changed(repo: Repo, tag: str, component: Component) -> bool:
+    """Cargo can switch between two existing files without changing either file."""
+    if not inherits_workspace_license(repo, component):
+        return False
+    return repo.workspace_license_file(tag) != repo.workspace_license_file("HEAD")
+
+
 def component_paths(repo: Repo, component: Component) -> list[str]:
-    """The paths whose changes are the component's: its directory (and the place a crate moved
-    under crates/ had before), then what the symlinks under it point at."""
-    return [f"{p}/" for p in with_legacy(component.path)] + repo.symlink_targets(component.path)
+    """Track the component's current and former directories and the files it ships from outside."""
+    paths = [f"{p}/" for p in with_legacy(component.path)] + repo.symlink_targets(component.path)
+    if inherits_workspace_license(repo, component):
+        paths.extend(path for path in repo.workspace_license_paths if path not in paths)
+    return paths
 
 
 def files_changed(repo: Repo, tag: str, component: Component) -> int:
@@ -553,6 +603,8 @@ def files_changed(repo: Repo, tag: str, component: Component) -> int:
             continue
         count += 1
     if version_file_has_other_changes(repo, tag, component.version_file):
+        count += 1
+    if license_path_changed(repo, tag, component):
         count += 1
     return count
 
@@ -639,9 +691,11 @@ def check(
     if verdict.unbumped:
         # The published copy of this version is the carrier's, the given tag or another line's.
         verdict.wire = wire_changed(repo, carrier, component)
-        verdict.level = bump_level(
-            repo.commits_since(tag, component_paths(repo, component)), verdict.version
-        )
+        commits = repo.commits_since(tag, component_paths(repo, component))
+        if license_path_changed(repo, tag, component):
+            # Unrelated workspace changes must not raise every inheriting crate's bump.
+            commits.extend(repo.commits_since(tag, ["Cargo.toml"], changed_lines="license-file"))
+        verdict.level = bump_level(commits, verdict.version)
         if verdict.wire:
             verdict.level = LEVELS[
                 max(LEVELS.index(verdict.level), LEVELS.index(breaking_level(verdict.version)))

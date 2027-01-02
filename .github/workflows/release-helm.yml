@@ -53,6 +53,7 @@ jobs:
 
       - name: Package chart
         run: |
+          cp LICENSE deploy/helm/smg/LICENSE
           helm package deploy/helm/smg --destination .helm-pkg/
           ls -lh .helm-pkg/
 

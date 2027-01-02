@@ -336,6 +336,6 @@ the port, and update `TRANSFORMERS_VERSION` in `tests/hf_parity.rs`.
 
 ## License
 
-Apache-2.0. Portions are ported from Hugging Face transformers (Apache-2.0);
-the fixtures are recorded from it and include templates and inputs from its
-tests.
+[MITNC-1.0](../../LICENSE). Portions ported from Hugging Face transformers
+retain their [Apache 2.0 license](LICENSE-APACHE). The fixtures include
+templates and inputs from the transformers tests.

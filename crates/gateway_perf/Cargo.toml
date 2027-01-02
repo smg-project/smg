@@ -2,6 +2,7 @@
 name = "gateway-perf"
 version = "0.1.0"
 edition = "2021"
+license-file.workspace = true
 publish = false
 description = "The gateway's cost per request, base against head, measured on the CPU mock bed: the driver of the bed script, the scripted mock engines and the open-loop load client"
 

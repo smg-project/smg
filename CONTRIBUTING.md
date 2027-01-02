@@ -315,4 +315,4 @@ maintainer list, or reach out in the `#security` channel of the
 ## License
 
 By contributing to SMG, you agree that your contributions will be licensed under
-the [Apache License 2.0](./LICENSE).
+the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE).

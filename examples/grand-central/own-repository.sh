@@ -8,7 +8,7 @@
 # directory above it must, outside this checkout. It gets the example's
 # source, document and tests, a manifest that names the crate by git and
 # holds this workspace's release profile, the allocator's page setting for
-# Linux aarch64, and this checkout's toolchain pin and lock file.
+# Linux aarch64, and this checkout's toolchain pin, lock file and licenses.
 # The lock keeps every third-party crate at the release this repository
 # tests with; cargo rewrites it for the new package on the first build. The
 # URL defaults to the project's repository.
@@ -93,6 +93,7 @@ fi
 mkdir "${dest}"
 cp -R "${here}/src" "${here}/tests" "${here}/policy.yaml" "${dest}/"
 cp "${root}/Cargo.lock" "${root}/rust-toolchain.toml" "${dest}/"
+cp -R "${root}/LICENSE" "${root}/LICENSES" "${dest}/"
 mkdir "${dest}/.cargo"
 printf '[env]\n%s\n' "${page}" > "${dest}/.cargo/config.toml"
 # The test-only dependencies below are the example's own list (the manifest
@@ -102,6 +103,7 @@ cat > "${dest}/Cargo.toml" <<TOML
 name = "grand-central-example"
 version = "0.1.0"
 edition = "2021"
+license-file = "LICENSE"
 publish = false
 
 [dependencies]

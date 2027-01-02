@@ -1209,7 +1209,79 @@ def test_a_component_whose_files_went_is_named_loudly(mod, repo):
         run(mod, repo, tag="v1.0.0")
 
 
-# --- a component's symlinks -----------------------------------------------------
+# --- files a component ships from outside its directory -----------------------
+
+
+@pytest.fixture
+def licensed_repo(repo):
+    root = (repo / "Cargo.toml").read_text() + '\n[workspace.package]\nlicense-file = "COPYING"\n'
+    put(repo, "Cargo.toml", root)
+    put(
+        repo,
+        "crates/beta/Cargo.toml",
+        manifest("beta", "1.0.0") + "license-file.workspace = true\n",
+    )
+    put(repo, "legal/terms.txt", "original terms\n")
+    put(repo, "legal/other.txt", "different terms\n")
+    (repo / "COPYING").symlink_to("legal/terms.txt")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "chore: beta inherits the workspace license")
+    git(repo, "tag", "v1.2.0")
+    return repo
+
+
+@pytest.mark.parametrize("path", ["missing", "legal"])
+def test_a_workspace_license_must_resolve_to_a_regular_file_at_head(mod, licensed_repo, path):
+    repo = licensed_repo
+    root = (repo / "Cargo.toml").read_text()
+    put(repo, "Cargo.toml", root.replace("COPYING", path))
+    git(repo, "commit", "-qam", "chore: point at an invalid license")
+    # An uncommitted file cannot repair the release at HEAD.
+    if path == "missing":
+        put(repo, path, "untracked terms\n")
+    with pytest.raises(mod.Fatal, match=rf"{path}.*regular file"):
+        mod.component_paths(mod.Repo(repo), mod.crate("beta", "crates/beta"))
+
+
+def test_a_failed_manifest_read_cannot_change_the_workspace_license(mod, licensed_repo, tmp_path):
+    tree = mod.Repo(licensed_repo)
+    beta = mod.crate("beta", "crates/beta")
+    shim = tmp_path / "git"
+    shim.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = show ] && [ "$2" = v1.2.0:Cargo.toml ]; then exit 128; fi\n'
+        'exec /usr/bin/git "$@"\n'
+    )
+    shim.chmod(0o755)
+    tree.env["PATH"] = f"{tmp_path}:{tree.env['PATH']}"
+    with pytest.raises(mod.Fatal, match="v1.2.0:Cargo.toml"):
+        mod.files_changed(tree, "v1.2.0", beta)
+    shim.unlink()
+    assert mod.files_changed(tree, "v1.2.0", beta) == 0
+    assert tree.workspace_license_file("v1.0.0") is None
+    assert tree.show("v1.2.0", "missing.toml") is None
+
+
+@pytest.mark.parametrize("change,level", [("contents", "patch"), ("path", "minor")])
+def test_a_license_only_change_moves_the_crates_that_inherit_it(mod, licensed_repo, change, level):
+    repo = licensed_repo
+    root = (repo / "Cargo.toml").read_text()
+    if change == "contents":
+        put(repo, "legal/terms.txt", "updated terms\n")
+        git(repo, "commit", "-qam", "fix(license): update the shared terms")
+    else:
+        root = root.replace("COPYING", "legal/other.txt")
+        put(repo, "Cargo.toml", root)
+        git(repo, "commit", "-qam", "feat(license): switch to another license file")
+        git(repo, "config", "core.bigFileThreshold", "64")
+    put(repo, "Cargo.toml", root + "# unrelated workspace edit\n")
+    git(repo, "commit", "-qam", "feat(other)!: change another component")
+    tree = mod.Repo(repo)
+    beta = mod.crate("beta", "crates/beta")
+    verdict = mod.check(tree, "v1.2.0", beta, root, {})
+    assert verdict.files_changed == 1
+    assert verdict.unbumped and verdict.level == level
+    assert mod.files_changed(tree, "v1.2.0", mod.crate("alpha", "crates/alpha")) == 0
 
 
 def test_what_a_components_symlinks_point_at_is_its_content(mod, tmp_path):

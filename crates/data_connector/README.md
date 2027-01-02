@@ -1,6 +1,6 @@
 # data-connector
 
-**Version:** 2.0.0 | **License:** Apache-2.0
+**Version:** 2.0.0 | **License:** [MITNC-1.0](../../LICENSE)
 
 Pluggable storage abstraction for the Shepherd Model Gateway (SMG). Provides
 trait-based backends for persisting conversations, conversation items, and

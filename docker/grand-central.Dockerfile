@@ -116,6 +116,7 @@ RUN apt update -y \
     && useradd --system --no-log-init --no-create-home --uid 65532 smg
 
 COPY --from=build-image /out/smg-grand-central /usr/local/bin/smg-grand-central
+COPY --from=local_src /src/LICENSE /src/LICENSES/Apache-2.0.txt /usr/share/doc/smg-grand-central/
 
 USER 65532
 

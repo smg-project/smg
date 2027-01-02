@@ -2,6 +2,7 @@
 name = "smg-tok"
 version = "0.1.0"
 edition = "2021"
+license-file = "LICENSE"
 publish = false
 
 # A workspace of its own: every adapter builds one implementation with that implementation's own

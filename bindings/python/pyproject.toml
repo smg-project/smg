@@ -13,8 +13,8 @@ authors = [
 ]
 requires-python = ">=3.9"
 readme = "README.md"
-license = "Apache-2.0"
-license-files = ["LICENSE"]
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE", "LICENSE-APACHE"]
 classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",

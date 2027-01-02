@@ -2,6 +2,7 @@
 name = "grand-central-perf"
 version = "0.1.0"
 edition = "2021"
+license-file.workspace = true
 publish = false
 description = "Grand Central's cost per decision, base against head, by cells that are each a part of a decision's road: the driver of the crate's own bench programs"
 
