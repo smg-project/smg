@@ -141,16 +141,15 @@ impl RelayRef {
         (entries, copies, ranks)
     }
 
-    fn has_parent_digest(&self, rank: usize, tier: i32, parent: Option<i64>) -> bool {
+    fn has_parent_digest(&self, rank: usize, parent: Option<i64>) -> bool {
         let Some(p) = parent else {
             return true;
         };
         let r = &self.ranks[rank];
-        if let Some(m) = r.main.get(&(tier, p)) {
-            m.verifiable
-        } else {
-            r.gap_parents.get(&(tier, p)).is_some_and(|g| g.verifiable)
-        }
+        r.main.iter().any(|(&(_, h), m)| h == p && m.verifiable)
+            || r.gap_parents
+                .iter()
+                .any(|(&(_, h), g)| h == p && g.verifiable)
     }
 
     fn expected_snap_view(
@@ -271,13 +270,16 @@ impl RelayRef {
                     if blk.bigram_pairs.is_some() || vllm_lora {
                         continue 'blk;
                     }
-                    cur = match blk.parent {
-                        None => None,
-                        Some(p) => match r.main.get(&(tier, p)) {
-                            Some(pb) => Some(pb),
-                            None => continue 'blk,
-                        },
-                    };
+                    cur =
+                        match blk.parent {
+                            None => None,
+                            Some(p) => match r.main.get(&(tier, p)).or_else(|| {
+                                r.main.iter().find(|(&(_, h), _)| h == p).map(|(_, b)| b)
+                            }) {
+                                Some(pb) => Some(pb),
+                                None => continue 'blk,
+                            },
+                        };
                 }
                 total += u64::from(b.copies);
             }
@@ -675,7 +677,9 @@ impl RelayHarness {
             if p.lora_name.is_some() {
                 wire_lora_id = Some(1);
             }
-            (p.lora_name, p.cache_salt, p.verifiable)
+            let ver = (self.engine == EngineHash::Sglang || p.lora_name.is_none())
+                && self.model.has_parent_digest(rank, parent_hash);
+            (p.lora_name, p.cache_salt, ver)
         } else {
             let lora = self
                 .rng
@@ -859,7 +863,7 @@ impl RelayHarness {
         let dst_i = dst as i32;
         let chk1 = (self.engine == EngineHash::Sglang
             || (b.lora_name.is_none() && b.lora_id.is_none()))
-            && self.model.has_parent_digest(rank, dst_i, b.parent);
+            && self.model.has_parent_digest(rank, b.parent);
         let checked = if chk1 { reps as u64 } else { 0 };
         let mut ref_b = b;
         (ref_b.copies, ref_b.verifiable) = (1, chk1);
@@ -1547,7 +1551,7 @@ fn proto_stored_to_wire(s: &common::KvBlocksStored) -> WireEvent {
 #[test]
 fn relay_differential_fuzz_vllm_and_sglang() {
     let mut cov = RelayCoverage::default();
-    for seed in 0..600u64 {
+    for seed in (0..600u64).chain(std::iter::once(153_547)) {
         let engine = engine_for(seed);
         let mut h = RelayHarness::new(0xD1FF_0000 + seed, engine);
         let steps = h.rng.range(8, 20);
